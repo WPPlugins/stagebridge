@@ -1,0 +1,864 @@
+<?php
+/**
+ * StageBridge_Cloner — Clone system.
+ *
+ * The file transfer intentionally uses StageBridge_Filesystem::copy_directory(), the
+ * same path used by sync. Earlier versions stored large path payloads in a
+ * transient and copied from that list in chunks; on larger installs that could
+ * leave staging incomplete when the stored list became unreliable.
+ */
+
+if ( ! defined( 'ABSPATH' ) ) exit;
+
+class StageBridge_Cloner {
+
+    const JOB_TTL    = 7200;
+
+    private $db;
+    private $fs;
+
+    public function __construct() {
+        $this->db = new StageBridge_Database();
+        $this->fs = new StageBridge_Filesystem();
+    }
+
+    // ================================================================
+    // Step 1 — Initialise
+    // ================================================================
+
+    /**
+     * Count source files and store the clone job.
+     * The staging directory is NOT created yet, so the scan cannot see files
+     * being written into the destination.
+     *
+     * @param  array $args { staging_slug, excluded_paths, staging_prefix }
+     * @return array|WP_Error { job_id, total_files, staging_slug, staging_url }
+     */
+    public function clone_init( $args = array() ) {
+        global $wpdb;
+
+        $staging_slug   = sanitize_file_name( $args['staging_slug']   ?? get_option( 'stagebridge_staging_slug', 'staging' ) );
+        $staging_prefix = $args['staging_prefix'] ?? 'stg_';
+        $excluded_paths = (array) ( $args['excluded_paths'] ?? array() );
+        $prod_url       = get_option( 'siteurl' );
+        $staging_mode   = sanitize_key( $args['staging_url_mode'] ?? get_option( 'stagebridge_staging_url_mode', 'subdirectory' ) );
+        if ( ! in_array( $staging_mode, array( 'subdirectory', 'subdomain' ), true ) ) {
+            $staging_mode = 'subdirectory';
+        }
+        $staging_subdomain = sanitize_title( $args['staging_subdomain'] ?? get_option( 'stagebridge_staging_subdomain', 'staging' ) );
+        if ( '' === $staging_subdomain ) {
+            $staging_subdomain = 'staging';
+        }
+        $staging_url    = $this->build_staging_url( $prod_url, $staging_slug, $staging_mode, $staging_subdomain );
+        $prod_root      = stagebridge_site_root_path();
+        $staging_dir    = trailingslashit( $prod_root . $staging_slug );
+
+        $phase_labels = array(
+            'Scanning files',
+            'Copying files',
+            'Reconciling files',
+            'Cloning database',
+            'Updating URLs',
+            'Writing config',
+            'Checking generated files',
+            'Saving metadata',
+        );
+
+        StageBridge_Progress::start( 'clone', 0, array(
+            'current' => 1,
+            'total'   => count( $phase_labels ),
+            'label'   => $phase_labels[0],
+            'labels'  => $phase_labels,
+        ) );
+        StageBridge_Progress::log( 'Clone initialising. Target: ' . $staging_url, 'info', 'cloner' );
+        StageBridge_Progress::update( 'Scanning files...', 2, 100, 0 );
+
+        // Build excludes — merge plugin defaults + settings + user selections.
+        $excludes = $this->fs->prepare_excludes( $prod_root, array_merge(
+            (array) get_option( 'stagebridge_excludes', array() ),
+            $excluded_paths,
+            array( $staging_slug ) // Critical: never copy staging into itself.
+        ) );
+
+        // Build the file list before staging exists, then copy it in paced AJAX batches.
+        $file_list = $this->fs->build_file_list( $prod_root, $excludes );
+        if ( is_wp_error( $file_list ) ) {
+            StageBridge_Progress::fail( $file_list->get_error_message() );
+            return $file_list;
+        }
+        $total_files = count( $file_list );
+        $job_id      = 'stagebridge_clone_' . wp_generate_password( 12, false );
+        $list_path   = $this->fs->write_file_list( $file_list, $job_id );
+        if ( is_wp_error( $list_path ) ) {
+            StageBridge_Progress::fail( $list_path->get_error_message() );
+            return $list_path;
+        }
+        unset( $file_list );
+
+        StageBridge_Progress::log( $total_files . ' files found.', 'info', 'cloner' );
+
+        $job = array(
+            'job_id'          => $job_id,
+            'staging_slug'    => $staging_slug,
+            'staging_prefix'  => $staging_prefix,
+            'staging_dir'     => $staging_dir,
+            'staging_url'     => $staging_url,
+            'staging_mode'    => $staging_mode,
+            'staging_subdomain' => $staging_subdomain,
+            'source_root'     => untrailingslashit( wp_normalize_path( $prod_root ) ),
+            'prod_url'        => $prod_url,
+            'prod_prefix'     => $wpdb->prefix,
+            'excludes'        => $excludes,
+            'file_list_path'  => $list_path,
+            'phase_labels'    => $phase_labels,
+            'total_files'     => $total_files,
+            'done_files'      => 0,
+            'files_done'      => false,
+            'started_at_ts'    => time(),
+            'created_at'      => current_time( 'mysql' ),
+        );
+
+        set_transient( $job_id, $job, self::JOB_TTL );
+
+        return array(
+            'job_id'      => $job_id,
+            'total_files' => $job['total_files'],
+            'staging_slug' => $staging_slug,
+            'staging_url'  => $staging_url,
+        );
+    }
+
+    // ================================================================
+    // Step 2 — Copy files
+    // ================================================================
+
+    /**
+     * Copy files using the same transfer path as sync.
+     *
+     * @param  string $job_id
+     * @return array|WP_Error { files_done, done_files, total_files }
+     */
+    public function clone_chunk( $job_id, $batch_size = 0 ) {
+        $job = get_transient( $job_id );
+        if ( ! $job ) {
+            return new WP_Error( 'job_missing', 'Clone job not found or expired. Please start again.' );
+        }
+
+        if ( $job['files_done'] ) {
+            return array( 'files_done' => true, 'done_files' => $job['done_files'], 'total_files' => $job['total_files'] );
+        }
+
+        if ( empty( $job['prepared'] ) ) {
+            StageBridge_Progress::phase( 2, count( $job['phase_labels'] ), 'Copying files', $job['phase_labels'] );
+            StageBridge_Progress::update( 'Preparing staging files...', 5, 100, 0 );
+            $this->fs->delete_directory( $job['staging_dir'] );
+            wp_mkdir_p( $job['staging_dir'] );
+            $job['prepared'] = true;
+        }
+
+        $batch_size = $this->normalize_file_batch_size( $batch_size );
+        $offset     = (int) $job['done_files'];
+        $slice = $this->fs->read_file_list_slice( $job['file_list_path'] ?? '', $offset, $batch_size );
+        if ( is_wp_error( $slice ) ) {
+            return $slice;
+        }
+
+        foreach ( $slice as $real_path ) {
+            if ( ! file_exists( $real_path ) ) {
+                $job['done_files']++;
+                continue;
+            }
+            $source_real = isset( $job['source_root'] ) ? $job['source_root'] : dirname( $real_path );
+            $relative    = substr( $real_path, strlen( $source_real ) + 1 );
+            $dest_path   = trailingslashit( $job['staging_dir'] ) . $relative;
+            $copied_result = $this->fs->copy_file_preserving_mtime( $real_path, $dest_path, $job['staging_dir'] );
+            if ( true !== $copied_result ) {
+                StageBridge_Progress::log( 'Copy failed: ' . $relative, 'warning', 'cloner' );
+            }
+            $job['done_files']++;
+        }
+
+        $total = (int) $job['total_files'];
+        $pct   = $total > 0 ? min( 75, (int) round( ( $job['done_files'] / $total ) * 70 ) + 5 ) : 75;
+        $phase_pct = $total > 0 ? (int) round( ( $job['done_files'] / $total ) * 100 ) : 0;
+        StageBridge_Progress::update( "Copying files: {$job['done_files']} / {$total}", $pct, 100, $phase_pct );
+
+        if ( $job['done_files'] >= $total ) {
+            $job['files_done'] = true;
+            StageBridge_Progress::log( 'File copy complete (' . $job['done_files'] . ' files).', 'info', 'cloner' );
+        }
+
+        set_transient( $job_id, $job, self::JOB_TTL );
+
+        return array(
+            'files_done'  => $job['files_done'],
+            'done_files'  => $job['done_files'],
+            'total_files' => $job['total_files'],
+            'batch_size'  => $batch_size,
+        );
+    }
+
+    // ================================================================
+    // Step 3 — Finish (DB + config)
+    // ================================================================
+
+    /**
+     * Clone the database, fix URL references, write config files, save meta.
+     *
+     * @param  string $job_id
+     * @return true|WP_Error
+     */
+    public function clone_finish( $job_id, $batch_size = 0 ) {
+        $job = get_transient( $job_id );
+        if ( ! $job ) {
+            return new WP_Error( 'job_missing', 'Clone job not found or expired.' );
+        }
+
+        $staging_dir    = $job['staging_dir'];
+        $staging_slug   = $job['staging_slug'];
+        $staging_prefix = $job['staging_prefix'];
+        $staging_url    = $job['staging_url'];
+        $prod_url       = $job['prod_url'];
+        $prod_prefix    = $job['prod_prefix'];
+        $phase_labels   = ! empty( $job['phase_labels'] ) && is_array( $job['phase_labels'] )
+            ? $job['phase_labels']
+            : array( 'Scanning files', 'Copying files', 'Cloning database', 'Updating URLs', 'Writing config', 'Saving metadata' );
+        $phase_total    = count( $phase_labels );
+
+        if ( empty( $job['reconcile_done'] ) ) {
+            StageBridge_Progress::phase( 3, $phase_total, 'Reconciling files', $phase_labels );
+
+            if ( empty( $job['reconcile_prepared'] ) ) {
+                StageBridge_Progress::update( 'Checking for files created during clone...', 76, 100, 0 );
+                $reconcile_list = $this->fs->build_reconcile_file_list(
+                    $job['source_root'],
+                    $staging_dir,
+                    $job['excludes'],
+                    isset( $job['started_at_ts'] ) ? (int) $job['started_at_ts'] : 0
+                );
+                if ( is_wp_error( $reconcile_list ) ) {
+                    StageBridge_Progress::fail( $reconcile_list->get_error_message() );
+                    return $reconcile_list;
+                }
+
+                $job['reconcile_total'] = count( $reconcile_list );
+                $job['reconcile_done_files'] = 0;
+                $job['reconcile_file_list_path'] = '';
+
+                if ( $job['reconcile_total'] > 0 ) {
+                    $reconcile_path = $this->fs->write_file_list( $reconcile_list, $job_id . '_reconcile' );
+                    if ( is_wp_error( $reconcile_path ) ) {
+                        StageBridge_Progress::fail( $reconcile_path->get_error_message() );
+                        return $reconcile_path;
+                    }
+                    $job['reconcile_file_list_path'] = $reconcile_path;
+                }
+
+                unset( $reconcile_list );
+                $job['reconcile_prepared'] = true;
+                set_transient( $job_id, $job, self::JOB_TTL );
+                StageBridge_Progress::log( $job['reconcile_total'] . ' late or missing file(s) queued for final copy.', 'info', 'cloner' );
+
+                if ( empty( $job['reconcile_total'] ) ) {
+                    $job['reconcile_done'] = true;
+                    set_transient( $job_id, $job, self::JOB_TTL );
+                    StageBridge_Progress::log( 'File reconciliation complete.', 'info', 'cloner' );
+                    return array(
+                        'finished'         => false,
+                        'step'             => 'reconcile',
+                        'next_step'        => 'database',
+                        'progress_percent' => 78,
+                        'progress_label'   => 'Files reconciled. Preparing database clone...',
+                    );
+                }
+            }
+
+            $batch_size = $this->normalize_file_batch_size( $batch_size );
+            $offset     = isset( $job['reconcile_done_files'] ) ? (int) $job['reconcile_done_files'] : 0;
+            $slice      = $this->fs->read_file_list_slice( $job['reconcile_file_list_path'] ?? '', $offset, $batch_size );
+            if ( is_wp_error( $slice ) ) {
+                StageBridge_Progress::fail( $slice->get_error_message() );
+                return $slice;
+            }
+
+            foreach ( $slice as $real_path ) {
+                if ( ! file_exists( $real_path ) ) {
+                    $job['reconcile_done_files']++;
+                    continue;
+                }
+                $source_real = isset( $job['source_root'] ) ? $job['source_root'] : dirname( $real_path );
+                $relative    = substr( wp_normalize_path( $real_path ), strlen( wp_normalize_path( $source_real ) ) + 1 );
+                $dest_path   = trailingslashit( $staging_dir ) . $relative;
+                $copied_result = $this->fs->copy_file_preserving_mtime( $real_path, $dest_path, $staging_dir );
+                if ( true !== $copied_result ) {
+                    StageBridge_Progress::log( 'Final copy failed: ' . $relative, 'warning', 'cloner' );
+                }
+                $job['reconcile_done_files']++;
+            }
+
+            $total     = max( 1, (int) ( $job['reconcile_total'] ?? 0 ) );
+            $done      = min( $total, (int) ( $job['reconcile_done_files'] ?? 0 ) );
+            $phase_pct = (int) round( ( $done / $total ) * 100 );
+            StageBridge_Progress::update( "Reconciling files: {$done} / {$total}", 76 + (int) round( $phase_pct * 0.02 ), 100, $phase_pct );
+
+            if ( $done >= $total ) {
+                $job['reconcile_done'] = true;
+                $this->fs->delete_file_list( $job['reconcile_file_list_path'] ?? '' );
+                StageBridge_Progress::log( 'File reconciliation complete.', 'info', 'cloner' );
+                set_transient( $job_id, $job, self::JOB_TTL );
+                return array(
+                    'finished'         => false,
+                    'step'             => 'reconcile',
+                    'next_step'        => 'database',
+                    'progress_percent' => 78,
+                    'progress_label'   => 'Files reconciled. Preparing database clone...',
+                );
+            }
+
+            set_transient( $job_id, $job, self::JOB_TTL );
+            return array(
+                'finished'         => false,
+                'step'             => 'reconcile',
+                'next_step'        => 'reconcile',
+                'progress_percent' => 76 + (int) round( $phase_pct * 0.02 ),
+                'progress_label'   => "Reconciling files: {$done} / {$total}",
+            );
+        }
+
+        if ( empty( $job['db_done'] ) ) {
+            StageBridge_Progress::phase( 4, $phase_total, 'Cloning database', $phase_labels );
+            StageBridge_Progress::update( 'Cloning database tables...', 78, 100, 0 );
+            StageBridge_Progress::log( "Cloning DB with prefix '{$staging_prefix}'...", 'info', 'cloner' );
+
+            $result = $this->db->clone_tables( $prod_prefix, $staging_prefix );
+            if ( is_wp_error( $result ) ) {
+                StageBridge_Progress::fail( $result->get_error_message() );
+                return $result;
+            }
+            $job['db_done'] = true;
+            set_transient( $job_id, $job, self::JOB_TTL );
+            StageBridge_Progress::log( 'Database tables cloned.', 'info', 'cloner' );
+            return array(
+                'finished'         => false,
+                'step'             => 'database',
+                'next_step'        => 'urls',
+                'progress_percent' => 80,
+                'progress_label'   => 'Database cloned. Preparing URL updates...',
+            );
+        }
+
+        if ( empty( $job['urls_done'] ) ) {
+            StageBridge_Progress::phase( 5, $phase_total, 'Updating URLs', $phase_labels );
+            $raw_tables = isset( $job['url_replace_tables'] ) && is_array( $job['url_replace_tables'] )
+                ? $job['url_replace_tables']
+                : $this->db->get_tables( $staging_prefix );
+            $tables = $this->filter_url_replace_tables( $raw_tables, $staging_prefix );
+            $table_index = isset( $job['url_replace_table_index'] ) ? (int) $job['url_replace_table_index'] : 0;
+            if ( $tables !== $raw_tables && $table_index > 0 ) {
+                $table_index = $this->remap_filtered_table_index( $raw_tables, $tables, $table_index );
+            }
+            $offset      = isset( $job['url_replace_offset'] ) ? (int) $job['url_replace_offset'] : 0;
+            $row_limit   = $this->normalize_db_batch_size( $batch_size );
+            $prod_path    = untrailingslashit( stagebridge_site_root_path() );
+            $staging_path = untrailingslashit( wp_normalize_path( $staging_dir ) );
+
+            if ( empty( $tables ) || $table_index >= count( $tables ) ) {
+                $job['urls_done'] = true;
+                set_transient( $job_id, $job, self::JOB_TTL );
+                StageBridge_Progress::log( 'URL and path replacement complete.', 'info', 'cloner' );
+                return array( 'finished' => false, 'step' => 'urls', 'next_step' => 'capabilities' );
+            }
+
+            $job['url_replace_tables'] = $tables;
+            $table = $tables[ $table_index ];
+            $total_tables = max( 1, count( $tables ) );
+            $table_rows   = $this->count_table_rows( $table );
+            $table_ratio  = $table_rows > 0 ? min( 1, $offset / $table_rows ) : 0;
+            $overall      = min( 1, ( $table_index + $table_ratio ) / $total_tables );
+            $url_pct      = 82 + (int) round( $overall * 8 );
+            $table_label  = $this->table_label( $table, $staging_prefix );
+            $url_label    = $table_rows > 0
+                ? 'Updating URLs: ' . $table_label . ' (' . ( $table_index + 1 ) . ' / ' . $total_tables . '), row ' . min( $offset, $table_rows ) . ' / ' . $table_rows
+                : 'Updating URLs: ' . $table_label . ' (' . ( $table_index + 1 ) . ' / ' . $total_tables . ')';
+                $url_phase_pct = max( 0, min( 100, (int) round( ( ( $url_pct - 80 ) / 8 ) * 100 ) ) );
+                StageBridge_Progress::update( $url_label, $url_pct, 100, $url_phase_pct );
+            $result = $this->db->search_replace_table_chunk(
+                $table,
+                array(
+                    array( $prod_url, $staging_url ),
+                    array( $prod_path, $staging_path ),
+                ),
+                $offset,
+                $row_limit
+            );
+            if ( is_wp_error( $result ) ) {
+                StageBridge_Progress::fail( $result->get_error_message() );
+                return $result;
+            }
+
+            if ( ! empty( $result['done'] ) ) {
+                $job['url_replace_table_index'] = $table_index + 1;
+                $job['url_replace_offset'] = 0;
+                StageBridge_Progress::log( 'URL replacement checked table: ' . $table, 'info', 'cloner' );
+            } else {
+                $job['url_replace_table_index'] = $table_index;
+                $job['url_replace_offset'] = (int) $result['next_offset'];
+            }
+            set_transient( $job_id, $job, self::JOB_TTL );
+            return array(
+                'finished'         => false,
+                'step'             => 'urls',
+                'next_step'        => 'urls',
+                'progress_percent' => $url_pct,
+                'progress_label'   => $url_label,
+            );
+        }
+
+        if ( empty( $job['caps_done'] ) ) {
+            StageBridge_Progress::phase( 5, $phase_total, 'Updating URLs', $phase_labels );
+            StageBridge_Progress::update( 'Fixing user capabilities...', 88, 100, 100 );
+            $this->db->fix_prefix_references( $prod_prefix, $staging_prefix );
+            $job['caps_done'] = true;
+            set_transient( $job_id, $job, self::JOB_TTL );
+            StageBridge_Progress::log( 'User capabilities and role references fixed.', 'info', 'cloner' );
+            return array(
+                'finished'         => false,
+                'step'             => 'capabilities',
+                'next_step'        => 'config',
+                'progress_percent' => 91,
+                'progress_label'   => 'User capabilities fixed.',
+            );
+        }
+
+        if ( empty( $job['config_done'] ) ) {
+            StageBridge_Progress::phase( 6, $phase_total, 'Writing config', $phase_labels );
+            StageBridge_Progress::update( 'Writing configuration files...', 92, 100, 0 );
+            $cfg = $this->write_staging_config( $staging_dir, $staging_prefix, $staging_url, $prod_url, $prod_prefix );
+            if ( is_wp_error( $cfg ) ) {
+                StageBridge_Progress::fail( $cfg->get_error_message() );
+                return $cfg;
+            }
+            $this->write_staging_htaccess( $staging_dir, $staging_slug, $job['staging_mode'] ?? 'subdirectory' );
+            $this->write_staging_index( $staging_dir );
+            $this->neutralize_staging_runtime_files( $staging_dir );
+            stagebridge_write_local_file( $staging_dir . '/robots.txt', "User-agent: *\nDisallow: /\n" );
+            $job['config_done'] = true;
+            set_transient( $job_id, $job, self::JOB_TTL );
+            StageBridge_Progress::log( 'wp-config.php, .htaccess, robots.txt written.', 'info', 'cloner' );
+            return array(
+                'finished'         => false,
+                'step'             => 'config',
+                'next_step'        => 'final_files',
+                'progress_percent' => 94,
+                'progress_label'   => 'Configuration files written.',
+            );
+        }
+
+        if ( empty( $job['final_files_done'] ) ) {
+            StageBridge_Progress::phase( 7, $phase_total, 'Checking generated files', $phase_labels );
+
+            if ( empty( $job['final_files_prepared'] ) ) {
+                StageBridge_Progress::update( 'Checking generated files...', 95, 100, 0 );
+                $this->warm_generated_assets( $prod_url, $staging_url );
+                $missing_files = $this->fs->build_missing_file_list( $job['source_root'], $staging_dir, $job['excludes'] );
+                if ( is_wp_error( $missing_files ) ) {
+                    StageBridge_Progress::fail( $missing_files->get_error_message() );
+                    return $missing_files;
+                }
+
+                $job['final_files_total'] = count( $missing_files );
+                $job['final_files_done_count'] = 0;
+                $job['final_files_list_path'] = '';
+
+                if ( $job['final_files_total'] > 0 ) {
+                    $final_path = $this->fs->write_file_list( $missing_files, $job_id . '_final_files' );
+                    if ( is_wp_error( $final_path ) ) {
+                        StageBridge_Progress::fail( $final_path->get_error_message() );
+                        return $final_path;
+                    }
+                    $job['final_files_list_path'] = $final_path;
+                }
+
+                unset( $missing_files );
+                $job['final_files_prepared'] = true;
+                StageBridge_Progress::log( $job['final_files_total'] . ' generated or late file(s) queued for final copy.', 'info', 'cloner' );
+
+                if ( empty( $job['final_files_total'] ) ) {
+                    $job['final_files_done'] = true;
+                    set_transient( $job_id, $job, self::JOB_TTL );
+                    StageBridge_Progress::log( 'Generated file check complete.', 'info', 'cloner' );
+                    return array(
+                        'finished'         => false,
+                        'step'             => 'final_files',
+                        'next_step'        => 'metadata',
+                        'progress_percent' => 97,
+                        'progress_label'   => 'Generated files checked.',
+                    );
+                }
+
+                set_transient( $job_id, $job, self::JOB_TTL );
+            }
+
+            $batch_size = $this->normalize_file_batch_size( $batch_size );
+            $offset     = isset( $job['final_files_done_count'] ) ? (int) $job['final_files_done_count'] : 0;
+            $slice      = $this->fs->read_file_list_slice( $job['final_files_list_path'] ?? '', $offset, $batch_size );
+            if ( is_wp_error( $slice ) ) {
+                StageBridge_Progress::fail( $slice->get_error_message() );
+                return $slice;
+            }
+
+            foreach ( $slice as $real_path ) {
+                if ( ! file_exists( $real_path ) ) {
+                    $job['final_files_done_count']++;
+                    continue;
+                }
+                $source_real = isset( $job['source_root'] ) ? $job['source_root'] : dirname( $real_path );
+                $relative    = substr( wp_normalize_path( $real_path ), strlen( wp_normalize_path( $source_real ) ) + 1 );
+                $dest_path   = trailingslashit( $staging_dir ) . $relative;
+                if ( file_exists( $dest_path ) ) {
+                    $job['final_files_done_count']++;
+                    continue;
+                }
+                $copied_result = $this->fs->copy_file_preserving_mtime( $real_path, $dest_path, $staging_dir );
+                if ( true !== $copied_result ) {
+                    StageBridge_Progress::log( 'Generated file copy failed: ' . $relative, 'warning', 'cloner' );
+                }
+                $job['final_files_done_count']++;
+            }
+
+            $total     = max( 1, (int) ( $job['final_files_total'] ?? 0 ) );
+            $done      = min( $total, (int) ( $job['final_files_done_count'] ?? 0 ) );
+            $phase_pct = (int) round( ( $done / $total ) * 100 );
+            StageBridge_Progress::update( "Copying generated files: {$done} / {$total}", 95 + (int) round( $phase_pct * 0.02 ), 100, $phase_pct );
+
+            if ( $done >= $total ) {
+                $job['final_files_done'] = true;
+                $this->fs->delete_file_list( $job['final_files_list_path'] ?? '' );
+                StageBridge_Progress::log( 'Generated file check complete.', 'info', 'cloner' );
+                set_transient( $job_id, $job, self::JOB_TTL );
+                return array(
+                    'finished'         => false,
+                    'step'             => 'final_files',
+                    'next_step'        => 'metadata',
+                    'progress_percent' => 97,
+                    'progress_label'   => 'Generated files checked.',
+                );
+            }
+
+            set_transient( $job_id, $job, self::JOB_TTL );
+            return array(
+                'finished'         => false,
+                'step'             => 'final_files',
+                'next_step'        => 'final_files',
+                'progress_percent' => 95 + (int) round( $phase_pct * 0.02 ),
+                'progress_label'   => "Copying generated files: {$done} / {$total}",
+            );
+        }
+
+        StageBridge_Progress::phase( 8, $phase_total, 'Saving metadata', $phase_labels );
+        StageBridge_Progress::update( 'Saving staging metadata...', 97, 100, 0 );
+        update_option( 'stagebridge_staging_exists',    true );
+        update_option( 'stagebridge_staging_slug',      $staging_slug );
+        update_option( 'stagebridge_staging_url_mode',  $job['staging_mode'] ?? 'subdirectory' );
+        update_option( 'stagebridge_staging_subdomain', $job['staging_subdomain'] ?? 'staging' );
+        update_option( 'stagebridge_staging_prefix',    $staging_prefix );
+        update_option( 'stagebridge_staging_url',       $staging_url );
+        update_option( 'stagebridge_staging_created',   current_time( 'mysql' ) );
+        update_option( 'stagebridge_staging_last_sync', current_time( 'mysql' ) );
+        $this->store_push_file_baseline( stagebridge_site_root_path(), $job['excludes'], $staging_prefix, $staging_dir );
+        $this->store_push_db_baseline( $prod_prefix, $staging_prefix );
+
+        $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
+        $this->fs->delete_file_list( $job['reconcile_file_list_path'] ?? '' );
+        $this->fs->delete_file_list( $job['final_files_list_path'] ?? '' );
+        delete_transient( $job_id );
+
+        StageBridge_Progress::complete( 'Clone complete! Staging ready at: ' . $staging_url );
+        $this->maybe_notify( 'Clone Complete', "Staging site ready at: {$staging_url}" );
+
+        return array( 'finished' => true, 'step' => 'complete' );
+    }
+
+    // ================================================================
+    // Private helpers
+    // ================================================================
+
+    private function warm_generated_assets( $prod_url, $staging_url ) {
+        $urls = array_filter( array_unique( array( $prod_url, $staging_url ) ) );
+        foreach ( $urls as $url ) {
+            $warm_url = esc_url_raw( add_query_arg( 'stagebridge_warmup', time(), $url ) );
+            $response = wp_safe_remote_get( $warm_url, array(
+                'timeout'            => 10,
+                'redirection'        => 2,
+                'reject_unsafe_urls' => true,
+                'headers'            => array(
+                    'Cache-Control' => 'no-cache',
+                ),
+            ) );
+            if ( is_wp_error( $response ) ) {
+                StageBridge_Progress::log( 'Generated file warmup skipped: ' . $response->get_error_message(), 'warning', 'cloner' );
+            }
+        }
+    }
+
+    private function write_staging_config( $staging_dir, $staging_prefix, $staging_url, $prod_url, $prod_prefix ) {
+        $prod_root   = stagebridge_site_root_path();
+        $prod_config = $prod_root . 'wp-config.php';
+        if ( ! file_exists( $prod_config ) ) {
+            $prod_config = trailingslashit( dirname( untrailingslashit( $prod_root ) ) ) . 'wp-config.php';
+        }
+        if ( ! file_exists( $prod_config ) ) {
+            return new WP_Error( 'config_missing', 'Production wp-config.php not found.' );
+        }
+
+        $config = stagebridge_read_local_file( $prod_config );
+
+        // Update table prefix.
+        $config = preg_replace(
+            "/(\\\$table_prefix\s*=\s*['\"])[^'\"]*(['\"])/",
+            '${1}' . $staging_prefix . '${2}',
+            $config
+        );
+
+        // Strip hardcoded WP_SITEURL / WP_HOME — these override DB values
+        // and would point staging assets at the production URL.
+        $config = preg_replace( "/define\s*\(\s*['\"]WP_SITEURL['\"]\s*,\s*[^)]+\)\s*;[^\n]*/", '', $config );
+        $config = preg_replace( "/define\s*\(\s*['\"]WP_HOME['\"]\s*,\s*[^)]+\)\s*;[^\n]*/",    '', $config );
+        $config = preg_replace( "/define\s*\(\s*['\"]WP_CACHE['\"]\s*,\s*[^)]+\)\s*;[^\n]*/",   '', $config );
+
+        // Inject correct staging constants.
+        $defs  = "/** StageBridge: staging environment settings */\n";
+        $defs .= "define( 'STAGEBRIDGE_IS_STAGING', true );\n";
+        $defs .= "define( 'STAGEBRIDGE_PRODUCTION_PATH', '" . addslashes( untrailingslashit( $prod_root ) ) . "' );\n";
+        $defs .= "define( 'STAGEBRIDGE_PRODUCTION_URL', '" . addslashes( untrailingslashit( $prod_url ) ) . "' );\n";
+        $defs .= "define( 'STAGEBRIDGE_PRODUCTION_PREFIX', '" . addslashes( $prod_prefix ) . "' );\n";
+        $defs .= "define( 'WP_SITEURL', '{$staging_url}' );\n";
+        $defs .= "define( 'WP_HOME',    '{$staging_url}' );\n";
+        $defs .= "define( 'WP_CACHE', false );\n";
+
+        if ( strpos( $config, "/* That's all" ) !== false ) {
+            $config = str_replace( "/* That's all", $defs . "\n/* That's all", $config );
+        } else {
+            $config = preg_replace( '/^<\?php\s*/i', "<?php\n" . $defs . "\n", $config, 1 );
+        }
+
+        return $this->fs->write_file( $staging_dir . '/wp-config.php', $config );
+    }
+
+    private function store_push_file_baseline( $prod_dir, $excludes, $staging_prefix = '', $staging_dir = '' ) {
+        $manifest = $this->fs->create_file_manifest( $prod_dir, $excludes );
+        if ( is_wp_error( $manifest ) ) {
+            StageBridge_Progress::log( 'Could not store push conflict baseline: ' . $manifest->get_error_message(), 'warning', 'cloner' );
+            return;
+        }
+
+        $baseline = $this->fs->write_file_baseline( $manifest );
+        if ( is_wp_error( $baseline ) ) {
+            StageBridge_Progress::log( $baseline->get_error_message(), 'warning', 'cloner' );
+            return;
+        }
+
+        update_option( 'stagebridge_push_file_baseline', $baseline, false );
+        if ( $staging_dir ) {
+            $staging_baseline = $this->fs->write_file_baseline( $manifest, $staging_dir );
+            if ( ! is_wp_error( $staging_baseline ) ) {
+                $this->store_staging_option( $staging_prefix, 'stagebridge_push_file_baseline', $staging_baseline );
+            }
+        }
+        StageBridge_Progress::log( 'Push conflict baseline stored for ' . count( $manifest ) . ' files.', 'info', 'cloner' );
+    }
+
+    private function store_staging_option( $staging_prefix, $option_name, $value ) {
+        global $wpdb;
+        if ( ! $staging_prefix ) return;
+        $table = $staging_prefix . 'options';
+        $exists = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) );
+        if ( $exists !== $table ) return;
+
+        $wpdb->replace( $table, array(
+            'option_name'  => $option_name,
+            'option_value' => maybe_serialize( $value ),
+            'autoload'     => 'no',
+        ) );
+    }
+
+    private function store_push_db_baseline( $prod_prefix, $staging_prefix = '' ) {
+        $baseline = $this->db->create_push_row_baseline( $prod_prefix );
+        update_option( 'stagebridge_push_db_baseline', $baseline, false );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_push_db_baseline', $baseline );
+        $count = 0;
+        foreach ( $baseline['tables'] as $table ) {
+            $count += isset( $table['rows'] ) ? count( $table['rows'] ) : 0;
+        }
+        StageBridge_Progress::log( 'Push database row baseline stored for ' . $count . ' content rows.', 'info', 'cloner' );
+    }
+
+    private function write_staging_htaccess( $staging_dir, $staging_slug, $staging_mode = 'subdirectory' ) {
+        $base = 'subdomain' === $staging_mode ? '/' : '/' . trim( $staging_slug, '/' ) . '/';
+        $htaccess  = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n";
+        $htaccess .= "RewriteBase {$base}\n";
+        $htaccess .= "RewriteRule ^index\\.php\$ - [L]\n";
+        $htaccess .= "RewriteCond %{REQUEST_FILENAME} !-f\n";
+        $htaccess .= "RewriteCond %{REQUEST_FILENAME} !-d\n";
+        $htaccess .= "RewriteRule . {$base}index.php [L]\n";
+        $htaccess .= "</IfModule>\n# END WordPress\n";
+
+        $pw_enabled  = get_option( 'stagebridge_staging_password_enabled', false );
+        $pw_user     = get_option( 'stagebridge_staging_password_user', 'staging' );
+        $pw_password = get_option( 'stagebridge_staging_password', '' );
+
+        if ( $pw_enabled && $pw_password ) {
+            $htpasswd = $staging_dir . '/.htpasswd';
+            stagebridge_write_local_file( $htpasswd, stagebridge_htpasswd_line( $pw_user, $pw_password ) );
+            $htaccess = "AuthType Basic\nAuthName \"Staging Site\"\nAuthUserFile {$htpasswd}\nRequire valid-user\n\n" . $htaccess;
+        }
+
+        stagebridge_write_local_file( $staging_dir . '/.htaccess', $htaccess );
+    }
+
+    private function neutralize_staging_runtime_files( $staging_dir ) {
+        $content = trailingslashit( stagebridge_content_relative_path() );
+        foreach ( array(
+            '.user.ini',
+            'wordfence-waf.php',
+            $content . 'advanced-cache.php',
+            $content . 'object-cache.php',
+            $content . 'db.php',
+        ) as $relative ) {
+            $path = trailingslashit( $staging_dir ) . $relative;
+            if ( file_exists( $path ) ) {
+                wp_delete_file( $path );
+                StageBridge_Progress::log( 'Removed production-only runtime file from staging: ' . $relative, 'info', 'cloner' );
+            }
+        }
+    }
+
+    private function normalize_file_batch_size( $batch_size = 0 ) {
+        $default    = (int) get_option( 'stagebridge_file_batch_size', 150 );
+        $batch_size = $batch_size > 0 ? (int) $batch_size : $default;
+        return max( 25, min( 5000, $batch_size ) );
+    }
+
+    private function normalize_db_batch_size( $batch_size = 0 ) {
+        $default    = (int) get_option( 'stagebridge_db_batch_size', 200 );
+        $batch_size = $batch_size > 0 ? (int) $batch_size : $default;
+        return max( 50, min( 5000, $batch_size ) );
+    }
+
+    private function count_table_rows( $table ) {
+        global $wpdb;
+
+        $table = stagebridge_sql_identifier( $table );
+        if ( '' === $table ) {
+            return 0;
+        }
+        $count = $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i', $table ) );
+        return null === $count ? 0 : max( 0, (int) $count );
+    }
+
+    private function filter_url_replace_tables( $tables, $prefix ) {
+        $filtered = array();
+        $skipped  = array();
+
+        foreach ( (array) $tables as $table ) {
+            if ( $this->should_skip_url_replace_table( $table, $prefix ) ) {
+                $skipped[] = $this->table_label( $table, $prefix );
+                continue;
+            }
+            $filtered[] = $table;
+        }
+
+        if ( ! empty( $skipped ) ) {
+            StageBridge_Progress::log( 'Skipped URL replacement for operational tables: ' . implode( ', ', $skipped ), 'info', 'cloner' );
+        }
+
+        return $filtered;
+    }
+
+    private function remap_filtered_table_index( $raw_tables, $filtered_tables, $old_index ) {
+        $old_index = max( 0, (int) $old_index );
+        $current   = isset( $raw_tables[ $old_index ] ) ? $raw_tables[ $old_index ] : '';
+
+        if ( $current ) {
+            $mapped = array_search( $current, $filtered_tables, true );
+            if ( false !== $mapped ) {
+                return (int) $mapped;
+            }
+        }
+
+        for ( $i = $old_index + 1, $max = count( $raw_tables ); $i < $max; $i++ ) {
+            $mapped = array_search( $raw_tables[ $i ], $filtered_tables, true );
+            if ( false !== $mapped ) {
+                return (int) $mapped;
+            }
+        }
+
+        return count( $filtered_tables );
+    }
+
+    private function should_skip_url_replace_table( $table, $prefix ) {
+        $suffix = $this->table_label( $table, $prefix );
+
+        $exact = array(
+            'actionscheduler_logs',
+            'wfhits',
+            'wflogins',
+            'wfblockediplog',
+            'wfblocks7',
+            'wfcrawlers',
+            'wffilechanges',
+            'wffilemods',
+            'wfknownfilelist',
+            'wflivetraffichuman',
+            'wfnotifications',
+            'wfstatus',
+            'wflocs',
+            'wfhoover',
+            'wfpendingissues',
+            'wfreversecache',
+            'wfsecurityevents',
+            'wfsnipcache',
+            'wftrafficrates',
+        );
+
+        if ( in_array( $suffix, $exact, true ) ) {
+            return true;
+        }
+
+        return (bool) preg_match( '/^(?:redirection_404|rank_math_404_logs|rank_math_redirections_cache)$/', $suffix );
+    }
+
+    private function table_label( $table, $prefix ) {
+        $table = (string) $table;
+        return 0 === strpos( $table, $prefix ) ? substr( $table, strlen( $prefix ) ) : $table;
+    }
+
+    private function write_staging_index( $staging_dir ) {
+        stagebridge_write_local_file( $staging_dir . '/index.php', "<?php\ndefine( 'WP_USE_THEMES', true );\nrequire __DIR__ . '/wp-blog-header.php';\n" );
+    }
+
+    private function build_staging_url( $prod_url, $staging_slug, $mode = null, $subdomain = null ) {
+        $prod_url     = untrailingslashit( (string) $prod_url );
+        $staging_slug = trim( (string) $staging_slug, '/' );
+        $mode         = $mode ?: get_option( 'stagebridge_staging_url_mode', 'subdirectory' );
+
+        if ( 'subdomain' === $mode ) {
+            $subdomain = sanitize_title( null === $subdomain ? get_option( 'stagebridge_staging_subdomain', 'staging' ) : $subdomain );
+            if ( '' === $subdomain ) {
+                $subdomain = 'staging';
+            }
+            $parts  = wp_parse_url( $prod_url );
+            $scheme = ! empty( $parts['scheme'] ) ? $parts['scheme'] : ( is_ssl() ? 'https' : 'http' );
+            $host   = ! empty( $parts['host'] ) ? $parts['host'] : wp_parse_url( home_url(), PHP_URL_HOST );
+            $port   = ! empty( $parts['port'] ) ? ':' . (int) $parts['port'] : '';
+            return untrailingslashit( $scheme . '://' . $subdomain . '.' . preg_replace( '/^www\./i', '', $host ) . $port );
+        }
+
+        return untrailingslashit( $prod_url . '/' . $staging_slug );
+    }
+
+    private function maybe_notify( $subject, $body ) {
+        if ( ! get_option( 'stagebridge_notify_email_enabled', false ) ) return;
+        wp_mail( get_option( 'stagebridge_notify_email', get_option( 'admin_email' ) ), '[StageBridge] ' . $subject, $body );
+    }
+}

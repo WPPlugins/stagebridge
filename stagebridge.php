@@ -1,0 +1,231 @@
+<?php
+/**
+ * Plugin Name: StageBridge
+ * Description: WordPress staging workflow manager. Clone, sync, push, and backup your site with confidence.
+ * Version:     1.6.28
+ * Requires at least: 6.2
+ * Requires PHP: 7.4
+ * Tested up to: 7.0
+ * Author:      Daniel Emunot
+ * License:     GPL-2.0+
+ * License URI: https://www.gnu.org/licenses/gpl-2.0.html
+ * Text Domain: stagebridge
+ * Domain Path: /languages
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+    exit;
+}
+
+define( 'STAGEBRIDGE_VERSION', '1.6.28' );
+define( 'STAGEBRIDGE_PLUGIN_FILE',   __FILE__ );
+define( 'STAGEBRIDGE_PLUGIN_DIR',    plugin_dir_path( __FILE__ ) );
+define( 'STAGEBRIDGE_PLUGIN_URL',    plugin_dir_url( __FILE__ ) );
+define( 'STAGEBRIDGE_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
+
+function stagebridge_site_root_path() {
+    $root_path = '';
+
+    if ( function_exists( 'get_home_path' ) ) {
+        $home_path = get_home_path();
+        if ( $home_path ) {
+            $root_path = trailingslashit( wp_normalize_path( $home_path ) );
+        }
+    }
+
+    /**
+     * Filters the detected WordPress site root path.
+     *
+     * This is useful on unusual hosting layouts where the HTTP document root
+     * differs from the WordPress application root.
+     *
+     * @param string $root_path Detected root path with trailing slash.
+     */
+    $root_path = wp_normalize_path( apply_filters( 'stagebridge_site_root_path', $root_path ) );
+
+    return '' === $root_path ? '' : trailingslashit( $root_path );
+}
+
+function stagebridge_uploads_base_dir() {
+    $uploads = wp_upload_dir( null, false );
+    if ( ! empty( $uploads['basedir'] ) ) {
+        return trailingslashit( wp_normalize_path( $uploads['basedir'] ) );
+    }
+
+    return trailingslashit( wp_normalize_path( get_temp_dir() ) );
+}
+
+function stagebridge_include_wp_admin_file( $relative_path ) {
+    $root_path = stagebridge_site_root_path();
+    if ( '' === $root_path ) {
+        return false;
+    }
+
+    $file_path = trailingslashit( $root_path ) . 'wp-admin/' . ltrim( (string) $relative_path, '/' );
+    if ( ! is_readable( $file_path ) ) {
+        return false;
+    }
+
+    require_once $file_path;
+    return true;
+}
+
+function stagebridge_content_relative_path() {
+    $root        = wp_normalize_path( stagebridge_site_root_path() );
+    $content_dir = wp_normalize_path( untrailingslashit( dirname( stagebridge_uploads_base_dir() ) ) );
+
+    if ( $root && $content_dir && 0 === strpos( $content_dir, $root ) ) {
+        $relative = trim( substr( $content_dir, strlen( $root ) ), '/' );
+        if ( '' !== $relative ) {
+            return $relative;
+        }
+    }
+
+    return trim( wp_basename( $content_dir ), '/' );
+}
+
+function stagebridge_uploads_relative_path( $path = '' ) {
+    $root    = wp_normalize_path( stagebridge_site_root_path() );
+    $uploads = wp_upload_dir( null, false );
+    $basedir = ! empty( $uploads['basedir'] ) ? wp_normalize_path( untrailingslashit( $uploads['basedir'] ) ) : '';
+
+    if ( $root && $basedir && 0 === strpos( $basedir, $root ) ) {
+        $relative = trim( substr( $basedir, strlen( $root ) ), '/' );
+    } else {
+        $relative = trailingslashit( stagebridge_content_relative_path() ) . 'uploads';
+    }
+
+    $path = trim( (string) $path, '/' );
+    return '' === $path ? $relative : trailingslashit( $relative ) . $path;
+}
+
+function stagebridge_runtime_exclude_paths() {
+    return array(
+        stagebridge_uploads_relative_path( 'stagebridge/backups' ),
+        stagebridge_uploads_relative_path( 'stagebridge/autologin' ),
+    );
+}
+
+function stagebridge_content_code_relative_prefixes() {
+    $content = trim( stagebridge_content_relative_path(), '/' );
+
+    return array(
+        trailingslashit( $content . '/plugins' ),
+        trailingslashit( $content . '/themes' ),
+        trailingslashit( $content . '/mu-plugins' ),
+    );
+}
+
+function stagebridge_content_code_relative_pattern() {
+    $prefixes = array_map( static function( $prefix ) {
+        return preg_quote( trim( $prefix, '/' ), '#' );
+    }, stagebridge_content_code_relative_prefixes() );
+
+    return '#^(' . implode( '|', $prefixes ) . ')/#';
+}
+
+function stagebridge_htpasswd_line( $user, $password ) {
+    return sanitize_user( $user ) . ':' . password_hash( (string) $password, PASSWORD_BCRYPT ) . "\n";
+}
+
+function stagebridge_read_local_file( $path ) {
+    $filesystem = stagebridge_wp_filesystem();
+    if ( ! is_wp_error( $filesystem ) && $filesystem->is_file( $path ) ) {
+        $content = $filesystem->get_contents( $path );
+        return false === $content ? '' : (string) $content;
+    }
+
+    return '';
+}
+
+function stagebridge_read_local_file_tail( $path, $bytes = 12000 ) {
+    $content = stagebridge_read_local_file( $path );
+    if ( '' === $content ) {
+        return '';
+    }
+
+    return substr( $content, -1 * absint( $bytes ) );
+}
+
+function stagebridge_write_local_file( $path, $content, $flags = 0 ) {
+    wp_mkdir_p( dirname( $path ) );
+    $filesystem = stagebridge_wp_filesystem();
+    if ( is_wp_error( $filesystem ) ) {
+        return false;
+    }
+
+    if ( $flags & FILE_APPEND ) {
+        $existing = $filesystem->is_file( $path ) ? $filesystem->get_contents( $path ) : '';
+        if ( false === $existing ) {
+            $existing = '';
+        }
+        $content = (string) $existing . (string) $content;
+    }
+
+    return $filesystem->put_contents( $path, $content, FS_CHMOD_FILE );
+}
+
+function stagebridge_append_local_file( $path, $content ) {
+    return stagebridge_write_local_file( $path, $content, FILE_APPEND | LOCK_EX );
+}
+
+function stagebridge_wp_filesystem() {
+    global $wp_filesystem;
+
+    if ( function_exists( 'WP_Filesystem' ) && is_object( $wp_filesystem ) ) {
+        return $wp_filesystem;
+    }
+
+    if ( ! function_exists( 'WP_Filesystem' ) ) {
+        if ( ! stagebridge_include_wp_admin_file( 'includes/file.php' ) ) {
+            return new WP_Error( 'filesystem_api_missing', 'WordPress filesystem API file is unavailable.' );
+        }
+    }
+
+    if ( ! WP_Filesystem() || ! is_object( $wp_filesystem ) ) {
+        return new WP_Error( 'filesystem_unavailable', 'WordPress filesystem API is unavailable.' );
+    }
+
+    return $wp_filesystem;
+}
+
+function stagebridge_sql_identifier( $identifier ) {
+    $identifier = (string) $identifier;
+    if ( ! preg_match( '/^[A-Za-z0-9_]+$/', $identifier ) ) {
+        return '';
+    }
+
+    return $identifier;
+}
+
+// Autoload core classes.
+foreach ( array(
+    'includes/class-stagebridge-logger.php',
+    'includes/class-stagebridge-progress.php',
+    'includes/class-stagebridge-database.php',
+    'includes/class-stagebridge-filesystem.php',
+    'includes/class-stagebridge-cloner.php',
+    'includes/class-stagebridge-backup.php',
+    'includes/class-stagebridge-sync.php',
+    'includes/class-stagebridge-push.php',
+    'includes/class-stagebridge-scheduler.php',
+    'includes/class-stagebridge-core.php',
+) as $stagebridge_file ) {
+    require_once STAGEBRIDGE_PLUGIN_DIR . $stagebridge_file;
+}
+
+if ( is_admin() ) {
+    require_once STAGEBRIDGE_PLUGIN_DIR . 'admin/class-stagebridge-admin.php';
+}
+
+register_activation_hook( __FILE__,   array( 'StageBridge_Core', 'activate' ) );
+register_deactivation_hook( __FILE__, array( 'StageBridge_Core', 'deactivate' ) );
+register_uninstall_hook( __FILE__,    array( 'StageBridge_Core', 'uninstall' ) );
+
+/**
+ * Returns the main plugin instance.
+ */
+function stagebridge_instance() {
+    return StageBridge_Core::instance();
+}
+add_action( 'plugins_loaded', 'stagebridge_instance' );
