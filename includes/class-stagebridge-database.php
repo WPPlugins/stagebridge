@@ -751,7 +751,14 @@ class StageBridge_Database {
 
         $map = array();
         foreach ( $ids as $id ) {
-            $map[ (string) $id ] = $this->post_object_signature( $prefix, $id );
+            $entry = $this->get_post_object_entry( $prefix, $id );
+            if ( '' === $entry['signature'] ) {
+                continue;
+            }
+            $map[ (string) $id ] = array(
+                'signature' => $entry['signature'],
+                'identity'  => $entry['identity'],
+            );
         }
 
         return $map;
@@ -765,69 +772,241 @@ class StageBridge_Database {
             'conflicts'     => array(),
         );
 
-        $baseline_objects = isset( $baseline['content_objects'] ) && is_array( $baseline['content_objects'] )
-            ? $baseline['content_objects']
-            : array();
+        $baseline_objects = $this->normalize_content_object_baseline(
+            isset( $baseline['content_objects'] ) && is_array( $baseline['content_objects'] )
+                ? $baseline['content_objects']
+                : array()
+        );
         $baseline_time = isset( $baseline['created_at'] ) ? (string) $baseline['created_at'] : '';
 
+        $baseline_identities = array();
+        foreach ( $baseline_objects as $baseline_id => $baseline_object ) {
+            $identity = isset( $baseline_object['identity'] ) ? (string) $baseline_object['identity'] : '';
+            if ( '' !== $identity ) {
+                $baseline_identities[ $identity ] = (int) $baseline_id;
+            }
+        }
+
         $source_ids = $this->get_changed_post_object_ids_since( $source_prefix, $baseline_time );
-        $dest_ids   = $this->get_changed_post_object_ids_since( $dest_prefix, $baseline_time );
-        $deleted_ids = $this->get_deleted_post_object_ids_since_baseline( $source_prefix, array_map( 'intval', array_keys( (array) $baseline_objects ) ) );
-        $all_ids    = array_values( array_unique( array_merge( $source_ids, $dest_ids, $deleted_ids ) ) );
 
         if ( $this->content_auxiliary_tables_changed( $source_prefix, $dest_prefix, $baseline ) ) {
-            $source_all = $this->get_post_object_ids( $source_prefix );
-            $base_all   = $this->filter_post_object_ids( $dest_prefix, array_map( 'intval', array_keys( (array) $baseline_objects ) ) );
-            $all_ids    = array_values( array_unique( array_merge( $all_ids, $source_all, $base_all ) ) );
+            $source_ids = array_values( array_unique( array_merge( $source_ids, $this->get_post_object_ids( $source_prefix ) ) ) );
             StageBridge_Logger::log( 'Smart content push expanded to all content objects because post metadata or relationships changed.', 'info', 'db_push' );
         }
 
-        sort( $all_ids, SORT_NUMERIC );
+        sort( $source_ids, SORT_NUMERIC );
 
-        StageBridge_Logger::log( 'Smart content push checking ' . count( $all_ids ) . ' changed content object(s).', 'info', 'db_push' );
+        $source_entries       = array();
+        $source_identity_map  = array();
+        $matched_source_ids   = array();
+        $source_to_target_ids = array();
 
-        foreach ( $all_ids as $post_id ) {
-            $post_id    = (int) $post_id;
-            $base_sig   = isset( $baseline_objects[ (string) $post_id ] ) ? (string) $baseline_objects[ (string) $post_id ] : '';
-            $source_sig = $this->post_object_signature( $source_prefix, $post_id, $source_url, $dest_url, $source_path, $dest_path );
-            $dest_sig   = $this->post_object_signature( $dest_prefix, $post_id );
-
-            if ( '' === $source_sig && '' === $base_sig ) {
-                $summary['rows_skipped']++;
+        foreach ( $source_ids as $post_id ) {
+            $post_id = (int) $post_id;
+            $entry   = $this->get_post_object_entry( $source_prefix, $post_id, $source_url, $dest_url, $source_path, $dest_path );
+            if ( '' === $entry['signature'] ) {
                 continue;
             }
+            $source_entries[ (string) $post_id ] = $entry;
+            if ( '' !== $entry['identity'] ) {
+                $source_identity_map[ $entry['identity'] ] = $post_id;
+            }
+        }
 
-            if ( '' !== $base_sig && $source_sig === $base_sig ) {
-                $summary['rows_skipped']++;
+        $deleted_ids = $this->get_deleted_post_object_ids_since_baseline(
+            $source_prefix,
+            array_map( 'intval', array_keys( $baseline_objects ) )
+        );
+        $deleted_ids = array_values( array_filter( array_map( 'intval', (array) $deleted_ids ), function( $baseline_id ) use ( $baseline_objects, $source_prefix ) {
+            $baseline_key = (string) $baseline_id;
+            if ( ! isset( $baseline_objects[ $baseline_key ]['identity'] ) ) {
+                return true;
+            }
+            $identity = (string) $baseline_objects[ $baseline_key ]['identity'];
+            if ( '' === $identity ) {
+                return true;
+            }
+            return 0 === $this->find_post_object_id_by_identity( $source_prefix, $identity );
+        } ) );
+
+        $candidate_baseline_ids = $deleted_ids;
+        foreach ( $source_entries as $source_id => $source_entry ) {
+            if ( isset( $baseline_objects[ $source_id ] ) ) {
+                $candidate_baseline_ids[] = (int) $source_id;
                 continue;
             }
+            if ( '' !== $source_entry['identity'] && isset( $baseline_identities[ $source_entry['identity'] ] ) ) {
+                $candidate_baseline_ids[] = (int) $baseline_identities[ $source_entry['identity'] ];
+            }
+        }
+        $candidate_baseline_ids = array_values( array_unique( array_filter( array_map( 'intval', $candidate_baseline_ids ) ) ) );
+        sort( $candidate_baseline_ids, SORT_NUMERIC );
 
-            if ( '' !== $base_sig && '' !== $dest_sig && $dest_sig !== $base_sig && $dest_sig !== $source_sig ) {
-                $summary['row_conflicts']++;
-                $this->add_row_conflict( $summary, 'post_object', $post_id );
-                continue;
+        StageBridge_Logger::log(
+            'Smart content push checking ' . count( $source_entries ) . ' changed source object(s) and ' . count( $candidate_baseline_ids ) . ' baseline match(es).',
+            'info',
+            'db_push'
+        );
+
+        foreach ( $candidate_baseline_ids as $baseline_id ) {
+            $baseline_key   = (string) $baseline_id;
+            $baseline_entry = isset( $baseline_objects[ $baseline_key ] ) ? $baseline_objects[ $baseline_key ] : array(
+                'signature' => '',
+                'identity'  => '',
+            );
+            $baseline_sig   = isset( $baseline_entry['signature'] ) ? (string) $baseline_entry['signature'] : '';
+            $baseline_identity = isset( $baseline_entry['identity'] ) ? (string) $baseline_entry['identity'] : '';
+
+            $source_match_id = 0;
+            if ( isset( $source_entries[ $baseline_key ] ) ) {
+                $source_match_id = $baseline_id;
+            }
+            if ( ! $source_match_id && '' !== $baseline_identity && isset( $source_identity_map[ $baseline_identity ] ) ) {
+                $source_match_id = (int) $source_identity_map[ $baseline_identity ];
             }
 
-            if ( '' === $base_sig && '' !== $dest_sig && $dest_sig !== $source_sig ) {
-                $summary['row_conflicts']++;
-                $this->add_row_conflict( $summary, 'post_object', $post_id );
-                continue;
-            }
+            $dest_entry = $this->get_post_object_entry( $dest_prefix, $baseline_id );
+            $dest_sig   = $dest_entry['signature'];
 
-            if ( '' === $source_sig ) {
-                if ( $this->delete_post_object( $dest_prefix, $post_id ) ) {
+            if ( ! $source_match_id ) {
+                if ( '' !== $dest_sig && '' !== $baseline_sig && $dest_sig !== $baseline_sig ) {
+                    $summary['row_conflicts']++;
+                    $this->add_row_conflict( $summary, 'post_object', $baseline_id );
+                    continue;
+                }
+
+                if ( $this->delete_post_object( $dest_prefix, $baseline_id ) ) {
                     $summary['rows_pushed']++;
+                } else {
+                    $summary['rows_skipped']++;
                 }
                 continue;
             }
 
-            $written = $this->write_post_object( $source_prefix, $dest_prefix, $post_id, $source_url, $dest_url, $source_path, $dest_path );
+            $source_key   = (string) $source_match_id;
+            $source_entry = $source_entries[ $source_key ];
+            $matched_source_ids[ $source_key ] = true;
+
+            if ( '' !== $baseline_sig && $source_entry['signature'] === $baseline_sig ) {
+                $summary['rows_skipped']++;
+                continue;
+            }
+
+            if ( '' !== $dest_sig && '' !== $baseline_sig && $dest_sig !== $baseline_sig && $dest_sig !== $source_entry['signature'] ) {
+                $summary['row_conflicts']++;
+                $this->add_row_conflict( $summary, 'post_object', $baseline_id );
+                continue;
+            }
+
+            $source_to_target_ids[ $source_key ] = $baseline_id;
+            $written = $this->write_post_object(
+                $source_prefix,
+                $dest_prefix,
+                $source_match_id,
+                $source_url,
+                $dest_url,
+                $source_path,
+                $dest_path,
+                array(
+                    'target_post_id' => $baseline_id,
+                    'id_map'         => $source_to_target_ids,
+                )
+            );
             if ( false === $written ) {
                 $summary['row_conflicts']++;
-                $this->add_row_conflict( $summary, 'post_object', $post_id );
+                $this->add_row_conflict( $summary, 'post_object', $baseline_id );
             } else {
                 $summary['rows_pushed']++;
+                $source_to_target_ids[ $source_key ] = (int) $written;
             }
+        }
+
+        foreach ( $source_entries as $source_key => $source_entry ) {
+            if ( isset( $matched_source_ids[ $source_key ] ) ) {
+                continue;
+            }
+
+            $source_id  = (int) $source_key;
+            $dest_entry = $this->get_post_object_entry( $dest_prefix, $source_id );
+
+            if ( '' === $dest_entry['signature'] ) {
+                $written = $this->write_post_object(
+                    $source_prefix,
+                    $dest_prefix,
+                    $source_id,
+                    $source_url,
+                    $dest_url,
+                    $source_path,
+                    $dest_path,
+                    array(
+                        'target_post_id' => $source_id,
+                        'id_map'         => $source_to_target_ids,
+                    )
+                );
+                if ( false === $written ) {
+                    $summary['row_conflicts']++;
+                    $this->add_row_conflict( $summary, 'post_object', $source_id );
+                } else {
+                    $summary['rows_pushed']++;
+                    $source_to_target_ids[ $source_key ] = (int) $written;
+                }
+                continue;
+            }
+
+            if ( '' !== $source_entry['identity'] ) {
+                $dest_match_id = $this->find_post_object_id_by_identity( $dest_prefix, $source_entry['identity'] );
+                if ( $dest_match_id > 0 && $dest_match_id !== $source_id ) {
+                    $dest_identity_entry = $this->get_post_object_entry( $dest_prefix, $dest_match_id );
+                    if ( $dest_identity_entry['signature'] === $source_entry['signature'] ) {
+                        $summary['rows_skipped']++;
+                    } else {
+                        $summary['row_conflicts']++;
+                        $this->add_row_conflict( $summary, 'post_object', $dest_match_id );
+                    }
+                    continue;
+                }
+            }
+
+            if (
+                '' !== $source_entry['identity'] &&
+                '' !== $dest_entry['identity'] &&
+                $source_entry['identity'] !== $dest_entry['identity']
+            ) {
+                StageBridge_Logger::log(
+                    'Post ID collision detected for staging content item ' . $source_id . '; inserting it as a new production object.',
+                    'warning',
+                    'db_push'
+                );
+                $written = $this->write_post_object(
+                    $source_prefix,
+                    $dest_prefix,
+                    $source_id,
+                    $source_url,
+                    $dest_url,
+                    $source_path,
+                    $dest_path,
+                    array(
+                        'insert_as_new' => true,
+                        'id_map'        => $source_to_target_ids,
+                    )
+                );
+                if ( false === $written ) {
+                    $summary['row_conflicts']++;
+                    $this->add_row_conflict( $summary, 'post_object', $source_id );
+                } else {
+                    $summary['rows_pushed']++;
+                    $source_to_target_ids[ $source_key ] = (int) $written;
+                }
+                continue;
+            }
+
+            if ( $dest_entry['signature'] === $source_entry['signature'] ) {
+                $summary['rows_skipped']++;
+                continue;
+            }
+
+            $summary['row_conflicts']++;
+            $this->add_row_conflict( $summary, 'post_object', $source_id );
         }
 
         return $summary;
@@ -944,11 +1123,27 @@ class StageBridge_Database {
     }
 
     private function post_object_signature( $prefix, $post_id, $search_url = '', $replace_url = '', $search_path = '', $replace_path = '' ) {
+        $entry = $this->get_post_object_entry( $prefix, $post_id, $search_url, $replace_url, $search_path, $replace_path );
+        return $entry['signature'];
+    }
+
+    private function get_post_object_entry( $prefix, $post_id, $search_url = '', $replace_url = '', $search_path = '', $replace_path = '' ) {
         $object = $this->read_post_object( $prefix, $post_id, $search_url, $replace_url, $search_path, $replace_path );
         if ( empty( $object['post'] ) ) {
-            return '';
+            return array(
+                'id'        => (int) $post_id,
+                'object'    => $object,
+                'signature' => '',
+                'identity'  => '',
+            );
         }
-        return md5( wp_json_encode( $object ) );
+
+        return array(
+            'id'        => (int) $post_id,
+            'object'    => $object,
+            'signature' => $this->post_object_signature_from_object( $object ),
+            'identity'  => $this->post_object_identity_from_object( $object ),
+        );
     }
 
     private function read_post_object( $prefix, $post_id, $search_url = '', $replace_url = '', $search_path = '', $replace_path = '' ) {
@@ -1008,44 +1203,93 @@ class StageBridge_Database {
         return $object;
     }
 
-    private function write_post_object( $source_prefix, $dest_prefix, $post_id, $source_url, $dest_url, $source_path, $dest_path ) {
+    private function write_post_object( $source_prefix, $dest_prefix, $post_id, $source_url, $dest_url, $source_path, $dest_path, $options = array() ) {
         global $wpdb;
+
+        $options = wp_parse_args( $options, array(
+            'target_post_id' => (int) $post_id,
+            'insert_as_new'  => false,
+            'id_map'         => array(),
+        ) );
 
         $source = $this->read_post_object( $source_prefix, $post_id, $source_url, $dest_url, $source_path, $dest_path );
         if ( empty( $source['post'] ) ) {
             return false;
         }
 
+        $source_post_id = (int) $post_id;
+        $target_post_id = max( 0, (int) $options['target_post_id'] );
+        $id_map         = is_array( $options['id_map'] ) ? $options['id_map'] : array();
+
         $posts_table = $dest_prefix . 'posts';
-        if ( false === $wpdb->replace( $posts_table, $source['post'] ) ) {
-            return false;
+        $post_row    = $source['post'];
+
+        if ( isset( $post_row['post_parent'] ) ) {
+            $post_row['post_parent'] = $this->remap_post_object_reference_id( $post_row['post_parent'], $id_map );
+        }
+
+        if ( $options['insert_as_new'] ) {
+            $post_to_insert = $post_row;
+            unset( $post_to_insert['ID'], $post_to_insert['guid'] );
+
+            $inserted = wp_insert_post( wp_slash( $post_to_insert ), true, false );
+            if ( is_wp_error( $inserted ) || ! $inserted ) {
+                return false;
+            }
+
+            $target_post_id = (int) $inserted;
+            $id_map[ (string) $source_post_id ] = $target_post_id;
+        } else {
+            if ( $target_post_id > 0 ) {
+                $post_row['ID'] = $target_post_id;
+            }
+
+            if ( $target_post_id > 0 && $target_post_id !== $source_post_id ) {
+                $existing_target = $this->read_post_object( $dest_prefix, $target_post_id );
+                if ( ! empty( $existing_target['post']['guid'] ) ) {
+                    $post_row['guid'] = $existing_target['post']['guid'];
+                }
+            }
+
+            if ( false === $wpdb->replace( $posts_table, $post_row ) ) {
+                return false;
+            }
+
+            $target_post_id = isset( $post_row['ID'] ) ? (int) $post_row['ID'] : $target_post_id;
+            $id_map[ (string) $source_post_id ] = $target_post_id;
         }
 
         $postmeta_table = $dest_prefix . 'postmeta';
         if ( $this->table_exists( $postmeta_table ) ) {
-            $wpdb->delete( $postmeta_table, array( 'post_id' => (int) $post_id ) );
+            $wpdb->delete( $postmeta_table, array( 'post_id' => $target_post_id ) );
             foreach ( $source['meta'] as $meta ) {
+                $meta_value = isset( $meta['meta_value'] ) ? $meta['meta_value'] : '';
+                $meta_value = $this->remap_post_object_meta_value(
+                    isset( $meta['meta_key'] ) ? $meta['meta_key'] : '',
+                    $meta_value,
+                    $id_map
+                );
                 $wpdb->insert( $postmeta_table, array(
-                    'post_id'    => (int) $post_id,
+                    'post_id'    => $target_post_id,
                     'meta_key'   => isset( $meta['meta_key'] ) ? $meta['meta_key'] : '',
-                    'meta_value' => isset( $meta['meta_value'] ) ? $meta['meta_value'] : '',
+                    'meta_value' => $meta_value,
                 ) );
             }
         }
 
         $terms_table = $dest_prefix . 'term_relationships';
         if ( $this->table_exists( $terms_table ) ) {
-            $wpdb->delete( $terms_table, array( 'object_id' => (int) $post_id ) );
+            $wpdb->delete( $terms_table, array( 'object_id' => $target_post_id ) );
             foreach ( $source['terms'] as $term ) {
                 $wpdb->insert( $terms_table, array(
-                    'object_id'        => (int) $post_id,
+                    'object_id'        => $target_post_id,
                     'term_taxonomy_id' => (int) $term['term_taxonomy_id'],
                     'term_order'       => (int) $term['term_order'],
                 ) );
             }
         }
 
-        return true;
+        return $target_post_id;
     }
 
     private function delete_post_object( $prefix, $post_id ) {
@@ -1072,6 +1316,135 @@ class StageBridge_Database {
 
     private function sort_assoc_rows( $a, $b ) {
         return strcmp( wp_json_encode( $a ), wp_json_encode( $b ) );
+    }
+
+    private function normalize_content_object_baseline( $content_objects ) {
+        $normalized = array();
+
+        foreach ( (array) $content_objects as $post_id => $entry ) {
+            $signature = '';
+            $identity  = '';
+
+            if ( is_array( $entry ) ) {
+                $signature = isset( $entry['signature'] ) ? (string) $entry['signature'] : '';
+                $identity  = isset( $entry['identity'] ) ? (string) $entry['identity'] : '';
+            } else {
+                $signature = (string) $entry;
+            }
+
+            $normalized[ (string) (int) $post_id ] = array(
+                'signature' => $signature,
+                'identity'  => $identity,
+            );
+        }
+
+        return $normalized;
+    }
+
+    private function post_object_signature_from_object( $object ) {
+        if ( empty( $object['post'] ) ) {
+            return '';
+        }
+
+        return md5( wp_json_encode( $object ) );
+    }
+
+    private function post_object_identity_from_object( $object ) {
+        if ( empty( $object['post'] ) || ! is_array( $object['post'] ) ) {
+            return '';
+        }
+
+        $post_type = isset( $object['post']['post_type'] ) ? sanitize_key( (string) $object['post']['post_type'] ) : 'post';
+        $post_name = isset( $object['post']['post_name'] ) ? sanitize_title( (string) $object['post']['post_name'] ) : '';
+        if ( '' !== $post_name ) {
+            return 'slug:' . $post_type . '|' . strtolower( $post_name );
+        }
+
+        $guid = isset( $object['post']['guid'] ) ? untrailingslashit( strtolower( (string) $object['post']['guid'] ) ) : '';
+        if ( '' !== $guid ) {
+            return 'guid:' . $post_type . '|' . $guid;
+        }
+
+        return '';
+    }
+
+    private function find_post_object_id_by_identity( $prefix, $identity ) {
+        global $wpdb;
+
+        $identity    = (string) $identity;
+        $posts_table = $prefix . 'posts';
+        $posts_sql   = stagebridge_sql_identifier( $posts_table );
+        if ( '' === $identity || '' === $posts_sql || ! $this->table_exists( $posts_table ) ) {
+            return 0;
+        }
+
+        $parts = explode( '|', $identity, 2 );
+        if ( 2 !== count( $parts ) ) {
+            return 0;
+        }
+
+        list( $type, $value ) = $parts;
+        $value = (string) $value;
+
+        if ( 0 === strpos( $type, 'slug:' ) ) {
+            $post_type = substr( $type, 5 );
+            return (int) $wpdb->get_var(
+                $wpdb->prepare(
+                    'SELECT ID FROM %i WHERE post_type = %s AND post_name = %s AND post_status <> %s ORDER BY ID ASC LIMIT 1',
+                    $posts_sql,
+                    $post_type,
+                    $value,
+                    'auto-draft'
+                )
+            );
+        }
+
+        if ( 0 === strpos( $type, 'guid:' ) ) {
+            $post_type = substr( $type, 5 );
+            return (int) $wpdb->get_var(
+                $wpdb->prepare(
+                    'SELECT ID FROM %i WHERE post_type = %s AND guid = %s AND post_status <> %s ORDER BY ID ASC LIMIT 1',
+                    $posts_sql,
+                    $post_type,
+                    $value,
+                    'auto-draft'
+                )
+            );
+        }
+
+        return 0;
+    }
+
+    private function remap_post_object_reference_id( $value, $id_map ) {
+        $string = trim( (string) $value );
+        if ( '' === $string || ! is_numeric( $string ) ) {
+            return $value;
+        }
+
+        $key = (string) (int) $string;
+        if ( isset( $id_map[ $key ] ) ) {
+            return (int) $id_map[ $key ];
+        }
+
+        return (int) $string;
+    }
+
+    private function remap_post_object_meta_value( $meta_key, $meta_value, $id_map ) {
+        if ( ! is_scalar( $meta_value ) ) {
+            return $meta_value;
+        }
+
+        $post_reference_keys = array(
+            '_thumbnail_id',
+            '_menu_item_object_id',
+            '_menu_item_menu_item_parent',
+        );
+
+        if ( in_array( (string) $meta_key, $post_reference_keys, true ) ) {
+            return (string) $this->remap_post_object_reference_id( $meta_value, $id_map );
+        }
+
+        return $meta_value;
     }
 
     private function row_signature( $row, $search_url = '', $replace_url = '', $search_path = '', $replace_path = '' ) {
@@ -1547,79 +1920,306 @@ class StageBridge_Database {
     }
 
     /**
-     * Export tables to a SQL file.
-     * @param string     $prefix         Table prefix.
-     * @param string     $dest_file      Destination file path.
-     * @param array|null $specific_tables If provided, only export these exact table names.
-     * @return string|WP_Error
+     * Prepare a resumable SQL export state.
+     *
+     * Instead of repeatedly appending to one growing SQL file, StageBridge writes
+     * small SQL part files. This keeps each request light and avoids expensive
+     * whole-file rewrites while remaining compatible with the WordPress
+     * filesystem API.
+     *
+     * @param string     $prefix          Table prefix.
+     * @param string     $dest_file       Destination SQL file path (used as base name).
+     * @param array|null $specific_tables Exact table names to export, or null for all.
+     * @return array|WP_Error
      */
-    public function export_to_sql( $prefix, $dest_file, $specific_tables = null ) {
-        // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Backup export must address validated dynamic WordPress table names.
-        global $wpdb;
-        $tables = null === $specific_tables ? $this->get_tables( $prefix ) : (array) $specific_tables;
+    public function begin_sql_export( $prefix, $dest_file, $specific_tables = null ) {
+        $tables = null === $specific_tables ? $this->get_tables( $prefix ) : array_values( array_filter( array_map( 'strval', (array) $specific_tables ) ) );
         if ( empty( $tables ) ) {
             return new WP_Error( 'no_tables', 'No tables found for prefix: ' . $prefix );
         }
 
-        if ( ! stagebridge_write_local_file( $dest_file, '' ) ) {
-            return new WP_Error( 'file_write', 'Cannot write to: ' . $dest_file );
+        $dir       = wp_normalize_path( dirname( $dest_file ) );
+        $base_name = sanitize_file_name( basename( (string) $dest_file, '.sql' ) );
+        $base_name = '' !== $base_name ? $base_name : 'database';
+
+        wp_mkdir_p( $dir );
+
+        return array(
+            'prefix'              => (string) $prefix,
+            'dest_dir'            => $dir,
+            'base_name'           => $base_name,
+            'tables'              => $tables,
+            'table_index'         => 0,
+            'offset'              => 0,
+            'table_started'       => false,
+            'header_written'      => false,
+            'footer_written'      => false,
+            'part_index'          => 0,
+            'files'               => array(),
+            'bytes_written'       => 0,
+            'rows_done'           => 0,
+            'rows_total_estimate' => 0,
+            'row_estimates'       => $this->get_sql_export_row_estimates( (string) $prefix, $tables ),
+        );
+    }
+
+    /**
+     * Process one resumable SQL export step.
+     *
+     * @param array $state      Export state, passed by reference.
+     * @param int   $batch_size Rows to export in this request.
+     * @return array|WP_Error
+     */
+    public function step_sql_export( &$state, $batch_size = 0 ) {
+        // phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Backup export must address validated dynamic WordPress table names.
+        global $wpdb;
+
+        if ( ! is_array( $state ) || empty( $state['dest_dir'] ) || empty( $state['tables'] ) ) {
+            return new WP_Error( 'export_state_missing', 'SQL export state is missing or invalid.' );
         }
 
-        $write_sql = static function( $content ) use ( $dest_file ) {
-            return stagebridge_append_local_file( $dest_file, $content );
-        };
+        $tables      = array_values( array_map( 'strval', (array) $state['tables'] ) );
+        $table_count = count( $tables );
+        $batch_size  = $this->normalize_export_batch_size( $batch_size );
+        $max_bytes   = 2 * 1024 * 1024;
+        $buffer      = '';
+        $remaining   = $batch_size;
+        $completed   = array();
 
-        if ( ! $write_sql( "-- StageBridge SQL Export\n" ) ||
-            ! $write_sql( "-- Generated: " . gmdate( 'Y-m-d H:i:s' ) . "\n\n" ) ||
-            ! $write_sql( "SET FOREIGN_KEY_CHECKS=0;\n\n" )
-        ) {
-            return new WP_Error( 'file_write', 'Cannot write to: ' . $dest_file );
+        if ( empty( $state['header_written'] ) ) {
+            $buffer .= "-- StageBridge SQL Export\n";
+            $buffer .= '-- Generated: ' . gmdate( 'Y-m-d H:i:s' ) . "\n\n";
+            $buffer .= "SET FOREIGN_KEY_CHECKS=0;\n\n";
+            $state['header_written'] = true;
         }
 
-        foreach ( $tables as $table ) {
+        while ( $remaining > 0 && (int) $state['table_index'] < $table_count ) {
+            $table     = $tables[ (int) $state['table_index'] ];
             $table_sql = stagebridge_sql_identifier( $table );
             if ( '' === $table_sql ) {
+                $state['table_index']++;
+                $state['offset']        = 0;
+                $state['table_started'] = false;
                 continue;
             }
+
             $table_identifier = $wpdb->prepare( '%i', $table_sql );
-            // CREATE statement.
-            $create = $wpdb->get_row( $wpdb->prepare( 'SHOW CREATE TABLE %i', $table_sql ), ARRAY_N );
-            if ( ! $create || empty( $create[1] ) ||
-                ! $write_sql( 'DROP TABLE IF EXISTS ' . $table_identifier . ";\n" ) ||
-                ! $write_sql( $create[1] . ";\n\n" )
-            ) {
-                return new WP_Error( 'file_write', 'Cannot write table export to: ' . $dest_file );
-            }
 
-            // INSERT statements in chunks.
-            $offset = 0;
-            $chunk  = 500;
-            do {
-                $rows = $wpdb->get_results(
-                    $wpdb->prepare( 'SELECT * FROM %i LIMIT %d OFFSET %d', $table_sql, $chunk, $offset ),
-                    ARRAY_A
-                );
-                if ( empty( $rows ) ) break;
-                foreach ( $rows as $row ) {
-                    $values = array_map( array( $this, 'sql_export_value' ), array_values( $row ) );
-                    if ( ! $write_sql( 'INSERT INTO ' . $table_identifier . ' VALUES (' . implode( ', ', $values ) . ");\n" ) ) {
-                        return new WP_Error( 'file_write', 'Cannot write table rows to: ' . $dest_file );
-                    }
+            if ( empty( $state['table_started'] ) ) {
+                $create = $wpdb->get_row( $wpdb->prepare( 'SHOW CREATE TABLE %i', $table_sql ), ARRAY_N );
+                if ( ! $create || empty( $create[1] ) ) {
+                    return new WP_Error( 'table_export_missing', 'Could not read table structure for export: ' . $table );
                 }
-                $offset += $chunk;
-            } while ( count( $rows ) === $chunk );
 
-            if ( ! $write_sql( "\n" ) ) {
-                return new WP_Error( 'file_write', 'Cannot write to: ' . $dest_file );
+                $schema = 'DROP TABLE IF EXISTS ' . $table_identifier . ";\n" . $create[1] . ";\n\n";
+                if ( strlen( $buffer ) + strlen( $schema ) > $max_bytes && '' !== $buffer ) {
+                    break;
+                }
+
+                $buffer .= $schema;
+                $state['table_started'] = true;
+            }
+
+            $query_limit = min( $remaining, 250 );
+            $offset      = max( 0, (int) $state['offset'] );
+            $rows        = $wpdb->get_results(
+                $wpdb->prepare( 'SELECT * FROM %i LIMIT %d OFFSET %d', $table_sql, $query_limit, $offset ),
+                ARRAY_A
+            );
+
+            if ( empty( $rows ) ) {
+                if ( strlen( $buffer ) + 1 > $max_bytes && '' !== $buffer ) {
+                    break;
+                }
+
+                $buffer .= "\n";
+                $completed[]             = $table;
+                $state['table_index']   += 1;
+                $state['offset']         = 0;
+                $state['table_started']  = false;
+                continue;
+            }
+
+            $written_rows = 0;
+            foreach ( $rows as $row ) {
+                $values = array_map( array( $this, 'sql_export_value' ), array_values( $row ) );
+                $line   = 'INSERT INTO ' . $table_identifier . ' VALUES (' . implode( ', ', $values ) . ");\n";
+
+                if ( $written_rows > 0 && strlen( $buffer ) + strlen( $line ) > $max_bytes ) {
+                    break;
+                }
+
+                $buffer .= $line;
+                $written_rows++;
+            }
+
+            if ( 0 === $written_rows ) {
+                break;
+            }
+
+            $state['offset']    = $offset + $written_rows;
+            $state['rows_done'] = (int) $state['rows_done'] + $written_rows;
+            $remaining         -= $written_rows;
+
+            if ( $written_rows < count( $rows ) ) {
+                break;
+            }
+
+            if ( count( $rows ) < $query_limit ) {
+                if ( strlen( $buffer ) + 1 > $max_bytes ) {
+                    break;
+                }
+
+                $buffer .= "\n";
+                $completed[]             = $table;
+                $state['table_index']   += 1;
+                $state['offset']         = 0;
+                $state['table_started']  = false;
             }
         }
 
-        if ( ! $write_sql( "SET FOREIGN_KEY_CHECKS=1;\n" ) ) {
-            return new WP_Error( 'file_write', 'Cannot write to: ' . $dest_file );
+        if ( (int) $state['table_index'] >= $table_count && empty( $state['footer_written'] ) ) {
+            $footer = "SET FOREIGN_KEY_CHECKS=1;\n";
+            if ( strlen( $buffer ) + strlen( $footer ) > $max_bytes && '' !== $buffer ) {
+                $this->write_sql_export_part( $state, $buffer );
+                $buffer = '';
+            }
+            $buffer .= $footer;
+            $state['footer_written'] = true;
         }
-        // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 
-        return $dest_file;
+        if ( '' !== $buffer ) {
+            $result = $this->write_sql_export_part( $state, $buffer );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+        }
+
+        $rows_total = isset( $state['rows_total_estimate'] ) ? (int) $state['rows_total_estimate'] : 0;
+        if ( 0 === $rows_total ) {
+            $rows_total = array_sum( array_map( 'intval', (array) ( $state['row_estimates'] ?? array() ) ) );
+            $state['rows_total_estimate'] = $rows_total;
+        }
+
+        $done          = ! empty( $state['footer_written'] );
+        $current_index = min( max( 0, (int) $state['table_index'] ), max( 0, $table_count - 1 ) );
+        $current_table = ( $done || empty( $tables[ $current_index ] ) ) ? '' : $tables[ $current_index ];
+        $table_rows    = $current_table && isset( $state['row_estimates'][ $current_table ] ) ? (int) $state['row_estimates'][ $current_table ] : 0;
+        $table_offset  = max( 0, (int) ( $state['offset'] ?? 0 ) );
+        $table_ratio   = $table_rows > 0 ? min( 1, $table_offset / max( 1, $table_rows ) ) : 0;
+        $overall       = $done ? 1 : min( 1, ( $current_index + $table_ratio ) / max( 1, $table_count ) );
+
+        return array(
+            'done'                => $done,
+            'current_table'       => $current_table,
+            'table_index'         => $done ? $table_count : ( $current_index + 1 ),
+            'table_count'         => $table_count,
+            'table_offset'        => $table_offset,
+            'table_rows_estimate' => $table_rows,
+            'rows_done'           => (int) $state['rows_done'],
+            'rows_total_estimate' => $rows_total,
+            'progress'            => $overall,
+            'batch_size'          => $batch_size,
+            'bytes_written'       => (int) ( $state['bytes_written'] ?? 0 ),
+            'files'               => array_values( array_map( 'strval', (array) ( $state['files'] ?? array() ) ) ),
+            'completed_tables'    => $completed,
+            'step_label'          => $done
+                ? 'Database export complete.'
+                : $this->build_sql_export_step_label( $current_table, $current_index + 1, max( 1, $table_count ), $table_offset, $table_rows ),
+        );
+        // phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+    }
+
+    /**
+     * Export tables to SQL part files in one request.
+     *
+     * This wrapper remains for non-interactive paths while sharing the same
+     * efficient part-file writer used by resumable backups.
+     *
+     * @param string     $prefix          Table prefix.
+     * @param string     $dest_file       Destination SQL file path (used as base name).
+     * @param array|null $specific_tables Exact table names to export, or null for all.
+     * @return array|WP_Error
+     */
+    public function export_to_sql( $prefix, $dest_file, $specific_tables = null ) {
+        $state = $this->begin_sql_export( $prefix, $dest_file, $specific_tables );
+        if ( is_wp_error( $state ) ) {
+            return $state;
+        }
+
+        do {
+            $result = $this->step_sql_export( $state, 1500 );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+        } while ( empty( $result['done'] ) );
+
+        return array(
+            'files' => array_values( array_map( 'strval', (array) ( $state['files'] ?? array() ) ) ),
+            'size'  => (int) ( $state['bytes_written'] ?? 0 ),
+        );
+    }
+
+    private function get_sql_export_row_estimates( $prefix, $tables ) {
+        $rows      = array();
+        $row_total = 0;
+        $allowed   = array_fill_keys( array_values( array_map( 'strval', (array) $tables ) ), true );
+
+        foreach ( $this->get_table_info( $prefix ) as $info ) {
+            $name = isset( $info['name'] ) ? (string) $info['name'] : '';
+            if ( '' === $name || ! isset( $allowed[ $name ] ) ) {
+                continue;
+            }
+            $row_count    = max( 0, (int) ( $info['rows'] ?? 0 ) );
+            $rows[ $name ] = $row_count;
+            $row_total    += $row_count;
+        }
+
+        return $rows;
+    }
+
+    private function write_sql_export_part( &$state, $content ) {
+        $content = (string) $content;
+        if ( '' === $content ) {
+            return true;
+        }
+
+        $state['part_index'] = max( 0, (int) ( $state['part_index'] ?? 0 ) ) + 1;
+        $file_name           = sanitize_file_name(
+            sprintf(
+                '%1$s-%2$06d.sql',
+                (string) ( $state['base_name'] ?? 'database' ),
+                (int) $state['part_index']
+            )
+        );
+        $path = trailingslashit( (string) $state['dest_dir'] ) . $file_name;
+
+        if ( ! stagebridge_write_local_file( $path, $content ) ) {
+            return new WP_Error( 'file_write', 'Cannot write SQL export part: ' . $file_name );
+        }
+
+        $state['files'][]         = $file_name;
+        $state['bytes_written']   = (int) ( $state['bytes_written'] ?? 0 ) + stagebridge_local_file_size( $path );
+
+        return true;
+    }
+
+    private function build_sql_export_step_label( $table, $table_index, $table_count, $table_offset, $table_rows ) {
+        $table = (string) $table;
+        if ( '' === $table ) {
+            return 'Exporting database...';
+        }
+
+        if ( $table_rows > 0 ) {
+            return 'Exporting database: ' . $table . ' (' . $table_index . ' / ' . $table_count . '), row ' . min( $table_offset, $table_rows ) . ' / ' . $table_rows;
+        }
+
+        return 'Exporting database: ' . $table . ' (' . $table_index . ' / ' . $table_count . ')';
+    }
+
+    private function normalize_export_batch_size( $batch_size = 0 ) {
+        $batch_size = $batch_size > 0 ? (int) $batch_size : 300;
+        return max( 50, min( 5000, $batch_size ) );
     }
 
     private function sql_export_value( $value ) {

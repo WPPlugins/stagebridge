@@ -1,6 +1,15 @@
 StageBridge Changelog
 =======================
 
+1.6.29
+------
+* Reworked backup finalization into resumable phases for database export, manifest writing, and cleanup.
+* Added adaptive backup finish batching so healthy servers move quickly and overloaded servers automatically back off.
+* Replaced repeated whole-file SQL append behavior with WordPress-filesystem-friendly SQL part files and restore support for multi-part database backups.
+* Improves smart push for posts, pages, and custom post types so new staging content can still be pushed when production has unrelated new content with the same numeric ID.
+* Matches existing content objects by stable identity as well as baseline ID, reducing false conflicts after prior safe pushes.
+* Inserts colliding new staging content as new production posts instead of skipping the change entirely.
+
 1.6.28
 ------
 * Escaped remaining dashboard output values that were safe but not scanner-friendly.

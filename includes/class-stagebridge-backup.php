@@ -9,7 +9,7 @@
  * Job lifecycle:
  *   1. backup_init()   — creates job state transient, returns job_id
  *   2. backup_chunk()  — called repeatedly; processes one batch, returns progress
- *   3. backup_finish() — called when all chunks done; writes manifest, prunes
+ *   3. backup_finish() — resumable final phases for DB export, manifest, cleanup
  *
  * DB-only backups still run in a single call (SQL export is fast).
  */
@@ -20,6 +20,7 @@ class StageBridge_Backup {
 
     /** Files processed per chunk. Keep conservative for shared hosting. */
     const CHUNK_SIZE = 150;
+    const DB_CHUNK_SIZE = 300;
 
     /** Transient TTL for job state (2 hours). */
     const JOB_TTL = 7200;
@@ -71,6 +72,13 @@ class StageBridge_Backup {
 
         $needs_files = in_array( $type, array( 'full', 'files' ), true );
         $needs_db    = in_array( $type, array( 'full', 'db' ),    true );
+        $needs_db_export = $needs_db && ! ( is_array( $selected_tables ) && empty( $selected_tables ) );
+
+        if ( $needs_db && ! $needs_files && is_array( $selected_tables ) && empty( $selected_tables ) ) {
+            $error = new WP_Error( 'no_tables_selected', 'No database tables selected for backup.' );
+            StageBridge_Progress::fail( $error->get_error_message() );
+            return $error;
+        }
 
         if ( 'staging' === $source ) {
             $source_dir = $this->get_source_dir( 'staging' );
@@ -135,20 +143,29 @@ class StageBridge_Backup {
             'total_files'     => $total_files,
             'done_files'      => 0,
             'zip_path'        => $backup_dir . '/files.zip',
+            'files_size'      => 0,
             'files_done'      => false,
-            'db_done'         => ! $needs_db,
+            'db_done'         => ! $needs_db_export,
+            'db_size'         => 0,
+            'db_files'        => array(),
+            'db_export_state' => array(),
             'selected_tables' => $selected_tables, // null = all tables
+            'finish_stage'    => $needs_db_export ? 'db' : 'manifest',
+            'manifest'        => array(),
+            'completed'       => false,
             'created_at'      => current_time( 'mysql' ),
         );
 
         set_transient( $job_id, $job, self::JOB_TTL );
 
         return array(
-            'job_id'      => $job_id,
-            'total_files' => $job['total_files'],
-            'backup_id'   => $backup_id,
-            'needs_files' => $needs_files,
-            'needs_db'    => $needs_db,
+            'job_id'           => $job_id,
+            'total_files'      => $job['total_files'],
+            'backup_id'        => $backup_id,
+            'needs_files'      => $needs_files,
+            'needs_db'         => $needs_db,
+            'needs_db_export'  => $needs_db_export,
+            'phase_labels'     => $this->get_backup_phase_labels( $job ),
         );
     }
 
@@ -218,6 +235,7 @@ class StageBridge_Backup {
         $zip->close();
 
         $job['done_files'] += count( $slice );
+        $job['files_size']  = stagebridge_local_file_size( $zip_path );
         $pct = $job['total_files'] > 0
             ? min( 95, (int) round( ( $job['done_files'] / $job['total_files'] ) * 90 ) + 5 )
             : 50;
@@ -250,66 +268,182 @@ class StageBridge_Backup {
     }
 
     /**
-     * Step 3 — Finish the backup: run DB export (if needed), write manifest, prune.
-     * Called once after all file chunks are done.
+     * Step 3 — Finish the backup in resumable phases.
      *
-     * @param  string $job_id
-     * @return array|WP_Error  Backup manifest.
+     * The heavy endgame is split into small requests:
+     *   - database export
+     *   - manifest write
+     *   - cleanup / prune
+     *
+     * @param string $job_id
+     * @param int    $batch_size
+     * @return array|WP_Error
      */
-    public function backup_finish( $job_id ) {
+    public function backup_finish( $job_id, $batch_size = 0 ) {
         $job = get_transient( $job_id );
         if ( ! $job ) {
             return new WP_Error( 'job_missing', 'Backup job not found or expired.' );
         }
 
-        $manifest = array(
-            'id'         => $job['backup_id'],
-            'type'       => $job['type'],
-            'source'     => $job['source'],
-            'label'      => $job['label'],
-            'created_at' => $job['created_at'],
-            'files'      => array(),
-            'size'       => 0,
+        if ( ! empty( $job['completed'] ) && ! empty( $job['manifest'] ) && is_array( $job['manifest'] ) ) {
+            return $this->build_backup_finish_response(
+                $job,
+                true,
+                'done',
+                100,
+                'Backup complete.',
+                100,
+                'Backup already completed.',
+                $job['manifest']
+            );
+        }
+
+        $stage        = isset( $job['finish_stage'] ) ? (string) $job['finish_stage'] : ( $this->job_needs_db_export( $job ) ? 'db' : 'manifest' );
+        $phase_labels = $this->get_backup_phase_labels( $job );
+        $phase_total  = count( $phase_labels );
+
+        if ( 'db' === $stage ) {
+            if ( ! $this->job_needs_db_export( $job ) ) {
+                $job['finish_stage'] = 'manifest';
+                set_transient( $job_id, $job, self::JOB_TTL );
+                $stage = 'manifest';
+            } else {
+                StageBridge_Progress::phase(
+                    $this->get_backup_phase_position( $job, 'db' ),
+                    $phase_total,
+                    'Exporting database',
+                    $phase_labels
+                );
+
+                $sql_state = isset( $job['db_export_state'] ) && is_array( $job['db_export_state'] ) && ! empty( $job['db_export_state'] )
+                    ? $job['db_export_state']
+                    : $this->db->begin_sql_export(
+                        $job['db_prefix'],
+                        trailingslashit( $job['backup_dir'] ) . 'database.sql',
+                        $job['selected_tables'] ?? null
+                    );
+
+                if ( is_wp_error( $sql_state ) ) {
+                    StageBridge_Progress::fail( $sql_state->get_error_message() );
+                    return $sql_state;
+                }
+
+                $result = $this->db->step_sql_export( $sql_state, $this->normalize_db_chunk_size( $batch_size ) );
+                if ( is_wp_error( $result ) ) {
+                    StageBridge_Progress::fail( $result->get_error_message() );
+                    return $result;
+                }
+
+                $job['db_export_state'] = $sql_state;
+                $job['db_files']        = $result['files'];
+                $job['db_size']         = (int) $result['bytes_written'];
+                $job['db_done']         = ! empty( $result['done'] );
+
+                $progress_percent = $this->get_backup_finish_progress_percent( $job, 'db', (float) $result['progress'] );
+                $phase_percent    = max( 0, min( 100, (int) round( (float) $result['progress'] * 100 ) ) );
+                $progress_label   = (string) $result['step_label'];
+                StageBridge_Progress::update( $progress_label, $progress_percent, 100, $phase_percent );
+
+                $log_message = '';
+                if ( ! empty( $result['completed_tables'] ) ) {
+                    $log_message = 'Exported database table(s): ' . implode( ', ', array_map( 'sanitize_text_field', (array) $result['completed_tables'] ) ) . '.';
+                    StageBridge_Progress::log( $log_message, 'info', 'backup' );
+                } elseif ( ! empty( $result['done'] ) ) {
+                    $log_message = 'Database export complete.';
+                    StageBridge_Progress::log( $log_message, 'info', 'backup' );
+                }
+
+                if ( ! empty( $result['done'] ) ) {
+                    $job['finish_stage'] = 'manifest';
+                }
+
+                set_transient( $job_id, $job, self::JOB_TTL );
+
+                return $this->build_backup_finish_response(
+                    $job,
+                    false,
+                    'db',
+                    $progress_percent,
+                    $progress_label,
+                    $phase_percent,
+                    $log_message
+                );
+            }
+        }
+
+        if ( 'manifest' === $stage ) {
+            StageBridge_Progress::phase(
+                $this->get_backup_phase_position( $job, 'manifest' ),
+                $phase_total,
+                'Writing manifest',
+                $phase_labels
+            );
+
+            $manifest = $this->write_backup_manifest( $job );
+            if ( is_wp_error( $manifest ) ) {
+                StageBridge_Progress::fail( $manifest->get_error_message() );
+                return $manifest;
+            }
+
+            $job['manifest']     = $manifest;
+            $job['finish_stage'] = 'cleanup';
+            set_transient( $job_id, $job, self::JOB_TTL );
+
+            StageBridge_Progress::update( 'Writing backup manifest...', $this->get_backup_finish_progress_percent( $job, 'manifest' ), 100, 100 );
+            StageBridge_Progress::log( 'Backup manifest written.', 'info', 'backup' );
+
+            return $this->build_backup_finish_response(
+                $job,
+                false,
+                'manifest',
+                $this->get_backup_finish_progress_percent( $job, 'manifest' ),
+                'Writing backup manifest...',
+                100,
+                'Backup manifest written.'
+            );
+        }
+
+        StageBridge_Progress::phase(
+            $this->get_backup_phase_position( $job, 'cleanup' ),
+            $phase_total,
+            'Final cleanup',
+            $phase_labels
         );
 
-        if ( $job['needs_files'] && file_exists( $job['zip_path'] ) ) {
-            $manifest['files'][] = 'files.zip';
+        StageBridge_Progress::update( 'Final cleanup...', $this->get_backup_finish_progress_percent( $job, 'cleanup' ), 100, 100 );
+        $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
+        $this->prune_auto_backups();
+
+        $manifest = ! empty( $job['manifest'] ) && is_array( $job['manifest'] )
+            ? $job['manifest']
+            : $this->write_backup_manifest( $job );
+        if ( is_wp_error( $manifest ) ) {
+            StageBridge_Progress::fail( $manifest->get_error_message() );
+            return $manifest;
         }
 
-        // Database export.
-        if ( $job['needs_db'] && is_array( $job['selected_tables'] ) && empty( $job['selected_tables'] ) ) {
-            if ( ! $job['needs_files'] ) {
-                return new WP_Error( 'no_tables_selected', 'No database tables selected for backup.' );
-            }
-            StageBridge_Progress::log( 'No database tables selected; database export skipped.', 'info', 'backup' );
-        } elseif ( $job['needs_db'] ) {
-            StageBridge_Progress::update( 'Exporting database...', 96, 100 );
-            StageBridge_Progress::log( 'Exporting database...', 'info', 'backup' );
-            $sql_path = $job['backup_dir'] . '/database.sql';
-            $result   = $this->db->export_to_sql( $job['db_prefix'], $sql_path, $job['selected_tables'] ?? null );
-            if ( is_wp_error( $result ) ) {
-                StageBridge_Progress::fail( $result->get_error_message() );
-                return $result;
-            }
-            $manifest['files'][] = 'database.sql';
-            StageBridge_Progress::log( 'Database export complete.', 'info', 'backup' );
-        }
+        $job['manifest']        = $manifest;
+        $job['completed']       = true;
+        $job['finish_stage']    = 'done';
+        $job['file_list_path']  = '';
+        $job['db_export_state'] = array();
+        set_transient( $job_id, $job, self::JOB_TTL );
 
-        $manifest['size'] = $this->fs->get_directory_size( $job['backup_dir'] );
-        stagebridge_write_local_file( $job['backup_dir'] . '/manifest.json', wp_json_encode( $manifest, JSON_PRETTY_PRINT ) );
-
-        $size_fmt = $this->fs->format_size( $manifest['size'] );
+        $size_fmt = $this->fs->format_size( (int) ( $manifest['size'] ?? 0 ) );
         StageBridge_Progress::complete( "Backup complete: {$job['backup_id']} ({$size_fmt})" );
         StageBridge_Progress::log( 'Backup saved to: ' . $job['backup_dir'], 'info', 'backup' );
-
-        // Clean up job transient.
-        $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
-        delete_transient( $job_id );
-
-        $this->prune_auto_backups();
         $this->maybe_notify( 'Backup Created', "Backup '{$job['label']}' ({$size_fmt}) created successfully." );
 
-        return $manifest;
+        return $this->build_backup_finish_response(
+            $job,
+            true,
+            'cleanup',
+            100,
+            'Backup complete.',
+            100,
+            'Backup complete.',
+            $manifest
+        );
     }
 
     // ================================================================
@@ -347,9 +481,10 @@ class StageBridge_Backup {
             'source'     => $source,
             'label'      => $label ?: ucfirst( $source ) . ' DB Backup',
             'created_at' => current_time( 'mysql' ),
-            'files'      => array( 'database.sql' ),
-            'size'       => $this->fs->get_directory_size( $backup_dir ),
+            'files'      => array_values( array_map( 'strval', (array) ( $result['files'] ?? array() ) ) ),
+            'size'       => (int) ( $result['size'] ?? 0 ),
         );
+        $manifest = $this->finalize_manifest_size( $backup_dir, $manifest );
         stagebridge_write_local_file( $backup_dir . '/manifest.json', wp_json_encode( $manifest, JSON_PRETTY_PRINT ) );
 
         $size_fmt = $this->fs->format_size( $manifest['size'] );
@@ -418,10 +553,12 @@ class StageBridge_Backup {
                 StageBridge_Progress::fail( $result->get_error_message() );
                 return $result;
             }
-            $manifest['files'][] = 'database.sql';
+            $manifest['files'] = array_merge( $manifest['files'], array_values( array_map( 'strval', (array) ( $result['files'] ?? array() ) ) ) );
+            $manifest['size'] += (int) ( $result['size'] ?? 0 );
         }
 
-        $manifest['size'] = $this->fs->get_directory_size( $backup_dir );
+        $manifest['size'] += stagebridge_local_file_size( $zip_path );
+        $manifest = $this->finalize_manifest_size( $backup_dir, $manifest );
         stagebridge_write_local_file( $backup_dir . '/manifest.json', wp_json_encode( $manifest, JSON_PRETTY_PRINT ) );
 
         $size_fmt = $this->fs->format_size( $manifest['size'] );
@@ -437,6 +574,179 @@ class StageBridge_Backup {
         $default    = (int) get_option( 'stagebridge_file_batch_size', self::CHUNK_SIZE );
         $batch_size = $batch_size > 0 ? (int) $batch_size : $default;
         return max( 25, min( 5000, $batch_size ) );
+    }
+
+    private function normalize_db_chunk_size( $batch_size = 0 ) {
+        $batch_size = $batch_size > 0 ? (int) $batch_size : self::DB_CHUNK_SIZE;
+        return max( 50, min( 5000, $batch_size ) );
+    }
+
+    private function job_needs_db_export( $job ) {
+        return ! empty( $job['needs_db'] ) && ! ( is_array( $job['selected_tables'] ?? null ) && empty( $job['selected_tables'] ) );
+    }
+
+    private function get_backup_phase_labels( $job ) {
+        $labels = array();
+        if ( ! empty( $job['needs_files'] ) ) {
+            $labels[] = 'Scanning files';
+            $labels[] = 'Compressing files';
+        }
+        if ( $this->job_needs_db_export( $job ) ) {
+            $labels[] = 'Exporting database';
+        }
+        $labels[] = 'Writing manifest';
+        $labels[] = 'Final cleanup';
+        return $labels;
+    }
+
+    private function get_backup_phase_position( $job, $stage ) {
+        $label = '';
+        switch ( (string) $stage ) {
+            case 'db':
+                $label = 'Exporting database';
+                break;
+            case 'manifest':
+                $label = 'Writing manifest';
+                break;
+            case 'cleanup':
+            case 'done':
+                $label = 'Final cleanup';
+                break;
+        }
+
+        $labels = $this->get_backup_phase_labels( $job );
+        $index  = array_search( $label, $labels, true );
+        return false === $index ? max( 1, count( $labels ) ) : ( (int) $index + 1 );
+    }
+
+    private function get_backup_finish_progress_percent( $job, $stage, $progress = 1 ) {
+        $progress = max( 0, min( 1, (float) $progress ) );
+        $has_files = ! empty( $job['needs_files'] );
+        $has_db    = $this->job_needs_db_export( $job );
+
+        switch ( (string) $stage ) {
+            case 'db':
+                $start = $has_files ? 93 : 8;
+                $end   = $has_files ? 98 : 96;
+                return $start + (int) round( ( $end - $start ) * $progress );
+            case 'manifest':
+                if ( $has_files && $has_db ) {
+                    return 99;
+                }
+                return $has_files ? 97 : 98;
+            case 'cleanup':
+                return 99;
+            case 'done':
+                return 100;
+        }
+
+        return $has_files ? 95 : 50;
+    }
+
+    private function build_backup_finish_response( $job, $done, $stage, $progress_percent, $progress_label, $phase_percent, $log_message = '', $manifest = array() ) {
+        return array(
+            'done'             => (bool) $done,
+            'stage'            => (string) $stage,
+            'phase'            => array(
+                'current' => $this->get_backup_phase_position( $job, $stage ),
+                'total'   => count( $this->get_backup_phase_labels( $job ) ),
+                'label'   => $this->get_backup_phase_labels( $job )[ max( 0, $this->get_backup_phase_position( $job, $stage ) - 1 ) ] ?? '',
+                'labels'  => $this->get_backup_phase_labels( $job ),
+                'percent' => (int) $phase_percent,
+            ),
+            'progress_percent' => (int) $progress_percent,
+            'progress_label'   => (string) $progress_label,
+            'phase_percent'    => (int) $phase_percent,
+            'log_message'      => (string) $log_message,
+            'manifest'         => is_array( $manifest ) ? $manifest : array(),
+        );
+    }
+
+    private function write_backup_manifest( $job ) {
+        $manifest = array(
+            'id'         => $job['backup_id'],
+            'type'       => $job['type'],
+            'source'     => $job['source'],
+            'label'      => $job['label'],
+            'created_at' => $job['created_at'],
+            'files'      => $this->get_backup_manifest_files( $job ),
+            'size'       => (int) ( $job['files_size'] ?? 0 ) + (int) ( $job['db_size'] ?? 0 ),
+        );
+
+        $manifest = $this->finalize_manifest_size( $job['backup_dir'], $manifest );
+        $manifest_json = wp_json_encode( $manifest, JSON_PRETTY_PRINT );
+        if ( ! stagebridge_write_local_file( trailingslashit( $job['backup_dir'] ) . 'manifest.json', $manifest_json ) ) {
+            return new WP_Error( 'manifest_write_failed', 'Could not write backup manifest.' );
+        }
+
+        return $manifest;
+    }
+
+    private function finalize_manifest_size( $backup_dir, $manifest ) {
+        $manifest_path = trailingslashit( $backup_dir ) . 'manifest.json';
+        $base_size     = 0;
+        foreach ( $this->get_backup_manifest_files_from_manifest( $manifest ) as $file_name ) {
+            $base_size += stagebridge_local_file_size( trailingslashit( $backup_dir ) . $file_name );
+        }
+
+        $manifest['size'] = $base_size;
+        for ( $i = 0; $i < 3; $i++ ) {
+            $manifest_json   = wp_json_encode( $manifest, JSON_PRETTY_PRINT );
+            $manifest_size   = strlen( (string) $manifest_json );
+            $computed_total  = $base_size + $manifest_size;
+            if ( (int) $manifest['size'] === $computed_total ) {
+                break;
+            }
+            $manifest['size'] = $computed_total;
+        }
+
+        if ( ! empty( $manifest['size'] ) && stagebridge_write_local_file( $manifest_path, wp_json_encode( $manifest, JSON_PRETTY_PRINT ) ) ) {
+            $manifest['size'] = $base_size + stagebridge_local_file_size( $manifest_path );
+        }
+
+        return $manifest;
+    }
+
+    private function get_backup_manifest_files( $job ) {
+        $files = array();
+        if ( ! empty( $job['needs_files'] ) && ! empty( $job['zip_path'] ) && file_exists( $job['zip_path'] ) ) {
+            $files[] = 'files.zip';
+        }
+
+        foreach ( (array) ( $job['db_files'] ?? array() ) as $file_name ) {
+            $file_name = sanitize_file_name( (string) $file_name );
+            if ( '' !== $file_name ) {
+                $files[] = $file_name;
+            }
+        }
+
+        return array_values( array_unique( $files ) );
+    }
+
+    private function get_backup_manifest_files_from_manifest( $manifest ) {
+        $files = array();
+        foreach ( (array) ( $manifest['files'] ?? array() ) as $file_name ) {
+            $file_name = sanitize_file_name( (string) $file_name );
+            if ( '' !== $file_name ) {
+                $files[] = $file_name;
+            }
+        }
+        return array_values( array_unique( $files ) );
+    }
+
+    private function get_backup_database_files( $backup_dir, $manifest ) {
+        $files = array();
+        foreach ( $this->get_backup_manifest_files_from_manifest( $manifest ) as $file_name ) {
+            if ( 'database.sql' === $file_name || preg_match( '/^database-\d+\.sql$/', $file_name ) ) {
+                $path = trailingslashit( $backup_dir ) . $file_name;
+                if ( file_exists( $path ) ) {
+                    $files[] = $path;
+                }
+            }
+        }
+
+        natsort( $files );
+        return array_values( $files );
     }
 
     // ================================================================
@@ -498,11 +808,16 @@ class StageBridge_Backup {
             StageBridge_Progress::log( 'Files restored.', 'info', 'restore' );
         }
 
-        $sql = $dir . '/database.sql';
-        if ( file_exists( $sql ) ) {
+        $sql_files = $this->get_backup_database_files( $dir, $manifest );
+        if ( ! empty( $sql_files ) ) {
             StageBridge_Progress::update( 'Restoring database...', 70, 100 );
-            $r = $this->db->import_sql( $sql );
-            if ( is_wp_error( $r ) ) { StageBridge_Progress::fail( $r->get_error_message() ); return $r; }
+            $sql_total = max( 1, count( $sql_files ) );
+            foreach ( array_values( $sql_files ) as $sql_index => $sql ) {
+                $r = $this->db->import_sql( $sql );
+                if ( is_wp_error( $r ) ) { StageBridge_Progress::fail( $r->get_error_message() ); return $r; }
+                $restore_pct = 70 + (int) round( ( ( $sql_index + 1 ) / $sql_total ) * 20 );
+                StageBridge_Progress::update( 'Restoring database... (' . ( $sql_index + 1 ) . ' / ' . $sql_total . ')', $restore_pct, 100 );
+            }
             StageBridge_Progress::log( 'Database restored.', 'info', 'restore' );
         }
 

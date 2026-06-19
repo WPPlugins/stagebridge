@@ -5,7 +5,7 @@ Tags:              staging, clone, backup, deployment, development
 Requires at least: 6.2
 Tested up to:      7.0
 Requires PHP:      7.4
-Stable tag:        1.6.28
+Stable tag:        1.6.29
 License:           GPL-2.0+
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -14,6 +14,9 @@ WordPress staging workflow manager for cloning, syncing, pushing, restoring, and
 == Description ==
 
 StageBridge gives you a complete staging workflow without leaving WordPress.
+
+Documentation:
+[https://emunot.com/stagebridge/](https://emunot.com/stagebridge/)
 
 **Core Features**
 
@@ -90,6 +93,11 @@ No. If you choose subdomain staging, create the subdomain in your hosting panel 
 
 StageBridge is designed for standard WordPress hosting, but very large sites can still be limited by hosting CPU, disk, memory, request timeout, or firewall rules. The plugin includes retry and pacing safeguards, but reliable backups are still recommended before major operations.
 
+= Where can I find the full documentation? =
+
+You can read the full StageBridge documentation here:
+[https://emunot.com/stagebridge/](https://emunot.com/stagebridge/)
+
 == Screenshots ==
 
 1. Dashboard showing production and staging environments.
@@ -105,6 +113,9 @@ StageBridge runs locally inside your WordPress installation. It does not send si
 The plugin stores settings, logs, backup metadata, operation progress, and staging metadata in the WordPress database. Backup archives and temporary job files are stored on your server under wp-content/uploads/stagebridge/. Email notifications are sent through your WordPress site's configured mail system.
 
 == Upgrade Notice ==
+
+= 1.6.29 =
+Makes safety backups more resilient on larger sites and improves safe push for posts, pages, and similar content.
 
 = 1.6.28 =
 Tightens review-readiness for output escaping and runtime warning handling.
@@ -173,6 +184,14 @@ Review hardening for large-site file baseline storage.
 Review hardening for WordPress.org compatibility checks.
 
 == Changelog ==
+
+= 1.6.29 =
+* Reworked backup finalization into resumable phases for database export, manifest writing, and cleanup.
+* Added adaptive backup finish batching so healthy servers move quickly and overloaded servers automatically back off.
+* Replaced repeated whole-file SQL append behavior with WordPress-filesystem-friendly SQL part files and restore support for multi-part database backups.
+* Improves smart push for posts, pages, and custom post types so new staging content can still be pushed when production has unrelated new content with the same numeric ID.
+* Matches existing content objects by stable identity as well as baseline ID, reducing false conflicts after prior safe pushes.
+* Inserts colliding new staging content as new production posts instead of skipping the change entirely.
 
 = 1.6.28 =
 * Escaped remaining dashboard output values that were safe but not scanner-friendly.

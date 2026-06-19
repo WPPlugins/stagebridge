@@ -586,7 +586,10 @@ class StageBridge_Admin {
 
             case 'backup_finish':
                 $backup = new StageBridge_Backup();
-                $result = $backup->backup_finish( $this->post_text( 'job_id' ) );
+                $result = $backup->backup_finish(
+                    $this->post_text( 'job_id' ),
+                    $this->post_int( 'batch_size' )
+                );
                 $this->send_result( $result, 'Backup complete.', true );
                 break;
 

@@ -2,7 +2,7 @@
 /**
  * Plugin Name: StageBridge
  * Description: WordPress staging workflow manager. Clone, sync, push, and backup your site with confidence.
- * Version:     1.6.28
+ * Version:     1.6.29
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * Tested up to: 7.0
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'STAGEBRIDGE_VERSION', '1.6.28' );
+define( 'STAGEBRIDGE_VERSION', '1.6.29' );
 define( 'STAGEBRIDGE_PLUGIN_FILE',   __FILE__ );
 define( 'STAGEBRIDGE_PLUGIN_DIR',    plugin_dir_path( __FILE__ ) );
 define( 'STAGEBRIDGE_PLUGIN_URL',    plugin_dir_url( __FILE__ ) );
@@ -167,6 +167,19 @@ function stagebridge_write_local_file( $path, $content, $flags = 0 ) {
 
 function stagebridge_append_local_file( $path, $content ) {
     return stagebridge_write_local_file( $path, $content, FILE_APPEND | LOCK_EX );
+}
+
+function stagebridge_local_file_size( $path ) {
+    $filesystem = stagebridge_wp_filesystem();
+    if ( ! is_wp_error( $filesystem ) && method_exists( $filesystem, 'size' ) && $filesystem->exists( $path ) ) {
+        $size = $filesystem->size( $path );
+        if ( false !== $size ) {
+            return (int) $size;
+        }
+    }
+
+    clearstatcache( true, $path );
+    return is_file( $path ) ? (int) filesize( $path ) : 0;
 }
 
 function stagebridge_wp_filesystem() {

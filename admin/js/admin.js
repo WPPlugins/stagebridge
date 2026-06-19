@@ -4,7 +4,7 @@
  * File backups/clones use a chunked loop:
  *   1. stagebridge_backup_init  — scans files, returns job_id + total
  *   2. stagebridge_backup_chunk — called in a loop, 500 files per call
- *   3. stagebridge_backup_finish — exports DB (if needed), writes manifest
+ *   3. stagebridge_backup_finish — resumable DB export, manifest, cleanup
  *
  * This keeps every HTTP request under ~5 seconds regardless of site size,
  * avoiding the 503/504 gateway timeouts that killed single long requests.
@@ -823,23 +823,17 @@ function stagebridge_run_backup( backupType, backupSource, backupLabel, excluded
         stagebridge_modal_append_log( stagebridge_time(), 'info', ( job.total_files || 0 ) + ' files found for compression.' );
 
         if ( ! job.needs_files || job.total_files === 0 ) {
-            stagebridge_modal_set_phase( {
-                current: backupType === 'db' ? 1 : 3,
-                total: backupType === 'db' ? 2 : 3,
-                label: backupType === 'db' ? 'Preparing database backup' : 'Saving backup',
-                labels: backupType === 'db'
-                    ? [ 'Preparing database backup', 'Saving backup' ]
-                    : [ 'Scanning files', 'Compressing files', 'Saving backup' ],
-                percent: backupType === 'db' ? 100 : 0
-            } );
             // Nothing to zip — go straight to finish.
             return stagebridge_backup_finish( job.job_id );
         }
+        var manualPhaseLabels = Array.isArray( job.phase_labels ) && job.phase_labels.length
+            ? job.phase_labels
+            : [ 'Scanning files', 'Compressing files', 'Writing manifest', 'Final cleanup' ];
         stagebridge_modal_set_phase( {
             current: 2,
-            total: 3,
+            total: manualPhaseLabels.length,
             label: 'Compressing files',
-            labels: [ 'Scanning files', 'Compressing files', 'Saving backup' ],
+            labels: manualPhaseLabels,
             percent: 0
         } );
         return stagebridge_backup_chunk_loop( job.job_id, job.total_files, 0 );
@@ -1029,44 +1023,80 @@ function stagebridge_clone_finish_update_ui( step, progressPercent, progressLabe
     stagebridge_cloneFinishStep = step || '';
 }
 
-/** Finish: export DB if needed, write manifest. */
-function stagebridge_backup_finish( job_id ) {
-    var finishLabels = [ 'Scanning files', 'Compressing files', 'Saving backup' ];
-    var finishTotal = 3;
-    var phaseEl = document.querySelector( '.stagebridge-pm-phase' );
-    if ( phaseEl && phaseEl.dataset.phase ) {
-        try {
-            var activePhase = JSON.parse( phaseEl.dataset.phase );
-            if ( activePhase && Array.isArray( activePhase.labels ) && activePhase.labels.length ) {
-                finishLabels = activePhase.labels;
-                finishTotal = activePhase.labels.length;
-            }
-        } catch ( e ) {}
-    }
-    stagebridge_modal_set_phase( {
-        current: finishTotal,
-        total: finishTotal,
-        label: 'Saving backup',
-        labels: finishLabels,
-        percent: 0
-    } );
-    stagebridge_modal_set_progress( 95, 'Finalising backup...', 0 );
-    stagebridge_modal_append_log( stagebridge_time(), 'info', 'Exporting database...' );
+/** Finish: export DB if needed, write manifest, and clean up in resumable steps. */
+function stagebridge_backup_finish( job_id, options ) {
+    options = options || {};
+    var state = stagebridge_adaptive_state( ( options.retryKey || 'backup-finish:' ) + job_id, 'db' );
+    return stagebridge_backup_finish_loop( job_id, state, options );
+}
 
-    return stagebridge_post( { action: 'stagebridge_backup_finish', nonce: StageBridge.nonce, job_id: job_id } )
-        .then( function( data ) {
-            if ( ! data.success ) throw new Error( ( data.data && data.data.message ) || 'Finish failed.' );
-            stagebridge_modal_set_progress( 100, 'Backup complete.' );
+function stagebridge_backup_finish_loop( job_id, state, options ) {
+    options = options || {};
+
+    if ( options.managePhase !== false ) {
+        stagebridge_modal_set_progress( 95, 'Finalising backup...', 0 );
+    }
+
+    return stagebridge_post( {
+        action: 'stagebridge_backup_finish',
+        nonce: StageBridge.nonce,
+        job_id: job_id,
+        batch_size: state.batch
+    }, {
+        onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); },
+        retryKey: ( options.retryKey || 'backup-finish:' ) + job_id
+    } ).then( function( data ) {
+        if ( ! data.success ) {
+            throw new Error( ( data.data && data.data.message ) || 'Finish failed.' );
+        }
+
+        stagebridge_adaptive_success( state );
+        var payload = ( data.data && data.data.data ) ? data.data.data : data.data;
+
+        if ( options.managePhase !== false && payload.phase ) {
+            stagebridge_modal_set_phase( payload.phase );
+        }
+
+        var currentPctText = document.querySelector( '.stagebridge-pm-pct' );
+        var currentPct = currentPctText ? parseInt( currentPctText.textContent, 10 ) : 0;
+        var nextPct = payload.progress_percent !== undefined ? payload.progress_percent : 95;
+        if ( ! isNaN( currentPct ) ) {
+            nextPct = Math.max( currentPct, nextPct );
+        }
+
+        stagebridge_modal_set_progress(
+            nextPct,
+            payload.progress_label || 'Finalising backup...',
+            payload.phase_percent !== undefined ? payload.phase_percent : 0
+        );
+
+        if ( payload.log_message ) {
+            stagebridge_modal_append_log( stagebridge_time(), 'info', payload.log_message );
+        }
+
+        if ( payload.done ) {
+            if ( options.background ) {
+                stagebridge_modal_append_log( stagebridge_time(), 'info', 'Safety backup complete: ' + ( payload.manifest && payload.manifest.id ? payload.manifest.id : job_id ) );
+                return payload.manifest || {};
+            }
+
+            stagebridge_modal_set_progress( 100, 'Backup complete.', 100 );
             stagebridge_modal_append_log( stagebridge_time(), 'info', 'Backup complete.' );
             stagebridge_modal_set_state( 'success' );
             stagebridge_modal_append_log( stagebridge_time(), 'info', 'Finished. Close the success message to refresh.' );
             stagebridge_notice( 'Backup created successfully.', 'success', { refreshOnClose: true } );
-        } )
-        .catch( function( err ) {
-            console.error( '[StageBridge] Backup finish error:', err );
-            stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
-            stagebridge_modal_set_state( 'error' );
+            return payload.manifest || {};
+        }
+
+        return stagebridge_adaptive_delay( state ).then( function() {
+            return stagebridge_backup_finish_loop( job_id, state, options );
         } );
+    } ).catch( function( err ) {
+        console.error( '[StageBridge] Backup finish error:', err );
+        stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
+        stagebridge_modal_set_state( 'error' );
+        throw err;
+    } );
 }
 
 function stagebridge_run_background_backup( backupType, backupSource, backupLabel, excludedPaths, selectedTables ) {
@@ -1117,14 +1147,12 @@ function stagebridge_background_backup_chunk_loop( job_id, total, done ) {
 }
 
 function stagebridge_finish_background_backup( job_id ) {
-    stagebridge_modal_set_progress( 99, 'Finalising safety backup...', 100 );
-    return stagebridge_post( { action: 'stagebridge_backup_finish', nonce: StageBridge.nonce, job_id: job_id } )
-        .then( function( data ) {
-            if ( ! data.success ) throw new Error( ( data.data && data.data.message ) || 'Backup finalisation failed.' );
-            var manifest = ( data.data && data.data.data ) ? data.data.data : data.data;
-            stagebridge_modal_append_log( stagebridge_time(), 'info', 'Safety backup complete: ' + ( manifest.id || job_id ) );
-            return manifest;
-        } );
+    stagebridge_modal_set_progress( 96, 'Finalising safety backup...', 100 );
+    return stagebridge_backup_finish( job_id, {
+        background: true,
+        managePhase: false,
+        retryKey: 'background-backup-finish:'
+    } );
 }
 
 function stagebridge_run_sync_safe( excludedPaths, selectedTables, takeBackup ) {
