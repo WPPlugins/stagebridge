@@ -294,6 +294,21 @@ class StageBridge_Core {
             update_option( 'stagebridge_staging_exists', true, false );
             StageBridge_Logger::log( 'Normalized staging environment flag on staging.', 'info', 'core' );
         }
+
+        $production_url = defined( 'STAGEBRIDGE_PRODUCTION_URL' ) && STAGEBRIDGE_PRODUCTION_URL
+            ? untrailingslashit( STAGEBRIDGE_PRODUCTION_URL )
+            : $this->derive_production_url_from_staging_url( $expected );
+        $settings = $this->infer_staging_request_settings( $expected, $production_url );
+
+        if ( get_option( 'stagebridge_staging_url_mode', 'subdirectory' ) !== $settings['mode'] ) {
+            update_option( 'stagebridge_staging_url_mode', $settings['mode'], false );
+            StageBridge_Logger::log( 'Normalized staging URL mode to ' . $settings['mode'] . '.', 'warning', 'core' );
+        }
+
+        if ( 'subdomain' === $settings['mode'] && get_option( 'stagebridge_staging_subdomain', 'staging' ) !== $settings['subdomain'] ) {
+            update_option( 'stagebridge_staging_subdomain', $settings['subdomain'], false );
+            StageBridge_Logger::log( 'Normalized staging subdomain to ' . $settings['subdomain'] . '.', 'warning', 'core' );
+        }
     }
 
     private function get_expected_staging_url() {
@@ -355,6 +370,47 @@ class StageBridge_Core {
         }
 
         return preg_replace( '#/' . preg_quote( $slug, '#' ) . '/?$#', '', $staging_url );
+    }
+
+    private function infer_staging_request_settings( $staging_url, $production_url ) {
+        $fallback_subdomain = sanitize_title( get_option( 'stagebridge_staging_subdomain', 'staging' ) );
+        if ( '' === $fallback_subdomain ) {
+            $fallback_subdomain = 'staging';
+        }
+
+        $settings = array(
+            'mode'      => 'subdirectory',
+            'subdomain' => $fallback_subdomain,
+        );
+
+        $staging_parts = wp_parse_url( untrailingslashit( (string) $staging_url ) );
+        $prod_parts    = wp_parse_url( untrailingslashit( (string) $production_url ) );
+        $staging_host  = isset( $staging_parts['host'] ) ? strtolower( preg_replace( '/^www\./i', '', (string) $staging_parts['host'] ) ) : '';
+        $prod_host     = isset( $prod_parts['host'] ) ? strtolower( preg_replace( '/^www\./i', '', (string) $prod_parts['host'] ) ) : '';
+
+        if ( '' === $staging_host || '' === $prod_host || $staging_host === $prod_host ) {
+            return $settings;
+        }
+
+        $suffix = '.' . $prod_host;
+        if ( strlen( $staging_host ) <= strlen( $suffix ) ) {
+            return $settings;
+        }
+
+        if ( 0 !== substr_compare( $staging_host, $suffix, -strlen( $suffix ), strlen( $suffix ), true ) ) {
+            return $settings;
+        }
+
+        $candidate = substr( $staging_host, 0, -strlen( $suffix ) );
+        $candidate = sanitize_title( $candidate );
+        if ( '' === $candidate || false !== strpos( $candidate, '.' ) ) {
+            return $settings;
+        }
+
+        $settings['mode']      = 'subdomain';
+        $settings['subdomain'] = $candidate;
+
+        return $settings;
     }
 
     /**

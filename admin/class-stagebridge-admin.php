@@ -190,7 +190,8 @@ class StageBridge_Admin {
     }
 
     private function get_request_admin_url( $path = '' ) {
-        return trailingslashit( $this->get_request_base_url() . '/wp-admin' ) . ltrim( $path, '/' );
+        $path = ltrim( (string) $path, '/' );
+        return '' === $path ? admin_url() : admin_url( $path );
     }
 
     private function get_request_plugin_url() {
@@ -202,19 +203,22 @@ class StageBridge_Admin {
         if ( '' === $slug ) {
             return '';
         }
+        $prod_url = defined( 'STAGEBRIDGE_PRODUCTION_URL' ) && STAGEBRIDGE_PRODUCTION_URL
+            ? untrailingslashit( STAGEBRIDGE_PRODUCTION_URL )
+            : $this->get_request_origin();
         $mode = get_option( 'stagebridge_staging_url_mode', 'subdirectory' );
         if ( 'subdomain' === $mode ) {
             $subdomain = sanitize_title( get_option( 'stagebridge_staging_subdomain', 'staging' ) );
             if ( '' === $subdomain ) {
                 $subdomain = 'staging';
             }
-            $parts  = wp_parse_url( $this->get_request_origin() );
+            $parts  = wp_parse_url( $prod_url );
             $scheme = ! empty( $parts['scheme'] ) ? $parts['scheme'] : ( is_ssl() ? 'https' : 'http' );
             $host   = ! empty( $parts['host'] ) ? $parts['host'] : wp_parse_url( home_url(), PHP_URL_HOST );
             $port   = ! empty( $parts['port'] ) ? ':' . (int) $parts['port'] : '';
             return untrailingslashit( $scheme . '://' . $subdomain . '.' . preg_replace( '/^www\./i', '', $host ) . $port );
         }
-        return untrailingslashit( $this->get_request_origin() . '/' . $slug );
+        return untrailingslashit( $prod_url . '/' . $slug );
     }
 
     // ----------------------------------------------------------------

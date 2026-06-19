@@ -5,7 +5,7 @@ Tags:              staging, clone, backup, deployment, development
 Requires at least: 6.2
 Tested up to:      7.0
 Requires PHP:      7.4
-Stable tag:        1.6.29
+Stable tag:        1.6.30
 License:           GPL-2.0+
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -49,7 +49,7 @@ StageBridge is intended for site owners, maintainers, and developers who need a 
 
 == Requirements ==
 
-* WordPress 5.9 or higher
+* WordPress 6.2 or higher
 * PHP 7.4 or higher
 * ZipArchive PHP extension for file and full backups
 * mod_rewrite for optional staging password protection on Apache-compatible servers
@@ -113,6 +113,9 @@ StageBridge runs locally inside your WordPress installation. It does not send si
 The plugin stores settings, logs, backup metadata, operation progress, and staging metadata in the WordPress database. Backup archives and temporary job files are stored on your server under wp-content/uploads/stagebridge/. Email notifications are sent through your WordPress site's configured mail system.
 
 == Upgrade Notice ==
+
+= 1.6.30 =
+Fixes staging-side subdomain actions, adds a final generated-file pass after push, and makes sync/push progress stay aligned from backup through completion.
 
 = 1.6.29 =
 Makes safety backups more resilient on larger sites and improves safe push for posts, pages, and similar content.
@@ -184,6 +187,11 @@ Review hardening for large-site file baseline storage.
 Review hardening for WordPress.org compatibility checks.
 
 == Changelog ==
+
+= 1.6.30 =
+* Fixes staging-side operations on subdomain staging environments by using the correct admin request URLs and persisting normalized staging environment settings after clone and sync.
+* Adds a final generated-file pass during push so late-created frontend assets such as generated CSS files are copied to production before the push completes.
+* Keeps sync and push inside one continuous progress modal when a safety backup runs first, and makes the main progress bar reflect the full multi-step operation instead of jumping to 100% too early.
 
 = 1.6.29 =
 * Reworked backup finalization into resumable phases for database export, manifest writing, and cleanup.

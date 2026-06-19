@@ -2,7 +2,7 @@
 /**
  * Plugin Name: StageBridge
  * Description: WordPress staging workflow manager. Clone, sync, push, and backup your site with confidence.
- * Version:     1.6.29
+ * Version:     1.6.30
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * Tested up to: 7.0
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'STAGEBRIDGE_VERSION', '1.6.29' );
+define( 'STAGEBRIDGE_VERSION', '1.6.30' );
 define( 'STAGEBRIDGE_PLUGIN_FILE',   __FILE__ );
 define( 'STAGEBRIDGE_PLUGIN_DIR',    plugin_dir_path( __FILE__ ) );
 define( 'STAGEBRIDGE_PLUGIN_URL',    plugin_dir_url( __FILE__ ) );

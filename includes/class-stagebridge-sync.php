@@ -43,6 +43,7 @@ class StageBridge_Sync {
         $prod_prefix    = $is_staging ? $this->get_production_prefix( $prod_dir ) : $wpdb->prefix;
         $staging_url    = $is_staging ? get_option( 'siteurl' ) : $this->build_staging_url( get_option( 'siteurl' ), $staging_slug );
         $prod_url       = $is_staging ? $this->get_production_url( $staging_url, $staging_slug ) : get_option( 'siteurl' );
+        $staging_settings = $this->resolve_staging_environment_settings( $staging_url, $prod_url );
 
         $has_pre_backup = $backup_first || '' !== $pre_backup_id;
         $phase_labels = $has_pre_backup
@@ -242,7 +243,7 @@ class StageBridge_Sync {
         $phase_index++;
         StageBridge_Progress::phase( $phase_index, $phase_total, $phase_labels[ $phase_index - 1 ] );
         StageBridge_Progress::update( 'Writing staging configuration...', 90, 100, 0 );
-        $this->write_staging_support_files( $staging_dir, $staging_prefix, $staging_slug, $prod_dir, $prod_url, $prod_prefix, $staging_url );
+        $this->write_staging_support_files( $staging_dir, $staging_prefix, $staging_slug, $prod_dir, $prod_url, $prod_prefix, $staging_url, $staging_settings['mode'] );
 
         // ---- Generated files created during finalisation ----
         $phase_index++;
@@ -262,7 +263,18 @@ class StageBridge_Sync {
         $this->store_push_file_baseline( $prod_dir, $excludes, $staging_prefix, $staging_dir );
         $this->store_push_db_baseline( $prod_prefix, $staging_prefix );
 
-        update_option( 'stagebridge_staging_last_sync', current_time( 'mysql' ) );
+        $last_sync = current_time( 'mysql' );
+        $this->store_staging_environment_options(
+            $staging_prefix,
+            $staging_slug,
+            $staging_url,
+            $staging_settings['mode'],
+            $staging_settings['subdomain'],
+            '',
+            $last_sync
+        );
+
+        update_option( 'stagebridge_staging_last_sync', $last_sync );
 
         StageBridge_Progress::complete( 'Sync complete. Staging is now up to date with production.' );
         $this->maybe_notify( 'Sync Complete', 'Production has been synced to staging.' );
@@ -339,7 +351,7 @@ class StageBridge_Sync {
         }
     }
 
-    private function write_staging_support_files( $staging_dir, $staging_prefix, $staging_slug, $prod_dir = null, $prod_url = null, $prod_prefix = null, $staging_url = null ) {
+    private function write_staging_support_files( $staging_dir, $staging_prefix, $staging_slug, $prod_dir = null, $prod_url = null, $prod_prefix = null, $staging_url = null, $staging_mode = null ) {
         $site_root   = stagebridge_site_root_path();
         $prod_dir    = $prod_dir ? trailingslashit( wp_normalize_path( $prod_dir ) ) : $site_root;
         $prod_url    = $prod_url ?: get_option( 'siteurl' );
@@ -393,7 +405,7 @@ class StageBridge_Sync {
             stagebridge_write_local_file( $staging_dir . '/wp-config.php', $config );
         }
 
-        $staging_mode = get_option( 'stagebridge_staging_url_mode', 'subdirectory' );
+        $staging_mode = $staging_mode ? $staging_mode : get_option( 'stagebridge_staging_url_mode', 'subdirectory' );
         $base = 'subdomain' === $staging_mode ? '/' : '/' . trim( $staging_slug, '/' ) . '/';
         $htaccess = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\nRewriteBase {$base}\nRewriteRule ^index\\.php\$ - [L]\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteCond %{REQUEST_FILENAME} !-d\nRewriteRule . {$base}index.php [L]\n</IfModule>\n# END WordPress\n";
 
@@ -458,6 +470,66 @@ class StageBridge_Sync {
             $count += isset( $table['rows'] ) ? count( $table['rows'] ) : 0;
         }
         StageBridge_Progress::log( 'Push database row baseline stored for ' . $count . ' content rows.', 'info', 'sync' );
+    }
+
+    private function store_staging_environment_options( $staging_prefix, $staging_slug, $staging_url, $staging_mode, $staging_subdomain, $created_at = '', $last_sync = '' ) {
+        if ( ! $staging_prefix ) {
+            return;
+        }
+
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_exists', '1' );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_slug', trim( (string) $staging_slug, '/' ) );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_url_mode', 'subdomain' === $staging_mode ? 'subdomain' : 'subdirectory' );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_subdomain', sanitize_title( (string) $staging_subdomain ) ?: 'staging' );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_prefix', (string) $staging_prefix );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_url', untrailingslashit( (string) $staging_url ) );
+
+        if ( '' !== $created_at ) {
+            $this->store_staging_option( $staging_prefix, 'stagebridge_staging_created', (string) $created_at );
+        }
+        if ( '' !== $last_sync ) {
+            $this->store_staging_option( $staging_prefix, 'stagebridge_staging_last_sync', (string) $last_sync );
+        }
+    }
+
+    private function resolve_staging_environment_settings( $staging_url, $prod_url ) {
+        $fallback_subdomain = sanitize_title( get_option( 'stagebridge_staging_subdomain', 'staging' ) );
+        if ( '' === $fallback_subdomain ) {
+            $fallback_subdomain = 'staging';
+        }
+
+        $settings = array(
+            'mode'      => get_option( 'stagebridge_staging_url_mode', 'subdirectory' ),
+            'subdomain' => $fallback_subdomain,
+        );
+
+        $staging_parts = wp_parse_url( untrailingslashit( (string) $staging_url ) );
+        $prod_parts    = wp_parse_url( untrailingslashit( (string) $prod_url ) );
+        $staging_host  = isset( $staging_parts['host'] ) ? strtolower( preg_replace( '/^www\./i', '', (string) $staging_parts['host'] ) ) : '';
+        $prod_host     = isset( $prod_parts['host'] ) ? strtolower( preg_replace( '/^www\./i', '', (string) $prod_parts['host'] ) ) : '';
+
+        if ( '' === $staging_host || '' === $prod_host || $staging_host === $prod_host ) {
+            return $settings;
+        }
+
+        $suffix = '.' . $prod_host;
+        if ( strlen( $staging_host ) <= strlen( $suffix ) ) {
+            return $settings;
+        }
+
+        if ( 0 !== substr_compare( $staging_host, $suffix, -strlen( $suffix ), strlen( $suffix ), true ) ) {
+            return $settings;
+        }
+
+        $candidate = sanitize_title( substr( $staging_host, 0, -strlen( $suffix ) ) );
+        if ( '' === $candidate || false !== strpos( $candidate, '.' ) ) {
+            return $settings;
+        }
+
+        $settings['mode']      = 'subdomain';
+        $settings['subdomain'] = $candidate;
+
+        return $settings;
     }
 
     private function maybe_notify( $subject, $body ) {

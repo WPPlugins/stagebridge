@@ -83,6 +83,7 @@ class StageBridge_Push {
         if ( $has_db_selection ) {
             $phase_labels[] = 'Applying database changes';
         }
+        $phase_labels[] = 'Checking generated files';
         $phase_total = count( $phase_labels );
         $phase_index = 1;
 
@@ -99,6 +100,7 @@ class StageBridge_Push {
             'operation'        => 'push',
             'files_compared'   => 0,
             'files_copied'     => 0,
+            'generated_files_copied' => 0,
             'files_deleted'    => 0,
             'stale_files_skipped' => 0,
             'tables_pushed'    => 0,
@@ -401,6 +403,20 @@ class StageBridge_Push {
             $report['database_skipped'] = true;
         }
 
+        // ---- Generated files ----
+        $generated_phase = array_search( 'Checking generated files', $phase_labels, true ) + 1;
+        StageBridge_Progress::phase( $generated_phase, $phase_total, 'Checking generated files' );
+        StageBridge_Progress::update( 'Checking generated files...', 95, 100, 0 );
+        $generated_excludes = ! empty( $file_excludes ) ? $file_excludes : $this->prepare_push_excludes( $staging_dir, (array) $options['excluded_paths'] );
+        $generated_result = $this->copy_missing_generated_files( $staging_dir, $prod_dir, $staging_url, $prod_url, $generated_excludes );
+        if ( is_wp_error( $generated_result ) ) {
+            $this->unlock_production( $prod_dir );
+            StageBridge_Progress::fail( $generated_result->get_error_message() );
+            return $generated_result;
+        }
+        $report['generated_files_copied'] = (int) $generated_result;
+        $this->refresh_push_file_baseline( $prod_dir, $generated_excludes );
+
         $this->unlock_production( $prod_dir );
         StageBridge_Progress::log( 'Production lock released.', 'info', 'push' );
         StageBridge_Progress::complete( 'Push complete. Production has been updated.' );
@@ -449,19 +465,26 @@ class StageBridge_Push {
         $staging_url    = get_option( 'siteurl' );
         $prod_url       = $this->get_production_url( $staging_url, $staging_slug );
 
-        $phase_labels = array( 'Locking production' );
+        $has_pre_backup = ! empty( $options['skip_pre_backup'] ) && '' !== sanitize_text_field( $options['pre_backup_id'] );
+        $phase_labels = array();
+        if ( $has_pre_backup ) {
+            $phase_labels[] = 'Backing up production';
+        }
+        $phase_labels[] = 'Locking production';
         if ( $options['push_files'] ) {
             $phase_labels[] = 'Checking file changes';
         }
         if ( $has_db_selection ) {
             $phase_labels[] = 'Applying database changes';
         }
+        $phase_labels[] = 'Checking generated files';
         $phase_labels[] = 'Finishing push';
 
+        $start_phase_index = $has_pre_backup ? 2 : 1;
         StageBridge_Progress::start( 'push', 0, array(
-            'current' => 1,
+            'current' => $start_phase_index,
             'total'   => count( $phase_labels ),
-            'label'   => $phase_labels[0],
+            'label'   => $phase_labels[ $start_phase_index - 1 ],
             'labels'  => $phase_labels,
         ) );
         StageBridge_Progress::log( 'Push job initialising.', 'warning', 'push' );
@@ -541,6 +564,7 @@ class StageBridge_Push {
                 'operation'        => 'push',
                 'files_compared'   => 0,
                 'files_copied'     => 0,
+                'generated_files_copied' => 0,
                 'files_deleted'    => 0,
                 'stale_files_skipped' => 0,
                 'tables_pushed'    => 0,
@@ -561,6 +585,9 @@ class StageBridge_Push {
         );
 
         $this->save_job( $job );
+        if ( $has_pre_backup ) {
+            StageBridge_Progress::log( 'Using completed full production safety backup: ' . sanitize_text_field( $options['pre_backup_id'] ), 'info', 'push' );
+        }
         StageBridge_Progress::log( 'Production locked. Push will continue in short steps.', 'warning', 'push' );
         if ( ! empty( $options['skip_pre_backup'] ) && '' === sanitize_text_field( $options['pre_backup_id'] ) ) {
             StageBridge_Progress::log( 'Pre-push production backup skipped by user choice.', 'warning', 'push' );
@@ -577,6 +604,7 @@ class StageBridge_Push {
 
         return array(
             'job_id'       => $job_id,
+            'current_phase' => $start_phase_index,
             'phase_labels' => $phase_labels,
             'tables'       => count( $staging_tables ),
             'whole_tables' => count( $whole_tables ),
@@ -631,12 +659,21 @@ class StageBridge_Push {
                 return $this->job_response( $job, false, 'Database table swapped.' );
             }
 
+            if ( empty( $job['generated_done'] ) ) {
+                $phase = array_search( 'Checking generated files', $labels, true ) + 1;
+                StageBridge_Progress::phase( $phase, $total, 'Checking generated files' );
+                $done = $this->run_job_generated_files_step( $job, $batch_size );
+                $this->save_job( $job );
+                return $this->job_response( $job, false, $done ? 'Generated files checked.' : 'Checking generated files...' );
+            }
+
             $phase = array_search( 'Finishing push', $labels, true ) + 1;
             StageBridge_Progress::phase( $phase, $total, 'Finishing push' );
             $this->finish_job( $job );
             $this->delete_job( $job['job_id'] );
             return $this->job_response( $job, true, 'Push complete. Production has been updated.' );
         } catch ( Throwable $e ) {
+            $this->fs->delete_file_list( $job['generated_list_path'] ?? '' );
             $this->unlock_production( $env['prod_dir'] );
             $this->delete_job( $job['job_id'] );
             StageBridge_Progress::fail( $e->getMessage() );
@@ -754,8 +791,96 @@ class StageBridge_Push {
         StageBridge_Progress::log( "File check complete ({$result} changed files copied).", 'info', 'push' );
         $this->refresh_push_file_baseline( $env['prod_dir'], $excludes );
         $job['files_done'] = true;
+        $job['generated_excludes'] = $excludes;
 
         return true;
+    }
+
+    private function run_job_generated_files_step( &$job, $batch_size = 0 ) {
+        $env = $job['env'];
+        $options = $job['options'];
+
+        if ( empty( $job['generated_prepared'] ) ) {
+            StageBridge_Progress::update( 'Checking generated files...', 95, 100, 0 );
+            $excludes = ! empty( $job['generated_excludes'] )
+                ? (array) $job['generated_excludes']
+                : $this->prepare_push_excludes( $env['staging_dir'], (array) $options['excluded_paths'] );
+
+            $this->warm_generated_assets( $env['staging_url'], $env['prod_url'] );
+            $missing_files = $this->fs->build_missing_file_list( $env['staging_dir'], $env['prod_dir'], $excludes );
+            if ( is_wp_error( $missing_files ) ) {
+                return $missing_files;
+            }
+
+            $job['generated_excludes'] = $excludes;
+            $job['generated_total'] = count( $missing_files );
+            $job['generated_done_count'] = 0;
+            $job['generated_list_path'] = '';
+
+            if ( $job['generated_total'] > 0 ) {
+                $list_path = $this->fs->write_file_list( $missing_files, $job['job_id'] . '_generated' );
+                if ( is_wp_error( $list_path ) ) {
+                    return $list_path;
+                }
+                $job['generated_list_path'] = $list_path;
+            }
+
+            unset( $missing_files );
+            $job['generated_prepared'] = true;
+            StageBridge_Progress::log( $job['generated_total'] . ' generated or late file(s) queued for final production copy.', 'info', 'push' );
+
+            if ( empty( $job['generated_total'] ) ) {
+                $job['generated_done'] = true;
+                StageBridge_Progress::log( 'Generated file check complete: no missing included files found.', 'info', 'push' );
+                $this->refresh_push_file_baseline( $env['prod_dir'], $excludes );
+                return true;
+            }
+        }
+
+        $batch_size = $this->normalize_file_batch_size( $batch_size );
+        $offset     = isset( $job['generated_done_count'] ) ? (int) $job['generated_done_count'] : 0;
+        $slice      = $this->fs->read_file_list_slice( $job['generated_list_path'] ?? '', $offset, $batch_size );
+        if ( is_wp_error( $slice ) ) {
+            return $slice;
+        }
+
+        foreach ( $slice as $real_path ) {
+            if ( ! file_exists( $real_path ) ) {
+                $job['generated_done_count']++;
+                continue;
+            }
+
+            $source_root = $env['staging_dir'];
+            $relative    = substr( wp_normalize_path( $real_path ), strlen( trailingslashit( wp_normalize_path( $source_root ) ) ) );
+            $dest_path   = trailingslashit( $env['prod_dir'] ) . $relative;
+            if ( file_exists( $dest_path ) ) {
+                $job['generated_done_count']++;
+                continue;
+            }
+
+            $copied = $this->fs->copy_file_preserving_mtime( $real_path, $dest_path, $env['prod_dir'] );
+            if ( true === $copied ) {
+                $job['report']['generated_files_copied'] = isset( $job['report']['generated_files_copied'] ) ? (int) $job['report']['generated_files_copied'] + 1 : 1;
+            } else {
+                StageBridge_Progress::log( 'Generated file copy failed: ' . $relative, 'warning', 'push' );
+            }
+            $job['generated_done_count']++;
+        }
+
+        $total     = max( 1, (int) ( $job['generated_total'] ?? 0 ) );
+        $done      = min( $total, (int) ( $job['generated_done_count'] ?? 0 ) );
+        $phase_pct = (int) round( ( $done / $total ) * 100 );
+        StageBridge_Progress::update( "Copying generated files: {$done} / {$total}", 95 + (int) round( $phase_pct * 0.02 ), 100, $phase_pct );
+
+        if ( $done >= $total ) {
+            $job['generated_done'] = true;
+            $this->fs->delete_file_list( $job['generated_list_path'] ?? '' );
+            $this->refresh_push_file_baseline( $env['prod_dir'], (array) $job['generated_excludes'] );
+            StageBridge_Progress::log( 'Generated file check complete.', 'info', 'push' );
+            return true;
+        }
+
+        return false;
     }
 
     private function run_job_smart_db_step( &$job ) {
@@ -860,6 +985,7 @@ class StageBridge_Push {
 
     private function finish_job( &$job ) {
         $env = $job['env'];
+        $this->fs->delete_file_list( $job['generated_list_path'] ?? '' );
         $this->normalize_production_environment_options( $env['prod_prefix'], $env['prod_url'], $env['staging_slug'], $env['staging_prefix'], $env['staging_url'] );
         $this->refresh_push_db_baseline( $env['prod_prefix'] );
         $this->unlock_production( $env['prod_dir'] );
@@ -949,6 +1075,91 @@ class StageBridge_Push {
         $baseline = get_option( 'stagebridge_push_file_baseline', array() );
         $files = $this->fs->read_file_baseline( $baseline );
         return $this->fs->detect_push_conflicts( $staging_dir, $prod_dir, $files, $excludes );
+    }
+
+    private function prepare_push_excludes( $staging_dir, $excluded_paths = array() ) {
+        return $this->fs->prepare_excludes( $staging_dir, array_merge(
+            array_merge( array(
+                'wp-config.php',
+                '.htaccess',
+                'robots.txt',
+                '.maintenance',
+                StageBridge_Backup::get_backup_relative_path(),
+            ), stagebridge_runtime_exclude_paths() ),
+            (array) $excluded_paths
+        ) );
+    }
+
+    private function copy_missing_generated_files( $staging_dir, $prod_dir, $staging_url, $prod_url, $excludes ) {
+        $this->warm_generated_assets( $staging_url, $prod_url );
+
+        $missing_files = $this->fs->build_missing_file_list( $staging_dir, $prod_dir, $excludes );
+        if ( is_wp_error( $missing_files ) ) {
+            return $missing_files;
+        }
+
+        $staging_real = realpath( rtrim( $staging_dir, '/\\' ) );
+        if ( false === $staging_real ) {
+            return new WP_Error( 'source_missing', 'Source path not found: ' . $staging_dir );
+        }
+
+        $staging_base   = trailingslashit( wp_normalize_path( $staging_real ) );
+        $relative_paths = array();
+        foreach ( $missing_files as $path ) {
+            $normalized = wp_normalize_path( $path );
+            if ( 0 === strpos( $normalized, $staging_base ) ) {
+                $relative_paths[] = substr( $normalized, strlen( $staging_base ) );
+            }
+        }
+
+        $total = count( $relative_paths );
+        if ( 0 === $total ) {
+            StageBridge_Progress::log( 'Generated file check complete: no missing included files found.', 'info', 'push' );
+            StageBridge_Progress::update( 'Generated files checked.', 97, 100, 100 );
+            return 0;
+        }
+
+        StageBridge_Progress::log( $total . ' generated or late file(s) queued for final production copy.', 'info', 'push' );
+        $copied = $this->fs->copy_planned_files(
+            $staging_dir,
+            $prod_dir,
+            $relative_paths,
+            function( $done, $total_count ) {
+                $phase_pct = $total_count > 0 ? (int) round( ( $done / $total_count ) * 100 ) : 100;
+                StageBridge_Progress::update( "Copying generated files: {$done} / {$total_count}", 95 + (int) round( $phase_pct * 0.02 ), 100, $phase_pct );
+            }
+        );
+
+        if ( is_wp_error( $copied ) ) {
+            return $copied;
+        }
+
+        StageBridge_Progress::log( 'Generated file check complete: ' . (int) $copied . ' missing file(s) copied.', 'info', 'push' );
+        return (int) $copied;
+    }
+
+    private function warm_generated_assets( $staging_url, $prod_url ) {
+        $urls = array_filter( array_unique( array( $staging_url, $prod_url ) ) );
+        foreach ( $urls as $url ) {
+            $warm_url = esc_url_raw( add_query_arg( 'stagebridge_warmup', time(), $url ) );
+            $response = wp_safe_remote_get( $warm_url, array(
+                'timeout'            => 10,
+                'redirection'        => 2,
+                'reject_unsafe_urls' => true,
+                'headers'            => array(
+                    'Cache-Control' => 'no-cache',
+                ),
+            ) );
+            if ( is_wp_error( $response ) ) {
+                StageBridge_Progress::log( 'Generated file warmup skipped: ' . $response->get_error_message(), 'warning', 'push' );
+            }
+        }
+    }
+
+    private function normalize_file_batch_size( $batch_size = 0 ) {
+        $default    = (int) get_option( 'stagebridge_file_batch_size', 150 );
+        $batch_size = $batch_size > 0 ? (int) $batch_size : $default;
+        return max( 25, min( 5000, $batch_size ) );
     }
 
     private function capture_current_user_access( $prefix ) {

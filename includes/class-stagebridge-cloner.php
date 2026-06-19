@@ -565,6 +565,15 @@ class StageBridge_Cloner {
         update_option( 'stagebridge_staging_url',       $staging_url );
         update_option( 'stagebridge_staging_created',   current_time( 'mysql' ) );
         update_option( 'stagebridge_staging_last_sync', current_time( 'mysql' ) );
+        $this->store_staging_environment_options(
+            $staging_prefix,
+            $staging_slug,
+            $staging_url,
+            $job['staging_mode'] ?? 'subdirectory',
+            $job['staging_subdomain'] ?? 'staging',
+            current_time( 'mysql' ),
+            current_time( 'mysql' )
+        );
         $this->store_push_file_baseline( stagebridge_site_root_path(), $job['excludes'], $staging_prefix, $staging_dir );
         $this->store_push_db_baseline( $prod_prefix, $staging_prefix );
 
@@ -691,6 +700,26 @@ class StageBridge_Cloner {
             $count += isset( $table['rows'] ) ? count( $table['rows'] ) : 0;
         }
         StageBridge_Progress::log( 'Push database row baseline stored for ' . $count . ' content rows.', 'info', 'cloner' );
+    }
+
+    private function store_staging_environment_options( $staging_prefix, $staging_slug, $staging_url, $staging_mode, $staging_subdomain, $created_at = '', $last_sync = '' ) {
+        if ( ! $staging_prefix ) {
+            return;
+        }
+
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_exists', '1' );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_slug', trim( (string) $staging_slug, '/' ) );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_url_mode', 'subdomain' === $staging_mode ? 'subdomain' : 'subdirectory' );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_subdomain', sanitize_title( (string) $staging_subdomain ) ?: 'staging' );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_prefix', (string) $staging_prefix );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_staging_url', untrailingslashit( (string) $staging_url ) );
+
+        if ( '' !== $created_at ) {
+            $this->store_staging_option( $staging_prefix, 'stagebridge_staging_created', (string) $created_at );
+        }
+        if ( '' !== $last_sync ) {
+            $this->store_staging_option( $staging_prefix, 'stagebridge_staging_last_sync', (string) $last_sync );
+        }
     }
 
     private function write_staging_htaccess( $staging_dir, $staging_slug, $staging_mode = 'subdirectory' ) {
