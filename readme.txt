@@ -5,7 +5,7 @@ Tags:              staging, clone, backup, deployment, development
 Requires at least: 6.2
 Tested up to:      7.0
 Requires PHP:      7.4
-Stable tag:        1.6.30
+Stable tag:        1.6.31
 License:           GPL-2.0+
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -114,6 +114,9 @@ The plugin stores settings, logs, backup metadata, operation progress, and stagi
 
 == Upgrade Notice ==
 
+= 1.6.31 =
+Preserves database values exactly in backups and restores, repairs affected older archives, and improves restore reliability and progress reporting.
+
 = 1.6.30 =
 Fixes staging-side subdomain actions, adds a final generated-file pass after push, and makes sync/push progress stay aligned from backup through completion.
 
@@ -187,6 +190,15 @@ Review hardening for large-site file baseline storage.
 Review hardening for WordPress.org compatibility checks.
 
 == Changelog ==
+
+= 1.6.31 =
+* Preserves literal percent signs and URL-encoded data exactly during database backup export.
+* Recovers WordPress database placeholder tokens from affected backups when they are restored.
+* Uses deterministic row ordering and explicit column lists for more reliable database exports.
+* Stops restore immediately on a database import error instead of continuing with partially restored data.
+* Safely normalizes site URLs and filesystem paths when a backup is restored into its environment.
+* Updates the restore modal with compact phases for files, database, site-data normalization, and completion.
+* Improves SQL statement parsing for quoted values and SQL comments.
 
 = 1.6.30 =
 * Fixes staging-side operations on subdomain staging environments by using the correct admin request URLs and persisting normalized staging environment settings after clone and sync.

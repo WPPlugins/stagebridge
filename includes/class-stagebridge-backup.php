@@ -479,6 +479,9 @@ class StageBridge_Backup {
             'id'         => $backup_id,
             'type'       => 'db',
             'source'     => $source,
+            'source_url' => $this->get_source_url( $source ),
+            'source_path'=> untrailingslashit( wp_normalize_path( $this->get_source_dir( $source ) ) ),
+            'db_prefix'  => $db_prefix,
             'label'      => $label ?: ucfirst( $source ) . ' DB Backup',
             'created_at' => current_time( 'mysql' ),
             'files'      => array_values( array_map( 'strval', (array) ( $result['files'] ?? array() ) ) ),
@@ -523,6 +526,9 @@ class StageBridge_Backup {
             'id'         => $backup_id,
             'type'       => $type,
             'source'     => $source,
+            'source_url' => $this->get_source_url( $source ),
+            'source_path'=> untrailingslashit( wp_normalize_path( $source_dir ) ),
+            'db_prefix'  => $db_prefix,
             'label'      => $label ?: ucfirst( $source ) . ' ' . ucfirst( $type ) . ' Backup',
             'created_at' => current_time( 'mysql' ),
             'files'      => array(),
@@ -667,6 +673,9 @@ class StageBridge_Backup {
             'id'         => $job['backup_id'],
             'type'       => $job['type'],
             'source'     => $job['source'],
+            'source_url' => $this->get_source_url( $job['source'] ),
+            'source_path'=> untrailingslashit( wp_normalize_path( $this->get_source_dir( $job['source'] ) ) ),
+            'db_prefix'  => $this->get_source_prefix( $job['source'] ),
             'label'      => $job['label'],
             'created_at' => $job['created_at'],
             'files'      => $this->get_backup_manifest_files( $job ),
@@ -787,12 +796,31 @@ class StageBridge_Backup {
             return new WP_Error( 'corrupt', 'Corrupt backup manifest.' );
         }
 
-        StageBridge_Progress::start( 'restore' );
+        $source = isset( $manifest['source'] ) ? sanitize_key( (string) $manifest['source'] ) : 'production';
+        if ( ! in_array( $source, array( 'production', 'staging' ), true ) ) {
+            $source = 'production';
+        }
+
+        $dest      = $this->get_source_dir( $source );
+        $files_dir = $dir . '/files';
+        $zip       = $dir . '/files.zip';
+        $sql_files = $this->get_backup_database_files( $dir, $manifest );
+        $has_files = is_dir( $files_dir ) || file_exists( $zip );
+        $has_db    = ! empty( $sql_files );
+        $phase     = $this->get_restore_phase_plan( $has_files, $has_db );
+
+        StageBridge_Progress::start( 'restore', 0, array(
+            'current' => 1,
+            'total'   => $phase['total'],
+            'label'   => $phase['labels'][0] ?? 'Restoring backup',
+            'labels'  => $phase['labels'],
+        ) );
         StageBridge_Progress::log( "Restore started: {$backup_id}", 'info', 'restore' );
 
-        $dest = $this->get_source_dir( $manifest['source'] );
+        if ( $has_files ) {
+            StageBridge_Progress::phase( $phase['positions']['files'], $phase['total'], 'Restoring files', $phase['labels'] );
+        }
 
-        $files_dir = $dir . '/files';
         if ( is_dir( $files_dir ) ) {
             StageBridge_Progress::update( 'Restoring files...', 10, 100 );
             $r = $this->fs->copy_directory( $files_dir, $dest );
@@ -800,7 +828,6 @@ class StageBridge_Backup {
             StageBridge_Progress::log( 'Files restored.', 'info', 'restore' );
         }
 
-        $zip = $dir . '/files.zip';
         if ( file_exists( $zip ) ) {
             StageBridge_Progress::update( 'Restoring files...', 10, 100 );
             $r = $this->fs->unzip( $zip, $dest );
@@ -808,8 +835,8 @@ class StageBridge_Backup {
             StageBridge_Progress::log( 'Files restored.', 'info', 'restore' );
         }
 
-        $sql_files = $this->get_backup_database_files( $dir, $manifest );
-        if ( ! empty( $sql_files ) ) {
+        if ( $has_db ) {
+            StageBridge_Progress::phase( $phase['positions']['db'], $phase['total'], 'Restoring database', $phase['labels'] );
             StageBridge_Progress::update( 'Restoring database...', 70, 100 );
             $sql_total = max( 1, count( $sql_files ) );
             foreach ( array_values( $sql_files ) as $sql_index => $sql ) {
@@ -821,6 +848,15 @@ class StageBridge_Backup {
             StageBridge_Progress::log( 'Database restored.', 'info', 'restore' );
         }
 
+        StageBridge_Progress::phase( $phase['positions']['normalize'], $phase['total'], 'Normalizing site data', $phase['labels'] );
+        $normalize = $this->normalize_restored_environment( $manifest, $source );
+        if ( is_wp_error( $normalize ) ) {
+            StageBridge_Progress::fail( $normalize->get_error_message() );
+            return $normalize;
+        }
+
+        StageBridge_Progress::phase( $phase['positions']['finish'], $phase['total'], 'Finishing restore', $phase['labels'] );
+        StageBridge_Progress::update( 'Finishing restore...', 99, 100 );
         StageBridge_Progress::complete( 'Restore complete.' );
         $this->maybe_notify( 'Restore Complete', "Backup '{$backup_id}' restored." );
         return true;
@@ -845,6 +881,214 @@ class StageBridge_Backup {
     private function maybe_notify( $subject, $body ) {
         if ( ! get_option( 'stagebridge_notify_email_enabled', false ) ) return;
         wp_mail( get_option( 'stagebridge_notify_email', get_option( 'admin_email' ) ), '[StageBridge] ' . $subject, $body );
+    }
+
+    private function get_restore_phase_plan( $has_files, $has_db ) {
+        $labels    = array();
+        $positions = array();
+
+        if ( $has_files ) {
+            $positions['files'] = count( $labels ) + 1;
+            $labels[] = 'Restoring files';
+        }
+
+        if ( $has_db ) {
+            $positions['db'] = count( $labels ) + 1;
+            $labels[] = 'Restoring database';
+        }
+
+        $positions['normalize'] = count( $labels ) + 1;
+        $labels[] = 'Normalizing site data';
+
+        $positions['finish'] = count( $labels ) + 1;
+        $labels[] = 'Finishing restore';
+
+        return array(
+            'labels'    => $labels,
+            'positions' => $positions,
+            'total'     => count( $labels ),
+        );
+    }
+
+    private function normalize_restored_environment( $manifest, $source ) {
+        $target_prefix = $this->get_source_prefix( $source );
+        $backup_url    = isset( $manifest['source_url'] ) ? untrailingslashit( (string) $manifest['source_url'] ) : '';
+        $target_url    = $this->get_source_url( $source );
+        $backup_path   = isset( $manifest['source_path'] ) ? untrailingslashit( wp_normalize_path( (string) $manifest['source_path'] ) ) : '';
+        $target_path   = untrailingslashit( wp_normalize_path( $this->get_source_dir( $source ) ) );
+        $url_tables    = $this->get_restore_url_replace_tables( $target_prefix );
+
+        if ( '' === $backup_url ) {
+            $backup_url = $this->get_restored_site_url( $target_prefix );
+        }
+
+        if ( '' !== $backup_url && '' !== $target_url && $backup_url !== $target_url ) {
+            StageBridge_Progress::update( 'Normalizing restored URLs...', 92, 100 );
+            StageBridge_Progress::log( 'Applying safe URL normalization after restore.', 'info', 'restore' );
+            $result = $this->db->search_replace( $backup_url, $target_url, $target_prefix, array(
+                'start' => 92,
+                'end'   => 96,
+                'label' => 'Normalizing restored URLs',
+                'tables' => $url_tables,
+            ) );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+        }
+
+        if ( '' !== $backup_path && '' !== $target_path && $backup_path !== $target_path ) {
+            StageBridge_Progress::update( 'Normalizing restored paths...', 96, 100 );
+            StageBridge_Progress::log( 'Applying safe path normalization after restore.', 'info', 'restore' );
+            $result = $this->db->search_replace( $backup_path, $target_path, $target_prefix, array(
+                'start' => 96,
+                'end'   => 99,
+                'label' => 'Normalizing restored paths',
+                'tables' => $url_tables,
+            ) );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+        }
+
+        return true;
+    }
+
+    private function get_restore_url_replace_tables( $prefix ) {
+        $tables   = $this->db->get_tables( $prefix );
+        $filtered = array();
+
+        foreach ( (array) $tables as $table ) {
+            if ( $this->should_skip_restore_url_replace_table( $table, $prefix ) ) {
+                continue;
+            }
+            $filtered[] = $table;
+        }
+
+        return array_values( $filtered );
+    }
+
+    private function should_skip_restore_url_replace_table( $table, $prefix ) {
+        $suffix = 0 === strpos( (string) $table, (string) $prefix )
+            ? substr( (string) $table, strlen( (string) $prefix ) )
+            : (string) $table;
+
+        $exact = array(
+            'actionscheduler_logs',
+            'wfhits',
+            'wflogins',
+            'wfblockediplog',
+            'wfblocks7',
+            'wfcrawlers',
+            'wffilechanges',
+            'wffilemods',
+            'wfknownfilelist',
+            'wflivetraffichuman',
+            'wfnotifications',
+            'wfstatus',
+            'wflocs',
+            'wfhoover',
+            'wfpendingissues',
+            'wfreversecache',
+            'wfsecurityevents',
+            'wfsnipcache',
+            'wftrafficrates',
+        );
+
+        if ( in_array( $suffix, $exact, true ) ) {
+            return true;
+        }
+
+        return (bool) preg_match( '/^(?:redirection_404|rank_math_404_logs|rank_math_redirections_cache)$/', $suffix );
+    }
+
+    private function get_restored_site_url( $prefix ) {
+        global $wpdb;
+
+        $table = stagebridge_sql_identifier( $prefix . 'options' );
+        if ( '' === $table ) {
+            return '';
+        }
+
+        $site_url = $wpdb->get_var(
+            $wpdb->prepare(
+                'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1',
+                $table,
+                'siteurl'
+            )
+        );
+        if ( is_string( $site_url ) && '' !== $site_url ) {
+            return untrailingslashit( $site_url );
+        }
+
+        $home = $wpdb->get_var(
+            $wpdb->prepare(
+                'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1',
+                $table,
+                'home'
+            )
+        );
+
+        return is_string( $home ) ? untrailingslashit( $home ) : '';
+    }
+
+    private function get_source_url( $source ) {
+        $source     = 'staging' === $source ? 'staging' : 'production';
+        $is_staging = defined( 'STAGEBRIDGE_IS_STAGING' ) && STAGEBRIDGE_IS_STAGING;
+
+        if ( 'staging' === $source ) {
+            if ( $is_staging ) {
+                return untrailingslashit( (string) get_option( 'siteurl', home_url() ) );
+            }
+
+            $stored = untrailingslashit( (string) get_option( 'stagebridge_staging_url', '' ) );
+            if ( '' !== $stored ) {
+                return $stored;
+            }
+
+            $prod_url = untrailingslashit( (string) get_option( 'siteurl', home_url() ) );
+            $slug     = trim( (string) get_option( 'stagebridge_staging_slug', 'staging' ), '/' );
+            $mode     = get_option( 'stagebridge_staging_url_mode', 'subdirectory' );
+
+            if ( 'subdomain' === $mode ) {
+                $subdomain = sanitize_title( (string) get_option( 'stagebridge_staging_subdomain', 'staging' ) );
+                if ( '' === $subdomain ) {
+                    $subdomain = 'staging';
+                }
+                $parts  = wp_parse_url( $prod_url );
+                $scheme = ! empty( $parts['scheme'] ) ? $parts['scheme'] : ( is_ssl() ? 'https' : 'http' );
+                $host   = ! empty( $parts['host'] ) ? preg_replace( '/^www\./i', '', (string) $parts['host'] ) : wp_parse_url( home_url(), PHP_URL_HOST );
+                $port   = ! empty( $parts['port'] ) ? ':' . (int) $parts['port'] : '';
+                return untrailingslashit( $scheme . '://' . $subdomain . '.' . $host . $port );
+            }
+
+            return '' !== $slug ? untrailingslashit( $prod_url . '/' . $slug ) : $prod_url;
+        }
+
+        if ( ! $is_staging ) {
+            return untrailingslashit( (string) get_option( 'siteurl', home_url() ) );
+        }
+
+        if ( defined( 'STAGEBRIDGE_PRODUCTION_URL' ) && STAGEBRIDGE_PRODUCTION_URL ) {
+            return untrailingslashit( (string) STAGEBRIDGE_PRODUCTION_URL );
+        }
+
+        $staging_url = untrailingslashit( (string) get_option( 'siteurl', home_url() ) );
+        $slug        = trim( (string) get_option( 'stagebridge_staging_slug', 'staging' ), '/' );
+        if ( '' !== $slug && preg_match( '#/' . preg_quote( $slug, '#' ) . '/?$#', $staging_url ) ) {
+            return preg_replace( '#/' . preg_quote( $slug, '#' ) . '/?$#', '', $staging_url );
+        }
+
+        $parts         = wp_parse_url( $staging_url );
+        $scheme        = ! empty( $parts['scheme'] ) ? $parts['scheme'] : ( is_ssl() ? 'https' : 'http' );
+        $staging_host  = ! empty( $parts['host'] ) ? preg_replace( '/^www\./i', '', (string) $parts['host'] ) : '';
+        $subdomain     = sanitize_title( (string) get_option( 'stagebridge_staging_subdomain', 'staging' ) );
+        $port          = ! empty( $parts['port'] ) ? ':' . (int) $parts['port'] : '';
+
+        if ( '' !== $staging_host && '' !== $subdomain && 0 === strpos( $staging_host, $subdomain . '.' ) ) {
+            return untrailingslashit( $scheme . '://' . substr( $staging_host, strlen( $subdomain ) + 1 ) . $port );
+        }
+
+        return untrailingslashit( (string) home_url() );
     }
 
     private function get_source_dir( $source ) {

@@ -1705,6 +1705,32 @@ class StageBridge_Database {
         return $text_cols;
     }
 
+    private function get_column_names_from_columns( $columns ) {
+        $names = array();
+        foreach ( (array) $columns as $col ) {
+            if ( isset( $col->Field ) && '' !== (string) $col->Field ) {
+                $names[] = (string) $col->Field;
+            }
+        }
+        return $names;
+    }
+
+    private function get_order_columns_from_columns( $columns ) {
+        $primary = array();
+        foreach ( (array) $columns as $col ) {
+            if ( isset( $col->Key, $col->Field ) && 'PRI' === $col->Key ) {
+                $primary[] = (string) $col->Field;
+            }
+        }
+
+        if ( ! empty( $primary ) ) {
+            return $primary;
+        }
+
+        $names = $this->get_column_names_from_columns( $columns );
+        return empty( $names ) ? array() : array( $names[0] );
+    }
+
     private function build_search_replace_candidate_where( $text_cols, $replacements ) {
         global $wpdb;
 
@@ -1951,6 +1977,8 @@ class StageBridge_Database {
             'tables'              => $tables,
             'table_index'         => 0,
             'offset'              => 0,
+            'cursor_column'       => '',
+            'cursor_value'        => null,
             'table_started'       => false,
             'header_written'      => false,
             'footer_written'      => false,
@@ -1999,11 +2027,30 @@ class StageBridge_Database {
             if ( '' === $table_sql ) {
                 $state['table_index']++;
                 $state['offset']        = 0;
+                $state['cursor_column'] = '';
+                $state['cursor_value']  = null;
                 $state['table_started'] = false;
                 continue;
             }
 
             $table_identifier = $wpdb->prepare( '%i', $table_sql );
+            $columns          = $this->get_described_columns( $table );
+            $column_names     = $this->get_column_names_from_columns( $columns );
+            $select_cols      = array_values( array_filter( array_map( static function( $column ) {
+                return stagebridge_sql_identifier( $column );
+            }, $column_names ) ) );
+            $order_columns    = $this->get_order_columns_from_columns( $columns );
+            $cursor_column    = 1 === count( $order_columns ) ? $order_columns[0] : '';
+            $cursor_sql       = '' !== $cursor_column ? stagebridge_sql_identifier( $cursor_column ) : '';
+
+            if ( empty( $select_cols ) ) {
+                $state['table_index']++;
+                $state['offset']        = 0;
+                $state['cursor_column'] = '';
+                $state['cursor_value']  = null;
+                $state['table_started'] = false;
+                continue;
+            }
 
             if ( empty( $state['table_started'] ) ) {
                 $create = $wpdb->get_row( $wpdb->prepare( 'SHOW CREATE TABLE %i', $table_sql ), ARRAY_N );
@@ -2022,10 +2069,48 @@ class StageBridge_Database {
 
             $query_limit = min( $remaining, 250 );
             $offset      = max( 0, (int) $state['offset'] );
-            $rows        = $wpdb->get_results(
-                $wpdb->prepare( 'SELECT * FROM %i LIMIT %d OFFSET %d', $table_sql, $query_limit, $offset ),
-                ARRAY_A
-            );
+            $select_sql  = implode( ', ', array_fill( 0, count( $select_cols ), '%i' ) );
+
+            if ( '' !== $cursor_sql ) {
+                $state['cursor_column'] = $cursor_column;
+                if ( null === $state['cursor_value'] ) {
+                    $rows = $wpdb->get_results(
+                        $wpdb->prepare(
+                            "SELECT {$select_sql} FROM %i ORDER BY %i ASC LIMIT %d",
+                            array_merge( $select_cols, array( $table_sql, $cursor_sql, $query_limit ) )
+                        ),
+                        ARRAY_A
+                    );
+                } else {
+                    $rows = $wpdb->get_results(
+                        $wpdb->prepare(
+                            "SELECT {$select_sql} FROM %i WHERE %i > %s ORDER BY %i ASC LIMIT %d",
+                            array_merge( $select_cols, array( $table_sql, $cursor_sql, (string) $state['cursor_value'], $cursor_sql, $query_limit ) )
+                        ),
+                        ARRAY_A
+                    );
+                }
+            } elseif ( ! empty( $order_columns ) ) {
+                $order_cols = array_values( array_filter( array_map( static function( $column ) {
+                    return stagebridge_sql_identifier( $column );
+                }, $order_columns ) ) );
+                $order_sql  = implode( ', ', array_fill( 0, count( $order_cols ), '%i' ) );
+                $rows       = $wpdb->get_results(
+                    $wpdb->prepare(
+                        "SELECT {$select_sql} FROM %i ORDER BY {$order_sql} ASC LIMIT %d OFFSET %d",
+                        array_merge( $select_cols, array( $table_sql ), $order_cols, array( $query_limit, $offset ) )
+                    ),
+                    ARRAY_A
+                );
+            } else {
+                $rows = $wpdb->get_results(
+                    $wpdb->prepare(
+                        "SELECT {$select_sql} FROM %i LIMIT %d OFFSET %d",
+                        array_merge( $select_cols, array( $table_sql, $query_limit, $offset ) )
+                    ),
+                    ARRAY_A
+                );
+            }
 
             if ( empty( $rows ) ) {
                 if ( strlen( $buffer ) + 1 > $max_bytes && '' !== $buffer ) {
@@ -2036,14 +2121,20 @@ class StageBridge_Database {
                 $completed[]             = $table;
                 $state['table_index']   += 1;
                 $state['offset']         = 0;
+                $state['cursor_column']  = '';
+                $state['cursor_value']   = null;
                 $state['table_started']  = false;
                 continue;
             }
 
             $written_rows = 0;
+            $insert_cols  = array_keys( $rows[0] );
+            $insert_sql   = implode( ', ', array_values( array_filter( array_map( static function( $column ) {
+                return stagebridge_sql_identifier( $column );
+            }, $insert_cols ) ) ) );
             foreach ( $rows as $row ) {
                 $values = array_map( array( $this, 'sql_export_value' ), array_values( $row ) );
-                $line   = 'INSERT INTO ' . $table_identifier . ' VALUES (' . implode( ', ', $values ) . ");\n";
+                $line   = 'INSERT INTO ' . $table_identifier . ' (' . $insert_sql . ') VALUES (' . implode( ', ', $values ) . ");\n";
 
                 if ( $written_rows > 0 && strlen( $buffer ) + strlen( $line ) > $max_bytes ) {
                     break;
@@ -2060,6 +2151,12 @@ class StageBridge_Database {
             $state['offset']    = $offset + $written_rows;
             $state['rows_done'] = (int) $state['rows_done'] + $written_rows;
             $remaining         -= $written_rows;
+            if ( '' !== $cursor_sql ) {
+                $last_row = $rows[ $written_rows - 1 ];
+                if ( isset( $last_row[ $cursor_column ] ) ) {
+                    $state['cursor_value'] = (string) $last_row[ $cursor_column ];
+                }
+            }
 
             if ( $written_rows < count( $rows ) ) {
                 break;
@@ -2074,6 +2171,8 @@ class StageBridge_Database {
                 $completed[]             = $table;
                 $state['table_index']   += 1;
                 $state['offset']         = 0;
+                $state['cursor_column']  = '';
+                $state['cursor_value']   = null;
                 $state['table_started']  = false;
             }
         }
@@ -2233,7 +2332,14 @@ class StageBridge_Database {
             $value = $value ? '1' : '0';
         }
 
-        return "'" . $wpdb->_real_escape( (string) $value ) . "'";
+        $prepared = $wpdb->prepare( '%s', (string) $value );
+        if ( ! is_string( $prepared ) ) {
+            return "''";
+        }
+
+        // wpdb removes this temporary escaping only when a query is executed.
+        // Export files must remove it explicitly to preserve literal percent signs.
+        return $wpdb->remove_placeholder_escape( $prepared );
     }
 
     /**
@@ -2247,14 +2353,19 @@ class StageBridge_Database {
         }
 
         $sql     = stagebridge_read_local_file( $sql_file );
+        $sql     = $this->recover_export_placeholder_tokens( $sql );
         $queries = $this->split_sql_statements( $sql );
 
         $wpdb->query( 'SET FOREIGN_KEY_CHECKS=0' );
         foreach ( $queries as $query ) {
             if ( empty( $query ) || strpos( $query, '--' ) === 0 ) continue;
-            $wpdb->query( $query );
-            if ( $wpdb->last_error ) {
-                StageBridge_Logger::log( 'SQL error: ' . $wpdb->last_error, 'error', 'db_import' );
+            $result = $wpdb->query( $query );
+            if ( false === $result || $wpdb->last_error ) {
+                $message = 'SQL import failed: ' . $wpdb->last_error;
+                $snippet = substr( preg_replace( '/\s+/', ' ', $query ), 0, 220 );
+                StageBridge_Logger::log( $message . ' Query: ' . $snippet, 'error', 'db_import' );
+                $wpdb->query( 'SET FOREIGN_KEY_CHECKS=1' );
+                return new WP_Error( 'sql_import_failed', $message . ' Query: ' . $snippet );
             }
         }
         $wpdb->query( 'SET FOREIGN_KEY_CHECKS=1' );
@@ -2263,19 +2374,63 @@ class StageBridge_Database {
         return true;
     }
 
+    /**
+     * Recover literal percent signs from backups created before the exporter
+     * removed wpdb's temporary placeholder escaping.
+     *
+     * @param string $sql SQL export contents.
+     * @return string
+     */
+    private function recover_export_placeholder_tokens( $sql ) {
+        $count     = 0;
+        $recovered = preg_replace( '/\{[a-f0-9]{64}\}/i', '%', (string) $sql, -1, $count );
+
+        if ( null === $recovered ) {
+            return (string) $sql;
+        }
+
+        if ( $count > 0 ) {
+            StageBridge_Logger::log(
+                sprintf( 'Recovered %d escaped percent sign(s) from a legacy SQL backup part.', $count ),
+                'warning',
+                'db_import'
+            );
+        }
+
+        return $recovered;
+    }
+
     private function split_sql_statements( $sql ) {
         $statements = array();
         $current    = '';
         $length     = strlen( $sql );
         $quote      = '';
-        $escaped    = false;
 
         for ( $i = 0; $i < $length; $i++ ) {
             $char = $sql[ $i ];
             $next = ( $i + 1 < $length ) ? $sql[ $i + 1 ] : '';
 
-            if ( '' === $quote && '-' === $char && '-' === $next ) {
+            if ( '' === $quote && $this->is_sql_line_comment_start( $sql, $i ) ) {
                 while ( $i < $length && "\n" !== $sql[ $i ] ) {
+                    $i++;
+                }
+                continue;
+            }
+
+            if ( '' === $quote && '#' === $char ) {
+                while ( $i < $length && "\n" !== $sql[ $i ] ) {
+                    $i++;
+                }
+                continue;
+            }
+
+            if ( '' === $quote && '/' === $char && '*' === $next ) {
+                $i += 2;
+                while ( $i < $length ) {
+                    if ( '*' === $sql[ $i ] && ( $i + 1 < $length ) && '/' === $sql[ $i + 1 ] ) {
+                        $i++;
+                        break;
+                    }
                     $i++;
                 }
                 continue;
@@ -2284,14 +2439,21 @@ class StageBridge_Database {
             $current .= $char;
 
             if ( '' !== $quote ) {
-                if ( '\\' === $char && ! $escaped ) {
-                    $escaped = true;
+                if ( '`' === $quote ) {
+                    if ( '`' === $char && '`' === $next ) {
+                        $current .= $next;
+                        $i++;
+                        continue;
+                    }
+                    if ( '`' === $char ) {
+                        $quote = '';
+                    }
                     continue;
                 }
-                if ( $char === $quote && ! $escaped ) {
+
+                if ( $char === $quote && ! $this->is_sql_quote_escaped( $sql, $i ) ) {
                     $quote = '';
                 }
-                $escaped = false;
                 continue;
             }
 
@@ -2315,5 +2477,31 @@ class StageBridge_Database {
         }
 
         return $statements;
+    }
+
+    private function is_sql_quote_escaped( $sql, $index ) {
+        $backslashes = 0;
+        for ( $i = $index - 1; $i >= 0; $i-- ) {
+            if ( '\\' !== $sql[ $i ] ) {
+                break;
+            }
+            $backslashes++;
+        }
+
+        return 1 === ( $backslashes % 2 );
+    }
+
+    private function is_sql_line_comment_start( $sql, $index ) {
+        if ( '-' !== ( $sql[ $index ] ?? '' ) || '-' !== ( $sql[ $index + 1 ] ?? '' ) ) {
+            return false;
+        }
+
+        $before = $index > 0 ? $sql[ $index - 1 ] : '';
+        $after  = $sql[ $index + 2 ] ?? '';
+
+        $valid_before = '' === $before || preg_match( '/\s/', $before );
+        $valid_after  = '' === $after || preg_match( '/\s/', $after );
+
+        return $valid_before && $valid_after;
     }
 }

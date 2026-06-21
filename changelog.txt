@@ -1,6 +1,21 @@
 StageBridge Changelog
 =======================
 
+1.6.31
+------
+* Preserved literal percent signs and URL-encoded values exactly during database backup export.
+* Added recovery for WordPress database placeholder tokens in affected older backups.
+* Made database exports deterministic with stable row ordering and explicit column lists.
+* Made restore stop on database import errors instead of continuing with partial data.
+* Added safe restored URL/path normalization and clearer restore progress phases.
+* Improved SQL statement parsing for quoted values and comments.
+
+1.6.30
+------
+* Fixed staging-side operations on subdomain staging environments.
+* Added a final generated-file pass during push for late-created frontend assets.
+* Kept sync and push progress aligned from safety backup through completion.
+
 1.6.29
 ------
 * Reworked backup finalization into resumable phases for database export, manifest writing, and cleanup.
