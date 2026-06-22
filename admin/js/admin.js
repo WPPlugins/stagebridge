@@ -2130,15 +2130,17 @@ function stagebridge_sel_load_tables() {
             tbody.innerHTML = '';
 
             tables.forEach( function( t ) {
-                stagebridge_sel.tableState[ t.name ] = true; // checked by default
+                var selectedByDefault = t.default_selected !== false;
+                stagebridge_sel.tableState[ t.name ] = selectedByDefault;
 
                 var tr = document.createElement( 'tr' );
                 tr.setAttribute( 'data-table', t.name );
+                if ( ! selectedByDefault ) tr.classList.add( 'stagebridge-sel-table-default-excluded' );
 
                 var tdCb   = document.createElement( 'td' );
                 var cb     = document.createElement( 'input' );
                 cb.type    = 'checkbox';
-                cb.checked = true;
+                cb.checked = selectedByDefault;
                 cb.className = 'stagebridge-sel-table-cb';
                 cb.setAttribute( 'data-table', t.name );
                 cb.addEventListener( 'change', function() {
@@ -2150,6 +2152,12 @@ function stagebridge_sel_load_tables() {
                 var tdName = document.createElement( 'td' );
                 tdName.textContent = t.name;
                 tdName.style.fontFamily = 'monospace';
+                if ( ! selectedByDefault ) {
+                    var note = document.createElement( 'span' );
+                    note.className = 'stagebridge-sel-table-note';
+                    note.textContent = 'operational log/cache';
+                    tdName.appendChild( note );
+                }
 
                 var tdRows = document.createElement( 'td' );
                 tdRows.textContent = t.rows.toLocaleString();
@@ -2236,12 +2244,9 @@ function stagebridge_selector_get_selection() {
 
     var selectedTables = null;
     if ( stagebridge_sel.backupType !== 'files' && stagebridge_sel.tablesLoaded ) {
-        var allSelected = Object.values( stagebridge_sel.tableState ).every( Boolean );
-        if ( ! allSelected ) {
-            selectedTables = Object.keys( stagebridge_sel.tableState ).filter( function( k ) {
-                return stagebridge_sel.tableState[k];
-            } );
-        }
+        selectedTables = Object.keys( stagebridge_sel.tableState ).filter( function( k ) {
+            return stagebridge_sel.tableState[k];
+        } );
     }
 
     return {

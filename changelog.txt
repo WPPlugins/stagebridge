@@ -1,6 +1,15 @@
 StageBridge Changelog
 =======================
 
+1.6.32
+------
+* Excluded known disposable Wordfence, Action Scheduler, Rank Math, and Redirection log/cache tables from backups by default.
+* Kept configuration, security settings, and Wordfence 2FA tables selected while allowing manual inclusion of excluded tables.
+* Applied default table exclusions to manual, scheduled, and pre-operation safety backups.
+* Quoted exported database column identifiers, including reserved names such as `key`.
+* Added import repair for backups created with the short-lived unquoted column-list format.
+* Shortened database export messages in the live activity log.
+
 1.6.31
 ------
 * Preserved literal percent signs and URL-encoded values exactly during database backup export.

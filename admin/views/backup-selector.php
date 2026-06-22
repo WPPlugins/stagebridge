@@ -47,7 +47,7 @@ if ( ! defined( 'ABSPATH' ) ) exit;
             <div class="stagebridge-sel-toolbar">
                 <button class="button button-small" id="stagebridge-sel-db-all">Select All</button>
                 <button class="button button-small" id="stagebridge-sel-db-none">Deselect All</button>
-                <span class="stagebridge-sel-hint">Uncheck tables to exclude them from the database export.</span>
+                <span class="stagebridge-sel-hint">Operational log and cache tables are unchecked by default. Select them only when needed.</span>
                 <span class="stagebridge-sel-count" id="stagebridge-sel-db-count"></span>
             </div>
             <div class="stagebridge-sel-table-wrap">

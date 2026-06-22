@@ -1073,6 +1073,14 @@
     top: 0;
 }
 .stagebridge-sel-table-cb { cursor: pointer; }
+.stagebridge-sel-table-default-excluded { opacity: .68; }
+.stagebridge-sel-table-note {
+    color: var(--stagebridge-muted);
+    display: block;
+    font-family: sans-serif;
+    font-size: 10px;
+    margin-top: 2px;
+}
 
 /* Footer */
 .stagebridge-sel-footer {

@@ -24,14 +24,72 @@ class StageBridge_Database {
         );
         $result = array();
         foreach ( (array) $rows as $t ) {
+            $table_name = isset( $t['Name'] ) ? (string) $t['Name'] : '';
             $result[] = array(
-                'name'   => $t['Name'],
+                'name'   => $table_name,
                 'rows'   => (int) $t['Rows'],
                 'size'   => (int) $t['Data_length'] + (int) $t['Index_length'],
                 'engine' => $t['Engine'],
+                'default_selected' => $this->is_backup_table_selected_by_default( $table_name, $prefix ),
             );
         }
         return $result;
+    }
+
+    /**
+     * Return tables included in automatic and default backup selections.
+     *
+     * Configuration and security settings remain included. Only disposable
+     * operational logs, scan results, traffic data, and caches are omitted.
+     *
+     * @param string $prefix Database table prefix.
+     * @return array
+     */
+    public function get_default_backup_tables( $prefix ) {
+        return array_values( array_filter( $this->get_tables( $prefix ), function( $table ) use ( $prefix ) {
+            return $this->is_backup_table_selected_by_default( $table, $prefix );
+        } ) );
+    }
+
+    /**
+     * Check whether a table is selected by default for database backups.
+     *
+     * @param string $table  Full table name.
+     * @param string $prefix Database table prefix.
+     * @return bool
+     */
+    public function is_backup_table_selected_by_default( $table, $prefix ) {
+        $table  = (string) $table;
+        $prefix = (string) $prefix;
+        $suffix = 0 === strpos( $table, $prefix ) ? substr( $table, strlen( $prefix ) ) : $table;
+
+        $operational_tables = array(
+            'actionscheduler_logs',
+            'rank_math_404_logs',
+            'rank_math_redirections_cache',
+            'redirection_404',
+            'wfblockediplog',
+            'wfblocks7',
+            'wfcrawlers',
+            'wffilechanges',
+            'wffilemods',
+            'wfhits',
+            'wfhoover',
+            'wfissues',
+            'wfknownfilelist',
+            'wflivetraffichuman',
+            'wflocs',
+            'wflogins',
+            'wfnotifications',
+            'wfpendingissues',
+            'wfreversecache',
+            'wfsecurityevents',
+            'wfsnipcache',
+            'wfstatus',
+            'wftrafficrates',
+        );
+
+        return ! in_array( $suffix, $operational_tables, true );
     }
 
     /** Return all table names that begin with the given prefix. */
@@ -2129,9 +2187,10 @@ class StageBridge_Database {
 
             $written_rows = 0;
             $insert_cols  = array_keys( $rows[0] );
-            $insert_sql   = implode( ', ', array_values( array_filter( array_map( static function( $column ) {
-                return stagebridge_sql_identifier( $column );
-            }, $insert_cols ) ) ) );
+            $insert_sql   = $this->quote_sql_identifier_list( $insert_cols );
+            if ( '' === $insert_sql ) {
+                return new WP_Error( 'table_export_columns', 'Could not prepare table columns for export: ' . $table );
+            }
             foreach ( $rows as $row ) {
                 $values = array_map( array( $this, 'sql_export_value' ), array_values( $row ) );
                 $line   = 'INSERT INTO ' . $table_identifier . ' (' . $insert_sql . ') VALUES (' . implode( ', ', $values ) . ");\n";
@@ -2359,6 +2418,7 @@ class StageBridge_Database {
         $wpdb->query( 'SET FOREIGN_KEY_CHECKS=0' );
         foreach ( $queries as $query ) {
             if ( empty( $query ) || strpos( $query, '--' ) === 0 ) continue;
+            $query  = $this->normalize_export_insert_identifiers( $query );
             $result = $wpdb->query( $query );
             if ( false === $result || $wpdb->last_error ) {
                 $message = 'SQL import failed: ' . $wpdb->last_error;
@@ -2372,6 +2432,61 @@ class StageBridge_Database {
         // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
 
         return true;
+    }
+
+    /**
+     * Quote a list of validated SQL identifiers for an export statement.
+     *
+     * @param array $columns Column names.
+     * @return string
+     */
+    private function quote_sql_identifier_list( $columns ) {
+        global $wpdb;
+
+        $quoted = array();
+        foreach ( (array) $columns as $column ) {
+            $column = trim( (string) $column, " `\t\n\r\0\x0B" );
+            $column = stagebridge_sql_identifier( $column );
+            if ( '' === $column ) {
+                return '';
+            }
+
+            $prepared = $wpdb->prepare( '%i', $column );
+            if ( ! is_string( $prepared ) || '' === $prepared ) {
+                return '';
+            }
+            $quoted[] = $wpdb->remove_placeholder_escape( $prepared );
+        }
+
+        return implode( ', ', $quoted );
+    }
+
+    /**
+     * Repair column lists written by the short-lived unquoted export format.
+     *
+     * This keeps existing backups restorable when a table has a column whose
+     * name is also a MariaDB keyword, such as `key` or `values`.
+     *
+     * @param string $query SQL statement.
+     * @return string
+     */
+    private function normalize_export_insert_identifiers( $query ) {
+        $normalized = preg_replace_callback(
+            '/\A(\s*INSERT\s+INTO\s+(?:`[^`]+`|[A-Za-z0-9_]+)\s*)\(([^)]*)\)(\s+VALUES\s*\()/i',
+            function( $matches ) {
+                $columns = preg_split( '/\s*,\s*/', trim( (string) $matches[2] ) );
+                $quoted  = $this->quote_sql_identifier_list( $columns );
+                if ( '' === $quoted ) {
+                    return $matches[0];
+                }
+
+                return $matches[1] . '(' . $quoted . ')' . $matches[3];
+            },
+            (string) $query,
+            1
+        );
+
+        return null === $normalized ? (string) $query : $normalized;
     }
 
     /**

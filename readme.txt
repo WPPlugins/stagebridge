@@ -5,7 +5,7 @@ Tags:              staging, clone, backup, deployment, development
 Requires at least: 6.2
 Tested up to:      7.0
 Requires PHP:      7.4
-Stable tag:        1.6.31
+Stable tag:        1.6.32
 License:           GPL-2.0+
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -32,6 +32,7 @@ Documentation:
 * Incremental file copying for clone, sync, and push operations.
 * Conflict-aware push protection for production files and common WordPress content tables.
 * Compressed file backups to reduce inode usage.
+* Disposable security, traffic, scan, and cache tables are excluded from backups by default while remaining manually selectable.
 * Automatic full safety backups before sync and push, with a per-operation checkbox to skip them when appropriate.
 * Subfolder or subdomain staging URL modes.
 * Staging admin bar indicator and frontend staging banner.
@@ -114,6 +115,9 @@ The plugin stores settings, logs, backup metadata, operation progress, and stagi
 
 == Upgrade Notice ==
 
+= 1.6.32 =
+Speeds up backups by excluding disposable operational tables by default and restores databases safely when column names match SQL keywords.
+
 = 1.6.31 =
 Preserves database values exactly in backups and restores, repairs affected older archives, and improves restore reliability and progress reporting.
 
@@ -190,6 +194,15 @@ Review hardening for large-site file baseline storage.
 Review hardening for WordPress.org compatibility checks.
 
 == Changelog ==
+
+= 1.6.32 =
+* Excludes known disposable Wordfence, Action Scheduler, Rank Math, and Redirection log/cache tables from backups by default.
+* Keeps configuration, security settings, and Wordfence 2FA tables selected for backup.
+* Shows default table exclusions in the database selector and allows users to include them manually with Select All or individual checkboxes.
+* Applies the same default table selection to manual, scheduled, and pre-operation safety backups.
+* Quotes every exported database column identifier so reserved names such as `key` restore correctly on MySQL and MariaDB.
+* Repairs the short-lived unquoted StageBridge export format during import, keeping already-created backups restorable.
+* Shortens database export activity messages so long backups do not flood the live log with large table lists.
 
 = 1.6.31 =
 * Preserves literal percent signs and URL-encoded data exactly during database backup export.

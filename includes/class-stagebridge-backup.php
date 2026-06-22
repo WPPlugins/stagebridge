@@ -72,13 +72,6 @@ class StageBridge_Backup {
 
         $needs_files = in_array( $type, array( 'full', 'files' ), true );
         $needs_db    = in_array( $type, array( 'full', 'db' ),    true );
-        $needs_db_export = $needs_db && ! ( is_array( $selected_tables ) && empty( $selected_tables ) );
-
-        if ( $needs_db && ! $needs_files && is_array( $selected_tables ) && empty( $selected_tables ) ) {
-            $error = new WP_Error( 'no_tables_selected', 'No database tables selected for backup.' );
-            StageBridge_Progress::fail( $error->get_error_message() );
-            return $error;
-        }
 
         if ( 'staging' === $source ) {
             $source_dir = $this->get_source_dir( 'staging' );
@@ -88,8 +81,30 @@ class StageBridge_Backup {
             $db_prefix  = $this->get_source_prefix( 'production' );
         }
 
+        $default_excluded_tables = array();
+        if ( $needs_db && null === $selected_tables ) {
+            $all_tables              = $this->db->get_tables( $db_prefix );
+            $selected_tables         = $this->db->get_default_backup_tables( $db_prefix );
+            $default_excluded_tables = array_values( array_diff( $all_tables, $selected_tables ) );
+        }
+
+        $needs_db_export = $needs_db && ! ( is_array( $selected_tables ) && empty( $selected_tables ) );
+
+        if ( $needs_db && ! $needs_files && is_array( $selected_tables ) && empty( $selected_tables ) ) {
+            $error = new WP_Error( 'no_tables_selected', 'No database tables selected for backup.' );
+            StageBridge_Progress::fail( $error->get_error_message() );
+            return $error;
+        }
+
         StageBridge_Progress::start( 'backup' );
         StageBridge_Progress::log( "Backup initialising: {$backup_id}", 'info', 'backup' );
+        if ( ! empty( $default_excluded_tables ) ) {
+            StageBridge_Progress::log(
+                count( $default_excluded_tables ) . ' operational log/cache table(s) excluded by default.',
+                'info',
+                'backup'
+            );
+        }
 
         $file_list    = array();
         $list_path    = '';
@@ -346,7 +361,13 @@ class StageBridge_Backup {
 
                 $log_message = '';
                 if ( ! empty( $result['completed_tables'] ) ) {
-                    $log_message = 'Exported database table(s): ' . implode( ', ', array_map( 'sanitize_text_field', (array) $result['completed_tables'] ) ) . '.';
+                    $completed_tables = array_map( 'sanitize_text_field', (array) $result['completed_tables'] );
+                    $latest_tables    = array_slice( $completed_tables, -3 );
+                    $log_message      = sprintf(
+                        'Exported %1$d database table(s); latest: %2$s.',
+                        count( $completed_tables ),
+                        implode( ', ', $latest_tables )
+                    );
                     StageBridge_Progress::log( $log_message, 'info', 'backup' );
                 } elseif ( ! empty( $result['done'] ) ) {
                     $log_message = 'Database export complete.';
@@ -469,7 +490,7 @@ class StageBridge_Backup {
         $db_prefix = $this->get_source_prefix( $source );
 
         $sql_path = $backup_dir . '/database.sql';
-        $result   = $this->db->export_to_sql( $db_prefix, $sql_path );
+        $result   = $this->db->export_to_sql( $db_prefix, $sql_path, $this->db->get_default_backup_tables( $db_prefix ) );
         if ( is_wp_error( $result ) ) {
             StageBridge_Progress::fail( $result->get_error_message() );
             return $result;
@@ -554,7 +575,7 @@ class StageBridge_Backup {
         if ( 'full' === $type ) {
             StageBridge_Progress::update( 'Exporting database...', 85, 100 );
             $sql_path = $backup_dir . '/database.sql';
-            $result   = $this->db->export_to_sql( $db_prefix, $sql_path );
+            $result   = $this->db->export_to_sql( $db_prefix, $sql_path, $this->db->get_default_backup_tables( $db_prefix ) );
             if ( is_wp_error( $result ) ) {
                 StageBridge_Progress::fail( $result->get_error_message() );
                 return $result;
