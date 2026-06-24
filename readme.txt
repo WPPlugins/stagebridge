@@ -5,24 +5,53 @@ Tags:              staging, clone, backup, deployment, development
 Requires at least: 6.2
 Tested up to:      7.0
 Requires PHP:      7.4
-Stable tag:        1.6.32
+Stable tag:        1.7.0
 License:           GPL-2.0+
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 
-WordPress staging workflow manager for cloning, syncing, pushing, restoring, and backing up sites from the dashboard.
+Push tested staging changes without losing unrelated live-site work. Includes backups and WooCommerce protection.
 
 == Description ==
 
-StageBridge gives you a complete staging workflow without leaving WordPress.
+**Push tested changes. Keep live work.**
+
+StageBridge is a WordPress staging plugin built around Smart Push. It checks what changed in staging and on your live site, moves the staging work it can safely apply, and keeps unrelated production work in place.
+
+That means a new production page does not need to block an unrelated staging page from going live. The same protection works at the individual post, page, and custom-post level, while changed production files are protected from conflicting staging copies.
+
+For WooCommerce stores, Smart Push also keeps live orders, customers, stock, carts, sessions, webhooks, scheduled actions, and payment settings on production.
 
 Documentation:
 [https://emunot.com/stagebridge/](https://emunot.com/stagebridge/)
 
-**Core Features**
+**Why Smart Push Matters**
+
+A staging site can become outdated while customers, editors, or clients continue working on production. A full overwrite can replace that newer live work. Smart Push compares both environments and applies non-conflicting staging changes while preserving unrelated production changes.
+
+You stay in control:
+
+* Preview file and database changes before starting.
+* Push files, database data, or both.
+* Keep the automatic safety backup enabled or skip it for a small follow-up operation.
+* Use Force Overwrite only when staging should intentionally replace matching production data.
+
+**WooCommerce Protection**
+
+When WooCommerce is detected, StageBridge protects active store data during Smart Push:
+
+* Live orders, including HPOS order data.
+* Customers, stock, carts, and sessions.
+* Payment settings, webhooks, and scheduled actions.
+* Staging email delivery, WooCommerce webhooks, and Action Scheduler processing are paused by default.
+
+Product content, prices, categories, tags, plugin updates, and theme changes can still move to production when they do not conflict with protected live data.
+
+**Complete Staging Workflow**
 
 * **Clone** - Create a staging copy of your production site in a configurable subfolder, such as /staging/, or on a staging subdomain such as staging.example.com.
 * **Sync** - Pull current production files and database changes into staging.
-* **Push** - Push staging changes back to production with safe conflict protection by default.
+* **Smart Push** - Push staging changes without losing unrelated work added to your live site.
+* **WooCommerce protection** - Keep live orders and active store data on production during Smart Push.
 * **Force overwrite** - Optional push mode for cases where staging should intentionally replace production changes.
 * **Backups** - Create full, database-only, or files-only backups manually or on a schedule.
 * **Restore** - Restore from saved backups when you need to roll back.
@@ -66,9 +95,17 @@ StageBridge is intended for site owners, maintainers, and developers who need a 
 
 == Frequently Asked Questions ==
 
+= What is Smart Push? =
+
+Smart Push compares staging with production and pushes non-conflicting staging changes while preserving unrelated live-site work. Posts, pages, and custom post types are evaluated individually instead of treating the entire content table as one change.
+
 = Does StageBridge push every production table and file by default? =
 
-No. Sync and push operations compare files and database tables so unchanged items can be skipped. Push is safe by default and tries to preserve production changes made since the last clone, sync, or push.
+No. Sync and push operations compare files and database data so unchanged items can be skipped. Smart Push is the default and tries to preserve production changes made since the last clone, sync, or push.
+
+= How does StageBridge protect WooCommerce stores? =
+
+During Smart Push, StageBridge keeps live orders, customers, stock, carts, sessions, payment settings, webhooks, and scheduled actions on production. Force Overwrite requires separate confirmation before it can replace protected live store data.
 
 = Can I force staging to overwrite production? =
 
@@ -101,11 +138,12 @@ You can read the full StageBridge documentation here:
 
 == Screenshots ==
 
-1. Dashboard showing production and staging environments.
-2. Clone, sync, and push progress modal with live operation logs.
-3. Push confirmation modal with safe push and force overwrite options.
-4. Backup list with restore and bulk delete actions.
-5. Settings screen with exclusions, retry attempts, and backup options.
+1. Manage production and staging from one clear dashboard.
+2. Follow every long-running operation with phase progress and live logs.
+3. Smart Push is recommended by default and protects WooCommerce store activity.
+4. Create compressed backups and restore or delete them in bulk.
+5. Configure staging, exclusions, retries, backups, and notifications.
+6. Preview staging changes, production conflicts, and protected live store data before pushing.
 
 == Privacy ==
 
@@ -114,6 +152,9 @@ StageBridge runs locally inside your WordPress installation. It does not send si
 The plugin stores settings, logs, backup metadata, operation progress, and staging metadata in the WordPress database. Backup archives and temporary job files are stored on your server under wp-content/uploads/stagebridge/. Email notifications are sent through your WordPress site's configured mail system.
 
 == Upgrade Notice ==
+
+= 1.7.0 =
+Adds WooCommerce-aware Smart Push protection and strengthens database restore reliability.
 
 = 1.6.32 =
 Speeds up backups by excluding disposable operational tables by default and restores databases safely when column names match SQL keywords.
@@ -194,6 +235,21 @@ Review hardening for large-site file baseline storage.
 Review hardening for WordPress.org compatibility checks.
 
 == Changelog ==
+
+= 1.7.0 =
+* Detects WooCommerce stores and HPOS order storage.
+* Protects live orders, customers, stock, sessions, payment credentials, webhooks, and scheduled-action data during Smart Push.
+* Preserves production stock and review visibility independently while allowing non-conflicting staging product content, prices, categories, and tags to move live.
+* Adds separate explicit consent before Force Overwrite can include live WooCommerce data.
+* Marks clones with WordPress's staging environment type and preserves Woo Subscriptions production identity.
+* Blocks staging email and WooCommerce webhook delivery by default.
+* Pauses Action Scheduler queue processing on staging by default, with settings to control each staging safeguard.
+* Shows WooCommerce and HPOS protection in push preview, confirmation, activity logs, and reports.
+* Refreshes WooCommerce product caches and lookup data after merged product updates without relying on private WooCommerce cache classes.
+* Keeps restore state across split SQL parts and prepares target tables safely before their first restored row.
+* Locks the target environment during restore and refreshes that lock during long database imports.
+* Uses restore-safe row replacement so backup values win over concurrently recreated unique-key rows.
+* Prevents progress writes from changing a partially restored options table and refreshes WordPress caches after restoration.
 
 = 1.6.32 =
 * Excludes known disposable Wordfence, Action Scheduler, Rank Math, and Redirection log/cache tables from backups by default.

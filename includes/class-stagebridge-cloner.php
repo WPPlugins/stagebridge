@@ -363,6 +363,7 @@ class StageBridge_Cloner {
             $staging_path = untrailingslashit( wp_normalize_path( $staging_dir ) );
 
             if ( empty( $tables ) || $table_index >= count( $tables ) ) {
+                StageBridge_WooCommerce::preserve_staging_identity( $prod_prefix, $staging_prefix );
                 $job['urls_done'] = true;
                 set_transient( $job_id, $job, self::JOB_TTL );
                 StageBridge_Progress::log( 'URL and path replacement complete.', 'info', 'cloner' );
@@ -634,6 +635,7 @@ class StageBridge_Cloner {
         $config = preg_replace( "/define\s*\(\s*['\"]WP_SITEURL['\"]\s*,\s*[^)]+\)\s*;[^\n]*/", '', $config );
         $config = preg_replace( "/define\s*\(\s*['\"]WP_HOME['\"]\s*,\s*[^)]+\)\s*;[^\n]*/",    '', $config );
         $config = preg_replace( "/define\s*\(\s*['\"]WP_CACHE['\"]\s*,\s*[^)]+\)\s*;[^\n]*/",   '', $config );
+        $config = preg_replace( "/define\s*\(\s*['\"]WP_ENVIRONMENT_TYPE['\"]\s*,\s*[^)]+\)\s*;[^\n]*/", '', $config );
 
         // Inject correct staging constants.
         $defs  = "/** StageBridge: staging environment settings */\n";
@@ -644,6 +646,7 @@ class StageBridge_Cloner {
         $defs .= "define( 'WP_SITEURL', '{$staging_url}' );\n";
         $defs .= "define( 'WP_HOME',    '{$staging_url}' );\n";
         $defs .= "define( 'WP_CACHE', false );\n";
+        $defs .= "define( 'WP_ENVIRONMENT_TYPE', 'staging' );\n";
 
         if ( strpos( $config, "/* That's all" ) !== false ) {
             $config = str_replace( "/* That's all", $defs . "\n/* That's all", $config );

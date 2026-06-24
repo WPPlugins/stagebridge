@@ -838,6 +838,16 @@ class StageBridge_Backup {
         ) );
         StageBridge_Progress::log( "Restore started: {$backup_id}", 'info', 'restore' );
 
+        $restore_lock = $this->lock_restore_environment( $dest );
+        if ( is_wp_error( $restore_lock ) ) {
+            StageBridge_Progress::fail( $restore_lock->get_error_message() );
+            return $restore_lock;
+        }
+        register_shutdown_function( function() use ( $dest ) {
+            $this->unlock_restore_environment( $dest );
+        } );
+        StageBridge_Progress::log( 'Target environment locked during restore.', 'warning', 'restore' );
+
         if ( $has_files ) {
             StageBridge_Progress::phase( $phase['positions']['files'], $phase['total'], 'Restoring files', $phase['labels'] );
         }
@@ -856,16 +866,21 @@ class StageBridge_Backup {
             StageBridge_Progress::log( 'Files restored.', 'info', 'restore' );
         }
 
+        $this->refresh_restore_lock( $dest );
+
         if ( $has_db ) {
             StageBridge_Progress::phase( $phase['positions']['db'], $phase['total'], 'Restoring database', $phase['labels'] );
             StageBridge_Progress::update( 'Restoring database...', 70, 100 );
-            $sql_total = max( 1, count( $sql_files ) );
-            foreach ( array_values( $sql_files ) as $sql_index => $sql ) {
-                $r = $this->db->import_sql( $sql );
+            $progress_snapshot = StageBridge_Progress::get_raw();
+            $import_state = array( 'prepared_tables' => array() );
+            foreach ( array_values( $sql_files ) as $sql ) {
+                $r = $this->db->import_sql( $sql, $import_state );
                 if ( is_wp_error( $r ) ) { StageBridge_Progress::fail( $r->get_error_message() ); return $r; }
-                $restore_pct = 70 + (int) round( ( ( $sql_index + 1 ) / $sql_total ) * 20 );
-                StageBridge_Progress::update( 'Restoring database... (' . ( $sql_index + 1 ) . ' / ' . $sql_total . ')', $restore_pct, 100 );
+                $this->refresh_restore_lock( $dest );
             }
+            wp_cache_flush();
+            StageBridge_Progress::restore_snapshot( $progress_snapshot );
+            StageBridge_Progress::update( 'Database restored.', 90, 100, 100 );
             StageBridge_Progress::log( 'Database restored.', 'info', 'restore' );
         }
 
@@ -880,6 +895,7 @@ class StageBridge_Backup {
         StageBridge_Progress::update( 'Finishing restore...', 99, 100 );
         StageBridge_Progress::complete( 'Restore complete.' );
         $this->maybe_notify( 'Restore Complete', "Backup '{$backup_id}' restored." );
+        $this->unlock_restore_environment( $dest );
         return true;
     }
 
@@ -896,6 +912,45 @@ class StageBridge_Backup {
         foreach ( array_slice( $auto, $keep ) as $old ) {
             $this->delete( $old['id'] );
             StageBridge_Progress::log( 'Pruned old backup: ' . $old['id'], 'info', 'backup' );
+        }
+    }
+
+    private function lock_restore_environment( $target_dir ) {
+        $target_dir = trailingslashit( wp_normalize_path( $target_dir ) );
+        if ( ! is_dir( $target_dir ) || ! wp_is_writable( $target_dir ) ) {
+            return new WP_Error( 'restore_lock_failed', 'The restore target could not be locked because its root is not writable.' );
+        }
+
+        $lock_file = $target_dir . '.maintenance';
+        if ( file_exists( $lock_file ) ) {
+            $existing = stagebridge_read_local_file( $lock_file );
+            if ( false === strpos( $existing, 'StageBridge: target locked during restore.' ) ) {
+                return new WP_Error( 'restore_lock_exists', 'The target site is already in maintenance mode. Finish the existing maintenance task and retry the restore.' );
+            }
+        }
+
+        return $this->refresh_restore_lock( $target_dir )
+            ? true
+            : new WP_Error( 'restore_lock_failed', 'Could not create the restore maintenance lock.' );
+    }
+
+    private function refresh_restore_lock( $target_dir ) {
+        $lock_file = trailingslashit( wp_normalize_path( $target_dir ) ) . '.maintenance';
+        $contents  = "<?php\n";
+        $contents .= '$upgrading = ' . time() . ";\n";
+        $contents .= "/* StageBridge: target locked during restore. */\n";
+        return stagebridge_write_local_file( $lock_file, $contents, LOCK_EX );
+    }
+
+    private function unlock_restore_environment( $target_dir ) {
+        $lock_file = trailingslashit( wp_normalize_path( $target_dir ) ) . '.maintenance';
+        if ( ! file_exists( $lock_file ) ) {
+            return;
+        }
+
+        $contents = stagebridge_read_local_file( $lock_file );
+        if ( false !== strpos( $contents, 'StageBridge: target locked during restore.' ) ) {
+            wp_delete_file( $lock_file );
         }
     }
 

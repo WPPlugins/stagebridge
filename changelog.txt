@@ -1,6 +1,20 @@
 StageBridge Changelog
 =======================
 
+1.7.0
+-----
+* Added WooCommerce and HPOS detection with visible Safe Push protection summaries.
+* Protected live orders, customers, stock, sessions, payment settings, webhooks, and scheduled-action data during Safe Push.
+* Preserved production stock and review visibility independently while allowing non-conflicting staging product content, prices, categories, and tags to move live.
+* Added separate explicit consent before Force Overwrite can include live store data.
+* Marked clones with WordPress's staging environment type and preserved Woo Subscriptions production identity.
+* Added default staging safeguards for outgoing email, WooCommerce webhooks, and Action Scheduler processing.
+* Refreshed WooCommerce product caches and lookup data after merged product updates without private WooCommerce cache dependencies.
+* Kept database restore state across split SQL parts and prepared target tables before their first restored row.
+* Locked the target environment during restore and refreshed the lock during long database imports.
+* Used restore-safe row replacement so backup values win over concurrently recreated unique-key rows.
+* Prevented progress writes from modifying a partially restored options table and refreshed WordPress caches after restoration.
+
 1.6.32
 ------
 * Excluded known disposable Wordfence, Action Scheduler, Rank Math, and Redirection log/cache tables from backups by default.

@@ -23,6 +23,12 @@ class StageBridge_Core {
 
         add_action( 'init', array( $this, 'maybe_repair_current_user_access' ), 1 );
 
+        add_filter( 'pre_wp_mail', array( $this, 'maybe_block_staging_email' ), 10, 2 );
+        add_filter( 'woocommerce_webhook_should_deliver', array( $this, 'maybe_block_staging_webhook' ), 10, 3 );
+        add_filter( 'action_scheduler_allow_async_request_runner', array( $this, 'maybe_disable_staging_action_runner' ) );
+        add_filter( 'action_scheduler_queue_runner_concurrent_batches', array( $this, 'maybe_disable_staging_action_batches' ) );
+        add_action( 'wp_loaded', array( $this, 'maybe_pause_staging_scheduled_actions' ), PHP_INT_MAX );
+
         // Auto-login handler — runs on staging through WordPress' own endpoint.
         add_action( 'admin_post_nopriv_stagebridge_autologin', array( $this, 'handle_autologin' ) );
         add_action( 'admin_post_stagebridge_autologin', array( $this, 'handle_autologin' ) );
@@ -75,6 +81,9 @@ class StageBridge_Core {
         add_option( 'stagebridge_retry_attempts',           3 );
         add_option( 'stagebridge_file_batch_size',          150 );
         add_option( 'stagebridge_batch_cooldown_ms',        500 );
+        add_option( 'stagebridge_staging_block_emails',     true );
+        add_option( 'stagebridge_staging_block_webhooks',   true );
+        add_option( 'stagebridge_staging_pause_actions',    true );
 
         $backup = new StageBridge_Backup();
         $backup->get_backup_dir();
@@ -180,6 +189,48 @@ class StageBridge_Core {
 
     private function is_current_request_staging_environment() {
         return defined( 'STAGEBRIDGE_IS_STAGING' ) && STAGEBRIDGE_IS_STAGING;
+    }
+
+    public function maybe_block_staging_email( $return, $attributes ) {
+        unset( $attributes );
+        if ( $this->is_current_request_staging_environment() && get_option( 'stagebridge_staging_block_emails', true ) ) {
+            return true;
+        }
+
+        return $return;
+    }
+
+    public function maybe_block_staging_webhook( $should_deliver, $webhook, $argument ) {
+        unset( $webhook, $argument );
+        if ( $this->is_current_request_staging_environment() && get_option( 'stagebridge_staging_block_webhooks', true ) ) {
+            return false;
+        }
+
+        return $should_deliver;
+    }
+
+    public function maybe_disable_staging_action_runner( $allowed ) {
+        if ( $this->is_current_request_staging_environment() && get_option( 'stagebridge_staging_pause_actions', true ) ) {
+            return false;
+        }
+
+        return $allowed;
+    }
+
+    public function maybe_disable_staging_action_batches( $batches ) {
+        if ( $this->is_current_request_staging_environment() && get_option( 'stagebridge_staging_pause_actions', true ) ) {
+            return 0;
+        }
+
+        return $batches;
+    }
+
+    public function maybe_pause_staging_scheduled_actions() {
+        if ( ! $this->is_current_request_staging_environment() || ! get_option( 'stagebridge_staging_pause_actions', true ) ) {
+            return;
+        }
+
+        remove_all_actions( 'action_scheduler_run_queue' );
     }
 
     public function maybe_repair_current_user_access() {

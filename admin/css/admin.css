@@ -280,6 +280,34 @@
     font-weight: 400;
     line-height: 1.35;
 }
+.stagebridge-woocommerce-protection {
+    margin: 4px 22px 10px;
+    padding: 10px 12px;
+    border-left: 3px solid #059669;
+    background: #ecfdf5;
+    color: #065f46;
+    font-size: 12px;
+    line-height: 1.4;
+}
+.stagebridge-woocommerce-protection strong,
+.stagebridge-woocommerce-protection span,
+.stagebridge-live-store-option span {
+    display: block;
+}
+.stagebridge-live-store-option {
+    margin: 10px 22px 0;
+    padding: 12px;
+    border: 1px solid #dc2626;
+    border-radius: 8px;
+    background: #fff1f2;
+    color: #991b1b;
+    font-weight: 600;
+}
+.stagebridge-live-store-option span {
+    margin: 4px 0 0 22px;
+    font-weight: 400;
+    line-height: 1.4;
+}
 .stagebridge-confirm-actions {
     display: flex;
     justify-content: flex-end;
@@ -1025,6 +1053,17 @@
     border-left: 4px solid var(--stagebridge-warn);
     border-radius: 6px;
     color: #7c2d12;
+    font-size: 12px;
+    line-height: 1.5;
+    margin-bottom: 14px;
+    padding: 10px 12px;
+}
+.stagebridge-preview-woocommerce {
+    background: #ecfdf5;
+    border: 1px solid #a7f3d0;
+    border-left: 4px solid #059669;
+    border-radius: 6px;
+    color: #065f46;
     font-size: 12px;
     line-height: 1.5;
     margin-bottom: 14px;

@@ -45,6 +45,7 @@ class StageBridge_Filesystem {
             '*.sql.gz',
             '*.wpress',
             '*.log',
+            '.maintenance',
             '.user.ini',
             'wordfence-waf.php',
             '.git',

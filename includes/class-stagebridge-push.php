@@ -47,9 +47,11 @@ class StageBridge_Push {
             'skip_pre_backup' => false,
             'pre_backup_id'   => '',
             'force_overwrite' => false,
+            'include_live_store_data' => false,
         );
         $options = wp_parse_args( $options, $defaults );
         $options['force_overwrite'] = ! empty( $options['force_overwrite'] );
+        $options['include_live_store_data'] = $options['force_overwrite'] && ! empty( $options['include_live_store_data'] );
 
         $expected_token = get_transient( 'stagebridge_push_token' );
         if ( ! $expected_token || ! hash_equals( (string) $expected_token, (string) $options['token'] ) ) {
@@ -72,6 +74,11 @@ class StageBridge_Push {
         $prod_prefix    = $this->get_production_prefix( $prod_dir );
         $staging_url    = get_option( 'siteurl' );
         $prod_url       = $this->get_production_url( $staging_url, $staging_slug );
+        $woocommerce    = StageBridge_WooCommerce::get_summary( $prod_prefix );
+        if ( $has_db_selection && $options['force_overwrite'] && ! empty( $woocommerce['detected'] ) && ! $options['include_live_store_data'] ) {
+            return new WP_Error( 'woocommerce_force_consent', 'Confirm that Force Overwrite may replace live WooCommerce orders, customers, stock, sessions, and payment settings.' );
+        }
+        $protect_woocommerce = ! empty( $woocommerce['detected'] ) && ! $options['include_live_store_data'];
 
         $phase_labels = array( 'Locking production' );
         if ( empty( $options['skip_pre_backup'] ) || '' !== $options['pre_backup_id'] ) {
@@ -117,6 +124,8 @@ class StageBridge_Push {
             'db_table_conflicts' => 0,
             'db_tables_untracked' => 0,
             'force_overwrite' => (bool) $options['force_overwrite'],
+            'woocommerce_protected' => $protect_woocommerce,
+            'woocommerce_tables_protected' => 0,
         );
 
         $lock_result = $this->lock_production( $prod_dir );
@@ -288,6 +297,11 @@ class StageBridge_Push {
             $staging_tables = $options['selected_tables']
                 ? (array) $options['selected_tables']
                 : $this->db->get_tables( $staging_prefix );
+            if ( $protect_woocommerce ) {
+                $before = count( $staging_tables );
+                $staging_tables = StageBridge_WooCommerce::filter_protected_tables( $staging_tables, $staging_prefix );
+                $report['woocommerce_tables_protected'] = $before - count( $staging_tables );
+            }
             $staging_tables = $this->db->get_changed_tables( $staging_prefix, $prod_prefix, $staging_tables );
 
             if ( empty( $staging_tables ) ) {
@@ -333,7 +347,8 @@ class StageBridge_Push {
                         $staging_url,
                         $prod_url,
                         rtrim( $staging_dir, '/' ),
-                        rtrim( $prod_dir, '/' )
+                        rtrim( $prod_dir, '/' ),
+                        array( 'protect_woocommerce_data' => $protect_woocommerce )
                     );
 
                     $report['db_rows_pushed']    = (int) $smart['rows_pushed'];
@@ -439,9 +454,11 @@ class StageBridge_Push {
             'skip_pre_backup' => false,
             'pre_backup_id'   => '',
             'force_overwrite' => false,
+            'include_live_store_data' => false,
         );
         $options = wp_parse_args( $options, $defaults );
         $options['force_overwrite'] = ! empty( $options['force_overwrite'] );
+        $options['include_live_store_data'] = $options['force_overwrite'] && ! empty( $options['include_live_store_data'] );
 
         $expected_token = get_transient( 'stagebridge_push_token' );
         if ( ! $expected_token || ! hash_equals( (string) $expected_token, (string) $options['token'] ) ) {
@@ -464,6 +481,11 @@ class StageBridge_Push {
         $prod_prefix    = $this->get_production_prefix( $prod_dir );
         $staging_url    = get_option( 'siteurl' );
         $prod_url       = $this->get_production_url( $staging_url, $staging_slug );
+        $woocommerce    = StageBridge_WooCommerce::get_summary( $prod_prefix );
+        if ( $has_db_selection && $options['force_overwrite'] && ! empty( $woocommerce['detected'] ) && ! $options['include_live_store_data'] ) {
+            return new WP_Error( 'woocommerce_force_consent', 'Confirm that Force Overwrite may replace live WooCommerce orders, customers, stock, sessions, and payment settings.' );
+        }
+        $protect_woocommerce = ! empty( $woocommerce['detected'] ) && ! $options['include_live_store_data'];
 
         $has_pre_backup = ! empty( $options['skip_pre_backup'] ) && '' !== sanitize_text_field( $options['pre_backup_id'] );
         $phase_labels = array();
@@ -508,6 +530,12 @@ class StageBridge_Push {
             $staging_tables = $options['selected_tables']
                 ? (array) $options['selected_tables']
                 : $this->db->get_tables( $staging_prefix );
+            $protected_table_count = 0;
+            if ( $protect_woocommerce ) {
+                $before = count( $staging_tables );
+                $staging_tables = StageBridge_WooCommerce::filter_protected_tables( $staging_tables, $staging_prefix );
+                $protected_table_count = $before - count( $staging_tables );
+            }
             $staging_tables = $this->db->get_changed_tables( $staging_prefix, $prod_prefix, $staging_tables );
 
             if ( $options['force_overwrite'] ) {
@@ -542,6 +570,8 @@ class StageBridge_Push {
                 'skip_pre_backup' => (bool) $options['skip_pre_backup'],
                 'pre_backup_id'   => sanitize_text_field( $options['pre_backup_id'] ),
                 'force_overwrite' => (bool) $options['force_overwrite'],
+                'include_live_store_data' => (bool) $options['include_live_store_data'],
+                'protect_woocommerce_data' => $protect_woocommerce,
             ),
             'env'           => array(
                 'staging_slug'   => $staging_slug,
@@ -581,6 +611,8 @@ class StageBridge_Push {
                 'db_table_conflicts' => count( $plan['conflict_tables'] ),
                 'db_tables_untracked' => count( $plan['untracked_tables'] ),
                 'force_overwrite' => (bool) $options['force_overwrite'],
+                'woocommerce_protected' => $protect_woocommerce,
+                'woocommerce_tables_protected' => isset( $protected_table_count ) ? (int) $protected_table_count : 0,
             ),
         );
 
@@ -594,6 +626,11 @@ class StageBridge_Push {
         }
         if ( $options['force_overwrite'] ) {
             StageBridge_Progress::log( 'Force overwrite enabled. Production conflict protection will be bypassed for this push.', 'warning', 'push' );
+        }
+        if ( $protect_woocommerce ) {
+            StageBridge_Progress::log( 'WooCommerce protection active. Live orders, customers, stock, sessions, and payment settings will stay on production.', 'info', 'push' );
+        } elseif ( ! empty( $woocommerce['detected'] ) && $options['include_live_store_data'] ) {
+            StageBridge_Progress::log( 'Live WooCommerce data was explicitly included in Force Overwrite.', 'warning', 'push' );
         }
         if ( ! empty( $plan['conflict_tables'] ) ) {
             StageBridge_Progress::log( count( $plan['conflict_tables'] ) . ' changed database table(s) will be skipped to protect production changes.', 'warning', 'push' );
@@ -896,7 +933,8 @@ class StageBridge_Push {
             $env['staging_url'],
             $env['prod_url'],
             rtrim( $env['staging_dir'], '/' ),
-            rtrim( $env['prod_dir'], '/' )
+            rtrim( $env['prod_dir'], '/' ),
+            array( 'protect_woocommerce_data' => ! empty( $job['options']['protect_woocommerce_data'] ) )
         );
 
         $job['report']['db_rows_pushed']    = (int) $smart['rows_pushed'];
@@ -1297,6 +1335,9 @@ class StageBridge_Push {
         $this->set_prefixed_option( $options_table, 'stagebridge_staging_subdomain', get_option( 'stagebridge_staging_subdomain', 'staging' ) );
         $this->set_prefixed_option( $options_table, 'stagebridge_staging_prefix', $staging_prefix );
         $this->set_prefixed_option( $options_table, 'stagebridge_staging_url', $staging_url );
+        if ( StageBridge_WooCommerce::is_detected( $prod_prefix ) ) {
+            $this->set_prefixed_option( $options_table, 'wc_subscriptions_siteurl', untrailingslashit( $prod_url ) );
+        }
 
         StageBridge_Progress::log( 'Production staging options normalized after database push.', 'info', 'push' );
         StageBridge_Logger::log( 'Production staging options normalized after database push.', 'info', 'push' );

@@ -71,6 +71,29 @@ $stagebridge_batch_cooldown = max( 0, min( 5000, (int) get_option( 'stagebridge_
             </table>
         </div>
 
+        <!-- Staging Safety -->
+        <div class="stagebridge-section">
+            <h2>Staging Safety</h2>
+            <p>These protections prevent a staging store from contacting real customers or external services. They are enabled by default.</p>
+            <table class="form-table">
+                <tr>
+                    <th>Outgoing Email</th>
+                    <td><label><input type="checkbox" name="stagebridge_staging_block_emails" value="1" <?php checked( get_option( 'stagebridge_staging_block_emails', true ) ); ?>> Block email sent from staging</label></td>
+                </tr>
+                <tr>
+                    <th>WooCommerce Webhooks</th>
+                    <td><label><input type="checkbox" name="stagebridge_staging_block_webhooks" value="1" <?php checked( get_option( 'stagebridge_staging_block_webhooks', true ) ); ?>> Block webhook deliveries from staging</label></td>
+                </tr>
+                <tr>
+                    <th>Scheduled Store Actions</th>
+                    <td>
+                        <label><input type="checkbox" name="stagebridge_staging_pause_actions" value="1" <?php checked( get_option( 'stagebridge_staging_pause_actions', true ) ); ?>> Pause Action Scheduler processing on staging</label>
+                        <p class="description">Queued actions remain stored but do not run automatically while this protection is enabled.</p>
+                    </td>
+                </tr>
+            </table>
+        </div>
+
         <!-- Reliability -->
         <div class="stagebridge-section">
             <h2>Reliability</h2>

@@ -276,8 +276,12 @@ class StageBridge_Database {
         return $plan;
     }
 
-    public function smart_push_rows( $source_prefix, $dest_prefix, $source_tables, $baseline, $source_url, $dest_url, $source_path, $dest_path ) {
+    public function smart_push_rows( $source_prefix, $dest_prefix, $source_tables, $baseline, $source_url, $dest_url, $source_path, $dest_path, $options = array() ) {
         global $wpdb;
+
+        $options = wp_parse_args( $options, array(
+            'protect_woocommerce_data' => true,
+        ) );
 
         $baseline_tables = is_array( $baseline ) && isset( $baseline['tables'] ) && is_array( $baseline['tables'] )
             ? $baseline['tables']
@@ -311,7 +315,8 @@ class StageBridge_Database {
                 $source_url,
                 $dest_url,
                 $source_path,
-                $dest_path
+                $dest_path,
+                $options
             );
             $summary['rows_pushed'] += (int) $object_summary['rows_pushed'];
             $summary['rows_skipped'] += (int) $object_summary['rows_skipped'];
@@ -362,7 +367,7 @@ class StageBridge_Database {
                 $id_chunks = array_chunk( $candidate_ids, $chunk );
                 foreach ( $id_chunks as $ids ) {
                     $rows = $this->get_rows_by_primary_keys( $source_table, $pk, $ids );
-                    $this->smart_push_row_batch( $rows, $pk, $source_table, $dest_table, $suffix, $table_baseline, $summary, $source_url, $dest_url, $source_path, $dest_path );
+                    $this->smart_push_row_batch( $rows, $pk, $source_table, $dest_table, $suffix, $table_baseline, $summary, $source_url, $dest_url, $source_path, $dest_path, $options );
                 }
                 continue;
             }
@@ -380,7 +385,7 @@ class StageBridge_Database {
                     ARRAY_A
                 );
                 if ( empty( $rows ) ) break;
-                $this->smart_push_row_batch( $rows, $pk, $source_table, $dest_table, $suffix, $table_baseline, $summary, $source_url, $dest_url, $source_path, $dest_path );
+                $this->smart_push_row_batch( $rows, $pk, $source_table, $dest_table, $suffix, $table_baseline, $summary, $source_url, $dest_url, $source_path, $dest_path, $options );
 
                 $offset += $chunk;
             } while ( count( $rows ) === $chunk );
@@ -409,7 +414,7 @@ class StageBridge_Database {
         return count( $tables );
     }
 
-    private function smart_push_row_batch( $rows, $pk, $source_table, $dest_table, $suffix, $table_baseline, &$summary, $source_url, $dest_url, $source_path, $dest_path ) {
+    private function smart_push_row_batch( $rows, $pk, $source_table, $dest_table, $suffix, $table_baseline, &$summary, $source_url, $dest_url, $source_path, $dest_path, $options = array() ) {
         global $wpdb;
         $dest_sql = stagebridge_sql_identifier( $dest_table );
         $pk_sql   = stagebridge_sql_identifier( $pk );
@@ -418,6 +423,11 @@ class StageBridge_Database {
         }
 
         foreach ( (array) $rows as $source_row ) {
+            if ( ! empty( $options['protect_woocommerce_data'] ) && StageBridge_WooCommerce::should_skip_smart_row( $suffix, $source_row ) ) {
+                $summary['rows_skipped']++;
+                continue;
+            }
+
             $row_id = (string) $source_row[ $pk ];
             $source_sig = $this->row_signature( $source_row, $source_url, $dest_url, $source_path, $dest_path );
             $base_sig   = isset( $table_baseline[ $row_id ] ) ? $table_baseline[ $row_id ] : '';
@@ -792,20 +802,7 @@ class StageBridge_Database {
             return array();
         }
 
-        $ids    = array();
-        $offset = 0;
-        $chunk  = 500;
-
-        do {
-            $rows = $wpdb->get_col(
-                $wpdb->prepare( 'SELECT ID FROM %i WHERE post_type <> %s AND post_status <> %s ORDER BY ID ASC LIMIT %d OFFSET %d', $posts_sql, 'revision', 'auto-draft', $chunk, $offset )
-            );
-            if ( empty( $rows ) ) break;
-            foreach ( $rows as $id ) {
-                $ids[] = (int) $id;
-            }
-            $offset += $chunk;
-        } while ( count( $rows ) === $chunk );
+        $ids = $this->get_post_object_ids( $prefix );
 
         $map = array();
         foreach ( $ids as $id ) {
@@ -822,7 +819,7 @@ class StageBridge_Database {
         return $map;
     }
 
-    private function smart_push_post_objects( $source_prefix, $dest_prefix, $baseline, $source_url, $dest_url, $source_path, $dest_path ) {
+    private function smart_push_post_objects( $source_prefix, $dest_prefix, $baseline, $source_url, $dest_url, $source_path, $dest_path, $options = array() ) {
         $summary = array(
             'rows_pushed'   => 0,
             'rows_skipped'  => 0,
@@ -835,6 +832,12 @@ class StageBridge_Database {
                 ? $baseline['content_objects']
                 : array()
         );
+        $protected_object_ids = $this->get_protected_post_object_id_map( $source_prefix ) + $this->get_protected_post_object_id_map( $dest_prefix );
+        foreach ( array_keys( $baseline_objects ) as $baseline_id ) {
+            if ( isset( $protected_object_ids[ (string) (int) $baseline_id ] ) ) {
+                unset( $baseline_objects[ $baseline_id ] );
+            }
+        }
         $baseline_time = isset( $baseline['created_at'] ) ? (string) $baseline['created_at'] : '';
 
         $baseline_identities = array();
@@ -968,6 +971,7 @@ class StageBridge_Database {
                 array(
                     'target_post_id' => $baseline_id,
                     'id_map'         => $source_to_target_ids,
+                    'protect_woocommerce_data' => ! empty( $options['protect_woocommerce_data'] ),
                 )
             );
             if ( false === $written ) {
@@ -999,6 +1003,7 @@ class StageBridge_Database {
                     array(
                         'target_post_id' => $source_id,
                         'id_map'         => $source_to_target_ids,
+                        'protect_woocommerce_data' => ! empty( $options['protect_woocommerce_data'] ),
                     )
                 );
                 if ( false === $written ) {
@@ -1046,6 +1051,7 @@ class StageBridge_Database {
                     array(
                         'insert_as_new' => true,
                         'id_map'        => $source_to_target_ids,
+                        'protect_woocommerce_data' => ! empty( $options['protect_woocommerce_data'] ),
                     )
                 );
                 if ( false === $written ) {
@@ -1078,15 +1084,45 @@ class StageBridge_Database {
         $posts_sql   = stagebridge_sql_identifier( $posts_table );
 
         if ( '' !== $posts_sql && $this->table_exists( $posts_table ) ) {
-            $rows = $wpdb->get_col(
-                $wpdb->prepare( 'SELECT ID FROM %i WHERE post_type <> %s AND post_status <> %s ORDER BY ID ASC', $posts_sql, 'revision', 'auto-draft' )
+            $rows = $wpdb->get_results(
+                $wpdb->prepare( 'SELECT ID, post_type FROM %i WHERE post_type <> %s AND post_status <> %s ORDER BY ID ASC', $posts_sql, 'revision', 'auto-draft' ),
+                ARRAY_A
             );
-            $ids = array_map( 'intval', (array) $rows );
+            foreach ( (array) $rows as $row ) {
+                if ( StageBridge_WooCommerce::is_protected_post_type( $row['post_type'] ) ) {
+                    continue;
+                }
+                $ids[] = (int) $row['ID'];
+            }
         }
 
         $ids = array_values( array_unique( array_filter( $ids ) ) );
         sort( $ids, SORT_NUMERIC );
         return $ids;
+    }
+
+    private function get_protected_post_object_id_map( $prefix ) {
+        global $wpdb;
+
+        $posts_table = stagebridge_sql_identifier( (string) $prefix . 'posts' );
+        if ( '' === $posts_table || ! $this->table_exists( (string) $prefix . 'posts' ) ) {
+            return array();
+        }
+
+        $types = StageBridge_WooCommerce::protected_post_types();
+        $ids = $wpdb->get_col(
+            $wpdb->prepare(
+                'SELECT ID FROM %i WHERE post_type IN (%s, %s, %s, %s, %s)',
+                $posts_table,
+                $types[0],
+                $types[1],
+                $types[2],
+                $types[3],
+                $types[4]
+            )
+        );
+
+        return array_fill_keys( array_map( 'strval', array_map( 'intval', (array) $ids ) ), true );
     }
 
     private function content_auxiliary_tables_changed( $source_prefix, $dest_prefix, $baseline ) {
@@ -1125,18 +1161,26 @@ class StageBridge_Database {
             return $this->get_post_object_ids( $prefix );
         }
 
-        $rows = $wpdb->get_col(
+        $rows = $wpdb->get_results(
             $wpdb->prepare(
-                'SELECT ID FROM %i WHERE post_type <> %s AND post_status <> %s AND (post_modified_gmt >= %s OR post_date_gmt >= %s) ORDER BY ID ASC',
+                'SELECT ID, post_type FROM %i WHERE post_type <> %s AND post_status <> %s AND (post_modified_gmt >= %s OR post_date_gmt >= %s) ORDER BY ID ASC',
                 $posts_sql,
                 'revision',
                 'auto-draft',
                 get_gmt_from_date( $baseline_time ),
                 get_gmt_from_date( $baseline_time )
-            )
+            ),
+            ARRAY_A
         );
 
-        $ids = array_values( array_unique( array_filter( array_map( 'intval', (array) $rows ) ) ) );
+        $ids = array();
+        foreach ( (array) $rows as $row ) {
+            if ( StageBridge_WooCommerce::is_protected_post_type( $row['post_type'] ) ) {
+                continue;
+            }
+            $ids[] = (int) $row['ID'];
+        }
+        $ids = array_values( array_unique( array_filter( $ids ) ) );
         sort( $ids, SORT_NUMERIC );
         return $ids;
     }
@@ -1222,7 +1266,7 @@ class StageBridge_Database {
                 ARRAY_A
             );
             if ( $post ) {
-                if ( ( isset( $post['post_type'] ) && 'revision' === $post['post_type'] ) || ( isset( $post['post_status'] ) && 'auto-draft' === $post['post_status'] ) ) {
+                if ( ( isset( $post['post_type'] ) && ( 'revision' === $post['post_type'] || StageBridge_WooCommerce::is_protected_post_type( $post['post_type'] ) ) ) || ( isset( $post['post_status'] ) && 'auto-draft' === $post['post_status'] ) ) {
                     return $object;
                 }
                 $object['post'] = $this->normalize_row_values( $post, $search_url, $replace_url, $search_path, $replace_path );
@@ -1245,14 +1289,33 @@ class StageBridge_Database {
         $terms_table = $prefix . 'term_relationships';
         $terms_sql   = stagebridge_sql_identifier( $terms_table );
         if ( '' !== $terms_sql && $this->table_exists( $terms_table ) ) {
-            $term_rows = $wpdb->get_results(
-                $wpdb->prepare( 'SELECT term_taxonomy_id, term_order FROM %i WHERE object_id = %d', $terms_sql, $post_id ),
-                ARRAY_A
-            );
+            $term_taxonomy_table = $prefix . 'term_taxonomy';
+            $term_taxonomy_sql   = stagebridge_sql_identifier( $term_taxonomy_table );
+            $terms_lookup_table  = $prefix . 'terms';
+            $terms_lookup_sql    = stagebridge_sql_identifier( $terms_lookup_table );
+            if ( '' !== $term_taxonomy_sql && '' !== $terms_lookup_sql && $this->table_exists( $term_taxonomy_table ) && $this->table_exists( $terms_lookup_table ) ) {
+                $term_rows = $wpdb->get_results(
+                    $wpdb->prepare(
+                        'SELECT tr.term_taxonomy_id, tr.term_order, tt.taxonomy, t.slug FROM %i AS tr LEFT JOIN %i AS tt ON tt.term_taxonomy_id = tr.term_taxonomy_id LEFT JOIN %i AS t ON t.term_id = tt.term_id WHERE tr.object_id = %d',
+                        $terms_sql,
+                        $term_taxonomy_sql,
+                        $terms_lookup_sql,
+                        $post_id
+                    ),
+                    ARRAY_A
+                );
+            } else {
+                $term_rows = $wpdb->get_results(
+                    $wpdb->prepare( 'SELECT term_taxonomy_id, term_order FROM %i WHERE object_id = %d', $terms_sql, $post_id ),
+                    ARRAY_A
+                );
+            }
             foreach ( (array) $term_rows as $row ) {
                 $object['terms'][] = array(
                     'term_taxonomy_id' => (string) $row['term_taxonomy_id'],
                     'term_order'       => (string) $row['term_order'],
+                    'taxonomy'         => isset( $row['taxonomy'] ) ? (string) $row['taxonomy'] : '',
+                    'slug'             => isset( $row['slug'] ) ? (string) $row['slug'] : '',
                 );
             }
             usort( $object['terms'], array( $this, 'sort_assoc_rows' ) );
@@ -1268,6 +1331,7 @@ class StageBridge_Database {
             'target_post_id' => (int) $post_id,
             'insert_as_new'  => false,
             'id_map'         => array(),
+            'protect_woocommerce_data' => true,
         ) );
 
         $source = $this->read_post_object( $source_prefix, $post_id, $source_url, $dest_url, $source_path, $dest_path );
@@ -1278,6 +1342,7 @@ class StageBridge_Database {
         $source_post_id = (int) $post_id;
         $target_post_id = max( 0, (int) $options['target_post_id'] );
         $id_map         = is_array( $options['id_map'] ) ? $options['id_map'] : array();
+        $existing_target = $target_post_id > 0 ? $this->read_post_object( $dest_prefix, $target_post_id ) : array();
 
         $posts_table = $dest_prefix . 'posts';
         $post_row    = $source['post'];
@@ -1319,8 +1384,21 @@ class StageBridge_Database {
 
         $postmeta_table = $dest_prefix . 'postmeta';
         if ( $this->table_exists( $postmeta_table ) ) {
+            $meta_to_write = $source['meta'];
+            $is_product = isset( $source['post']['post_type'] ) && in_array( $source['post']['post_type'], array( 'product', 'product_variation' ), true );
+            if ( ! empty( $options['protect_woocommerce_data'] ) && empty( $options['insert_as_new'] ) && $is_product && ! empty( $existing_target['post'] ) ) {
+                $meta_to_write = array_values( array_filter( $meta_to_write, function( $meta ) {
+                    return ! StageBridge_WooCommerce::is_protected_product_meta_key( isset( $meta['meta_key'] ) ? $meta['meta_key'] : '' );
+                } ) );
+                foreach ( (array) $existing_target['meta'] as $meta ) {
+                    if ( StageBridge_WooCommerce::is_protected_product_meta_key( isset( $meta['meta_key'] ) ? $meta['meta_key'] : '' ) ) {
+                        $meta_to_write[] = $meta;
+                    }
+                }
+            }
+
             $wpdb->delete( $postmeta_table, array( 'post_id' => $target_post_id ) );
-            foreach ( $source['meta'] as $meta ) {
+            foreach ( $meta_to_write as $meta ) {
                 $meta_value = isset( $meta['meta_value'] ) ? $meta['meta_value'] : '';
                 $meta_value = $this->remap_post_object_meta_value(
                     isset( $meta['meta_key'] ) ? $meta['meta_key'] : '',
@@ -1337,13 +1415,43 @@ class StageBridge_Database {
 
         $terms_table = $dest_prefix . 'term_relationships';
         if ( $this->table_exists( $terms_table ) ) {
+            $terms_to_write = $source['terms'];
+            $is_product = isset( $source['post']['post_type'] ) && in_array( $source['post']['post_type'], array( 'product', 'product_variation' ), true );
+            if ( ! empty( $options['protect_woocommerce_data'] ) && empty( $options['insert_as_new'] ) && $is_product && ! empty( $existing_target['post'] ) ) {
+                $terms_to_write = array_values( array_filter( $terms_to_write, function( $term ) {
+                    return ! StageBridge_WooCommerce::is_protected_product_term(
+                        isset( $term['taxonomy'] ) ? $term['taxonomy'] : '',
+                        isset( $term['slug'] ) ? $term['slug'] : ''
+                    );
+                } ) );
+                foreach ( (array) $existing_target['terms'] as $term ) {
+                    if ( StageBridge_WooCommerce::is_protected_product_term(
+                        isset( $term['taxonomy'] ) ? $term['taxonomy'] : '',
+                        isset( $term['slug'] ) ? $term['slug'] : ''
+                    ) ) {
+                        $terms_to_write[] = $term;
+                    }
+                }
+            }
+
             $wpdb->delete( $terms_table, array( 'object_id' => $target_post_id ) );
-            foreach ( $source['terms'] as $term ) {
+            foreach ( $terms_to_write as $term ) {
                 $wpdb->insert( $terms_table, array(
                     'object_id'        => $target_post_id,
                     'term_taxonomy_id' => (int) $term['term_taxonomy_id'],
                     'term_order'       => (int) $term['term_order'],
                 ) );
+            }
+        }
+
+        if ( isset( $is_product ) && $is_product && function_exists( 'wc_get_product' ) ) {
+            clean_post_cache( $target_post_id );
+            if ( function_exists( 'wc_delete_product_transients' ) ) {
+                wc_delete_product_transients( $target_post_id );
+            }
+            $product = wc_get_product( $target_post_id );
+            if ( $product ) {
+                $product->save();
             }
         }
 
@@ -1404,7 +1512,30 @@ class StageBridge_Database {
             return '';
         }
 
-        return md5( wp_json_encode( $object ) );
+        $signature_object = $this->post_object_signature_data( $object );
+
+        return md5( wp_json_encode( $signature_object ) );
+    }
+
+    private function post_object_signature_data( $object ) {
+        $signature_object = $object;
+        $post_type = isset( $signature_object['post']['post_type'] ) ? $signature_object['post']['post_type'] : '';
+        if ( in_array( $post_type, array( 'product', 'product_variation' ), true ) ) {
+            // Stock-only WooCommerce updates refresh these timestamps. Stock is
+            // preserved separately, so they must not create a content conflict.
+            unset( $signature_object['post']['post_modified'], $signature_object['post']['post_modified_gmt'] );
+            $signature_object['meta'] = array_values( array_filter( (array) $signature_object['meta'], function( $meta ) {
+                return ! StageBridge_WooCommerce::is_protected_product_meta_key( isset( $meta['meta_key'] ) ? $meta['meta_key'] : '' );
+            } ) );
+            $signature_object['terms'] = array_values( array_filter( (array) $signature_object['terms'], function( $term ) {
+                return ! StageBridge_WooCommerce::is_protected_product_term(
+                    isset( $term['taxonomy'] ) ? $term['taxonomy'] : '',
+                    isset( $term['slug'] ) ? $term['slug'] : ''
+                );
+            } ) );
+        }
+
+        return $signature_object;
     }
 
     private function post_object_identity_from_object( $object ) {
@@ -2404,7 +2535,7 @@ class StageBridge_Database {
     /**
      * Import a SQL file by splitting on ';' and executing each statement.
      */
-    public function import_sql( $sql_file ) {
+    public function import_sql( $sql_file, &$import_state = null ) {
         // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- Restore executes SQL generated by this plugin's backup exporter.
         global $wpdb;
         if ( ! file_exists( $sql_file ) ) {
@@ -2414,11 +2545,36 @@ class StageBridge_Database {
         $sql     = stagebridge_read_local_file( $sql_file );
         $sql     = $this->recover_export_placeholder_tokens( $sql );
         $queries = $this->split_sql_statements( $sql );
+        if ( ! is_array( $import_state ) ) {
+            $import_state = array();
+        }
+        if ( empty( $import_state['prepared_tables'] ) || ! is_array( $import_state['prepared_tables'] ) ) {
+            $import_state['prepared_tables'] = array();
+        }
 
         $wpdb->query( 'SET FOREIGN_KEY_CHECKS=0' );
         foreach ( $queries as $query ) {
             if ( empty( $query ) || strpos( $query, '--' ) === 0 ) continue;
             $query  = $this->normalize_export_insert_identifiers( $query );
+            $query_table = $this->get_import_query_table( $query );
+            $is_insert   = 1 === preg_match( '/\A\s*INSERT\s+INTO\b/i', $query );
+
+            if ( $is_insert && '' !== $query_table && empty( $import_state['prepared_tables'][ $query_table ] ) ) {
+                $table_sql = stagebridge_sql_identifier( $query_table );
+                $cleared   = '' === $table_sql ? false : $wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', $table_sql ) );
+                if ( false === $cleared || $wpdb->last_error ) {
+                    $message = 'SQL import failed while preparing table ' . $query_table . ': ' . $wpdb->last_error;
+                    StageBridge_Logger::log( $message, 'error', 'db_import' );
+                    $wpdb->query( 'SET FOREIGN_KEY_CHECKS=1' );
+                    return new WP_Error( 'sql_import_prepare_failed', $message );
+                }
+                $import_state['prepared_tables'][ $query_table ] = true;
+            }
+
+            if ( $is_insert ) {
+                $query = preg_replace( '/\A(\s*)INSERT\s+INTO\b/i', '$1REPLACE INTO', $query, 1 );
+            }
+
             $result = $wpdb->query( $query );
             if ( false === $result || $wpdb->last_error ) {
                 $message = 'SQL import failed: ' . $wpdb->last_error;
@@ -2427,11 +2583,32 @@ class StageBridge_Database {
                 $wpdb->query( 'SET FOREIGN_KEY_CHECKS=1' );
                 return new WP_Error( 'sql_import_failed', $message . ' Query: ' . $snippet );
             }
+
+            if (
+                '' !== $query_table &&
+                1 === preg_match( '/\A\s*(?:DROP\s+TABLE|CREATE\s+TABLE)\b/i', $query )
+            ) {
+                $import_state['prepared_tables'][ $query_table ] = true;
+            }
         }
         $wpdb->query( 'SET FOREIGN_KEY_CHECKS=1' );
         // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
 
         return true;
+    }
+
+    private function get_import_query_table( $query ) {
+        $matched = preg_match(
+            '/\A\s*(?:INSERT\s+INTO|DROP\s+TABLE(?:\s+IF\s+EXISTS)?|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?)\s+(?:`([^`]+)`|([A-Za-z0-9_]+))/i',
+            (string) $query,
+            $matches
+        );
+        if ( 1 !== $matched ) {
+            return '';
+        }
+
+        $table = ! empty( $matches[1] ) ? $matches[1] : ( $matches[2] ?? '' );
+        return stagebridge_sql_identifier( $table );
     }
 
     /**

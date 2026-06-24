@@ -619,6 +619,8 @@ function stagebridge_modal_append_report( report ) {
     if ( report.database_skipped ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'Database skipped.' );
     if ( report.conflicted_files_skipped ) stagebridge_modal_append_log( stagebridge_time(), 'warning', 'Conflicted files skipped: ' + report.conflicted_files_skipped );
     if ( report.force_overwrite ) stagebridge_modal_append_log( stagebridge_time(), 'warning', 'Force overwrite was enabled for this push.' );
+    if ( report.woocommerce_protected ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'WooCommerce protection kept live store data on production.' );
+    if ( report.woocommerce_tables_protected ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'Protected WooCommerce tables skipped: ' + report.woocommerce_tables_protected );
     if ( report.production_locked ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'Production was locked during push.' );
     if ( report.db_rows_pushed ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'Content rows pushed: ' + report.db_rows_pushed );
     if ( report.db_rows_skipped ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'Production content preserved: ' + report.db_rows_skipped );
@@ -679,6 +681,7 @@ function stagebridge_selector_show_preview( preview, onContinue ) {
     var summary = document.getElementById( 'stagebridge-sel-summary' );
     var files = preview.files || {};
     var db = preview.database || {};
+    var woo = preview.woocommerce || {};
     var conflicts = files.conflicts || {};
     var isPush = preview.operation === 'push';
     var conflictCount = conflicts.both_changed || 0;
@@ -695,7 +698,10 @@ function stagebridge_selector_show_preview( preview, onContinue ) {
                 ( isPush ? stagebridge_preview_tile( 'File conflicts', conflictCount ) : '' ) +
                 stagebridge_preview_tile( 'Tables selected', db.total || 0 ) +
                 stagebridge_preview_tile( 'Changed tables', db.changed || 0 ) +
+                ( isPush && woo.detected ? stagebridge_preview_tile( 'Live orders protected', woo.orders || 0 ) : '' ) +
+                ( isPush && woo.detected ? stagebridge_preview_tile( 'Customers protected', woo.customers || 0 ) : '' ) +
             '</div>' +
+            ( isPush && woo.detected ? stagebridge_preview_woocommerce_html( woo ) : '' ) +
             ( isPush ? stagebridge_preview_conflicts_html( conflicts ) : '' ) +
             stagebridge_preview_examples_html( 'File changes shown', ( files.examples || [] ).slice( 0, 8 ), function( item ) {
                 return item.type + ': ' + item.path;
@@ -710,6 +716,13 @@ function stagebridge_selector_show_preview( preview, onContinue ) {
             ? 'Conflicted files will be skipped to protect production changes.'
             : 'Review the preview, then continue or go back.';
     }
+}
+
+function stagebridge_preview_woocommerce_html( woo ) {
+    var storage = woo.hpos ? 'HPOS order storage detected.' : 'Legacy order storage detected.';
+    return '<div class="stagebridge-preview-woocommerce"><strong>WooCommerce protection is on.</strong> ' +
+        'Live orders, customers, stock, sessions, and payment settings will stay on production. ' +
+        stagebridge_escape_html( storage ) + '</div>';
 }
 
 function stagebridge_preview_tile( label, value ) {
@@ -1394,6 +1407,21 @@ function stagebridge_time() {
            ( '0' + d.getSeconds() ).slice(-2);
 }
 
+function stagebridge_update_live_store_consent() {
+    var force = document.getElementById( 'stagebridge-push-force-overwrite' );
+    var option = document.getElementById( 'stagebridge-live-store-option' );
+    var consent = document.getElementById( 'stagebridge-push-include-live-store-data' );
+    var pushDatabase = document.getElementById( 'stagebridge-push-db' );
+    var confirmButton = document.getElementById( 'stagebridge-push-go' );
+
+    if ( ! option || ! consent ) return;
+
+    var forceEnabled = !! ( force && force.checked && ( ! pushDatabase || pushDatabase.checked ) );
+    option.style.display = forceEnabled ? 'block' : 'none';
+    if ( ! forceEnabled ) consent.checked = false;
+    if ( confirmButton ) confirmButton.disabled = forceEnabled && ! consent.checked;
+}
+
 /* ----------------------------------------------------------------
    DOM ready
    ---------------------------------------------------------------- */
@@ -1413,6 +1441,13 @@ document.addEventListener( 'DOMContentLoaded', function() {
         logToggle.addEventListener( 'click', stagebridge_modal_toggle_log );
     }
 
+    var forceOverwrite = document.getElementById( 'stagebridge-push-force-overwrite' );
+    var liveStoreConsent = document.getElementById( 'stagebridge-push-include-live-store-data' );
+    var pushDatabase = document.getElementById( 'stagebridge-push-db' );
+    if ( forceOverwrite ) forceOverwrite.addEventListener( 'change', stagebridge_update_live_store_consent );
+    if ( liveStoreConsent ) liveStoreConsent.addEventListener( 'change', stagebridge_update_live_store_consent );
+    if ( pushDatabase ) pushDatabase.addEventListener( 'change', stagebridge_update_live_store_consent );
+
     /* Delegated click handler */
     document.body.addEventListener( 'click', function( e ) {
         try {
@@ -1422,6 +1457,7 @@ document.addEventListener( 'DOMContentLoaded', function() {
                 var pf     = document.getElementById( 'stagebridge-push-files' );
                 var pd     = document.getElementById( 'stagebridge-push-db' );
                 var fo     = document.getElementById( 'stagebridge-push-force-overwrite' );
+                var liveStore = document.getElementById( 'stagebridge-push-include-live-store-data' );
                 var pb     = document.getElementById( 'stagebridge-push-pre-backup' );
                 var ep     = document.getElementById( 'stagebridge-push-excluded-paths' );
                 var st     = document.getElementById( 'stagebridge-push-selected-tables' );
@@ -1432,6 +1468,7 @@ document.addEventListener( 'DOMContentLoaded', function() {
                     push_files:      pf && pf.checked ? 1 : 0,
                     push_db:         pd && pd.checked ? 1 : 0,
                     force_overwrite: fo && fo.checked ? 1 : 0,
+                    include_live_store_data: liveStore && liveStore.checked ? 1 : 0,
                     take_pre_backup: ! pb || pb.checked,
                     excluded_paths:  ep ? ep.value : '[]',
                     selected_tables: st ? st.value : '',
@@ -1521,10 +1558,15 @@ document.addEventListener( 'DOMContentLoaded', function() {
                     var epInput = document.getElementById( 'stagebridge-push-excluded-paths' );
                     var stInput = document.getElementById( 'stagebridge-push-selected-tables' );
                     var forceInput = document.getElementById( 'stagebridge-push-force-overwrite' );
+                    var liveStoreInput = document.getElementById( 'stagebridge-push-include-live-store-data' );
+                    var liveStoreOption = document.getElementById( 'stagebridge-live-store-option' );
                     var backupInput = document.getElementById( 'stagebridge-push-pre-backup' );
                     if ( epInput ) epInput.value = JSON.stringify( excludedPaths );
                     if ( stInput ) stInput.value = selectedTables !== null ? JSON.stringify( selectedTables ) : '';
                     if ( forceInput ) forceInput.checked = false;
+                    if ( liveStoreInput ) liveStoreInput.checked = false;
+                    if ( liveStoreOption ) liveStoreOption.style.display = 'none';
+                    stagebridge_update_live_store_consent();
                     if ( backupInput ) backupInput.checked = true;
 
                     stagebridge_selector_close();

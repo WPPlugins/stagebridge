@@ -209,6 +209,16 @@ class StageBridge_Progress {
         delete_transient( self::TRANSIENT );
     }
 
+    /** Restore progress after a raw database import has replaced the options table. */
+    public static function restore_snapshot( $data ) {
+        if ( ! is_array( $data ) || empty( $data['operation'] ) ) {
+            return;
+        }
+
+        $data['updated'] = current_time( 'mysql' );
+        set_transient( self::TRANSIENT, $data, self::TTL );
+    }
+
     private static function normalise_phase( $phase = array() ) {
         $phase = is_array( $phase ) ? $phase : array();
         $labels = array();

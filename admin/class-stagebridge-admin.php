@@ -529,6 +529,7 @@ class StageBridge_Admin {
                     'excluded_paths'  => $excluded_paths,
                     'selected_tables' => $selected_tables,
                     'force_overwrite' => $this->post_bool( 'force_overwrite' ),
+                    'include_live_store_data' => $this->post_bool( 'include_live_store_data' ),
                     'skip_pre_backup' => $this->post_bool( 'skip_pre_backup' ),
                     'pre_backup_id'   => $this->post_text( 'pre_backup_id' ),
                 ) );
@@ -557,6 +558,7 @@ class StageBridge_Admin {
                     'excluded_paths'  => $excluded_paths,
                     'selected_tables' => $selected_tables,
                     'force_overwrite' => $this->post_bool( 'force_overwrite' ),
+                    'include_live_store_data' => $this->post_bool( 'include_live_store_data' ),
                     'skip_pre_backup' => $this->post_bool( 'skip_pre_backup' ),
                     'pre_backup_id'   => $this->post_text( 'pre_backup_id' ),
                 ) );
@@ -936,6 +938,7 @@ class StageBridge_Admin {
         StageBridge_Progress::phase( 2, 3, 'Deleting staging tables', array( 'Deleting staging files', 'Deleting staging tables', 'Updating metadata' ) );
         StageBridge_Progress::update( 'Deleting staging database tables...', 65, 100 );
         $db = new StageBridge_Database();
+        $woocommerce = $is_push ? StageBridge_WooCommerce::get_summary( $dest_prefix ) : array( 'detected' => false );
         $db->drop_tables( $staging_pref );
         StageBridge_Progress::log( 'Staging database tables deleted.', 'warning', 'admin' );
 
@@ -1080,6 +1083,7 @@ class StageBridge_Admin {
         $dest_dir      = $is_push ? $this->get_source_base_path( 'production' ) : $this->get_source_base_path( 'staging' );
         $source_prefix = $is_push ? $this->get_source_db_prefix( 'staging' ) : $this->get_source_db_prefix( 'production' );
         $dest_prefix   = $is_push ? $this->get_source_db_prefix( 'production' ) : $this->get_source_db_prefix( 'staging' );
+        $woocommerce   = StageBridge_WooCommerce::get_summary( $is_push ? $dest_prefix : $source_prefix );
 
         $fs = new StageBridge_Filesystem();
         $excludes = $fs->prepare_excludes( $source_dir, array_merge(
@@ -1114,6 +1118,9 @@ class StageBridge_Admin {
             $changed_tables = array();
         } else {
             $tables = null === $selected_tables ? $db->get_tables( $source_prefix ) : (array) $selected_tables;
+            if ( $is_push && ! empty( $woocommerce['detected'] ) ) {
+                $tables = StageBridge_WooCommerce::filter_protected_tables( $tables, $source_prefix );
+            }
             $table_total = count( $tables );
             $changed_tables = $db->get_changed_tables( $source_prefix, $dest_prefix, $tables );
         }
@@ -1126,6 +1133,7 @@ class StageBridge_Admin {
                 'changed'  => count( $changed_tables ),
                 'examples' => array_slice( array_values( $changed_tables ), 0, 12 ),
             ),
+            'woocommerce' => $woocommerce,
         );
     }
 
@@ -1174,6 +1182,9 @@ class StageBridge_Admin {
         // Checkboxes.
         update_option( 'stagebridge_notify_email_enabled',     $this->post_bool( 'stagebridge_notify_email_enabled' ) );
         update_option( 'stagebridge_staging_password_enabled', $this->post_bool( 'stagebridge_staging_password_enabled' ) );
+        update_option( 'stagebridge_staging_block_emails',     $this->post_bool( 'stagebridge_staging_block_emails' ) );
+        update_option( 'stagebridge_staging_block_webhooks',   $this->post_bool( 'stagebridge_staging_block_webhooks' ) );
+        update_option( 'stagebridge_staging_pause_actions',    $this->post_bool( 'stagebridge_staging_pause_actions' ) );
 
         // Exclusions (newline-separated textarea -> array).
         if ( isset( $_POST['stagebridge_excludes'] ) ) {

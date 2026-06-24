@@ -231,6 +231,7 @@ class StageBridge_Sync {
                 StageBridge_Progress::fail( $replace_result->get_error_message() );
                 return $replace_result;
             }
+            StageBridge_WooCommerce::preserve_staging_identity( $prod_prefix, $staging_prefix );
             StageBridge_Progress::log( 'URL replacement complete.', 'info', 'sync' );
             StageBridge_Progress::update( 'Database sync complete.', 88, 100, 100 );
         } else {
@@ -382,6 +383,11 @@ class StageBridge_Sync {
                 '',
                 $config
             );
+            $config = preg_replace(
+                "/define\s*\(\s*['\"]WP_ENVIRONMENT_TYPE['\"]\s*,\s*[^)]+\)\s*;[^\n]*/",
+                '',
+                $config
+            );
 
             // Inject correct staging constants.
             $staging_defs = "/** StageBridge: staging environment settings */\n";
@@ -391,6 +397,7 @@ class StageBridge_Sync {
             $staging_defs .= "define( 'STAGEBRIDGE_PRODUCTION_PREFIX', '" . addslashes( $prod_prefix ) . "' );\n";
             $staging_defs .= "define( 'WP_SITEURL', '{$staging_url}' );\n";
             $staging_defs .= "define( 'WP_HOME',    '{$staging_url}' );\n";
+            $staging_defs .= "define( 'WP_ENVIRONMENT_TYPE', 'staging' );\n";
 
             if ( strpos( $config, "/* That's all" ) !== false ) {
                 $config = str_replace(

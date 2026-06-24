@@ -20,6 +20,10 @@ $stagebridge_prod_url        = $stagebridge_is_staging
 
 $stagebridge_backup  = new StageBridge_Backup();
 $stagebridge_backups = $stagebridge_backup->list_backups();
+$stagebridge_prod_prefix = $stagebridge_is_staging && defined( 'STAGEBRIDGE_PRODUCTION_PREFIX' )
+    ? STAGEBRIDGE_PRODUCTION_PREFIX
+    : $GLOBALS['wpdb']->prefix;
+$stagebridge_woocommerce = StageBridge_WooCommerce::get_summary( $stagebridge_prod_prefix );
 ?>
 <div class="wrap stagebridge-wrap">
 
@@ -101,11 +105,24 @@ $stagebridge_backups = $stagebridge_backup->list_backups();
                             <label><input type="checkbox" id="stagebridge-push-db"    checked> Push Database</label>
                             <label><input type="checkbox" id="stagebridge-push-pre-backup" checked> Take safety backup before push</label>
                         </div>
+                        <?php if ( ! empty( $stagebridge_woocommerce['detected'] ) ) : ?>
+                        <div class="stagebridge-woocommerce-protection">
+                            <strong>WooCommerce protection is on</strong>
+                            <span><?php echo esc_html( number_format_i18n( $stagebridge_woocommerce['orders'] ) ); ?> order records and <?php echo esc_html( number_format_i18n( $stagebridge_woocommerce['customers'] ) ); ?> customer records detected. Live orders, customers, stock, sessions, and payment settings stay on production during a Safe Push. <?php echo esc_html( $stagebridge_woocommerce['hpos'] ? 'HPOS detected.' : 'Legacy order storage detected.' ); ?></span>
+                        </div>
+                        <?php endif; ?>
                         <label class="stagebridge-force-overwrite-option">
                             <input type="checkbox" id="stagebridge-push-force-overwrite">
                             Force overwrite production changes
                             <span>Warning: this turns off safe push conflict protection and replaces matching production files/database data with staging. Use only when you are sure staging should win.</span>
                         </label>
+                        <?php if ( ! empty( $stagebridge_woocommerce['detected'] ) ) : ?>
+                        <label class="stagebridge-live-store-option" id="stagebridge-live-store-option" style="display:none;">
+                            <input type="checkbox" id="stagebridge-push-include-live-store-data">
+                            I understand that live store data may be replaced
+                            <span>This includes production orders, customers, stock, sessions, webhooks, scheduled actions, and payment settings. A Force Overwrite cannot start until you confirm this separately.</span>
+                        </label>
+                        <?php endif; ?>
                         <input type="hidden" id="stagebridge-push-token" value="">
                         <input type="hidden" id="stagebridge-push-excluded-paths" value="[]">
                         <input type="hidden" id="stagebridge-push-selected-tables" value="">
