@@ -98,6 +98,7 @@ $stagebridge_woocommerce = StageBridge_WooCommerce::get_summary( $stagebridge_pr
 
                 <div class="stagebridge-push-confirm" id="stagebridge-push-confirm" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="stagebridge-push-confirm-title">
                     <div class="stagebridge-confirm-box">
+                        <button type="button" class="stagebridge-push-confirm-close" id="stagebridge-push-confirm-close" aria-label="Close push confirmation">&times;</button>
                         <h3 id="stagebridge-push-confirm-title">Confirm Push to Production</h3>
                         <p><strong>Safe push by default:</strong> StageBridge will push selected staging changes while protecting production files and database data that changed since the last clone, sync, or push.</p>
                         <div class="stagebridge-confirm-options">

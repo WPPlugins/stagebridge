@@ -59,10 +59,18 @@ class StageBridge_Scheduler {
     /** Callback fired by WP-Cron. */
     public function run_scheduled_backup() {
         StageBridge_Logger::log( 'Scheduled backup triggered.', 'info', 'scheduler' );
+        $owner = 'scheduled_backup_' . wp_generate_password( 10, false );
+        $operation_lock = new StageBridge_Operation_Lock();
+        $lock_result = $operation_lock->acquire( 'scheduled backup', $owner );
+        if ( is_wp_error( $lock_result ) ) {
+            StageBridge_Logger::log( 'Scheduled backup deferred: ' . $lock_result->get_error_message(), 'warning', 'scheduler' );
+            return;
+        }
         $backup = new StageBridge_Backup();
 
         $type = get_option( 'stagebridge_backup_type', 'full' );
         $manifest = $backup->create( $type, 'Scheduled ' . ucfirst( $type ) . ' Backup', 'production' );
+        $operation_lock->release( $owner );
 
         if ( is_wp_error( $manifest ) ) {
             StageBridge_Logger::log( 'Scheduled backup failed: ' . $manifest->get_error_message(), 'error', 'scheduler' );

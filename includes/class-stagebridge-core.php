@@ -20,8 +20,8 @@ class StageBridge_Core {
         add_action( 'wp_enqueue_scripts',  array( $this, 'staging_toolbar_css' ) );
         add_action( 'admin_enqueue_scripts', array( $this, 'staging_toolbar_css' ) );
         add_action( 'admin_init',      array( $this, 'maybe_normalize_production_staging_options' ) );
-
-        add_action( 'init', array( $this, 'maybe_repair_current_user_access' ), 1 );
+        add_action( 'template_redirect', array( $this, 'maybe_show_operation_maintenance' ), 0 );
+        add_action( 'admin_init', array( $this, 'maybe_show_operation_maintenance' ), 0 );
 
         add_filter( 'pre_wp_mail', array( $this, 'maybe_block_staging_email' ), 10, 2 );
         add_filter( 'woocommerce_webhook_should_deliver', array( $this, 'maybe_block_staging_webhook' ), 10, 3 );
@@ -117,6 +117,24 @@ class StageBridge_Core {
         if ( '' !== $state_table ) {
             $wpdb->query( $wpdb->prepare( 'DROP TABLE IF EXISTS %i', $state_table ) );
         }
+    }
+
+    public function maybe_show_operation_maintenance() {
+        if ( wp_doing_ajax() || ( is_admin() && current_user_can( 'manage_options' ) ) ) {
+            return;
+        }
+        $state = ( new StageBridge_Operation_Lock() )->read();
+        $current_environment = defined( 'STAGEBRIDGE_IS_STAGING' ) && STAGEBRIDGE_IS_STAGING ? 'staging' : 'production';
+        if ( empty( $state['operation'] ) || 'restore_' . $current_environment !== sanitize_key( $state['operation'] ) ) {
+            return;
+        }
+        status_header( 503 );
+        header( 'Retry-After: 60' );
+        wp_die(
+            esc_html__( 'This site is briefly unavailable while a verified backup is restored. Please try again shortly.', 'stagebridge' ),
+            esc_html__( 'Maintenance in progress', 'stagebridge' ),
+            array( 'response' => 503 )
+        );
     }
 
     // ----------------------------------------------------------------
@@ -231,32 +249,6 @@ class StageBridge_Core {
         }
 
         remove_all_actions( 'action_scheduler_run_queue' );
-    }
-
-    public function maybe_repair_current_user_access() {
-        if ( defined( 'STAGEBRIDGE_IS_STAGING' ) && STAGEBRIDGE_IS_STAGING ) return;
-
-        $user = wp_get_current_user();
-        if ( ! $user || ! $user->exists() ) return;
-        if ( current_user_can( 'manage_options' ) ) return;
-
-        global $wpdb;
-
-        $staging_prefix = get_option( 'stagebridge_staging_prefix', 'stg_' );
-        $staging_caps   = get_user_meta( $user->ID, $staging_prefix . 'capabilities', true );
-        $staging_level  = get_user_meta( $user->ID, $staging_prefix . 'user_level', true );
-
-        if ( empty( $staging_caps ) || ! is_array( $staging_caps ) || empty( $staging_caps['administrator'] ) ) {
-            return;
-        }
-
-        update_user_meta( $user->ID, $wpdb->prefix . 'capabilities', $staging_caps );
-        update_user_meta( $user->ID, $wpdb->prefix . 'user_level', $staging_level ? $staging_level : 10 );
-
-        $db = new StageBridge_Database();
-        $db->repair_user_capabilities( $staging_prefix, $wpdb->prefix, $user->ID );
-
-        StageBridge_Logger::log( 'Recovered current user production admin capabilities after database push.', 'warning', 'core' );
     }
 
     // ----------------------------------------------------------------
@@ -529,7 +521,7 @@ class StageBridge_Core {
     }
 
     private function get_autologin_file( $site_root, $token ) {
-        return $this->get_autologin_dir( $site_root ) . '/' . hash( 'sha256', $token ) . '.json';
+        return $this->get_autologin_dir( $site_root ) . '/' . hash( 'sha256', $token ) . '.php';
     }
 
     private function store_autologin_token( $staging_dir, $token, $data ) {
@@ -544,7 +536,7 @@ class StageBridge_Core {
 
         return stagebridge_write_local_file(
             $this->get_autologin_file( $staging_dir, $token ),
-            wp_json_encode( $data )
+            "<?php exit; ?>\n" . wp_json_encode( $data )
         );
     }
 
@@ -552,7 +544,7 @@ class StageBridge_Core {
         $file = $this->get_autologin_file( $site_root, $token );
         if ( ! file_exists( $file ) ) return false;
 
-        $data = wp_json_file_decode( $file, array( 'associative' => true ) );
+        $data = $this->read_autologin_token_file( $file );
         wp_delete_file( $file ); // single-use, even for expired or malformed files.
 
         if ( ! is_array( $data ) || empty( $data['token_sha256'] ) || empty( $data['expires'] ) ) {
@@ -570,12 +562,26 @@ class StageBridge_Core {
     }
 
     private function prune_autologin_tokens( $dir ) {
-        foreach ( glob( trailingslashit( $dir ) . '*.json' ) ?: array() as $file ) {
-            $data = wp_json_file_decode( $file, array( 'associative' => true ) );
+        foreach ( glob( trailingslashit( $dir ) . '*.php' ) ?: array() as $file ) {
+            if ( 'index.php' === wp_basename( $file ) ) {
+                continue;
+            }
+            $data = $this->read_autologin_token_file( $file );
             if ( ! is_array( $data ) || empty( $data['expires'] ) || time() > (int) $data['expires'] ) {
                 wp_delete_file( $file );
             }
         }
+    }
+
+    private function read_autologin_token_file( $file ) {
+        $contents = stagebridge_read_local_file( $file );
+        $newline  = strpos( $contents, "\n" );
+        if ( false === $newline || '<?php exit; ?>' !== trim( substr( $contents, 0, $newline ) ) ) {
+            return array();
+        }
+
+        $data = json_decode( substr( $contents, $newline + 1 ), true );
+        return is_array( $data ) ? $data : array();
     }
 
     private function get_autologin_htaccess() {

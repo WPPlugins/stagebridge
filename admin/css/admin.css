@@ -245,7 +245,24 @@
     width: 100%;
     max-width: 460px;
     overflow: hidden;
+    position: relative;
 }
+.stagebridge-push-confirm-close {
+    position: absolute;
+    top: 10px;
+    right: 12px;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--stagebridge-muted);
+    font-size: 24px;
+    line-height: 32px;
+    cursor: pointer;
+}
+.stagebridge-push-confirm-close:hover { color: var(--stagebridge-text); }
+.stagebridge-push-confirm-close:focus-visible { outline: 2px solid var(--stagebridge-primary); outline-offset: 2px; }
 .stagebridge-confirm-box h3 {
     margin: 0;
     padding: 18px 22px 14px;
@@ -579,7 +596,8 @@
     animation: stagebridge-spin .75s linear infinite;
 }
 .stagebridge-pm-check,
-.stagebridge-pm-error-icon {
+.stagebridge-pm-error-icon,
+.stagebridge-pm-warning-icon {
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
@@ -591,6 +609,7 @@
 }
 .stagebridge-pm-check { background: #059669; }
 .stagebridge-pm-error-icon { background: #dc2626; }
+.stagebridge-pm-warning-icon { background: #d97706; }
 .stagebridge-pm-heading {
     flex: 1;
     min-width: 0;

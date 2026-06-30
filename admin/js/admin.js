@@ -33,7 +33,8 @@ var stagebridge_modalPhaseComplete = false;
 var stagebridge_retryStreak = {};
 var stagebridge_retryDefaults = {
     attempts: ( typeof StageBridge !== 'undefined' && StageBridge.retry_attempts ) ? parseInt( StageBridge.retry_attempts, 10 ) : 3,
-    delay: 3000
+    delay: 3000,
+    timeout: 600000
 };
 var stagebridge_batchCooldown = ( typeof StageBridge !== 'undefined' && StageBridge.batch_cooldown !== undefined )
     ? parseInt( StageBridge.batch_cooldown, 10 )
@@ -89,6 +90,7 @@ function stagebridge_post( params, options ) {
     options = options || {};
     var maxAttempts = options.retries === 0 ? 1 : ( options.retries || stagebridge_retryDefaults.attempts );
     var retryDelay  = options.retryDelay || stagebridge_retryDefaults.delay;
+    var timeoutMs   = options.timeout || stagebridge_retryDefaults.timeout;
     var silent      = !! options.silent;
     var retryKey    = ( options.retryKey || params.action || 'request' );
     var body = new URLSearchParams();
@@ -96,11 +98,24 @@ function stagebridge_post( params, options ) {
     var bodyString = body.toString();
 
     function attempt( attemptNumber ) {
-        return fetch( StageBridge.ajax_url, {
+        var controller = null;
+        var timeoutHandle = null;
+        var requestOptions = {
             method:  'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body:    bodyString,
-        } ).then( function( r ) {
+        };
+
+        if ( timeoutMs > 0 && typeof AbortController !== 'undefined' ) {
+            controller = new AbortController();
+            requestOptions.signal = controller.signal;
+            timeoutHandle = setTimeout( function() {
+                controller.abort();
+            }, timeoutMs );
+        }
+
+        return fetch( StageBridge.ajax_url, requestOptions ).then( function( r ) {
+            if ( timeoutHandle ) clearTimeout( timeoutHandle );
             if ( ! r.ok ) {
                 var httpError = new Error( 'HTTP ' + r.status );
                 httpError.status = r.status;
@@ -121,7 +136,12 @@ function stagebridge_post( params, options ) {
                 }
             } );
         } ).catch( function( err ) {
-            var retryable = err.retryable || err.name === 'TypeError';
+            if ( timeoutHandle ) clearTimeout( timeoutHandle );
+            if ( err.name === 'AbortError' ) {
+                err.message = 'Request timed out';
+                err.retryable = true;
+            }
+            var retryable = err.retryable || err.name === 'TypeError' || err.name === 'AbortError';
             if ( retryable && attemptNumber < maxAttempts ) {
                 if ( ! silent ) {
                     stagebridge_retryStreak[ retryKey ] = ( stagebridge_retryStreak[ retryKey ] || 0 ) + 1;
@@ -468,6 +488,7 @@ function stagebridge_modal_update_log_count() {
 function stagebridge_modal_set_state( state ) {
     var fill = document.querySelector( '.stagebridge-pm-bar-fill' );
     if ( state === 'success' && fill ) fill.style.background = '#059669';
+    if ( state === 'warning' && fill ) fill.style.background = '#d97706';
     if ( state === 'error'   && fill ) fill.style.background = '#dc2626';
     if ( state === 'success' ) {
         var phaseEl = document.querySelector( '.stagebridge-pm-phase' );
@@ -487,6 +508,9 @@ function stagebridge_modal_set_state( state ) {
         if ( state === 'success' ) {
             statusIcon.className = 'stagebridge-pm-status-icon stagebridge-pm-check';
             statusIcon.textContent = '✓';
+        } else if ( state === 'warning' ) {
+            statusIcon.className = 'stagebridge-pm-status-icon stagebridge-pm-warning-icon';
+            statusIcon.textContent = '!';
         } else if ( state === 'error' ) {
             statusIcon.className = 'stagebridge-pm-status-icon stagebridge-pm-error-icon';
             statusIcon.textContent = '!';
@@ -497,7 +521,7 @@ function stagebridge_modal_set_state( state ) {
     }
     var closeBtn = document.getElementById( 'stagebridge-pm-close' );
     if ( state !== 'running' && closeBtn ) {
-        closeBtn.textContent = state === 'success' ? 'OK' : 'Close';
+        closeBtn.textContent = state === 'success' || state === 'warning' ? 'OK' : 'Close';
         closeBtn.style.display = 'inline-block';
         closeBtn.dataset.state = state;
     }
@@ -622,6 +646,7 @@ function stagebridge_modal_append_report( report ) {
     if ( report.woocommerce_protected ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'WooCommerce protection kept live store data on production.' );
     if ( report.woocommerce_tables_protected ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'Protected WooCommerce tables skipped: ' + report.woocommerce_tables_protected );
     if ( report.production_locked ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'Production was locked during push.' );
+    if ( report.health_check === 'warning' ) stagebridge_modal_append_log( stagebridge_time(), 'warning', 'Production health could not be confirmed. Review the live site now.' );
     if ( report.db_rows_pushed ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'Content rows pushed: ' + report.db_rows_pushed );
     if ( report.db_rows_skipped ) stagebridge_modal_append_log( stagebridge_time(), 'info', 'Production content preserved: ' + report.db_rows_skipped );
     if ( report.db_row_conflicts ) stagebridge_modal_append_log( stagebridge_time(), 'warning', 'Content conflicts skipped: ' + report.db_row_conflicts );
@@ -805,7 +830,10 @@ function stagebridge_run( action, params, title, onSuccess, options ) {
     }
     stagebridge_poll_start();
 
-    stagebridge_post( Object.assign( { action: action, nonce: StageBridge.nonce }, params || {} ) )
+    stagebridge_post(
+        Object.assign( { action: action, nonce: StageBridge.nonce }, params || {} ),
+        options.requestOptions || {}
+    )
         .then( function( data ) {
             stagebridge_opDone = true;
             stagebridge_poll_stop();
@@ -849,6 +877,7 @@ function stagebridge_run( action, params, title, onSuccess, options ) {
 function stagebridge_run_backup( backupType, backupSource, backupLabel, excludedPaths, selectedTables ) {
     excludedPaths  = excludedPaths  || [];
     selectedTables = ( selectedTables !== undefined ) ? selectedTables : null;
+    var activeJobId = '';
 
     stagebridge_modal_show( 'Creating ' + backupType + ' backup (' + backupSource + ')...' );
 
@@ -878,6 +907,7 @@ function stagebridge_run_backup( backupType, backupSource, backupLabel, excluded
         // send_result wraps the payload as { message, data: result }, so the actual
         // job object is at data.data.data, not data.data.
         var job = ( data.data && data.data.data ) ? data.data.data : data.data;
+        activeJobId = job.job_id || '';
         stagebridge_modal_append_log( stagebridge_time(), 'info', ( job.total_files || 0 ) + ' files found for compression.' );
 
         if ( ! job.needs_files || job.total_files === 0 ) {
@@ -897,8 +927,96 @@ function stagebridge_run_backup( backupType, backupSource, backupLabel, excluded
         return stagebridge_backup_chunk_loop( job.job_id, job.total_files, 0 );
     } )
     .catch( function( err ) {
+        return stagebridge_abort_backup_job( activeJobId ).then( function() {
+            stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
+            stagebridge_modal_set_state( 'error' );
+        } );
+    } );
+}
+
+function stagebridge_abort_backup_job( jobId ) {
+    if ( ! jobId ) return Promise.resolve();
+    return stagebridge_post( {
+        action: 'stagebridge_backup_abort',
+        nonce: StageBridge.nonce,
+        job_id: jobId
+    }, { retries: 0, silent: true } ).catch( function() {} );
+}
+
+function stagebridge_abort_clone_job( jobId ) {
+    if ( ! jobId ) return Promise.resolve();
+    return stagebridge_post( {
+        action: 'stagebridge_clone_abort',
+        nonce: StageBridge.nonce,
+        job_id: jobId
+    }, { retries: 0, silent: true } ).catch( function() {} );
+}
+
+function stagebridge_run_restore( backupId ) {
+    stagebridge_modal_show( 'Restoring backup...' );
+    stagebridge_poll_start();
+    stagebridge_modal_set_progress( 1, 'Preparing resumable restore...', 0 );
+    stagebridge_modal_append_log( stagebridge_time(), 'info', 'Preparing restore job...' );
+    return stagebridge_post( {
+        action: 'stagebridge_backup_restore_init',
+        nonce: StageBridge.nonce,
+        backup_id: backupId
+    }, { retries: 0 } ).then( function( response ) {
+        if ( ! response.success ) throw new Error( ( response.data && response.data.message ) || 'Could not prepare restore.' );
+        var job = response.data && response.data.data ? response.data.data : response.data;
+        if ( job.phase_labels ) {
+            stagebridge_modal_set_phase( {
+                current: 1,
+                total: job.phase_labels.length,
+                label: job.phase_labels[0],
+                labels: job.phase_labels,
+                percent: 0
+            } );
+        }
+        return stagebridge_restore_step_loop( job.job_id );
+    } ).catch( function( err ) {
+        stagebridge_opDone = true;
+        stagebridge_poll_stop();
         stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
+        stagebridge_modal_set_progress( 0, 'Failed: ' + err.message );
         stagebridge_modal_set_state( 'error' );
+    } );
+}
+
+function stagebridge_restore_step_loop( jobId ) {
+    var state = stagebridge_adaptive_state( 'restore:' + jobId, 'file' );
+    return stagebridge_post( {
+        action: 'stagebridge_backup_restore_step',
+        nonce: StageBridge.nonce,
+        job_id: jobId,
+        batch_size: state.batch
+    }, {
+        retryKey: 'restore-step:' + jobId,
+        onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); }
+    } ).then( function( response ) {
+        if ( ! response.success ) throw new Error( ( response.data && response.data.message ) || 'Restore step failed.' );
+        stagebridge_adaptive_success( state );
+        var step = response.data && response.data.data ? response.data.data : response.data;
+        if ( step.progress ) stagebridge_modal_update_from_progress( step.progress );
+        if ( step.finished ) {
+            stagebridge_opDone = true;
+            stagebridge_poll_stop();
+            stagebridge_modal_set_progress( 100, 'Restore complete.', 100 );
+            stagebridge_modal_set_state( 'success' );
+            stagebridge_notice( 'Backup restored successfully.', 'success', { refreshOnClose: true } );
+            return step;
+        }
+        return stagebridge_adaptive_delay( state ).then( function() {
+            return stagebridge_restore_step_loop( jobId );
+        } );
+    } ).catch( function( err ) {
+        return stagebridge_post( {
+            action: 'stagebridge_backup_restore_abort',
+            nonce: StageBridge.nonce,
+            job_id: jobId
+        }, { retries: 0, silent: true } ).catch( function() {} ).then( function() {
+            throw err;
+        } );
     } );
 }
 
@@ -943,6 +1061,7 @@ function stagebridge_run_clone( stagingSlug, excludedPaths, stagingUrlMode, stag
     stagingUrlMode = stagingUrlMode || 'subdirectory';
     stagingSubdomain = stagingSubdomain || 'staging';
     stagebridge_cloneFinishStep = '';
+    var activeJobId = '';
 
     var targetLabel = stagingUrlMode === 'subdomain' ? stagingSubdomain + ' subdomain' : '/' + stagingSlug;
     stagebridge_modal_show( 'Cloning site to ' + targetLabel + '...' );
@@ -967,6 +1086,7 @@ function stagebridge_run_clone( stagingSlug, excludedPaths, stagingUrlMode, stag
     .then( function( data ) {
         if ( ! data.success ) throw new Error( ( data.data && data.data.message ) || 'Init failed.' );
         var job = ( data.data && data.data.data ) ? data.data.data : data.data;
+        activeJobId = job.job_id || '';
         stagebridge_modal_append_log( stagebridge_time(), 'info', ( job.total_files || 0 ) + ' files to copy.' );
         stagebridge_modal_set_phase( {
             current: 2,
@@ -978,9 +1098,11 @@ function stagebridge_run_clone( stagingSlug, excludedPaths, stagingUrlMode, stag
         return stagebridge_clone_chunk_loop( job.job_id, job.total_files, 0 );
     } )
     .catch( function( err ) {
-        stagebridge_poll_stop();
-        stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
-        stagebridge_modal_set_state( 'error' );
+        return stagebridge_abort_clone_job( activeJobId ).then( function() {
+            stagebridge_poll_stop();
+            stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
+            stagebridge_modal_set_state( 'error' );
+        } );
     } );
 }
 
@@ -1041,11 +1163,6 @@ function stagebridge_clone_finish( job_id ) {
             stagebridge_modal_set_state( 'success' );
             stagebridge_modal_append_log( stagebridge_time(), 'info', 'Finished. Close the success message to refresh.' );
             stagebridge_notice( 'Staging site created successfully.', 'success', { refreshOnClose: true } );
-        } )
-        .catch( function( err ) {
-            stagebridge_poll_stop();
-            stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
-            stagebridge_modal_set_state( 'error' );
         } );
 }
 
@@ -1156,6 +1273,7 @@ function stagebridge_backup_finish_loop( job_id, state, options ) {
 function stagebridge_run_background_backup( backupType, backupSource, backupLabel, excludedPaths, selectedTables ) {
     excludedPaths  = excludedPaths || [];
     selectedTables = selectedTables !== undefined ? selectedTables : null;
+    var activeJobId = '';
 
     stagebridge_modal_append_log( stagebridge_time(), 'info', 'Starting full safety backup in batches...' );
     return stagebridge_post( {
@@ -1169,11 +1287,16 @@ function stagebridge_run_background_backup( backupType, backupSource, backupLabe
     } ).then( function( data ) {
         if ( ! data.success ) throw new Error( ( data.data && data.data.message ) || 'Backup initialisation failed.' );
         var job = ( data.data && data.data.data ) ? data.data.data : data.data;
+        activeJobId = job.job_id || '';
         stagebridge_modal_append_log( stagebridge_time(), 'info', ( job.total_files || 0 ) + ' files to compress.' );
         if ( ! job.needs_files || job.total_files === 0 ) {
             return stagebridge_finish_background_backup( job.job_id );
         }
         return stagebridge_background_backup_chunk_loop( job.job_id, job.total_files, 0 );
+    } ).catch( function( err ) {
+        return stagebridge_abort_backup_job( activeJobId ).then( function() {
+            throw err;
+        } );
     } );
 }
 
@@ -1217,7 +1340,7 @@ function stagebridge_run_sync_safe( excludedPaths, selectedTables, takeBackup ) 
             pre_backup_id:   '',
             excluded_paths:  JSON.stringify( excludedPaths || [] ),
             selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
-        }, 'Syncing production to staging...' );
+        }, 'Syncing production to staging...', null, { requestOptions: { retries: 0 } } );
         return;
     }
 
@@ -1236,7 +1359,7 @@ function stagebridge_run_sync_safe( excludedPaths, selectedTables, takeBackup ) 
                 pre_backup_id:   manifest.id || '',
                 excluded_paths:  JSON.stringify( excludedPaths || [] ),
                 selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
-            }, 'Syncing production to staging...', null, { continueModal: true } );
+            }, 'Syncing production to staging...', null, { continueModal: true, requestOptions: { retries: 0 } } );
         } )
         .catch( function( err ) {
             stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
@@ -1247,6 +1370,35 @@ function stagebridge_run_sync_safe( excludedPaths, selectedTables, takeBackup ) 
 
 function stagebridge_run_push_safe( params ) {
     params = params || {};
+    if ( ! params._resume_checked ) {
+        params._resume_checked = true;
+        stagebridge_post( { action: 'stagebridge_push_resume_status', nonce: StageBridge.nonce } )
+            .then( function( response ) {
+                if ( response.success && response.data && response.data.job_id ) {
+                    stagebridge_modal_show( 'Resuming staging push...' );
+                    stagebridge_modal_append_log( stagebridge_time(), 'info', 'Found an unfinished push. Resuming from its last completed step.' );
+                    return stagebridge_post( { action: 'stagebridge_push_request', nonce: StageBridge.nonce } )
+                        .then( function( tokenResponse ) {
+                            if ( ! tokenResponse.success ) {
+                                throw new Error( ( tokenResponse.data && tokenResponse.data.message ) || 'Could not prepare push token.' );
+                            }
+                            params.token = tokenResponse.data.token;
+                            params.skip_pre_backup = 1;
+                            params.pre_backup_id = '';
+                            delete params._resume_checked;
+                            return stagebridge_run_push_job( params, { continueModal: true } );
+                        } );
+                }
+                stagebridge_run_push_safe( params );
+            } )
+            .catch( function( err ) {
+                stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
+                stagebridge_modal_set_progress( 0, 'Failed: ' + err.message );
+                stagebridge_modal_set_state( 'error' );
+            } );
+        return;
+    }
+    delete params._resume_checked;
     var takeBackup = params.take_pre_backup !== false;
     delete params.take_pre_backup;
     var hasDbSelection = !! params.push_db;
@@ -1257,7 +1409,9 @@ function stagebridge_run_push_safe( params ) {
     if ( hasDbSelection ) {
         phaseLabels.push( 'Applying database changes' );
     }
-    phaseLabels.push( 'Checking generated files' );
+    if ( params.push_files ) {
+        phaseLabels.push( 'Checking generated files' );
+    }
     phaseLabels.push( 'Finishing push' );
 
     if ( ! takeBackup ) {
@@ -1320,11 +1474,16 @@ function stagebridge_run_push_job( params, options ) {
     stagebridge_poll_start();
     stagebridge_modal_set_progress( 2, 'Preparing push job...' );
     if ( ! options.continueModal ) {
+        var initialPushLabels = [ 'Locking production' ];
+        if ( params.push_files ) initialPushLabels.push( 'Checking file changes' );
+        if ( params.push_db ) initialPushLabels.push( 'Applying database changes' );
+        if ( params.push_files ) initialPushLabels.push( 'Checking generated files' );
+        initialPushLabels.push( 'Finishing push' );
         stagebridge_modal_set_phase( {
             current: 1,
-            total: 5,
+            total: initialPushLabels.length,
             label: 'Locking production',
-            labels: [ 'Locking production', 'Checking file changes', 'Applying database changes', 'Checking generated files', 'Finishing push' ]
+            labels: initialPushLabels
         } );
     }
     stagebridge_modal_append_log( stagebridge_time(), 'info', 'Initialising push job...' );
@@ -1381,10 +1540,15 @@ function stagebridge_push_step_loop( job_id ) {
                         if ( report && typeof report === 'object' && report.operation ) {
                             stagebridge_modal_append_report( report );
                         }
-                        stagebridge_modal_set_progress( 100, 'Push complete. Production has been updated.' );
-                        stagebridge_modal_set_state( 'success' );
+                        var pushWarning = !! step.warning;
+                        stagebridge_modal_set_progress( 100, pushWarning ? 'Push finished with a health warning.' : 'Push complete. Production has been updated.' );
+                        stagebridge_modal_set_state( pushWarning ? 'warning' : 'success' );
                         stagebridge_modal_append_log( stagebridge_time(), 'info', 'Finished. Close the success message to refresh.' );
-                        stagebridge_notice( 'Staging pushed to production.', 'success', { refreshOnClose: true } );
+                        stagebridge_notice(
+                            pushWarning ? 'Push finished, but production health could not be confirmed. Review the site now.' : 'Staging pushed to production.',
+                            pushWarning ? 'warning' : 'success',
+                            { refreshOnClose: true }
+                        );
                     } );
             }
 
@@ -1426,6 +1590,13 @@ function stagebridge_update_live_store_consent() {
    DOM ready
    ---------------------------------------------------------------- */
 document.addEventListener( 'DOMContentLoaded', function() {
+    document.addEventListener( 'keydown', function( event ) {
+        if ( event.key !== 'Escape' ) return;
+        var pushConfirm = document.getElementById( 'stagebridge-push-confirm' );
+        if ( pushConfirm && pushConfirm.style.display !== 'none' ) {
+            pushConfirm.style.display = 'none';
+        }
+    } );
     /* Close button */
     var closeBtn = document.getElementById( 'stagebridge-pm-close' );
     if ( closeBtn ) {
@@ -1451,7 +1622,11 @@ document.addEventListener( 'DOMContentLoaded', function() {
     /* Delegated click handler */
     document.body.addEventListener( 'click', function( e ) {
         try {
-            var pushBtn = e.target.closest( '#stagebridge-push-go, #stagebridge-push-cancel' );
+            if ( e.target && e.target.id === 'stagebridge-push-confirm' ) {
+                e.target.style.display = 'none';
+                return;
+            }
+            var pushBtn = e.target.closest( '#stagebridge-push-go, #stagebridge-push-cancel, #stagebridge-push-confirm-close' );
             if ( pushBtn && pushBtn.id === 'stagebridge-push-go' ) {
                 var token  = document.getElementById( 'stagebridge-push-token' ).value;
                 var pf     = document.getElementById( 'stagebridge-push-files' );
@@ -1462,6 +1637,9 @@ document.addEventListener( 'DOMContentLoaded', function() {
                 var ep     = document.getElementById( 'stagebridge-push-excluded-paths' );
                 var st     = document.getElementById( 'stagebridge-push-selected-tables' );
                 var box2   = document.getElementById( 'stagebridge-push-confirm' );
+                if ( pb && ! pb.checked && ! window.confirm( 'Continue without a safety backup? If the push is interrupted, StageBridge may not be able to restore production automatically.' ) ) {
+                    return;
+                }
                 if ( box2 ) box2.style.display = 'none';
                 stagebridge_run_push_safe( {
                     token:           '',
@@ -1476,7 +1654,7 @@ document.addEventListener( 'DOMContentLoaded', function() {
                 return;
             }
 
-            if ( pushBtn && pushBtn.id === 'stagebridge-push-cancel' ) {
+            if ( pushBtn && ( pushBtn.id === 'stagebridge-push-cancel' || pushBtn.id === 'stagebridge-push-confirm-close' ) ) {
                 var bx = document.getElementById( 'stagebridge-push-confirm' );
                 if ( bx ) bx.style.display = 'none';
                 return;
@@ -1572,7 +1750,11 @@ document.addEventListener( 'DOMContentLoaded', function() {
                     stagebridge_selector_close();
 
                     var box = document.getElementById( 'stagebridge-push-confirm' );
-                    if ( box ) box.style.display = 'flex';
+                    if ( box ) {
+                        box.style.display = 'flex';
+                        var confirmButton = document.getElementById( 'stagebridge-push-go' );
+                        if ( confirmButton ) confirmButton.focus();
+                    }
                 }, 'push' );
                 var selTitle   = document.querySelector( '.stagebridge-sel-title' );
                 var startBtnEl = document.getElementById( 'stagebridge-sel-start' );
@@ -1599,7 +1781,7 @@ document.addEventListener( 'DOMContentLoaded', function() {
 
             if ( action === 'stagebridge_backup_restore' ) {
                 if ( ! confirm( StageBridge.strings.confirm_restore ) ) return;
-                stagebridge_run( 'stagebridge_backup_restore', { backup_id: btn.getAttribute( 'data-backup_id' ) }, 'Restoring backup...' );
+                stagebridge_run_restore( btn.getAttribute( 'data-backup_id' ) );
                 return;
             }
 

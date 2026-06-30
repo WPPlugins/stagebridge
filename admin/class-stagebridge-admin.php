@@ -26,17 +26,23 @@ class StageBridge_Admin {
             'stagebridge_clone_init',
             'stagebridge_clone_chunk',
             'stagebridge_clone_finish',
+            'stagebridge_clone_abort',
             'stagebridge_operation_preview',
             'stagebridge_sync',
             'stagebridge_push_request',
+            'stagebridge_push_resume_status',
             'stagebridge_push_init',
             'stagebridge_push_step',
             'stagebridge_push_confirm',
             'stagebridge_backup_init',
             'stagebridge_backup_chunk',
             'stagebridge_backup_finish',
+            'stagebridge_backup_abort',
             'stagebridge_backup_create',
             'stagebridge_backup_restore',
+            'stagebridge_backup_restore_init',
+            'stagebridge_backup_restore_step',
+            'stagebridge_backup_restore_abort',
             'stagebridge_backup_delete',
             'stagebridge_backup_delete_bulk',
             'stagebridge_delete_staging',
@@ -481,6 +487,12 @@ class StageBridge_Admin {
                 $this->send_result( $result, 'Clone complete.', true );
                 break;
 
+            case 'clone_abort':
+                $cloner = new StageBridge_Cloner();
+                $result = $cloner->abort_job( $this->post_text( 'job_id' ) );
+                $this->send_result( $result, 'Incomplete clone cleaned up.', true );
+                break;
+
             case 'operation_preview':
                 $excluded_paths  = $this->post_json_array( 'excluded_paths' );
                 $selected_tables = '' !== $this->post_text( 'selected_tables' )
@@ -516,6 +528,11 @@ class StageBridge_Admin {
                 wp_send_json_success( array( 'token' => $token, 'message' => 'Please confirm the push operation.' ) );
                 break;
 
+            case 'push_resume_status':
+                $push = new StageBridge_Push();
+                wp_send_json_success( array( 'job_id' => $push->get_resumable_job_id() ) );
+                break;
+
             case 'push_init':
                 $push            = new StageBridge_Push();
                 $excluded_paths  = $this->post_json_array( 'excluded_paths' );
@@ -546,23 +563,11 @@ class StageBridge_Admin {
                 break;
 
             case 'push_confirm':
-                $push            = new StageBridge_Push();
-                $excluded_paths  = $this->post_json_array( 'excluded_paths' );
-                $selected_tables = '' !== $this->post_text( 'selected_tables' )
-                    ? $this->post_json_array( 'selected_tables' )
-                    : null;
-                $result = $push->run( array(
-                    'push_files'      => $this->post_bool( 'push_files' ),
-                    'push_db'         => $this->post_bool( 'push_db' ),
-                    'token'           => $this->post_text( 'token' ),
-                    'excluded_paths'  => $excluded_paths,
-                    'selected_tables' => $selected_tables,
-                    'force_overwrite' => $this->post_bool( 'force_overwrite' ),
-                    'include_live_store_data' => $this->post_bool( 'include_live_store_data' ),
-                    'skip_pre_backup' => $this->post_bool( 'skip_pre_backup' ),
-                    'pre_backup_id'   => $this->post_text( 'pre_backup_id' ),
-                ) );
-                $this->send_result( $result, 'Staging pushed to production.', true );
+                $this->send_result(
+                    new WP_Error( 'stepped_push_required', 'Please refresh StageBridge and start the push again using the resumable push flow.' ),
+                    '',
+                    true
+                );
                 break;
 
             case 'backup_init':
@@ -599,26 +604,70 @@ class StageBridge_Admin {
                 $this->send_result( $result, 'Backup complete.', true );
                 break;
 
+            case 'backup_abort':
+                $backup = new StageBridge_Backup();
+                $result = $backup->backup_abort( $this->post_text( 'job_id' ) );
+                $this->send_result( $result, 'Incomplete backup cleaned up.', true );
+                break;
+
             case 'backup_create':
                 // Legacy single-call path — only used for DB-only backups now.
                 // File backups go through init/chunk/finish via JS.
-                $backup  = new StageBridge_Backup();
-                $type    = $this->post_text( 'backup_type', 'db' );
-                $source  = $this->post_text( 'backup_source', 'production' );
-                $label   = $this->post_text( 'backup_label' );
+                $backup = new StageBridge_Backup();
+                $type   = $this->post_text( 'backup_type', 'db' );
+                $source = $this->post_text( 'backup_source', 'production' );
+                $label  = $this->post_text( 'backup_label' );
+                $owner  = 'backup_db_' . wp_generate_password( 12, false );
+                $lock   = new StageBridge_Operation_Lock();
+                $locked = $lock->acquire( 'backup', $owner );
+                if ( is_wp_error( $locked ) ) {
+                    $this->send_result( $locked, '' );
+                    break;
+                }
+                register_shutdown_function( function() use ( $lock, $owner ) {
+                    $lock->release( $owner );
+                } );
                 $manifest = $backup->create_db_only( $label, $source );
+                $lock->release( $owner );
                 $this->send_result( $manifest, 'Backup created.', true );
                 break;
 
-            case 'backup_restore':
+            case 'backup_restore_init':
                 $backup = new StageBridge_Backup();
-                $result = $backup->restore( $this->post_text( 'backup_id' ) );
-                $this->send_result( $result, 'Backup restored successfully.' );
+                $result = $backup->restore_init( $this->post_text( 'backup_id' ) );
+                $this->send_result( $result, 'Restore initialised.', true );
+                break;
+
+            case 'backup_restore_step':
+                $backup = new StageBridge_Backup();
+                $result = $backup->restore_step( $this->post_text( 'job_id' ), $this->post_int( 'batch_size' ) );
+                $this->send_result( $result, 'Restore step complete.', true );
+                break;
+
+            case 'backup_restore_abort':
+                $backup = new StageBridge_Backup();
+                $result = $backup->restore_abort( $this->post_text( 'job_id' ) );
+                $this->send_result( $result, 'Restore lock released.', true );
+                break;
+
+            case 'backup_restore':
+                $this->send_result( new WP_Error( 'stepped_restore_required', 'Please refresh StageBridge and restart the restore using the resumable restore flow.' ), '' );
                 break;
 
             case 'backup_delete':
                 $backup = new StageBridge_Backup();
+                $owner  = 'backup_delete_' . wp_generate_password( 12, false );
+                $lock   = new StageBridge_Operation_Lock();
+                $locked = $lock->acquire( 'backup_delete', $owner );
+                if ( is_wp_error( $locked ) ) {
+                    $this->send_result( $locked, '' );
+                    break;
+                }
+                register_shutdown_function( function() use ( $lock, $owner ) {
+                    $lock->release( $owner );
+                } );
                 $result = $backup->delete( $this->post_text( 'backup_id' ) );
+                $lock->release( $owner );
                 $this->send_result( $result, 'Backup deleted.' );
                 break;
 
@@ -629,6 +678,17 @@ class StageBridge_Admin {
                     $this->send_result( new WP_Error( 'no_backups_selected', 'No backups selected.' ), '' );
                     break;
                 }
+
+                $owner  = 'backup_delete_' . wp_generate_password( 12, false );
+                $lock   = new StageBridge_Operation_Lock();
+                $locked = $lock->acquire( 'backup_delete', $owner );
+                if ( is_wp_error( $locked ) ) {
+                    $this->send_result( $locked, '' );
+                    break;
+                }
+                register_shutdown_function( function() use ( $lock, $owner ) {
+                    $lock->release( $owner );
+                } );
 
                 $deleted = array();
                 $failed  = array();
@@ -642,6 +702,7 @@ class StageBridge_Admin {
                         $deleted[] = $id;
                     }
                 }
+                $lock->release( $owner );
 
                 $this->send_result( array(
                     'deleted' => $deleted,
@@ -921,8 +982,30 @@ class StageBridge_Admin {
 
     /** Delete the staging environment entirely. */
     private function delete_staging() {
+        global $wpdb;
+
+        if ( defined( 'STAGEBRIDGE_IS_STAGING' ) && STAGEBRIDGE_IS_STAGING ) {
+            return new WP_Error( 'delete_from_production_only', 'Delete staging from the production dashboard.' );
+        }
         $staging_dir  = $this->get_staging_path();
         $staging_pref = get_option( 'stagebridge_staging_prefix', 'stg_' );
+        $site_root    = trailingslashit( wp_normalize_path( stagebridge_site_root_path() ) );
+        $target       = trailingslashit( wp_normalize_path( $staging_dir ) );
+        if ( $target === $site_root || 0 !== strpos( $target, $site_root ) ) {
+            return new WP_Error( 'unsafe_staging_path', 'StageBridge refused to delete an unsafe staging path.' );
+        }
+        if ( '' === $staging_pref || (string) $staging_pref === (string) $wpdb->prefix ) {
+            return new WP_Error( 'unsafe_staging_prefix', 'StageBridge refused to delete the active production database tables.' );
+        }
+        $operation_owner = 'delete_staging_' . wp_generate_password( 10, false );
+        $operation_lock  = new StageBridge_Operation_Lock();
+        $operation_result = $operation_lock->acquire( 'delete staging', $operation_owner );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
+        }
+        register_shutdown_function( function() use ( $operation_lock, $operation_owner ) {
+            $operation_lock->release( $operation_owner );
+        } );
 
         StageBridge_Progress::start( 'delete_staging', 0, array(
             'current' => 1,
@@ -932,14 +1015,20 @@ class StageBridge_Admin {
         ) );
         StageBridge_Progress::update( 'Deleting staging files...', 10, 100 );
         $fs = new StageBridge_Filesystem();
-        $fs->delete_directory( $staging_dir );
+        $deleted_files = $fs->delete_directory( $staging_dir );
+        if ( ! $deleted_files && is_dir( $staging_dir ) ) {
+            return new WP_Error( 'staging_files_delete_failed', 'StageBridge could not delete all staging files. Database tables were left untouched.' );
+        }
         StageBridge_Progress::log( 'Staging files deleted.', 'warning', 'admin' );
 
         StageBridge_Progress::phase( 2, 3, 'Deleting staging tables', array( 'Deleting staging files', 'Deleting staging tables', 'Updating metadata' ) );
         StageBridge_Progress::update( 'Deleting staging database tables...', 65, 100 );
         $db = new StageBridge_Database();
-        $woocommerce = $is_push ? StageBridge_WooCommerce::get_summary( $dest_prefix ) : array( 'detected' => false );
-        $db->drop_tables( $staging_pref );
+        $dropped_tables = $db->drop_tables( $staging_pref );
+        if ( is_wp_error( $dropped_tables ) ) {
+            StageBridge_Progress::fail( $dropped_tables->get_error_message() );
+            return $dropped_tables;
+        }
         StageBridge_Progress::log( 'Staging database tables deleted.', 'warning', 'admin' );
 
         StageBridge_Progress::phase( 3, 3, 'Updating metadata', array( 'Deleting staging files', 'Deleting staging tables', 'Updating metadata' ) );
@@ -951,6 +1040,7 @@ class StageBridge_Admin {
 
         StageBridge_Logger::log( 'Staging environment deleted.', 'warning', 'admin' );
         StageBridge_Progress::complete( 'Staging environment deleted.' );
+        $operation_lock->release( $operation_owner );
         return true;
     }
 
@@ -1107,9 +1197,16 @@ class StageBridge_Admin {
         if ( $is_push ) {
             $baseline = get_option( 'stagebridge_push_file_baseline', array() );
             $baseline_files = $fs->read_file_baseline( $baseline );
-            $conflicts = $fs->detect_push_conflicts( $source_dir, $dest_dir, $baseline_files, $excludes );
-            if ( ! is_wp_error( $conflicts ) ) {
-                $files['conflicts'] = $conflicts;
+            $file_plan = $fs->build_changed_file_plan( $source_dir, $dest_dir, $baseline_files, $excludes, 'push', false );
+            if ( ! is_wp_error( $file_plan ) ) {
+                $files['execution_plan'] = array(
+                    'checked'         => (int) $file_plan['checked'],
+                    'copy'            => count( $file_plan['copy_paths'] ),
+                    'conflicts'       => count( $file_plan['conflict_paths'] ),
+                    'production_only' => count( $file_plan['production_only_paths'] ),
+                    'copy_examples'   => array_slice( $file_plan['copy_paths'], 0, 12 ),
+                    'conflict_examples'=> array_slice( $file_plan['conflict_paths'], 0, 12 ),
+                );
             }
         }
 
@@ -1118,11 +1215,24 @@ class StageBridge_Admin {
             $changed_tables = array();
         } else {
             $tables = null === $selected_tables ? $db->get_tables( $source_prefix ) : (array) $selected_tables;
-            if ( $is_push && ! empty( $woocommerce['detected'] ) ) {
-                $tables = StageBridge_WooCommerce::filter_protected_tables( $tables, $source_prefix );
+            if ( $is_push ) {
+                $tables = StageBridge_WooCommerce::filter_core_operational_tables( $tables, $source_prefix );
+                if ( ! empty( $woocommerce['detected'] ) ) {
+                    $tables = StageBridge_WooCommerce::filter_protected_tables( $tables, $source_prefix );
+                }
             }
             $table_total = count( $tables );
             $changed_tables = $db->get_changed_tables( $source_prefix, $dest_prefix, $tables );
+        }
+
+        $db_plan = array();
+        if ( $is_push && ! empty( $changed_tables ) ) {
+            $db_plan = $db->get_push_conflict_plan(
+                $source_prefix,
+                $dest_prefix,
+                $changed_tables,
+                $db->read_push_baseline( get_option( 'stagebridge_push_db_baseline', array() ) )
+            );
         }
 
         return array(
@@ -1132,6 +1242,10 @@ class StageBridge_Admin {
                 'total'    => $table_total,
                 'changed'  => count( $changed_tables ),
                 'examples' => array_slice( array_values( $changed_tables ), 0, 12 ),
+                'smart'     => count( (array) ( $db_plan['smart_tables'] ?? array() ) ),
+                'whole'     => count( (array) ( $db_plan['whole_tables'] ?? array() ) ),
+                'conflicts' => count( (array) ( $db_plan['conflict_tables'] ?? array() ) ),
+                'untracked' => count( (array) ( $db_plan['untracked_tables'] ?? array() ) ),
             ),
             'woocommerce' => $woocommerce,
         );

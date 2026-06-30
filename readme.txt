@@ -5,7 +5,7 @@ Tags:              staging, clone, backup, deployment, development
 Requires at least: 6.2
 Tested up to:      7.0
 Requires PHP:      7.4
-Stable tag:        1.7.0
+Stable tag:        1.7.1
 License:           GPL-2.0+
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -235,6 +235,25 @@ Review hardening for large-site file baseline storage.
 Review hardening for WordPress.org compatibility checks.
 
 == Changelog ==
+
+= 1.7.1 =
+* Hardened Smart Push three-way conflict tracking so preserved production changes remain protected on later pushes.
+* Preserves independent production pages while pushing unrelated staging pages, including same-ID content collisions by inserting staging content with a new production ID.
+* Protects StageBridge runtime state/log tables from push, sync, backup export, and restore import so backup records and operation locks are not overwritten as site content.
+* Increased long-operation request tolerance and shortened abandoned-operation recovery so large sync/push jobs do not retry into their own active locks.
+* Makes restore resumable and validates backup integrity before changing the target site.
+* Enforces strict files-only/database-only push scope and aborts when staging changes after planning.
+* Hardens Smart Push content identity, persistent ID mapping, table activation, and file-copy failure handling.
+* Made file preview and execution share the same plan, including safe handling for files independently created at the same path.
+* Added owned push locks, per-step mutexes, heartbeats, stale-lock recovery, idempotent tokens, and interrupted-job resumption.
+* Split changed-file copies and smart database work into resumable batches and moved large database baselines out of WordPress options.
+* Added per-content change journaling so posts, pages, products, metadata, and terms can be checked individually without repeatedly scanning every content item.
+* Added strict transactional content writes, destination-safe post and taxonomy ID mapping, deletion propagation, cache clearing, and post-push health checks.
+* Added schema-aware table planning, last-second production rechecks, failed-swap rollback, and successful snapshot cleanup.
+* Expanded live-data protection to users, comments, sessions, cron, transients, security runtime data, WooCommerce coupon usage, and product lookup data.
+* Reconciled changed existing generated assets as well as missing files, and made failed planned copies stop the operation.
+* Refreshed the database portion of full safety backups after production is locked for a consistent pre-push restore point.
+* Keeps environment bootstrap files isolated, cleans up failed backup/clone jobs, and improves push confirmation accessibility.
 
 = 1.7.0 =
 * Detects WooCommerce stores and HPOS order storage.

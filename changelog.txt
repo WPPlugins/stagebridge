@@ -1,6 +1,28 @@
 StageBridge Changelog
 =======================
 
+1.7.1
+-----
+* Added cross-operation locking, resumable restore, backup integrity checks, immutable push plans, and stricter fail-closed copy/database handling.
+* Hardened Smart Push content identity and durable source-to-production ID mapping.
+* Preserved independent production pages while pushing unrelated staging pages, including same-ID content collisions by inserting staging content with a new production ID.
+* Protected StageBridge runtime state/log tables from push, sync, backup export, and restore import.
+* Increased long-operation request tolerance and shortened abandoned-operation recovery so large sync/push jobs do not retry into their own active locks.
+* Protected live post/order ID collisions and made completed file, push, and clone steps replay-safe.
+* Isolated staging bootstrap files, verified required writes, and added explicit failed-job cleanup.
+* Split restore URL/path normalization into resumable database chunks.
+* Refused same-path/same-prefix operations and removed obsolete production capability recovery.
+* Added a distinct completed-with-warning health state and push confirmation accessibility fixes.
+* Hardened Smart Push conflict baselines across repeated pushes.
+* Unified preview and execution plans for files and database tables.
+* Added owned locks, idempotent tokens, step mutexes, heartbeats, stale recovery, and job resumption.
+* Added resumable file/database batches and external database baseline storage.
+* Added per-content change journaling, transactional writes, safe ID mapping, deletion propagation, cache cleanup, and health verification.
+* Added schema-aware planning, pre-swap rechecks, rollback snapshots, and cleanup.
+* Expanded core and WooCommerce live-data protections, including coupon usage and product lookup rows.
+* Reconciled changed generated assets and made partial copy/write failures fail closed.
+* Added a locked database checkpoint to full pre-push safety backups.
+
 1.7.0
 -----
 * Added WooCommerce and HPOS detection with visible Safe Push protection summaries.

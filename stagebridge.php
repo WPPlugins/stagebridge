@@ -2,7 +2,7 @@
 /**
  * Plugin Name: StageBridge
  * Description: WordPress staging workflow manager. Clone, sync, push, and backup your site with confidence.
- * Version:     1.7.0
+ * Version:     1.7.1
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * Tested up to: 7.0
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'STAGEBRIDGE_VERSION', '1.7.0' );
+define( 'STAGEBRIDGE_VERSION', '1.7.1' );
 define( 'STAGEBRIDGE_PLUGIN_FILE',   __FILE__ );
 define( 'STAGEBRIDGE_PLUGIN_DIR',    plugin_dir_path( __FILE__ ) );
 define( 'STAGEBRIDGE_PLUGIN_URL',    plugin_dir_url( __FILE__ ) );
@@ -72,7 +72,9 @@ function stagebridge_include_wp_admin_file( $relative_path ) {
 
 function stagebridge_content_relative_path() {
     $root        = wp_normalize_path( stagebridge_site_root_path() );
-    $content_dir = wp_normalize_path( untrailingslashit( dirname( stagebridge_uploads_base_dir() ) ) );
+    $content_dir = defined( 'WP_CONTENT_DIR' )
+        ? wp_normalize_path( untrailingslashit( WP_CONTENT_DIR ) )
+        : wp_normalize_path( untrailingslashit( dirname( stagebridge_uploads_base_dir() ) ) );
 
     if ( $root && $content_dir && 0 === strpos( $content_dir, $root ) ) {
         $relative = trim( substr( $content_dir, strlen( $root ) ), '/' );
@@ -101,8 +103,10 @@ function stagebridge_uploads_relative_path( $path = '' ) {
 
 function stagebridge_runtime_exclude_paths() {
     return array(
+        stagebridge_uploads_relative_path( 'stagebridge' ),
         stagebridge_uploads_relative_path( 'stagebridge/backups' ),
         stagebridge_uploads_relative_path( 'stagebridge/autologin' ),
+        trailingslashit( stagebridge_content_relative_path() ) . 'uploads/stagebridge',
     );
 }
 
@@ -169,6 +173,23 @@ function stagebridge_append_local_file( $path, $content ) {
     return stagebridge_write_local_file( $path, $content, FILE_APPEND | LOCK_EX );
 }
 
+function stagebridge_write_local_file_atomic( $path, $content ) {
+    wp_mkdir_p( dirname( $path ) );
+    $filesystem = stagebridge_wp_filesystem();
+    if ( is_wp_error( $filesystem ) ) {
+        return false;
+    }
+    $temporary = $path . '.tmp-' . wp_generate_password( 10, false );
+    if ( ! $filesystem->put_contents( $temporary, (string) $content, FS_CHMOD_FILE ) ) {
+        return false;
+    }
+    if ( ! $filesystem->move( $temporary, $path, true ) ) {
+        $filesystem->delete( $temporary, false, 'f' );
+        return false;
+    }
+    return true;
+}
+
 function stagebridge_local_file_size( $path ) {
     $filesystem = stagebridge_wp_filesystem();
     if ( ! is_wp_error( $filesystem ) && method_exists( $filesystem, 'size' ) && $filesystem->exists( $path ) ) {
@@ -215,6 +236,7 @@ function stagebridge_sql_identifier( $identifier ) {
 foreach ( array(
     'includes/class-stagebridge-logger.php',
     'includes/class-stagebridge-progress.php',
+    'includes/class-stagebridge-operation-lock.php',
     'includes/class-stagebridge-woocommerce.php',
     'includes/class-stagebridge-database.php',
     'includes/class-stagebridge-filesystem.php',
@@ -243,3 +265,42 @@ function stagebridge_instance() {
     return StageBridge_Core::instance();
 }
 add_action( 'plugins_loaded', 'stagebridge_instance' );
+
+function stagebridge_record_content_change( $post_id ) {
+    $post_id = absint( $post_id );
+    if ( ! $post_id ) {
+        return;
+    }
+    $journal = get_option( 'stagebridge_content_change_journal', array() );
+    $journal = is_array( $journal ) ? $journal : array();
+    if ( isset( $journal['*'] ) ) {
+        return;
+    }
+    $journal[ (string) $post_id ] = time();
+    if ( count( $journal ) > 10000 ) {
+        $journal = array( '*' => time() );
+    }
+    update_option( 'stagebridge_content_change_journal', $journal, false );
+}
+
+function stagebridge_record_saved_post( $post_id, $post = null ) {
+    if ( $post instanceof WP_Post && 'revision' === $post->post_type && $post->post_parent ) {
+        $post_id = $post->post_parent;
+    }
+    stagebridge_record_content_change( $post_id );
+}
+
+function stagebridge_record_meta_change( $meta_id, $post_id ) {
+    stagebridge_record_content_change( $post_id );
+}
+
+function stagebridge_record_term_change( $object_id ) {
+    stagebridge_record_content_change( $object_id );
+}
+
+add_action( 'save_post', 'stagebridge_record_saved_post', 10, 2 );
+add_action( 'before_delete_post', 'stagebridge_record_content_change' );
+add_action( 'added_post_meta', 'stagebridge_record_meta_change', 10, 2 );
+add_action( 'updated_post_meta', 'stagebridge_record_meta_change', 10, 2 );
+add_action( 'deleted_post_meta', 'stagebridge_record_meta_change', 10, 2 );
+add_action( 'set_object_terms', 'stagebridge_record_term_change', 10, 1 );

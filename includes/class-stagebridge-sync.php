@@ -43,7 +43,25 @@ class StageBridge_Sync {
         $prod_prefix    = $is_staging ? $this->get_production_prefix( $prod_dir ) : $wpdb->prefix;
         $staging_url    = $is_staging ? get_option( 'siteurl' ) : $this->build_staging_url( get_option( 'siteurl' ), $staging_slug );
         $prod_url       = $is_staging ? $this->get_production_url( $staging_url, $staging_slug ) : get_option( 'siteurl' );
+        if (
+            (string) $prod_prefix === (string) $staging_prefix ||
+            untrailingslashit( wp_normalize_path( $prod_dir ) ) === untrailingslashit( wp_normalize_path( $staging_dir ) )
+        ) {
+            return new WP_Error( 'unsafe_sync_target', 'StageBridge refused to sync because production and staging resolve to the same database or folder.' );
+        }
         $staging_settings = $this->resolve_staging_environment_settings( $staging_url, $prod_url );
+        $operation_owner = 'sync_' . wp_generate_password( 12, false );
+        $operation_lock  = new StageBridge_Operation_Lock( $prod_dir );
+        $operation_result = $operation_lock->acquire( 'sync', $operation_owner );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
+        }
+        register_shutdown_function( function() use ( $operation_lock, $operation_owner ) {
+            $operation_lock->release( $operation_owner );
+        } );
+        $heartbeat_operation = function() use ( $operation_lock, $operation_owner ) {
+            return $operation_lock->heartbeat( $operation_owner );
+        };
 
         $has_pre_backup = $backup_first || '' !== $pre_backup_id;
         $phase_labels = $has_pre_backup
@@ -110,6 +128,11 @@ class StageBridge_Sync {
             StageBridge_Progress::log( 'Pre-sync staging backup skipped by user choice.', 'warning', 'sync' );
         }
 
+        $heartbeat = $heartbeat_operation();
+        if ( is_wp_error( $heartbeat ) ) {
+            return $heartbeat;
+        }
+
         // ---- Files ----
         StageBridge_Progress::phase( $phase_index, $phase_total, $phase_labels[ $phase_index - 1 ] );
         StageBridge_Progress::update( 'Checking production and staging files...', 5, 100, 0 );
@@ -118,7 +141,16 @@ class StageBridge_Sync {
             (array) get_option( 'stagebridge_excludes', array() ),
             (array) $excluded_paths,
             array_merge(
-                array( $staging_slug, StageBridge_Backup::get_backup_relative_path() ),
+                array(
+                    $staging_slug,
+                    StageBridge_Backup::get_backup_relative_path(),
+                    'wp-config.php',
+                    '.htaccess',
+                    '.htpasswd',
+                    'index.php',
+                    'robots.txt',
+                    '.maintenance',
+                ),
                 stagebridge_runtime_exclude_paths()
             )
         ) );
@@ -126,7 +158,21 @@ class StageBridge_Sync {
         $files_compared = 0;
         $baseline_option = get_option( 'stagebridge_push_file_baseline', array() );
         $baseline_files  = $this->fs->read_file_baseline( $baseline_option );
-        $smart_plan = $this->fs->build_changed_file_plan( $prod_dir, $staging_dir, $baseline_files, $excludes, 'sync' );
+        $smart_plan = $this->fs->build_changed_file_plan(
+            $prod_dir,
+            $staging_dir,
+            $baseline_files,
+            $excludes,
+            'sync',
+            false,
+            function( $checked ) use ( $heartbeat_operation ) {
+                $heartbeat = $heartbeat_operation();
+                if ( is_wp_error( $heartbeat ) ) {
+                    throw new RuntimeException( $heartbeat->get_error_message() );
+                }
+                StageBridge_Progress::update( 'Checking file changes: ' . (int) $checked . ' file(s) checked', 5, 100 );
+            }
+        );
 
         if ( ! is_wp_error( $smart_plan ) ) {
             $files_compared = (int) $smart_plan['checked'];
@@ -135,7 +181,11 @@ class StageBridge_Sync {
                 $prod_dir,
                 $staging_dir,
                 $smart_plan['copy_paths'],
-                function( $done, $total, $file ) {
+                function( $done, $total, $file ) use ( $heartbeat_operation ) {
+                    $heartbeat = $heartbeat_operation();
+                    if ( is_wp_error( $heartbeat ) ) {
+                        throw new RuntimeException( $heartbeat->get_error_message() );
+                    }
                     $pct = $total > 0 ? (int) round( ( $done / $total ) * 45 ) + 5 : 50;
                     $phase_pct = $total > 0 ? (int) round( ( $done / $total ) * 100 ) : 100;
                     StageBridge_Progress::update( "Copying changed files: {$done} / {$total}", $pct, 100, $phase_pct );
@@ -147,7 +197,11 @@ class StageBridge_Sync {
                 $prod_dir,
                 $staging_dir,
                 $excludes,
-                function( $done, $total, $file ) use ( &$files_compared ) {
+                function( $done, $total, $file ) use ( &$files_compared, $heartbeat_operation ) {
+                    $heartbeat = $heartbeat_operation();
+                    if ( is_wp_error( $heartbeat ) ) {
+                        throw new RuntimeException( $heartbeat->get_error_message() );
+                    }
                     $files_compared = (int) $total;
                     $pct = $total > 0 ? (int) round( ( $done / $total ) * 45 ) + 5 : 5;
                     $phase_pct = $total > 0 ? (int) round( ( $done / $total ) * 100 ) : 0;
@@ -173,6 +227,11 @@ class StageBridge_Sync {
         $report['files_copied'] = (int) $result;
         StageBridge_Progress::log( "File check complete ({$result} changed files copied).", 'info', 'sync' );
 
+        $heartbeat = $heartbeat_operation();
+        if ( is_wp_error( $heartbeat ) ) {
+            return $heartbeat;
+        }
+
         $has_db_selection = ! ( is_array( $selected_tables ) && empty( $selected_tables ) );
         $phase_index++;
         if ( $has_db_selection ) {
@@ -182,7 +241,7 @@ class StageBridge_Sync {
             $url_update_tables = array();
 
             if ( null !== $selected_tables ) {
-                $result = $this->db->clone_changed_tables( $prod_prefix, $staging_prefix, $selected_tables );
+                $result = $this->db->clone_changed_tables( $prod_prefix, $staging_prefix, $selected_tables, $heartbeat_operation );
                 if ( is_wp_error( $result ) ) {
                     StageBridge_Progress::fail( $result->get_error_message() );
                     return $result;
@@ -192,7 +251,7 @@ class StageBridge_Sync {
                 StageBridge_Progress::log( $result['changed'] . ' of ' . count( $selected_tables ) . ' selected tables changed and synced.', 'info', 'sync' );
             } else {
                 $dropped = $this->db->drop_orphaned_tables( $prod_prefix, $staging_prefix );
-                $result  = $this->db->clone_changed_tables( $prod_prefix, $staging_prefix );
+                $result  = $this->db->clone_changed_tables( $prod_prefix, $staging_prefix, null, $heartbeat_operation );
                 if ( is_wp_error( $result ) ) {
                     StageBridge_Progress::fail( $result->get_error_message() );
                     return $result;
@@ -214,6 +273,7 @@ class StageBridge_Sync {
                 'end'   => 82,
                 'label' => 'Updating site URLs',
                 'tables' => $url_update_tables,
+                'heartbeat_callback' => $heartbeat_operation,
             ) );
             if ( is_wp_error( $replace_result ) ) {
                 StageBridge_Progress::fail( $replace_result->get_error_message() );
@@ -226,6 +286,7 @@ class StageBridge_Sync {
                 'end'   => 88,
                 'label' => 'Updating file paths',
                 'tables' => $url_update_tables,
+                'heartbeat_callback' => $heartbeat_operation,
             ) );
             if ( is_wp_error( $replace_result ) ) {
                 StageBridge_Progress::fail( $replace_result->get_error_message() );
@@ -242,15 +303,23 @@ class StageBridge_Sync {
 
         // ---- Support files ----
         $phase_index++;
+        $heartbeat = $heartbeat_operation();
+        if ( is_wp_error( $heartbeat ) ) {
+            return $heartbeat;
+        }
         StageBridge_Progress::phase( $phase_index, $phase_total, $phase_labels[ $phase_index - 1 ] );
         StageBridge_Progress::update( 'Writing staging configuration...', 90, 100, 0 );
-        $this->write_staging_support_files( $staging_dir, $staging_prefix, $staging_slug, $prod_dir, $prod_url, $prod_prefix, $staging_url, $staging_settings['mode'] );
+        $support_files = $this->write_staging_support_files( $staging_dir, $staging_prefix, $staging_slug, $prod_dir, $prod_url, $prod_prefix, $staging_url, $staging_settings['mode'] );
+        if ( is_wp_error( $support_files ) ) {
+            StageBridge_Progress::fail( $support_files->get_error_message() );
+            return $support_files;
+        }
 
         // ---- Generated files created during finalisation ----
         $phase_index++;
         StageBridge_Progress::phase( $phase_index, $phase_total, $phase_labels[ $phase_index - 1 ] );
         StageBridge_Progress::update( 'Checking generated frontend files...', 94, 100, 0 );
-        $generated_result = $this->copy_missing_generated_files( $prod_dir, $staging_dir, $prod_url, $staging_url, $excludes );
+        $generated_result = $this->copy_missing_generated_files( $prod_dir, $staging_dir, $prod_url, $staging_url, $excludes, $heartbeat_operation );
         if ( is_wp_error( $generated_result ) ) {
             StageBridge_Progress::fail( $generated_result->get_error_message() );
             return $generated_result;
@@ -262,7 +331,7 @@ class StageBridge_Sync {
         StageBridge_Progress::phase( $phase_index, $phase_total, $phase_labels[ $phase_index - 1 ] );
         StageBridge_Progress::update( 'Saving sync metadata...', 97, 100, 0 );
         $this->store_push_file_baseline( $prod_dir, $excludes, $staging_prefix, $staging_dir );
-        $this->store_push_db_baseline( $prod_prefix, $staging_prefix );
+        $this->store_push_db_baseline( $prod_prefix, $staging_prefix, $staging_dir );
 
         $last_sync = current_time( 'mysql' );
         $this->store_staging_environment_options(
@@ -279,6 +348,7 @@ class StageBridge_Sync {
 
         StageBridge_Progress::complete( 'Sync complete. Staging is now up to date with production.' );
         $this->maybe_notify( 'Sync Complete', 'Production has been synced to staging.' );
+        $operation_lock->release( $operation_owner );
 
         return $report;
     }
@@ -287,40 +357,51 @@ class StageBridge_Sync {
     // Support file helpers
     // ----------------------------------------------------------------
 
-    private function copy_missing_generated_files( $prod_dir, $staging_dir, $prod_url, $staging_url, $excludes ) {
+    private function copy_missing_generated_files( $prod_dir, $staging_dir, $prod_url, $staging_url, $excludes, $heartbeat_callback = null ) {
         $this->warm_generated_assets( $prod_url, $staging_url );
 
-        $missing_files = $this->fs->build_missing_file_list( $prod_dir, $staging_dir, $excludes );
-        if ( is_wp_error( $missing_files ) ) {
-            return $missing_files;
-        }
-
-        $prod_real = realpath( rtrim( $prod_dir, '/\\' ) );
-        if ( false === $prod_real ) {
-            return new WP_Error( 'source_missing', 'Source path not found: ' . $prod_dir );
-        }
-        $prod_base = trailingslashit( wp_normalize_path( $prod_real ) );
-        $relative_paths = array();
-        foreach ( $missing_files as $path ) {
-            $normalized = wp_normalize_path( $path );
-            if ( 0 === strpos( $normalized, $prod_base ) ) {
-                $relative_paths[] = substr( $normalized, strlen( $prod_base ) );
+        $baseline = $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) );
+        $plan = $this->fs->build_changed_file_plan(
+            $prod_dir,
+            $staging_dir,
+            $baseline,
+            $excludes,
+            'sync',
+            false,
+            function( $checked ) use ( $heartbeat_callback ) {
+                if ( is_callable( $heartbeat_callback ) ) {
+                    $heartbeat = call_user_func( $heartbeat_callback );
+                    if ( is_wp_error( $heartbeat ) ) {
+                        throw new RuntimeException( $heartbeat->get_error_message() );
+                    }
+                }
+                StageBridge_Progress::update( 'Checking generated files: ' . (int) $checked . ' file(s) checked', 94, 100 );
             }
+        );
+        if ( is_wp_error( $plan ) ) {
+            return $plan;
         }
+        $relative_paths = (array) $plan['copy_paths'];
 
         $total = count( $relative_paths );
         if ( 0 === $total ) {
-            StageBridge_Progress::log( 'Generated file check complete: no missing included files found.', 'info', 'sync' );
+            StageBridge_Progress::log( 'Generated file check complete: no changed included files found.', 'info', 'sync' );
             StageBridge_Progress::update( 'Generated files checked.', 96, 100, 100 );
             return 0;
         }
 
-        StageBridge_Progress::log( $total . ' generated or late file(s) queued for final sync copy.', 'info', 'sync' );
+        StageBridge_Progress::log( $total . ' generated or late changed file(s) queued for final sync copy.', 'info', 'sync' );
         $copied = $this->fs->copy_planned_files(
             $prod_dir,
             $staging_dir,
             $relative_paths,
-            function( $done, $total_count, $file ) {
+            function( $done, $total_count, $file ) use ( $heartbeat_callback ) {
+                if ( is_callable( $heartbeat_callback ) ) {
+                    $heartbeat = call_user_func( $heartbeat_callback );
+                    if ( is_wp_error( $heartbeat ) ) {
+                        throw new RuntimeException( $heartbeat->get_error_message() );
+                    }
+                }
                 $phase_pct = $total_count > 0 ? (int) round( ( $done / $total_count ) * 100 ) : 100;
                 StageBridge_Progress::update( "Copying generated files: {$done} / {$total_count}", 94 + (int) round( $phase_pct * 0.02 ), 100, $phase_pct );
             }
@@ -330,7 +411,7 @@ class StageBridge_Sync {
             return $copied;
         }
 
-        StageBridge_Progress::log( 'Generated file check complete: ' . (int) $copied . ' missing file(s) copied.', 'info', 'sync' );
+        StageBridge_Progress::log( 'Generated file check complete: ' . (int) $copied . ' changed file(s) copied.', 'info', 'sync' );
         return (int) $copied;
     }
 
@@ -364,6 +445,9 @@ class StageBridge_Sync {
         }
         if ( file_exists( $prod_config ) ) {
             $config = stagebridge_read_local_file( $prod_config );
+            if ( '' === $config ) {
+                return new WP_Error( 'staging_config_read_failed', 'Could not read the production wp-config.php file.' );
+            }
 
             // Update table prefix.
             $config = preg_replace(
@@ -395,8 +479,9 @@ class StageBridge_Sync {
             $staging_defs .= "define( 'STAGEBRIDGE_PRODUCTION_PATH', '" . addslashes( untrailingslashit( wp_normalize_path( $prod_dir ) ) ) . "' );\n";
             $staging_defs .= "define( 'STAGEBRIDGE_PRODUCTION_URL', '" . addslashes( untrailingslashit( $prod_url ) ) . "' );\n";
             $staging_defs .= "define( 'STAGEBRIDGE_PRODUCTION_PREFIX', '" . addslashes( $prod_prefix ) . "' );\n";
-            $staging_defs .= "define( 'WP_SITEURL', '{$staging_url}' );\n";
-            $staging_defs .= "define( 'WP_HOME',    '{$staging_url}' );\n";
+            $escaped_staging_url = addslashes( $staging_url );
+            $staging_defs .= "define( 'WP_SITEURL', '{$escaped_staging_url}' );\n";
+            $staging_defs .= "define( 'WP_HOME',    '{$escaped_staging_url}' );\n";
             $staging_defs .= "define( 'WP_ENVIRONMENT_TYPE', 'staging' );\n";
 
             if ( strpos( $config, "/* That's all" ) !== false ) {
@@ -409,7 +494,11 @@ class StageBridge_Sync {
                 $config = preg_replace( '/^<\?php\s*/i', "<?php\n" . $staging_defs . "\n", $config, 1 );
             }
 
-            stagebridge_write_local_file( $staging_dir . '/wp-config.php', $config );
+            if ( ! stagebridge_write_local_file( $staging_dir . '/wp-config.php', $config ) ) {
+                return new WP_Error( 'staging_config_write_failed', 'Could not write the staging wp-config.php file.' );
+            }
+        } else {
+            return new WP_Error( 'production_config_missing', 'Could not locate production wp-config.php.' );
         }
 
         $staging_mode = $staging_mode ? $staging_mode : get_option( 'stagebridge_staging_url_mode', 'subdirectory' );
@@ -422,13 +511,23 @@ class StageBridge_Sync {
 
         if ( $pw_enabled && $pw_password ) {
             $htpasswd = $staging_dir . '/.htpasswd';
-            stagebridge_write_local_file( $htpasswd, stagebridge_htpasswd_line( $pw_user, $pw_password ) );
+            if ( ! stagebridge_write_local_file( $htpasswd, stagebridge_htpasswd_line( $pw_user, $pw_password ) ) ) {
+                return new WP_Error( 'staging_htpasswd_write_failed', 'Could not write the staging password file.' );
+            }
             $htaccess = "AuthType Basic\nAuthName \"Staging Site\"\nAuthUserFile {$htpasswd}\nRequire valid-user\n\n" . $htaccess;
         }
 
-        stagebridge_write_local_file( $staging_dir . '/.htaccess', $htaccess );
-        stagebridge_write_local_file( $staging_dir . '/index.php', "<?php\ndefine( 'WP_USE_THEMES', true );\nrequire __DIR__ . '/wp-blog-header.php';\n" );
-        stagebridge_write_local_file( $staging_dir . '/robots.txt', "User-agent: *\nDisallow: /\n" );
+        if ( ! stagebridge_write_local_file( $staging_dir . '/.htaccess', $htaccess ) ) {
+            return new WP_Error( 'staging_htaccess_write_failed', 'Could not write the staging .htaccess file.' );
+        }
+        if ( ! stagebridge_write_local_file( $staging_dir . '/index.php', "<?php\ndefine( 'WP_USE_THEMES', true );\nrequire __DIR__ . '/wp-blog-header.php';\n" ) ) {
+            return new WP_Error( 'staging_index_write_failed', 'Could not write the staging index.php file.' );
+        }
+        if ( ! stagebridge_write_local_file( $staging_dir . '/robots.txt', "User-agent: *\nDisallow: /\n" ) ) {
+            return new WP_Error( 'staging_robots_write_failed', 'Could not write the staging robots.txt file.' );
+        }
+
+        return true;
     }
 
     private function store_push_file_baseline( $prod_dir, $excludes, $staging_prefix = '', $staging_dir = '' ) {
@@ -468,10 +567,21 @@ class StageBridge_Sync {
         ) );
     }
 
-    private function store_push_db_baseline( $prod_prefix, $staging_prefix = '' ) {
+    private function store_push_db_baseline( $prod_prefix, $staging_prefix = '', $staging_dir = '' ) {
         $baseline = $this->db->create_push_row_baseline( $prod_prefix );
-        update_option( 'stagebridge_push_db_baseline', $baseline, false );
-        $this->store_staging_option( $staging_prefix, 'stagebridge_push_db_baseline', $baseline );
+        $baseline = $this->db->prepare_pair_baseline( $baseline, $staging_prefix, $prod_prefix );
+        $stored = $this->db->write_push_baseline( $baseline );
+        if ( ! is_wp_error( $stored ) ) {
+            update_option( 'stagebridge_push_db_baseline', $stored, false );
+        }
+        if ( $staging_dir ) {
+            $staging_stored = $this->db->write_push_baseline( $baseline, $staging_dir );
+            if ( ! is_wp_error( $staging_stored ) ) {
+                $this->store_staging_option( $staging_prefix, 'stagebridge_push_db_baseline', $staging_stored );
+            }
+        }
+        update_option( 'stagebridge_content_change_journal', array(), false );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_content_change_journal', array() );
         $count = 0;
         foreach ( $baseline['tables'] as $table ) {
             $count += isset( $table['rows'] ) ? count( $table['rows'] ) : 0;

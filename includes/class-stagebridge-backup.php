@@ -66,9 +66,8 @@ class StageBridge_Backup {
         global $wpdb;
 
         $timestamp  = gmdate( 'Ymd-His' );
-        $backup_id  = $source . '-' . $type . '-' . $timestamp;
+        $backup_id  = $this->unique_backup_id( $source . '-' . $type . '-' . $timestamp );
         $backup_dir = $this->get_backup_dir() . '/' . $backup_id;
-        wp_mkdir_p( $backup_dir );
 
         $needs_files = in_array( $type, array( 'full', 'files' ), true );
         $needs_db    = in_array( $type, array( 'full', 'db' ),    true );
@@ -96,6 +95,23 @@ class StageBridge_Backup {
             return $error;
         }
 
+        $job_id = 'stagebridge_job_' . wp_generate_password( 12, false );
+        $operation_lock = new StageBridge_Operation_Lock();
+        $operation_result = $operation_lock->acquire( 'backup', $job_id );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
+        }
+        $initialization_complete = false;
+        register_shutdown_function( function() use ( &$initialization_complete, $operation_lock, $job_id ) {
+            if ( ! $initialization_complete ) {
+                $operation_lock->release( $job_id );
+            }
+        } );
+        if ( ! wp_mkdir_p( $backup_dir ) ) {
+            $operation_lock->release( $job_id );
+            return new WP_Error( 'backup_dir', 'Cannot create backup directory.' );
+        }
+
         StageBridge_Progress::start( 'backup' );
         StageBridge_Progress::log( "Backup initialising: {$backup_id}", 'info', 'backup' );
         if ( ! empty( $default_excluded_tables ) ) {
@@ -116,6 +132,7 @@ class StageBridge_Backup {
                     'The ZipArchive PHP extension is not available on this server. File backups require ZIP compression.'
                 );
                 StageBridge_Progress::fail( $error->get_error_message() );
+                $operation_lock->release( $job_id );
                 return $error;
             }
             StageBridge_Progress::log( 'Scanning files...', 'info', 'backup' );
@@ -126,6 +143,7 @@ class StageBridge_Backup {
             $result = $this->fs->build_file_list( $source_dir, $all_excludes );
             if ( is_wp_error( $result ) ) {
                 StageBridge_Progress::fail( $result->get_error_message() );
+                $operation_lock->release( $job_id );
                 return $result;
             }
             $file_list = $result;
@@ -133,11 +151,11 @@ class StageBridge_Backup {
             StageBridge_Progress::log( $total_files . ' files to compress.', 'info', 'backup' );
         }
 
-        $job_id = 'stagebridge_job_' . wp_generate_password( 12, false );
         if ( $needs_files ) {
             $list_path = $this->fs->write_file_list( $file_list, $job_id );
             if ( is_wp_error( $list_path ) ) {
                 StageBridge_Progress::fail( $list_path->get_error_message() );
+                $operation_lock->release( $job_id );
                 return $list_path;
             }
             unset( $file_list );
@@ -171,7 +189,13 @@ class StageBridge_Backup {
             'created_at'      => current_time( 'mysql' ),
         );
 
-        set_transient( $job_id, $job, self::JOB_TTL );
+        if ( ! set_transient( $job_id, $job, self::JOB_TTL ) ) {
+            $this->fs->delete_file_list( $list_path );
+            $this->fs->delete_directory( $backup_dir );
+            $operation_lock->release( $job_id );
+            return new WP_Error( 'backup_job_save_failed', 'Could not save the resumable backup job.' );
+        }
+        $initialization_complete = true;
 
         return array(
             'job_id'           => $job_id,
@@ -195,6 +219,11 @@ class StageBridge_Backup {
         $job = get_transient( $job_id );
         if ( ! $job ) {
             return new WP_Error( 'job_missing', 'Backup job not found or expired. Please start again.' );
+        }
+        $operation_lock = new StageBridge_Operation_Lock();
+        $operation_result = $operation_lock->heartbeat( $job_id );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
         }
 
         if ( $job['files_done'] ) {
@@ -235,12 +264,13 @@ class StageBridge_Backup {
             return new WP_Error( 'zip_open', 'Cannot open backup ZIP for writing. Error code: ' . $rc );
         }
 
-        $errors = 0;
+        $errors = array();
+        $missing = 0;
         foreach ( $slice as $real_path ) {
-            if ( ! file_exists( $real_path ) ) { $errors++; continue; }
+            if ( ! file_exists( $real_path ) ) { $missing++; continue; }
             $relative = str_replace( '\\', '/', substr( $real_path, strlen( $source_real ) + 1 ) );
             if ( ! $zip->addFile( $real_path, $relative ) ) {
-                $errors++;
+                $errors[] = $relative;
                 continue;
             }
             if ( method_exists( $zip, 'setMtimeName' ) ) {
@@ -248,6 +278,14 @@ class StageBridge_Backup {
             }
         }
         $zip->close();
+
+        if ( ! empty( $errors ) ) {
+            return new WP_Error(
+                'backup_zip_write_failed',
+                sprintf( '%d file(s) could not be added to the backup archive.', count( $errors ) ),
+                array( 'files' => array_slice( $errors, 0, 20 ) )
+            );
+        }
 
         $job['done_files'] += count( $slice );
         $job['files_size']  = stagebridge_local_file_size( $zip_path );
@@ -261,8 +299,8 @@ class StageBridge_Backup {
             100
         );
 
-        if ( $errors ) {
-            StageBridge_Progress::log( "ZIP chunk: {$errors} files skipped.", 'warning', 'backup' );
+        if ( $missing ) {
+            StageBridge_Progress::log( "ZIP chunk: {$missing} source file(s) disappeared before compression and were omitted.", 'warning', 'backup' );
         }
 
         // Check if this was the last chunk.
@@ -311,6 +349,11 @@ class StageBridge_Backup {
                 'Backup already completed.',
                 $job['manifest']
             );
+        }
+        $operation_lock = new StageBridge_Operation_Lock();
+        $operation_result = $operation_lock->heartbeat( $job_id );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
         }
 
         $stage        = isset( $job['finish_stage'] ) ? (string) $job['finish_stage'] : ( $this->job_needs_db_export( $job ) ? 'db' : 'manifest' );
@@ -454,6 +497,7 @@ class StageBridge_Backup {
         StageBridge_Progress::complete( "Backup complete: {$job['backup_id']} ({$size_fmt})" );
         StageBridge_Progress::log( 'Backup saved to: ' . $job['backup_dir'], 'info', 'backup' );
         $this->maybe_notify( 'Backup Created', "Backup '{$job['label']}' ({$size_fmt}) created successfully." );
+        $operation_lock->release( $job_id );
 
         return $this->build_backup_finish_response(
             $job,
@@ -465,6 +509,27 @@ class StageBridge_Backup {
             'Backup complete.',
             $manifest
         );
+    }
+
+    public function backup_abort( $job_id ) {
+        $job_id = sanitize_key( (string) $job_id );
+        if ( '' === $job_id ) {
+            return true;
+        }
+
+        $job = get_transient( $job_id );
+        if ( is_array( $job ) && empty( $job['completed'] ) ) {
+            $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
+            $backup_dir = isset( $job['backup_dir'] ) ? wp_normalize_path( (string) $job['backup_dir'] ) : '';
+            $allowed    = trailingslashit( wp_normalize_path( $this->get_backup_dir() ) );
+            if ( '' !== $backup_dir && 0 === strpos( trailingslashit( $backup_dir ), $allowed ) && is_dir( $backup_dir ) ) {
+                $this->fs->delete_directory( $backup_dir );
+            }
+        }
+
+        delete_transient( $job_id );
+        ( new StageBridge_Operation_Lock() )->release( $job_id );
+        return true;
     }
 
     // ================================================================
@@ -479,7 +544,7 @@ class StageBridge_Backup {
         global $wpdb;
 
         $timestamp  = gmdate( 'Ymd-His' );
-        $backup_id  = $source . '-db-' . $timestamp;
+        $backup_id  = $this->unique_backup_id( $source . '-db-' . $timestamp );
         $backup_dir = $this->get_backup_dir() . '/' . $backup_id;
         wp_mkdir_p( $backup_dir );
 
@@ -509,13 +574,80 @@ class StageBridge_Backup {
             'size'       => (int) ( $result['size'] ?? 0 ),
         );
         $manifest = $this->finalize_manifest_size( $backup_dir, $manifest );
-        stagebridge_write_local_file( $backup_dir . '/manifest.json', wp_json_encode( $manifest, JSON_PRETTY_PRINT ) );
+        $manifest = $this->add_backup_checksums( $backup_dir, $manifest );
+        $manifest = $this->finalize_manifest_size( $backup_dir, $manifest );
+        if ( ! stagebridge_write_local_file( $backup_dir . '/manifest.json', wp_json_encode( $manifest, JSON_PRETTY_PRINT ) ) ) {
+            return new WP_Error( 'manifest_write_failed', 'Could not write backup manifest.' );
+        }
 
         $size_fmt = $this->fs->format_size( $manifest['size'] );
         StageBridge_Progress::complete( "DB backup complete: {$backup_id} ({$size_fmt})" );
 
         $this->prune_auto_backups();
         $this->maybe_notify( 'Backup Created', "DB backup '{$manifest['label']}' created." );
+
+        return $manifest;
+    }
+
+    /**
+     * Refresh the database portion of an existing safety backup after the
+     * production lock is acquired, closing the pre-lock consistency gap.
+     */
+    public function refresh_database_snapshot( $backup_id, $source = 'production', $step_callback = null ) {
+        $backup_id = sanitize_file_name( (string) $backup_id );
+        if ( '' === $backup_id ) {
+            return new WP_Error( 'backup_id_missing', 'Safety backup ID is missing.' );
+        }
+
+        $root = trailingslashit( wp_normalize_path( $this->get_backup_dir() ) );
+        $dir  = realpath( $root . $backup_id );
+        if ( false === $dir || 0 !== strpos( wp_normalize_path( trailingslashit( $dir ) ), $root ) ) {
+            return new WP_Error( 'backup_not_found', 'The prepared safety backup could not be found.' );
+        }
+
+        $manifest_path = trailingslashit( $dir ) . 'manifest.json';
+        $manifest = wp_json_file_decode( $manifest_path, array( 'associative' => true ) );
+        if ( ! is_array( $manifest ) || ! in_array( $manifest['type'] ?? '', array( 'full', 'db' ), true ) ) {
+            return new WP_Error( 'backup_manifest_invalid', 'The prepared safety backup has no restorable database snapshot.' );
+        }
+
+        $db_prefix = $this->get_source_prefix( $source );
+        $result = $this->db->export_to_sql(
+            $db_prefix,
+            trailingslashit( $dir ) . 'database-checkpoint.sql',
+            $this->db->get_default_backup_tables( $db_prefix ),
+            $step_callback
+        );
+        if ( is_wp_error( $result ) ) {
+            return $result;
+        }
+
+        $old_db_files = array_values( array_filter( (array) ( $manifest['files'] ?? array() ), function( $file ) {
+            return (bool) preg_match( '/^database(?:-checkpoint)?(?:-\d+)?\.sql$/', basename( (string) $file ) );
+        } ) );
+        $files = array_values( array_filter( (array) ( $manifest['files'] ?? array() ), function( $file ) {
+            return ! preg_match( '/^database(?:-checkpoint)?(?:-\d+)?\.sql$/', basename( (string) $file ) );
+        } ) );
+        $manifest['files'] = array_merge( $files, (array) $result['files'] );
+        $manifest['database_checkpoint_at'] = current_time( 'mysql' );
+        $manifest = $this->finalize_manifest_size( $dir, $manifest );
+        $manifest = $this->add_backup_checksums( $dir, $manifest );
+        $manifest = $this->finalize_manifest_size( $dir, $manifest );
+        if ( ! stagebridge_write_local_file_atomic( $manifest_path, wp_json_encode( $manifest, JSON_PRETTY_PRINT ) ) ) {
+            return new WP_Error( 'backup_manifest_write_failed', 'Could not update the safety backup manifest.' );
+        }
+        foreach ( $old_db_files as $file ) {
+            $path = trailingslashit( $dir ) . basename( (string) $file );
+            if ( file_exists( $path ) ) {
+                wp_delete_file( $path );
+            }
+        }
+        $manifest = $this->finalize_manifest_size( $dir, $manifest );
+        $manifest = $this->add_backup_checksums( $dir, $manifest );
+        $manifest = $this->finalize_manifest_size( $dir, $manifest );
+        if ( ! stagebridge_write_local_file_atomic( $manifest_path, wp_json_encode( $manifest, JSON_PRETTY_PRINT ) ) ) {
+            return new WP_Error( 'backup_manifest_write_failed', 'Could not finalize the safety backup manifest.' );
+        }
 
         return $manifest;
     }
@@ -533,7 +665,7 @@ class StageBridge_Backup {
         }
 
         $timestamp  = gmdate( 'Ymd-His' );
-        $backup_id  = $source . '-' . $type . '-' . $timestamp;
+        $backup_id  = $this->unique_backup_id( $source . '-' . $type . '-' . $timestamp );
         $backup_dir = $this->get_backup_dir() . '/' . $backup_id;
         wp_mkdir_p( $backup_dir );
 
@@ -586,7 +718,11 @@ class StageBridge_Backup {
 
         $manifest['size'] += stagebridge_local_file_size( $zip_path );
         $manifest = $this->finalize_manifest_size( $backup_dir, $manifest );
-        stagebridge_write_local_file( $backup_dir . '/manifest.json', wp_json_encode( $manifest, JSON_PRETTY_PRINT ) );
+        $manifest = $this->add_backup_checksums( $backup_dir, $manifest );
+        $manifest = $this->finalize_manifest_size( $backup_dir, $manifest );
+        if ( ! stagebridge_write_local_file( $backup_dir . '/manifest.json', wp_json_encode( $manifest, JSON_PRETTY_PRINT ) ) ) {
+            return new WP_Error( 'manifest_write_failed', 'Could not write backup manifest.' );
+        }
 
         $size_fmt = $this->fs->format_size( $manifest['size'] );
         StageBridge_Progress::complete( "Backup complete: {$backup_id} ({$size_fmt})" );
@@ -601,6 +737,17 @@ class StageBridge_Backup {
         $default    = (int) get_option( 'stagebridge_file_batch_size', self::CHUNK_SIZE );
         $batch_size = $batch_size > 0 ? (int) $batch_size : $default;
         return max( 25, min( 5000, $batch_size ) );
+    }
+
+    private function unique_backup_id( $base_id ) {
+        $base_id = sanitize_file_name( (string) $base_id );
+        $candidate = $base_id;
+        $counter = 2;
+        while ( is_dir( trailingslashit( $this->get_backup_dir() ) . $candidate ) && $counter < 1000 ) {
+            $candidate = $base_id . '-' . $counter;
+            $counter++;
+        }
+        return $candidate;
     }
 
     private function normalize_db_chunk_size( $batch_size = 0 ) {
@@ -704,6 +851,8 @@ class StageBridge_Backup {
         );
 
         $manifest = $this->finalize_manifest_size( $job['backup_dir'], $manifest );
+        $manifest = $this->add_backup_checksums( $job['backup_dir'], $manifest );
+        $manifest = $this->finalize_manifest_size( $job['backup_dir'], $manifest );
         $manifest_json = wp_json_encode( $manifest, JSON_PRETTY_PRINT );
         if ( ! stagebridge_write_local_file( trailingslashit( $job['backup_dir'] ) . 'manifest.json', $manifest_json ) ) {
             return new WP_Error( 'manifest_write_failed', 'Could not write backup manifest.' );
@@ -737,6 +886,47 @@ class StageBridge_Backup {
         return $manifest;
     }
 
+    private function add_backup_checksums( $backup_dir, $manifest ) {
+        $manifest['checksums'] = array();
+        $manifest['file_sizes'] = array();
+        foreach ( $this->get_backup_manifest_files_from_manifest( $manifest ) as $file_name ) {
+            $path = trailingslashit( $backup_dir ) . $file_name;
+            if ( is_file( $path ) && is_readable( $path ) ) {
+                $size = stagebridge_local_file_size( $path );
+                $manifest['file_sizes'][ $file_name ] = $size;
+                if ( $size <= 256 * MB_IN_BYTES ) {
+                    $manifest['checksums'][ $file_name ] = hash_file( 'sha256', $path );
+                }
+            }
+        }
+        return $manifest;
+    }
+
+    private function verify_backup_checksums( $backup_dir, $manifest ) {
+        foreach ( (array) ( $manifest['file_sizes'] ?? array() ) as $file_name => $expected_size ) {
+            $file_name = basename( (string) $file_name );
+            $path = trailingslashit( $backup_dir ) . $file_name;
+            if ( ! is_file( $path ) || stagebridge_local_file_size( $path ) !== (int) $expected_size ) {
+                return new WP_Error( 'backup_integrity_size', 'The backup is incomplete or changed: ' . $file_name );
+            }
+        }
+        if ( empty( $manifest['checksums'] ) || ! is_array( $manifest['checksums'] ) ) {
+            return true;
+        }
+        foreach ( $manifest['checksums'] as $file_name => $expected ) {
+            $file_name = basename( (string) $file_name );
+            $path = trailingslashit( $backup_dir ) . $file_name;
+            if ( ! is_file( $path ) || ! is_readable( $path ) ) {
+                return new WP_Error( 'backup_integrity_missing', 'The backup is incomplete. Missing file: ' . $file_name );
+            }
+            $actual = hash_file( 'sha256', $path );
+            if ( ! is_string( $actual ) || ! hash_equals( (string) $expected, $actual ) ) {
+                return new WP_Error( 'backup_integrity_failed', 'The backup failed its integrity check: ' . $file_name );
+            }
+        }
+        return true;
+    }
+
     private function get_backup_manifest_files( $job ) {
         $files = array();
         if ( ! empty( $job['needs_files'] ) && ! empty( $job['zip_path'] ) && file_exists( $job['zip_path'] ) ) {
@@ -767,7 +957,10 @@ class StageBridge_Backup {
     private function get_backup_database_files( $backup_dir, $manifest ) {
         $files = array();
         foreach ( $this->get_backup_manifest_files_from_manifest( $manifest ) as $file_name ) {
-            if ( 'database.sql' === $file_name || preg_match( '/^database-\d+\.sql$/', $file_name ) ) {
+            if (
+                in_array( $file_name, array( 'database.sql', 'database-checkpoint.sql' ), true ) ||
+                preg_match( '/^database(?:-checkpoint)?-\d+\.sql$/', $file_name )
+            ) {
                 $path = trailingslashit( $backup_dir ) . $file_name;
                 if ( file_exists( $path ) ) {
                     $files[] = $path;
@@ -806,6 +999,385 @@ class StageBridge_Backup {
         return $this->fs->delete_directory( $dir );
     }
 
+    public function restore_init( $backup_id ) {
+        $dir        = $this->get_backup_dir() . '/' . sanitize_file_name( $backup_id );
+        $manifest_f = $dir . '/manifest.json';
+        if ( ! file_exists( $manifest_f ) ) {
+            return new WP_Error( 'not_found', 'Backup not found: ' . $backup_id );
+        }
+        $manifest = wp_json_file_decode( $manifest_f, array( 'associative' => true ) );
+        if ( ! is_array( $manifest ) ) {
+            return new WP_Error( 'corrupt', 'Corrupt backup manifest.' );
+        }
+        $integrity = $this->verify_backup_checksums( $dir, $manifest );
+        if ( is_wp_error( $integrity ) ) {
+            return $integrity;
+        }
+
+        $source = sanitize_key( (string) ( $manifest['source'] ?? 'production' ) );
+        $source = in_array( $source, array( 'production', 'staging' ), true ) ? $source : 'production';
+        $dest   = $this->get_source_dir( $source );
+        $zip    = $dir . '/files.zip';
+        $files_dir = $dir . '/files';
+        $sql_files = array_values( $this->get_backup_database_files( $dir, $manifest ) );
+        $job_id = 'stagebridge_restore_' . wp_generate_password( 12, false );
+        $operation_lock = new StageBridge_Operation_Lock();
+        $operation_result = $operation_lock->acquire( 'restore_' . $source, $job_id );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
+        }
+        $file_mode  = file_exists( $zip ) ? 'zip' : ( is_dir( $files_dir ) ? 'directory' : 'none' );
+        $file_total = 0;
+        $file_list_path = '';
+        if ( 'zip' === $file_mode ) {
+            $archive = new ZipArchive();
+            if ( true !== $archive->open( $zip ) ) {
+                $operation_lock->release( $job_id );
+                return new WP_Error( 'zip_open', 'Cannot open the backup ZIP.' );
+            }
+            $file_total = (int) $archive->numFiles;
+            $archive->close();
+        } elseif ( 'directory' === $file_mode ) {
+            $file_list = $this->fs->build_file_list( $files_dir, array() );
+            if ( is_wp_error( $file_list ) ) {
+                $operation_lock->release( $job_id );
+                return $file_list;
+            }
+            $file_total = count( $file_list );
+            $file_list_path = $this->fs->write_file_list( $file_list, $job_id . '_restore' );
+            if ( is_wp_error( $file_list_path ) ) {
+                $operation_lock->release( $job_id );
+                return $file_list_path;
+            }
+        }
+
+        $phase = $this->get_restore_phase_plan( 'none' !== $file_mode, ! empty( $sql_files ) );
+        $job = array(
+            'job_id'       => $job_id,
+            'backup_id'    => sanitize_file_name( $backup_id ),
+            'backup_dir'   => $dir,
+            'manifest'     => $manifest,
+            'source'       => $source,
+            'dest'         => $dest,
+            'file_mode'    => $file_mode,
+            'zip_path'     => $zip,
+            'files_dir'    => $files_dir,
+            'file_list_path'=> $file_list_path,
+            'file_offset'  => 0,
+            'file_total'   => $file_total,
+            'sql_files'    => $sql_files,
+            'sql_index'    => 0,
+            'import_state' => array( 'prepared_tables' => array() ),
+            'current_user_access' => $this->capture_restore_user_access( $this->get_source_prefix( $source ) ),
+            'phase'        => $phase,
+            'stage'        => 'none' !== $file_mode ? 'files' : ( ! empty( $sql_files ) ? 'db' : 'normalize' ),
+            'created_at'   => time(),
+        );
+        $saved = $this->save_restore_job( $job );
+        if ( is_wp_error( $saved ) ) {
+            $operation_lock->release( $job_id );
+            return $saved;
+        }
+
+        StageBridge_Progress::start( 'restore', 0, array(
+            'current' => 1,
+            'total'   => $phase['total'],
+            'label'   => $phase['labels'][0] ?? 'Restoring backup',
+            'labels'  => $phase['labels'],
+        ) );
+        StageBridge_Progress::log( 'Restore job prepared: ' . sanitize_file_name( $backup_id ), 'info', 'restore' );
+
+        return array(
+            'job_id'       => $job_id,
+            'phase_labels' => $phase['labels'],
+            'file_total'   => $file_total,
+            'sql_total'    => count( $sql_files ),
+        );
+    }
+
+    public function restore_step( $job_id, $batch_size = 0 ) {
+        $job = $this->load_restore_job( $job_id );
+        if ( empty( $job ) || empty( $job['job_id'] ) ) {
+            return new WP_Error( 'restore_job_missing', 'Restore job not found or expired.' );
+        }
+        $operation_lock = new StageBridge_Operation_Lock();
+        $heartbeat = $operation_lock->heartbeat( $job['job_id'] );
+        if ( is_wp_error( $heartbeat ) ) {
+            return $heartbeat;
+        }
+        ignore_user_abort( true );
+        $phase = $job['phase'];
+        if ( 'files' === $job['stage'] ) {
+            StageBridge_Progress::phase( $phase['positions']['files'], $phase['total'], 'Restoring files', $phase['labels'] );
+            $limit = max( 10, min( 1000, (int) $batch_size ?: 100 ) );
+            $result = 'zip' === $job['file_mode']
+                ? $this->restore_zip_chunk( $job, $limit )
+                : $this->restore_directory_chunk( $job, $limit );
+            if ( is_wp_error( $result ) ) {
+                StageBridge_Progress::fail( $result->get_error_message() );
+                return $result;
+            }
+            $file_pct = $job['file_total'] > 0 ? min( 100, (int) round( $job['file_offset'] / $job['file_total'] * 100 ) ) : 100;
+            StageBridge_Progress::update( 'Restoring files: ' . $job['file_offset'] . ' / ' . $job['file_total'], 10, 100, $file_pct );
+            if ( $job['file_offset'] >= $job['file_total'] ) {
+                $job['stage'] = ! empty( $job['sql_files'] ) ? 'db' : 'normalize';
+                StageBridge_Progress::log( 'Files restored.', 'info', 'restore' );
+            }
+            $saved = $this->save_restore_job( $job );
+            if ( is_wp_error( $saved ) ) {
+                return $saved;
+            }
+            return array( 'finished' => false, 'stage' => $job['stage'], 'progress' => StageBridge_Progress::get_for_response() );
+        }
+
+        if ( 'db' === $job['stage'] ) {
+            StageBridge_Progress::phase( $phase['positions']['db'], $phase['total'], 'Restoring database', $phase['labels'] );
+            $sql = $job['sql_files'][ (int) $job['sql_index'] ] ?? '';
+            if ( $sql ) {
+                $import_state = $job['import_state'];
+                $result = $this->db->import_sql( $sql, $import_state );
+                if ( is_wp_error( $result ) ) {
+                    StageBridge_Progress::fail( $result->get_error_message() );
+                    return $result;
+                }
+                $job['import_state'] = $import_state;
+                $job['sql_index']++;
+                $access_restore = $this->restore_restore_user_access( $job['current_user_access'] ?? array(), $this->get_source_prefix( $job['source'] ) );
+                if ( is_wp_error( $access_restore ) ) {
+                    StageBridge_Progress::fail( $access_restore->get_error_message() );
+                    return $access_restore;
+                }
+            }
+            $db_total = max( 1, count( $job['sql_files'] ) );
+            $db_pct   = min( 100, (int) round( $job['sql_index'] / $db_total * 100 ) );
+            StageBridge_Progress::update( 'Restoring database part ' . $job['sql_index'] . ' / ' . $db_total, 70, 100, $db_pct );
+            if ( $job['sql_index'] >= count( $job['sql_files'] ) ) {
+                $job['stage'] = 'normalize';
+                wp_cache_flush();
+                StageBridge_Progress::log( 'Database restored.', 'info', 'restore' );
+            }
+            $saved = $this->save_restore_job( $job );
+            if ( is_wp_error( $saved ) ) {
+                return $saved;
+            }
+            return array( 'finished' => false, 'stage' => $job['stage'], 'progress' => StageBridge_Progress::get_for_response() );
+        }
+
+        if ( 'normalize' === $job['stage'] ) {
+            StageBridge_Progress::phase( $phase['positions']['normalize'], $phase['total'], 'Normalizing site data', $phase['labels'] );
+            $normalize = $this->normalize_restored_environment_step( $job, $batch_size );
+            if ( is_wp_error( $normalize ) ) {
+                StageBridge_Progress::fail( $normalize->get_error_message() );
+                return $normalize;
+            }
+            if ( ! empty( $normalize['done'] ) ) {
+                $access_restore = $this->restore_restore_user_access( $job['current_user_access'] ?? array(), $this->get_source_prefix( $job['source'] ) );
+                if ( is_wp_error( $access_restore ) ) {
+                    StageBridge_Progress::fail( $access_restore->get_error_message() );
+                    return $access_restore;
+                }
+                $job['stage'] = 'finish';
+            }
+            $saved = $this->save_restore_job( $job );
+            if ( is_wp_error( $saved ) ) {
+                return $saved;
+            }
+            return array( 'finished' => false, 'stage' => $job['stage'], 'progress' => StageBridge_Progress::get_for_response() );
+        }
+
+        StageBridge_Progress::phase( $phase['positions']['finish'], $phase['total'], 'Finishing restore', $phase['labels'] );
+        $plugin_restore = $this->restore_deferred_stagebridge_files( $job );
+        if ( is_wp_error( $plugin_restore ) ) {
+            StageBridge_Progress::fail( $plugin_restore->get_error_message() );
+            return $plugin_restore;
+        }
+        StageBridge_Progress::complete( 'Restore complete.' );
+        $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
+        $operation_lock->release( $job['job_id'] );
+        $this->delete_restore_job( $job['job_id'] );
+        $this->maybe_notify( 'Restore Complete', "Backup '{$job['backup_id']}' restored." );
+        return array( 'finished' => true, 'stage' => 'complete', 'progress' => StageBridge_Progress::get_for_response() );
+    }
+
+    public function restore_abort( $job_id ) {
+        $job = $this->load_restore_job( $job_id );
+        if ( empty( $job ) || empty( $job['job_id'] ) ) {
+            return true;
+        }
+        $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
+        $operation_lock = new StageBridge_Operation_Lock();
+        $operation_lock->release( $job['job_id'] );
+        $this->delete_restore_job( $job['job_id'] );
+        return true;
+    }
+
+    private function restore_job_path( $job_id ) {
+        $dir = trailingslashit( wp_normalize_path( WP_CONTENT_DIR ) ) . 'uploads/stagebridge/jobs';
+        wp_mkdir_p( $dir );
+        if ( ! file_exists( trailingslashit( $dir ) . 'index.php' ) ) {
+            stagebridge_write_local_file( trailingslashit( $dir ) . 'index.php', "<?php\n// Silence is golden.\n" );
+        }
+        if ( ! file_exists( trailingslashit( $dir ) . '.htaccess' ) ) {
+            stagebridge_write_local_file( trailingslashit( $dir ) . '.htaccess', "Deny from all\n" );
+        }
+        return trailingslashit( $dir ) . sanitize_key( $job_id ) . '.php';
+    }
+
+    private function save_restore_job( $job ) {
+        $path = $this->restore_job_path( $job['job_id'] ?? '' );
+        $payload = "<?php exit; ?>\n" . wp_json_encode( $job );
+        return stagebridge_write_local_file_atomic( $path, $payload )
+            ? true
+            : new WP_Error( 'restore_job_write_failed', 'Could not save the restore checkpoint.' );
+    }
+
+    private function load_restore_job( $job_id ) {
+        $path = $this->restore_job_path( $job_id );
+        if ( ! file_exists( $path ) ) {
+            return array();
+        }
+        $contents = stagebridge_read_local_file( $path );
+        $newline  = strpos( $contents, "\n" );
+        if ( false === $newline || '<?php exit; ?>' !== trim( substr( $contents, 0, $newline ) ) ) {
+            return array();
+        }
+        $job = json_decode( substr( $contents, $newline + 1 ), true );
+        return is_array( $job ) ? $job : array();
+    }
+
+    private function delete_restore_job( $job_id ) {
+        $path = $this->restore_job_path( $job_id );
+        if ( file_exists( $path ) ) {
+            wp_delete_file( $path );
+        }
+    }
+
+    private function capture_restore_user_access( $prefix ) {
+        global $wpdb;
+
+        $user_id = get_current_user_id();
+        $users   = stagebridge_sql_identifier( $prefix . 'users' );
+        $meta    = stagebridge_sql_identifier( $prefix . 'usermeta' );
+        if ( ! $user_id || '' === $users || '' === $meta ) {
+            return array();
+        }
+        return array(
+            'user_id' => $user_id,
+            'user'    => $wpdb->get_row( $wpdb->prepare( 'SELECT * FROM %i WHERE ID = %d', $users, $user_id ), ARRAY_A ),
+            'meta'    => $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i WHERE user_id = %d', $meta, $user_id ), ARRAY_A ),
+        );
+    }
+
+    private function restore_restore_user_access( $access, $prefix ) {
+        global $wpdb;
+
+        if ( empty( $access['user_id'] ) || empty( $access['user'] ) ) {
+            return true;
+        }
+        $user_id = (int) $access['user_id'];
+        $users   = $prefix . 'users';
+        $meta    = $prefix . 'usermeta';
+        if ( false === $wpdb->replace( $users, (array) $access['user'] ) ) {
+            return new WP_Error( 'restore_admin_user_failed', 'The restore could not preserve the initiating administrator account.' );
+        }
+        if ( false === $wpdb->delete( $meta, array( 'user_id' => $user_id ) ) ) {
+            return new WP_Error( 'restore_admin_meta_failed', 'The restore could not preserve the initiating administrator permissions.' );
+        }
+        foreach ( (array) ( $access['meta'] ?? array() ) as $row ) {
+            unset( $row['umeta_id'] );
+            $row['user_id'] = $user_id;
+            if ( false === $wpdb->insert( $meta, $row ) ) {
+                return new WP_Error( 'restore_admin_meta_failed', 'The restore could not preserve the initiating administrator permissions.' );
+            }
+        }
+        clean_user_cache( $user_id );
+        return true;
+    }
+
+    private function restore_zip_chunk( &$job, $limit ) {
+        $archive = new ZipArchive();
+        if ( true !== $archive->open( $job['zip_path'] ) ) {
+            return new WP_Error( 'zip_open', 'Cannot open the backup ZIP.' );
+        }
+        $end = min( (int) $job['file_total'], (int) $job['file_offset'] + $limit );
+        for ( $index = (int) $job['file_offset']; $index < $end; $index++ ) {
+            $name = (string) $archive->getNameIndex( $index );
+            $raw_normalized = wp_normalize_path( $name );
+            $normalized = ltrim( $raw_normalized, '/' );
+            $opsys = 0;
+            $attributes = 0;
+            $archive->getExternalAttributesIndex( $index, $opsys, $attributes );
+            $unix_mode = ( $attributes >> 16 ) & 0xF000;
+            if (
+                '' === $normalized ||
+                0 === strpos( $raw_normalized, '/' ) ||
+                preg_match( '#(^|/)\.\.(/|$)#', $normalized ) ||
+                preg_match( '#^[A-Za-z]:/#', $normalized ) ||
+                0xA000 === $unix_mode
+            ) {
+                $archive->close();
+                return new WP_Error( 'unsafe_zip_entry', 'The backup contains an unsafe ZIP path and cannot be restored.' );
+            }
+            if ( $this->is_stagebridge_plugin_relative_path( $normalized ) ) {
+                $job['file_offset']++;
+                continue;
+            }
+            if ( ! $archive->extractTo( $job['dest'], array( $name ) ) ) {
+                $archive->close();
+                return new WP_Error( 'zip_extract', 'Could not restore file: ' . $normalized );
+            }
+            $job['file_offset']++;
+        }
+        $archive->close();
+        return true;
+    }
+
+    private function restore_directory_chunk( &$job, $limit ) {
+        $slice = $this->fs->read_file_list_slice( $job['file_list_path'], $job['file_offset'], $limit );
+        if ( is_wp_error( $slice ) ) {
+            return $slice;
+        }
+        $source_root = trailingslashit( wp_normalize_path( $job['files_dir'] ) );
+        foreach ( $slice as $source ) {
+            $real = realpath( $source );
+            if ( false === $real || 0 !== strpos( wp_normalize_path( $real ), $source_root ) ) {
+                return new WP_Error( 'restore_source_invalid', 'A legacy backup file path is invalid.' );
+            }
+            $relative = substr( wp_normalize_path( $real ), strlen( $source_root ) );
+            if ( $this->is_stagebridge_plugin_relative_path( $relative ) ) {
+                $job['file_offset']++;
+                continue;
+            }
+            $copied = $this->fs->copy_file_preserving_mtime( $real, trailingslashit( $job['dest'] ) . $relative, $job['dest'] );
+            if ( true !== $copied ) {
+                return is_wp_error( $copied ) ? $copied : new WP_Error( 'restore_copy_failed', 'Could not restore file: ' . $relative );
+            }
+            $job['file_offset']++;
+        }
+        return true;
+    }
+
+    private function restore_deferred_stagebridge_files( $job ) {
+        unset( $job );
+        StageBridge_Progress::log( 'Current StageBridge plugin files preserved during restore.', 'info', 'restore' );
+        return true;
+    }
+
+    private function is_stagebridge_plugin_relative_path( $relative ) {
+        $plugin = trailingslashit( strtolower( $this->stagebridge_plugin_relative_path() ) );
+        $relative = strtolower( ltrim( wp_normalize_path( (string) $relative ), '/' ) );
+        return 0 === strpos( trailingslashit( $relative ), $plugin );
+    }
+
+    private function stagebridge_plugin_relative_path() {
+        $root = trailingslashit( wp_normalize_path( stagebridge_site_root_path() ) );
+        $plugin = untrailingslashit( wp_normalize_path( STAGEBRIDGE_PLUGIN_DIR ) );
+        if ( 0 === strpos( $plugin, $root ) ) {
+            return trim( substr( $plugin, strlen( $root ) ), '/' );
+        }
+        return trailingslashit( stagebridge_content_relative_path() ) . 'plugins/stagebridge';
+    }
+
     public function restore( $backup_id ) {
         $dir        = $this->get_backup_dir() . '/' . sanitize_file_name( $backup_id );
         $manifest_f = $dir . '/manifest.json';
@@ -815,6 +1387,10 @@ class StageBridge_Backup {
         $manifest = wp_json_file_decode( $manifest_f, array( 'associative' => true ) );
         if ( ! $manifest ) {
             return new WP_Error( 'corrupt', 'Corrupt backup manifest.' );
+        }
+        $integrity = $this->verify_backup_checksums( $dir, $manifest );
+        if ( is_wp_error( $integrity ) ) {
+            return $integrity;
         }
 
         $source = isset( $manifest['source'] ) ? sanitize_key( (string) $manifest['source'] ) : 'production';
@@ -829,6 +1405,14 @@ class StageBridge_Backup {
         $has_files = is_dir( $files_dir ) || file_exists( $zip );
         $has_db    = ! empty( $sql_files );
         $phase     = $this->get_restore_phase_plan( $has_files, $has_db );
+        $restore_owner = 'restore_' . wp_generate_password( 12, false );
+        $operation_lock = new StageBridge_Operation_Lock();
+        $operation_result = $operation_lock->acquire( 'restore', $restore_owner );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
+        }
+
+        ignore_user_abort( true );
 
         StageBridge_Progress::start( 'restore', 0, array(
             'current' => 1,
@@ -838,13 +1422,15 @@ class StageBridge_Backup {
         ) );
         StageBridge_Progress::log( "Restore started: {$backup_id}", 'info', 'restore' );
 
-        $restore_lock = $this->lock_restore_environment( $dest );
+        $restore_lock = $this->lock_restore_environment( $dest, $restore_owner );
         if ( is_wp_error( $restore_lock ) ) {
+            $operation_lock->release( $restore_owner );
             StageBridge_Progress::fail( $restore_lock->get_error_message() );
             return $restore_lock;
         }
-        register_shutdown_function( function() use ( $dest ) {
-            $this->unlock_restore_environment( $dest );
+        register_shutdown_function( function() use ( $dest, $restore_owner, $operation_lock ) {
+            $this->unlock_restore_environment( $dest, $restore_owner );
+            $operation_lock->release( $restore_owner );
         } );
         StageBridge_Progress::log( 'Target environment locked during restore.', 'warning', 'restore' );
 
@@ -866,7 +1452,8 @@ class StageBridge_Backup {
             StageBridge_Progress::log( 'Files restored.', 'info', 'restore' );
         }
 
-        $this->refresh_restore_lock( $dest );
+        $this->refresh_restore_lock( $dest, $restore_owner );
+        $operation_lock->heartbeat( $restore_owner );
 
         if ( $has_db ) {
             StageBridge_Progress::phase( $phase['positions']['db'], $phase['total'], 'Restoring database', $phase['labels'] );
@@ -876,7 +1463,8 @@ class StageBridge_Backup {
             foreach ( array_values( $sql_files ) as $sql ) {
                 $r = $this->db->import_sql( $sql, $import_state );
                 if ( is_wp_error( $r ) ) { StageBridge_Progress::fail( $r->get_error_message() ); return $r; }
-                $this->refresh_restore_lock( $dest );
+                $this->refresh_restore_lock( $dest, $restore_owner );
+                $operation_lock->heartbeat( $restore_owner );
             }
             wp_cache_flush();
             StageBridge_Progress::restore_snapshot( $progress_snapshot );
@@ -895,7 +1483,8 @@ class StageBridge_Backup {
         StageBridge_Progress::update( 'Finishing restore...', 99, 100 );
         StageBridge_Progress::complete( 'Restore complete.' );
         $this->maybe_notify( 'Restore Complete', "Backup '{$backup_id}' restored." );
-        $this->unlock_restore_environment( $dest );
+        $this->unlock_restore_environment( $dest, $restore_owner );
+        $operation_lock->release( $restore_owner );
         return true;
     }
 
@@ -915,7 +1504,7 @@ class StageBridge_Backup {
         }
     }
 
-    private function lock_restore_environment( $target_dir ) {
+    private function lock_restore_environment( $target_dir, $owner ) {
         $target_dir = trailingslashit( wp_normalize_path( $target_dir ) );
         if ( ! is_dir( $target_dir ) || ! wp_is_writable( $target_dir ) ) {
             return new WP_Error( 'restore_lock_failed', 'The restore target could not be locked because its root is not writable.' );
@@ -924,32 +1513,32 @@ class StageBridge_Backup {
         $lock_file = $target_dir . '.maintenance';
         if ( file_exists( $lock_file ) ) {
             $existing = stagebridge_read_local_file( $lock_file );
-            if ( false === strpos( $existing, 'StageBridge: target locked during restore.' ) ) {
+            if ( false === strpos( $existing, 'StageBridge restore owner: ' . sanitize_key( $owner ) ) ) {
                 return new WP_Error( 'restore_lock_exists', 'The target site is already in maintenance mode. Finish the existing maintenance task and retry the restore.' );
             }
         }
 
-        return $this->refresh_restore_lock( $target_dir )
+        return $this->refresh_restore_lock( $target_dir, $owner )
             ? true
             : new WP_Error( 'restore_lock_failed', 'Could not create the restore maintenance lock.' );
     }
 
-    private function refresh_restore_lock( $target_dir ) {
+    private function refresh_restore_lock( $target_dir, $owner ) {
         $lock_file = trailingslashit( wp_normalize_path( $target_dir ) ) . '.maintenance';
         $contents  = "<?php\n";
         $contents .= '$upgrading = ' . time() . ";\n";
-        $contents .= "/* StageBridge: target locked during restore. */\n";
+        $contents .= "/* StageBridge restore owner: " . sanitize_key( $owner ) . " */\n";
         return stagebridge_write_local_file( $lock_file, $contents, LOCK_EX );
     }
 
-    private function unlock_restore_environment( $target_dir ) {
+    private function unlock_restore_environment( $target_dir, $owner ) {
         $lock_file = trailingslashit( wp_normalize_path( $target_dir ) ) . '.maintenance';
         if ( ! file_exists( $lock_file ) ) {
             return;
         }
 
         $contents = stagebridge_read_local_file( $lock_file );
-        if ( false !== strpos( $contents, 'StageBridge: target locked during restore.' ) ) {
+        if ( false !== strpos( $contents, 'StageBridge restore owner: ' . sanitize_key( $owner ) ) ) {
             wp_delete_file( $lock_file );
         }
     }
@@ -1029,6 +1618,99 @@ class StageBridge_Backup {
         return true;
     }
 
+    private function normalize_restored_environment_step( &$job, $batch_size = 0 ) {
+        if ( empty( $job['normalize_state'] ) || ! is_array( $job['normalize_state'] ) ) {
+            $manifest      = (array) $job['manifest'];
+            $source        = (string) $job['source'];
+            $target_prefix = $this->get_source_prefix( $source );
+            $backup_url    = isset( $manifest['source_url'] ) ? untrailingslashit( (string) $manifest['source_url'] ) : '';
+            $target_url    = $this->get_source_url( $source );
+            $backup_path   = isset( $manifest['source_path'] ) ? untrailingslashit( wp_normalize_path( (string) $manifest['source_path'] ) ) : '';
+            $target_path   = untrailingslashit( wp_normalize_path( $this->get_source_dir( $source ) ) );
+            $tables        = $this->get_restore_url_replace_tables( $target_prefix );
+            $tasks         = array();
+
+            if ( '' === $backup_url ) {
+                $backup_url = $this->get_restored_site_url( $target_prefix );
+            }
+            if ( '' !== $backup_url && '' !== $target_url && $backup_url !== $target_url ) {
+                $tasks[] = array(
+                    'search'  => $backup_url,
+                    'replace' => $target_url,
+                    'label'   => 'Normalizing restored URLs',
+                    'tables'  => $tables,
+                );
+            }
+            if ( '' !== $backup_path && '' !== $target_path && $backup_path !== $target_path ) {
+                $tasks[] = array(
+                    'search'  => $backup_path,
+                    'replace' => $target_path,
+                    'label'   => 'Normalizing restored paths',
+                    'tables'  => $tables,
+                );
+            }
+
+            $job['normalize_state'] = array(
+                'tasks'       => $tasks,
+                'task_index'  => 0,
+                'table_index' => 0,
+                'offset'      => 0,
+                'processed'   => 0,
+            );
+            StageBridge_Progress::log( 'Prepared resumable restore normalization.', 'info', 'restore' );
+        }
+
+        $state = &$job['normalize_state'];
+        $tasks = (array) $state['tasks'];
+        while ( isset( $tasks[ (int) $state['task_index'] ] ) ) {
+            $task   = $tasks[ (int) $state['task_index'] ];
+            $tables = (array) ( $task['tables'] ?? array() );
+            if ( (int) $state['table_index'] >= count( $tables ) ) {
+                $state['task_index']++;
+                $state['table_index'] = 0;
+                $state['offset'] = 0;
+                continue;
+            }
+
+            $table = (string) $tables[ (int) $state['table_index'] ];
+            $limit = max( 50, min( 1000, $batch_size > 0 ? (int) $batch_size : self::DB_CHUNK_SIZE ) );
+            $result = $this->db->search_replace_table_chunk(
+                $table,
+                array( array( (string) $task['search'], (string) $task['replace'] ) ),
+                (int) $state['offset'],
+                $limit
+            );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+
+            $state['processed'] += (int) $result['processed'];
+            if ( ! empty( $result['done'] ) ) {
+                $state['table_index']++;
+                $state['offset'] = 0;
+            } else {
+                $state['offset'] = (int) $result['next_offset'];
+            }
+
+            $task_count = max( 1, count( $tasks ) );
+            $table_count = max( 1, count( $tables ) );
+            $overall = ( (int) $state['task_index'] + min( 1, (int) $state['table_index'] / $table_count ) ) / $task_count;
+            $phase_percent = min( 99, max( 0, (int) round( $overall * 100 ) ) );
+            StageBridge_Progress::update(
+                sanitize_text_field( $task['label'] ) . ': table ' . min( (int) $state['table_index'] + 1, $table_count ) . ' / ' . $table_count,
+                92 + (int) round( $phase_percent * 0.07 ),
+                100,
+                $phase_percent
+            );
+
+            return array( 'done' => false );
+        }
+
+        StageBridge_Progress::update( 'Restore normalization complete.', 99, 100, 100 );
+        StageBridge_Progress::log( 'Restore URL and path normalization complete.', 'info', 'restore' );
+        return array( 'done' => true );
+    }
+
     private function get_restore_url_replace_tables( $prefix ) {
         $tables   = $this->db->get_tables( $prefix );
         $filtered = array();
@@ -1044,6 +1726,10 @@ class StageBridge_Backup {
     }
 
     private function should_skip_restore_url_replace_table( $table, $prefix ) {
+        if ( $this->db->is_stagebridge_operational_table( $table, $prefix ) ) {
+            return true;
+        }
+
         $suffix = 0 === strpos( (string) $table, (string) $prefix )
             ? substr( (string) $table, strlen( (string) $prefix ) )
             : (string) $table;

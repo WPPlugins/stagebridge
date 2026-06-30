@@ -37,8 +37,21 @@ class StageBridge_Cloner {
     public function clone_init( $args = array() ) {
         global $wpdb;
 
+        if ( defined( 'STAGEBRIDGE_IS_STAGING' ) && STAGEBRIDGE_IS_STAGING ) {
+            return new WP_Error( 'clone_from_production_only', 'Create staging from the production dashboard, not from staging.' );
+        }
+        if ( get_option( 'stagebridge_staging_exists', false ) ) {
+            return new WP_Error( 'staging_already_exists', 'A staging environment already exists. Delete it before creating another one.' );
+        }
+
         $staging_slug   = sanitize_file_name( $args['staging_slug']   ?? get_option( 'stagebridge_staging_slug', 'staging' ) );
-        $staging_prefix = $args['staging_prefix'] ?? 'stg_';
+        if ( '' === $staging_slug || in_array( strtolower( $staging_slug ), array( '.', '..', 'wp-admin', 'wp-content', 'wp-includes' ), true ) ) {
+            return new WP_Error( 'invalid_staging_folder', 'Choose a safe staging folder name.' );
+        }
+        $staging_prefix = preg_replace( '/[^A-Za-z0-9_]/', '', (string) ( $args['staging_prefix'] ?? 'stg_' ) );
+        if ( '' === $staging_prefix || $staging_prefix === $wpdb->prefix ) {
+            $staging_prefix = 'stagebridge_' . substr( md5( stagebridge_site_root_path() ), 0, 8 ) . '_';
+        }
         $excluded_paths = (array) ( $args['excluded_paths'] ?? array() );
         $prod_url       = get_option( 'siteurl' );
         $staging_mode   = sanitize_key( $args['staging_url_mode'] ?? get_option( 'stagebridge_staging_url_mode', 'subdirectory' ) );
@@ -52,6 +65,23 @@ class StageBridge_Cloner {
         $staging_url    = $this->build_staging_url( $prod_url, $staging_slug, $staging_mode, $staging_subdomain );
         $prod_root      = stagebridge_site_root_path();
         $staging_dir    = trailingslashit( $prod_root . $staging_slug );
+        $normalized_root = trailingslashit( wp_normalize_path( $prod_root ) );
+        $normalized_dest = trailingslashit( wp_normalize_path( $staging_dir ) );
+        if ( $normalized_dest === $normalized_root || 0 !== strpos( $normalized_dest, $normalized_root ) ) {
+            return new WP_Error( 'invalid_staging_path', 'The staging target must be a separate folder inside this WordPress installation.' );
+        }
+        $job_id         = 'stagebridge_clone_' . wp_generate_password( 12, false );
+        $operation_lock = new StageBridge_Operation_Lock( $prod_root );
+        $operation_result = $operation_lock->acquire( 'clone', $job_id );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
+        }
+        $initialization_complete = false;
+        register_shutdown_function( function() use ( &$initialization_complete, $operation_lock, $job_id ) {
+            if ( ! $initialization_complete ) {
+                $operation_lock->release( $job_id );
+            }
+        } );
 
         $phase_labels = array(
             'Scanning files',
@@ -77,19 +107,28 @@ class StageBridge_Cloner {
         $excludes = $this->fs->prepare_excludes( $prod_root, array_merge(
             (array) get_option( 'stagebridge_excludes', array() ),
             $excluded_paths,
-            array( $staging_slug ) // Critical: never copy staging into itself.
+            array(
+                $staging_slug, // Critical: never copy staging into itself.
+                'wp-config.php',
+                '.htaccess',
+                '.htpasswd',
+                'index.php',
+                'robots.txt',
+                '.maintenance',
+            )
         ) );
 
         // Build the file list before staging exists, then copy it in paced AJAX batches.
         $file_list = $this->fs->build_file_list( $prod_root, $excludes );
         if ( is_wp_error( $file_list ) ) {
+            $operation_lock->release( $job_id );
             StageBridge_Progress::fail( $file_list->get_error_message() );
             return $file_list;
         }
         $total_files = count( $file_list );
-        $job_id      = 'stagebridge_clone_' . wp_generate_password( 12, false );
         $list_path   = $this->fs->write_file_list( $file_list, $job_id );
         if ( is_wp_error( $list_path ) ) {
+            $operation_lock->release( $job_id );
             StageBridge_Progress::fail( $list_path->get_error_message() );
             return $list_path;
         }
@@ -118,7 +157,12 @@ class StageBridge_Cloner {
             'created_at'      => current_time( 'mysql' ),
         );
 
-        set_transient( $job_id, $job, self::JOB_TTL );
+        if ( ! set_transient( $job_id, $job, self::JOB_TTL ) ) {
+            $this->fs->delete_file_list( $list_path );
+            $operation_lock->release( $job_id );
+            return new WP_Error( 'clone_job_save_failed', 'Could not save the resumable clone job.' );
+        }
+        $initialization_complete = true;
 
         return array(
             'job_id'      => $job_id,
@@ -142,6 +186,11 @@ class StageBridge_Cloner {
         $job = get_transient( $job_id );
         if ( ! $job ) {
             return new WP_Error( 'job_missing', 'Clone job not found or expired. Please start again.' );
+        }
+        $operation_lock = new StageBridge_Operation_Lock( $job['source_root'] ?? '' );
+        $operation_result = $operation_lock->heartbeat( $job_id );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
         }
 
         if ( $job['files_done'] ) {
@@ -173,7 +222,9 @@ class StageBridge_Cloner {
             $dest_path   = trailingslashit( $job['staging_dir'] ) . $relative;
             $copied_result = $this->fs->copy_file_preserving_mtime( $real_path, $dest_path, $job['staging_dir'] );
             if ( true !== $copied_result ) {
-                StageBridge_Progress::log( 'Copy failed: ' . $relative, 'warning', 'cloner' );
+                return is_wp_error( $copied_result )
+                    ? $copied_result
+                    : new WP_Error( 'clone_file_copy_failed', 'Clone stopped because a file could not be copied: ' . $relative );
             }
             $job['done_files']++;
         }
@@ -198,6 +249,35 @@ class StageBridge_Cloner {
         );
     }
 
+    public function abort_job( $job_id ) {
+        global $wpdb;
+
+        $job_id = sanitize_key( (string) $job_id );
+        if ( '' === $job_id ) {
+            return true;
+        }
+
+        $job         = get_transient( $job_id );
+        $source_root = is_array( $job ) ? (string) ( $job['source_root'] ?? '' ) : '';
+        if ( is_array( $job ) && empty( $job['completed'] ) ) {
+            $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
+            $this->fs->delete_file_list( $job['reconcile_file_list_path'] ?? '' );
+            $this->fs->delete_file_list( $job['final_files_list_path'] ?? '' );
+            $source_root = trailingslashit( wp_normalize_path( $source_root ) );
+            $staging_dir = ! empty( $job['staging_dir'] ) ? trailingslashit( wp_normalize_path( $job['staging_dir'] ) ) : '';
+            if ( '' !== $staging_dir && $staging_dir !== $source_root && 0 === strpos( $staging_dir, $source_root ) ) {
+                $this->fs->delete_directory( $job['staging_dir'] );
+            }
+            if ( ! empty( $job['staging_prefix'] ) && (string) $job['staging_prefix'] !== (string) $wpdb->prefix ) {
+                $this->db->drop_tables( $job['staging_prefix'] );
+            }
+        }
+
+        delete_transient( $job_id );
+        ( new StageBridge_Operation_Lock( $source_root ) )->release( $job_id );
+        return true;
+    }
+
     // ================================================================
     // Step 3 — Finish (DB + config)
     // ================================================================
@@ -212,6 +292,14 @@ class StageBridge_Cloner {
         $job = get_transient( $job_id );
         if ( ! $job ) {
             return new WP_Error( 'job_missing', 'Clone job not found or expired.' );
+        }
+        if ( ! empty( $job['completed'] ) ) {
+            return array( 'finished' => true, 'step' => 'complete' );
+        }
+        $operation_lock = new StageBridge_Operation_Lock( $job['source_root'] ?? '' );
+        $operation_result = $operation_lock->heartbeat( $job_id );
+        if ( is_wp_error( $operation_result ) ) {
+            return $operation_result;
         }
 
         $staging_dir    = $job['staging_dir'];
@@ -291,7 +379,9 @@ class StageBridge_Cloner {
                 $dest_path   = trailingslashit( $staging_dir ) . $relative;
                 $copied_result = $this->fs->copy_file_preserving_mtime( $real_path, $dest_path, $staging_dir );
                 if ( true !== $copied_result ) {
-                    StageBridge_Progress::log( 'Final copy failed: ' . $relative, 'warning', 'cloner' );
+                    return is_wp_error( $copied_result )
+                        ? $copied_result
+                        : new WP_Error( 'clone_reconcile_copy_failed', 'Clone reconciliation stopped because a file could not be copied: ' . $relative );
                 }
                 $job['reconcile_done_files']++;
             }
@@ -330,7 +420,14 @@ class StageBridge_Cloner {
             StageBridge_Progress::update( 'Cloning database tables...', 78, 100, 0 );
             StageBridge_Progress::log( "Cloning DB with prefix '{$staging_prefix}'...", 'info', 'cloner' );
 
-            $result = $this->db->clone_tables( $prod_prefix, $staging_prefix );
+            $result = $this->db->clone_tables(
+                $prod_prefix,
+                $staging_prefix,
+                null,
+                function() use ( $operation_lock, $job_id ) {
+                    return $operation_lock->heartbeat( $job_id );
+                }
+            );
             if ( is_wp_error( $result ) ) {
                 StageBridge_Progress::fail( $result->get_error_message() );
                 return $result;
@@ -439,10 +536,22 @@ class StageBridge_Cloner {
                 StageBridge_Progress::fail( $cfg->get_error_message() );
                 return $cfg;
             }
-            $this->write_staging_htaccess( $staging_dir, $staging_slug, $job['staging_mode'] ?? 'subdirectory' );
-            $this->write_staging_index( $staging_dir );
+            $htaccess = $this->write_staging_htaccess( $staging_dir, $staging_slug, $job['staging_mode'] ?? 'subdirectory' );
+            if ( is_wp_error( $htaccess ) ) {
+                StageBridge_Progress::fail( $htaccess->get_error_message() );
+                return $htaccess;
+            }
+            $index = $this->write_staging_index( $staging_dir );
+            if ( is_wp_error( $index ) ) {
+                StageBridge_Progress::fail( $index->get_error_message() );
+                return $index;
+            }
             $this->neutralize_staging_runtime_files( $staging_dir );
-            stagebridge_write_local_file( $staging_dir . '/robots.txt', "User-agent: *\nDisallow: /\n" );
+            if ( ! stagebridge_write_local_file( $staging_dir . '/robots.txt', "User-agent: *\nDisallow: /\n" ) ) {
+                $error = new WP_Error( 'staging_robots_write_failed', 'Could not write the staging robots.txt file.' );
+                StageBridge_Progress::fail( $error->get_error_message() );
+                return $error;
+            }
             $job['config_done'] = true;
             set_transient( $job_id, $job, self::JOB_TTL );
             StageBridge_Progress::log( 'wp-config.php, .htaccess, robots.txt written.', 'info', 'cloner' );
@@ -522,7 +631,9 @@ class StageBridge_Cloner {
                 }
                 $copied_result = $this->fs->copy_file_preserving_mtime( $real_path, $dest_path, $staging_dir );
                 if ( true !== $copied_result ) {
-                    StageBridge_Progress::log( 'Generated file copy failed: ' . $relative, 'warning', 'cloner' );
+                    return is_wp_error( $copied_result )
+                        ? $copied_result
+                        : new WP_Error( 'clone_generated_copy_failed', 'Clone stopped because a generated file could not be copied: ' . $relative );
                 }
                 $job['final_files_done_count']++;
             }
@@ -576,12 +687,14 @@ class StageBridge_Cloner {
             current_time( 'mysql' )
         );
         $this->store_push_file_baseline( stagebridge_site_root_path(), $job['excludes'], $staging_prefix, $staging_dir );
-        $this->store_push_db_baseline( $prod_prefix, $staging_prefix );
+        $this->store_push_db_baseline( $prod_prefix, $staging_prefix, $staging_dir );
 
         $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
         $this->fs->delete_file_list( $job['reconcile_file_list_path'] ?? '' );
         $this->fs->delete_file_list( $job['final_files_list_path'] ?? '' );
-        delete_transient( $job_id );
+        $job['completed'] = true;
+        set_transient( $job_id, $job, self::JOB_TTL );
+        $operation_lock->release( $job_id );
 
         StageBridge_Progress::complete( 'Clone complete! Staging ready at: ' . $staging_url );
         $this->maybe_notify( 'Clone Complete', "Staging site ready at: {$staging_url}" );
@@ -622,6 +735,9 @@ class StageBridge_Cloner {
         }
 
         $config = stagebridge_read_local_file( $prod_config );
+        if ( '' === $config ) {
+            return new WP_Error( 'config_read_failed', 'Production wp-config.php could not be read.' );
+        }
 
         // Update table prefix.
         $config = preg_replace(
@@ -643,8 +759,9 @@ class StageBridge_Cloner {
         $defs .= "define( 'STAGEBRIDGE_PRODUCTION_PATH', '" . addslashes( untrailingslashit( $prod_root ) ) . "' );\n";
         $defs .= "define( 'STAGEBRIDGE_PRODUCTION_URL', '" . addslashes( untrailingslashit( $prod_url ) ) . "' );\n";
         $defs .= "define( 'STAGEBRIDGE_PRODUCTION_PREFIX', '" . addslashes( $prod_prefix ) . "' );\n";
-        $defs .= "define( 'WP_SITEURL', '{$staging_url}' );\n";
-        $defs .= "define( 'WP_HOME',    '{$staging_url}' );\n";
+        $escaped_staging_url = addslashes( $staging_url );
+        $defs .= "define( 'WP_SITEURL', '{$escaped_staging_url}' );\n";
+        $defs .= "define( 'WP_HOME',    '{$escaped_staging_url}' );\n";
         $defs .= "define( 'WP_CACHE', false );\n";
         $defs .= "define( 'WP_ENVIRONMENT_TYPE', 'staging' );\n";
 
@@ -694,10 +811,21 @@ class StageBridge_Cloner {
         ) );
     }
 
-    private function store_push_db_baseline( $prod_prefix, $staging_prefix = '' ) {
+    private function store_push_db_baseline( $prod_prefix, $staging_prefix = '', $staging_dir = '' ) {
         $baseline = $this->db->create_push_row_baseline( $prod_prefix );
-        update_option( 'stagebridge_push_db_baseline', $baseline, false );
-        $this->store_staging_option( $staging_prefix, 'stagebridge_push_db_baseline', $baseline );
+        $baseline = $this->db->prepare_pair_baseline( $baseline, $staging_prefix, $prod_prefix );
+        $stored = $this->db->write_push_baseline( $baseline );
+        if ( ! is_wp_error( $stored ) ) {
+            update_option( 'stagebridge_push_db_baseline', $stored, false );
+        }
+        if ( $staging_dir ) {
+            $staging_stored = $this->db->write_push_baseline( $baseline, $staging_dir );
+            if ( ! is_wp_error( $staging_stored ) ) {
+                $this->store_staging_option( $staging_prefix, 'stagebridge_push_db_baseline', $staging_stored );
+            }
+        }
+        update_option( 'stagebridge_content_change_journal', array(), false );
+        $this->store_staging_option( $staging_prefix, 'stagebridge_content_change_journal', array() );
         $count = 0;
         foreach ( $baseline['tables'] as $table ) {
             $count += isset( $table['rows'] ) ? count( $table['rows'] ) : 0;
@@ -741,11 +869,15 @@ class StageBridge_Cloner {
 
         if ( $pw_enabled && $pw_password ) {
             $htpasswd = $staging_dir . '/.htpasswd';
-            stagebridge_write_local_file( $htpasswd, stagebridge_htpasswd_line( $pw_user, $pw_password ) );
+            if ( ! stagebridge_write_local_file( $htpasswd, stagebridge_htpasswd_line( $pw_user, $pw_password ) ) ) {
+                return new WP_Error( 'staging_htpasswd_write_failed', 'Could not write the staging password file.' );
+            }
             $htaccess = "AuthType Basic\nAuthName \"Staging Site\"\nAuthUserFile {$htpasswd}\nRequire valid-user\n\n" . $htaccess;
         }
 
-        stagebridge_write_local_file( $staging_dir . '/.htaccess', $htaccess );
+        return stagebridge_write_local_file( $staging_dir . '/.htaccess', $htaccess )
+            ? true
+            : new WP_Error( 'staging_htaccess_write_failed', 'Could not write the staging .htaccess file.' );
     }
 
     private function neutralize_staging_runtime_files( $staging_dir ) {
@@ -866,7 +998,9 @@ class StageBridge_Cloner {
     }
 
     private function write_staging_index( $staging_dir ) {
-        stagebridge_write_local_file( $staging_dir . '/index.php', "<?php\ndefine( 'WP_USE_THEMES', true );\nrequire __DIR__ . '/wp-blog-header.php';\n" );
+        return stagebridge_write_local_file( $staging_dir . '/index.php', "<?php\ndefine( 'WP_USE_THEMES', true );\nrequire __DIR__ . '/wp-blog-header.php';\n" )
+            ? true
+            : new WP_Error( 'staging_index_write_failed', 'Could not write the staging index.php file.' );
     }
 
     private function build_staging_url( $prod_url, $staging_slug, $mode = null, $subdomain = null ) {

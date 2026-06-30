@@ -350,7 +350,7 @@ class StageBridge_Filesystem {
         $manifest = is_array( $manifest ) ? $manifest : array();
         $path     = trailingslashit( $this->get_baseline_dir( $site_root ) ) . 'push-file-baseline.json';
 
-        if ( ! stagebridge_write_local_file( $path, wp_json_encode( $manifest ) ) ) {
+        if ( ! stagebridge_write_local_file_atomic( $path, wp_json_encode( $manifest ) ) ) {
             return new WP_Error( 'baseline_write_failed', 'Could not write file baseline.' );
         }
 
@@ -393,7 +393,7 @@ class StageBridge_Filesystem {
         $path  = trailingslashit( $this->get_job_dir() ) . $job_id . '-files.jsonl';
         $lines = array();
         foreach ( (array) $paths as $file_path ) {
-            $lines[] = wp_json_encode( (string) $file_path );
+            $lines[] = wp_json_encode( is_array( $file_path ) ? $file_path : (string) $file_path );
         }
 
         if ( ! stagebridge_write_local_file( $path, implode( "\n", $lines ) . "\n" ) ) {
@@ -419,7 +419,7 @@ class StageBridge_Filesystem {
             $line = trim( (string) $file->current() );
             if ( '' !== $line ) {
                 $decoded = json_decode( $line, true );
-                if ( is_string( $decoded ) && '' !== $decoded ) {
+                if ( ( is_string( $decoded ) && '' !== $decoded ) || ( is_array( $decoded ) && ! empty( $decoded['path'] ) ) ) {
                     $slice[] = $decoded;
                 }
             }
@@ -563,7 +563,7 @@ class StageBridge_Filesystem {
                 if ( $this->is_excluded_path( $real_path, $source_base, $excludes ) ) continue;
 
                 $relative = str_replace( '\\', '/', substr( $real_path, strlen( $source_base ) ) );
-                $manifest[ $relative ] = $this->get_file_signature( $real_path, false );
+                $manifest[ $relative ] = $this->get_file_signature( $real_path, $this->should_hash_baseline_file( $real_path, $relative ) );
             }
         } catch ( Exception $e ) {
             return new WP_Error( 'manifest_fail', 'Cannot create file manifest: ' . $e->getMessage() );
@@ -586,9 +586,10 @@ class StageBridge_Filesystem {
      * @param array  $excludes
      * @param string $mode push|sync
      * @param bool   $force_overwrite
+     * @param callable|null $progress_callback Optional callback receiving checked count and relative path.
      * @return array|WP_Error
      */
-    public function build_changed_file_plan( $source, $dest, $baseline, $excludes = array(), $mode = 'push', $force_overwrite = false ) {
+    public function build_changed_file_plan( $source, $dest, $baseline, $excludes = array(), $mode = 'push', $force_overwrite = false, $progress_callback = null ) {
         $source_real = realpath( rtrim( $source, '/\\' ) );
         $dest_real   = realpath( rtrim( $dest, '/\\' ) );
         if ( false === $source_real || ! is_dir( $source_real ) ) {
@@ -602,15 +603,13 @@ class StageBridge_Filesystem {
         $dest_base   = rtrim( $dest_real, '/\\' ) . DIRECTORY_SEPARATOR;
         $baseline    = is_array( $baseline ) ? $baseline : array();
 
-        if ( empty( $baseline ) ) {
-            return new WP_Error( 'baseline_missing', 'No file baseline available for smart file planning.' );
-        }
-
         $plan = array(
-            'baseline_available' => true,
+            'baseline_available' => ! empty( $baseline ),
             'checked'            => 0,
             'copy_paths'         => array(),
             'conflict_paths'     => array(),
+            'equal_paths'        => array(),
+            'production_only_paths' => array(),
             'source_changed'     => 0,
             'dest_changed'       => 0,
             'new_files'          => 0,
@@ -629,17 +628,26 @@ class StageBridge_Filesystem {
                 $relative  = str_replace( '\\', '/', substr( $source_path, strlen( $source_base ) ) );
                 $dest_path = $dest_base . $relative;
                 $base_sig  = isset( $baseline[ $relative ] ) && is_array( $baseline[ $relative ] ) ? $baseline[ $relative ] : array();
-                $source_sig = $this->get_file_signature( $source_path, false );
-                $dest_sig   = is_file( $dest_path ) ? $this->get_file_signature( $dest_path, false ) : array();
+                $include_hash = ! empty( $base_sig['hash'] );
+                $source_sig = $this->get_file_signature( $source_path, $include_hash );
+                $dest_sig   = is_file( $dest_path ) ? $this->get_file_signature( $dest_path, $include_hash ) : array();
 
                 $plan['checked']++;
+                if ( is_callable( $progress_callback ) && 0 === $plan['checked'] % 250 ) {
+                    call_user_func( $progress_callback, (int) $plan['checked'], $relative );
+                }
 
                 if ( empty( $base_sig ) ) {
                     $plan['new_files']++;
-                    if ( ! is_file( $dest_path ) || $this->file_has_changed( $source_path, $dest_path ) ) {
+                    if ( ! is_file( $dest_path ) ) {
                         $plan['copy_paths'][] = $relative;
-                    } else {
+                    } elseif ( ! $this->file_has_changed( $source_path, $dest_path ) ) {
+                        $plan['equal_paths'][] = $relative;
                         $plan['unchanged']++;
+                    } elseif ( 'push' === $mode && ! $force_overwrite ) {
+                        $plan['conflict_paths'][] = $relative;
+                    } else {
+                        $plan['copy_paths'][] = $relative;
                     }
                     continue;
                 }
@@ -660,20 +668,37 @@ class StageBridge_Filesystem {
                 }
 
                 if ( ! $source_changed ) {
+                    if ( $dest_changed ) {
+                        if ( $force_overwrite ) {
+                            $plan['copy_paths'][] = $relative;
+                            continue;
+                        }
+                        $plan['production_only_paths'][] = $relative;
+                    }
                     $plan['unchanged']++;
                     continue;
                 }
 
-                if ( $dest_changed && ! $force_overwrite && is_file( $dest_path ) ) {
+                if ( $dest_changed && ! $force_overwrite ) {
+                    if ( ! is_file( $dest_path ) ) {
+                        $plan['conflict_paths'][] = $relative;
+                        continue;
+                    }
                     $source_full = $this->get_file_signature( $source_path, true );
                     $dest_full   = $this->get_file_signature( $dest_path, true );
                     if ( ! $this->signatures_match( $source_full, $dest_full ) ) {
                         $plan['conflict_paths'][] = $relative;
                         continue;
                     }
+                    $plan['equal_paths'][] = $relative;
+                    $plan['unchanged']++;
+                    continue;
                 }
 
                 $plan['copy_paths'][] = $relative;
+            }
+            if ( is_callable( $progress_callback ) ) {
+                call_user_func( $progress_callback, (int) $plan['checked'], '' );
             }
         } catch ( Exception $e ) {
             return new WP_Error( 'smart_file_plan_failed', 'Cannot build smart file plan: ' . $e->getMessage() );
@@ -681,6 +706,8 @@ class StageBridge_Filesystem {
 
         $plan['copy_paths']     = array_values( array_unique( $plan['copy_paths'] ) );
         $plan['conflict_paths'] = array_values( array_unique( $plan['conflict_paths'] ) );
+        $plan['equal_paths']    = array_values( array_unique( $plan['equal_paths'] ) );
+        $plan['production_only_paths'] = array_values( array_unique( $plan['production_only_paths'] ) );
 
         return $plan;
     }
@@ -697,28 +724,78 @@ class StageBridge_Filesystem {
             return new WP_Error( 'dest_create', 'Could not create destination: ' . $dest );
         }
 
-        $paths = array_values( array_unique( array_filter( array_map( function( $path ) {
-            return ltrim( str_replace( '\\', '/', (string) $path ), '/' );
-        }, (array) $paths ) ) ) );
+        $normalized = array();
+        foreach ( (array) $paths as $path ) {
+            $record   = is_array( $path ) ? $path : array( 'path' => $path );
+            $relative = ltrim( str_replace( '\\', '/', (string) ( $record['path'] ?? '' ) ), '/' );
+            if ( '' === $relative || isset( $normalized[ $relative ] ) ) {
+                continue;
+            }
+            $record['path'] = $relative;
+            $normalized[ $relative ] = $record;
+        }
+        $paths = array_values( $normalized );
 
         $total  = count( $paths );
         $done   = 0;
         $copied = 0;
+        $failed = array();
 
-        foreach ( $paths as $relative ) {
+        foreach ( $paths as $record ) {
+            $relative = $record['path'];
             $source_path = $source_base . $relative;
             $dest_path   = $dest_base . $relative;
             $source_check = realpath( $source_path );
+            $source_signature = array();
+            $already_applied  = false;
             if ( ! $source_check || 0 !== strpos( $source_check, $source_base ) || ! is_file( $source_check ) ) {
+                $failed[] = $relative;
                 $done++;
                 continue;
             }
 
-            $copied_result = $this->copy_file_preserving_mtime( $source_check, $dest_path, $dest_base );
-            if ( true === $copied_result ) {
+            if ( ! empty( $record['signature'] ) ) {
+                $source_signature = $this->get_file_signature( $source_check, true );
+                if ( ! $this->signatures_match( $source_signature, $record['signature'] ) ) {
+                    return new WP_Error(
+                        'push_source_file_changed',
+                        'Staging changed while the push was running. Restart the push so StageBridge can prepare a fresh safety plan.',
+                        array( 'path' => $relative )
+                    );
+                }
+            }
+            if ( array_key_exists( 'dest_exists', $record ) ) {
+                $dest_exists = is_file( $dest_path );
+                if ( (bool) $record['dest_exists'] !== $dest_exists ) {
+                    $current_dest = $dest_exists ? $this->get_file_signature( $dest_path, true ) : array();
+                    if ( $dest_exists && ! empty( $source_signature ) && $this->signatures_match( $current_dest, $source_signature ) ) {
+                        $already_applied = true;
+                    } else {
+                        return new WP_Error( 'push_destination_file_changed', 'Production changed after the push plan was prepared. Restart the push to protect the new live change.', array( 'path' => $relative ) );
+                    }
+                }
+                if ( ! $already_applied && $dest_exists && ! empty( $record['dest_signature'] ) ) {
+                    $current_dest = $this->get_file_signature( $dest_path, true );
+                    if ( ! $this->signatures_match( $current_dest, $record['dest_signature'] ) ) {
+                        if ( ! empty( $source_signature ) && $this->signatures_match( $current_dest, $source_signature ) ) {
+                            $already_applied = true;
+                        } else {
+                            return new WP_Error( 'push_destination_file_changed', 'Production changed after the push plan was prepared. Restart the push to protect the new live change.', array( 'path' => $relative ) );
+                        }
+                    }
+                }
+            }
+
+            if ( $already_applied ) {
                 $copied++;
             } else {
-                StageBridge_Progress::log( 'Copy failed: ' . $relative, 'warning', 'filesystem' );
+                $copied_result = $this->copy_file_preserving_mtime( $source_check, $dest_path, $dest_base );
+                if ( true === $copied_result ) {
+                    $copied++;
+                } else {
+                    $failed[] = $relative;
+                    StageBridge_Progress::log( 'Copy failed: ' . $relative, 'warning', 'filesystem' );
+                }
             }
 
             $done++;
@@ -729,7 +806,72 @@ class StageBridge_Filesystem {
 
         StageBridge_Progress::log( "Smart file plan copied {$copied}/{$total} changed file(s).", 'info', 'filesystem' );
 
+        if ( ! empty( $failed ) ) {
+            return new WP_Error(
+                'planned_file_copy_failed',
+                sprintf( '%d of %d planned file copies failed.', count( $failed ), $total ),
+                array( 'failed_paths' => array_slice( $failed, 0, 50 ) )
+            );
+        }
+
         return $copied;
+    }
+
+    public function create_planned_file_records( $source, $relative_paths, $dest = '', $verify_destination = true ) {
+        $source_real = realpath( rtrim( $source, '/\\' ) );
+        if ( false === $source_real || ! is_dir( $source_real ) ) {
+            return new WP_Error( 'source_missing', 'Cannot snapshot the planned files because the source path is unavailable.' );
+        }
+        $source_base = trailingslashit( wp_normalize_path( $source_real ) );
+        $dest_base = $dest ? trailingslashit( wp_normalize_path( $dest ) ) : '';
+        $records = array();
+        foreach ( array_values( array_unique( (array) $relative_paths ) ) as $relative ) {
+            $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
+            $real = realpath( $source_base . $relative );
+            if ( '' === $relative || false === $real || 0 !== strpos( wp_normalize_path( $real ), $source_base ) || ! is_file( $real ) ) {
+                return new WP_Error( 'planned_source_missing', 'A file changed while StageBridge was preparing the push plan: ' . $relative );
+            }
+            $record = array(
+                'path'      => $relative,
+                'signature' => $this->get_file_signature( $real, true ),
+            );
+            if ( $dest_base && $verify_destination ) {
+                $dest_path = $dest_base . $relative;
+                $record['dest_exists'] = is_file( $dest_path );
+                $record['dest_signature'] = is_file( $dest_path ) ? $this->get_file_signature( $dest_path, true ) : array();
+            }
+            $records[] = $record;
+        }
+        return $records;
+    }
+
+    /**
+     * Advance a shared file baseline only for paths known to be reconciled.
+     */
+    public function merge_file_baseline( $baseline, $source, $set_paths = array(), $delete_paths = array(), $site_root = '' ) {
+        $source_real = realpath( rtrim( $source, '/\\' ) );
+        if ( false === $source_real || ! is_dir( $source_real ) ) {
+            return new WP_Error( 'source_missing', 'Cannot update file baseline because the source path is unavailable.' );
+        }
+
+        $manifest    = is_array( $baseline ) ? $baseline : array();
+        $source_base = trailingslashit( wp_normalize_path( $source_real ) );
+
+        foreach ( array_unique( (array) $set_paths ) as $relative ) {
+            $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
+            $path     = $source_base . $relative;
+            $real     = realpath( $path );
+            if ( '' === $relative || false === $real || 0 !== strpos( wp_normalize_path( $real ), $source_base ) || ! is_file( $real ) ) {
+                continue;
+            }
+            $manifest[ $relative ] = $this->get_file_signature( $real, $this->should_hash_baseline_file( $real, $relative ) );
+        }
+
+        foreach ( array_unique( (array) $delete_paths ) as $relative ) {
+            unset( $manifest[ ltrim( wp_normalize_path( (string) $relative ), '/' ) ] );
+        }
+
+        return $this->write_file_baseline( $manifest, $site_root );
     }
 
     public function is_relative_path_excluded( $relative, $excludes = array() ) {
@@ -838,6 +980,8 @@ class StageBridge_Filesystem {
         $baseline    = is_array( $baseline ) ? $baseline : array();
         $deleted     = 0;
         $skipped     = 0;
+        $deleted_paths = array();
+        $skipped_paths = array();
 
         foreach ( $baseline as $relative => $signature ) {
             $relative = ltrim( str_replace( '\\', '/', $relative ), '/' );
@@ -852,11 +996,13 @@ class StageBridge_Filesystem {
 
             if ( ! $force_delete_changed && ! $this->signatures_match( $this->get_file_signature( $dest_path ), $signature ) ) {
                 $skipped++;
+                $skipped_paths[] = $relative;
                 continue;
             }
 
             if ( wp_delete_file( $dest_path ) ) {
                 $deleted++;
+                $deleted_paths[] = $relative;
                 $this->delete_empty_stale_parent_dirs( $dest_base, $relative );
             }
         }
@@ -872,6 +1018,8 @@ class StageBridge_Filesystem {
         return array(
             'deleted' => $deleted,
             'skipped' => $skipped,
+            'deleted_paths' => $deleted_paths,
+            'skipped_paths' => $skipped_paths,
         );
     }
 
@@ -1040,6 +1188,12 @@ class StageBridge_Filesystem {
             ( $errors ? " ({$errors} failed)" : '' ),
             'info', 'filesystem'
         );
+        if ( $errors ) {
+            return new WP_Error(
+                'directory_copy_incomplete',
+                sprintf( '%d file(s) could not be copied. The operation stopped to avoid an incomplete site.', $errors )
+            );
+        }
         return $copied;
     }
 
@@ -1327,6 +1481,29 @@ class StageBridge_Filesystem {
             $signature['hash'] = is_readable( $file ) ? (string) hash_file( 'sha1', $file ) : '';
         }
         return $signature;
+    }
+
+    private function should_hash_baseline_path( $relative ) {
+        $relative = strtolower( ltrim( wp_normalize_path( (string) $relative ), '/' ) );
+        if ( preg_match( '/\.(php|phtml|js|mjs|cjs|css|scss|sass|less|json|xml|html?|twig|txt|md|ini|conf|yml|yaml)$/', $relative ) ) {
+            return true;
+        }
+
+        foreach ( stagebridge_content_code_relative_prefixes() as $prefix ) {
+            if ( 0 === strpos( $relative, strtolower( trailingslashit( $prefix ) ) ) ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function should_hash_baseline_file( $file, $relative ) {
+        if ( $this->should_hash_baseline_path( $relative ) ) {
+            return true;
+        }
+        $size = is_file( $file ) ? (int) filesize( $file ) : 0;
+        return $size > 0 && $size <= 32 * MB_IN_BYTES;
     }
 
     private function signatures_match( $a, $b ) {

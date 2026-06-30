@@ -81,10 +81,6 @@ class StageBridge_WooCommerce {
 
     public static function protected_table_suffixes() {
         return array(
-            'users',
-            'usermeta',
-            'comments',
-            'commentmeta',
             'wc_orders',
             'wc_order_addresses',
             'wc_order_operational_data',
@@ -113,6 +109,26 @@ class StageBridge_WooCommerce {
             'actionscheduler_groups',
             'actionscheduler_logs',
         );
+    }
+
+    public static function core_operational_table_suffixes() {
+        return array(
+            'users',
+            'usermeta',
+            'comments',
+            'commentmeta',
+        );
+    }
+
+    public static function filter_core_operational_tables( $tables, $source_prefix ) {
+        $protected = array_flip( self::core_operational_table_suffixes() );
+
+        return array_values( array_filter( (array) $tables, function( $table ) use ( $protected, $source_prefix ) {
+            $suffix = 0 === strpos( (string) $table, (string) $source_prefix )
+                ? substr( (string) $table, strlen( (string) $source_prefix ) )
+                : (string) $table;
+            return ! isset( $protected[ $suffix ] );
+        } ) );
     }
 
     public static function filter_protected_tables( $tables, $source_prefix ) {
@@ -149,6 +165,14 @@ class StageBridge_WooCommerce {
             '_low_stock_amount',
             'total_sales',
         );
+    }
+
+    public static function is_protected_coupon_meta_key( $meta_key ) {
+        $meta_key = (string) $meta_key;
+        if ( in_array( $meta_key, array( 'usage_count', '_used_by' ), true ) ) {
+            return true;
+        }
+        return 0 === strpos( $meta_key, '_coupon_held_' ) || 0 === strpos( $meta_key, '_maybe_used_by_' );
     }
 
     public static function is_protected_product_meta_key( $meta_key ) {
@@ -191,12 +215,32 @@ class StageBridge_WooCommerce {
         return false;
     }
 
+    public static function is_core_operational_option_name( $option_name ) {
+        $option_name = (string) $option_name;
+        if ( in_array( $option_name, array( 'cron', 'recently_edited', 'stagebridge_content_change_journal' ), true ) ) {
+            return true;
+        }
+        foreach ( array(
+            '/^_transient_/',
+            '/^_site_transient_/',
+            '/^session_/',
+            '/^wordfence_/',
+            '/^itsec_/',
+            '/^aiowps_/',
+        ) as $pattern ) {
+            if ( preg_match( $pattern, $option_name ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static function should_skip_smart_row( $table_suffix, $row ) {
         if ( 'options' !== (string) $table_suffix || empty( $row['option_name'] ) ) {
             return false;
         }
 
-        return self::is_protected_option_name( $row['option_name'] );
+        return self::is_core_operational_option_name( $row['option_name'] ) || self::is_protected_option_name( $row['option_name'] );
     }
 
     public static function preserve_staging_identity( $production_prefix, $staging_prefix ) {
