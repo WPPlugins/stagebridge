@@ -5,7 +5,7 @@ Tags:              staging, clone, backup, deployment, development
 Requires at least: 6.2
 Tested up to:      7.0
 Requires PHP:      7.4
-Stable tag:        1.7.1
+Stable tag:        1.7.2
 License:           GPL-2.0+
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -153,6 +153,12 @@ The plugin stores settings, logs, backup metadata, operation progress, and stagi
 
 == Upgrade Notice ==
 
+= 1.7.2 =
+Speeds up Smart Push, sync, and generated-file checks, improves progress modals, adds a Stop Operation control, and makes restores safer with enabled-by-default pre-restore backups.
+
+= 1.7.1 =
+Hardens Smart Push safety, protects StageBridge runtime tables, and improves long-operation reliability.
+
 = 1.7.0 =
 Adds WooCommerce-aware Smart Push protection and strengthens database restore reliability.
 
@@ -235,6 +241,18 @@ Review hardening for large-site file baseline storage.
 Review hardening for WordPress.org compatibility checks.
 
 == Changelog ==
+
+= 1.7.2 =
+* Speeds up Smart Push and sync by using persistent file inventory caches, baseline-aware database planning, and cheaper file-change checks.
+* Improves generated-file catch-up after clone, sync, and push without relying on plugin-specific folders.
+* Speeds up URL and path replacement by skipping tables that do not contain staging references.
+* Makes Smart Push content detection more reliable when the lightweight change journal is incomplete.
+* Adds a Stop Operation control for clearing stale StageBridge locks from long-running operation modals.
+* Improves progress modal behavior with smoother phase pills and persistent gradient fills.
+* Fixes pre-push safety backup handoff for subdomain staging environments.
+* Adds a restore confirmation modal with an enabled-by-default safety backup option.
+* Shows the exact restore target environment and names pre-restore safety backups by environment.
+* Keeps restore progress visually continuous from safety backup through final restore.
 
 = 1.7.1 =
 * Hardened Smart Push three-way conflict tracking so preserved production changes remain protected on later pushes.

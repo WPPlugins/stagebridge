@@ -244,7 +244,7 @@ $stagebridge_woocommerce = StageBridge_WooCommerce::get_summary( $stagebridge_pr
                     <td><?php echo esc_html( $stagebridge_backup_item['created_at'] ); ?></td>
                     <td><?php echo esc_html( $stagebridge_backup_item['size_formatted'] ); ?></td>
                     <td>
-                        <button class="button button-small stagebridge-btn" data-action="stagebridge_backup_restore" data-backup_id="<?php echo esc_attr( $stagebridge_backup_item['id'] ); ?>">Restore</button>
+                        <button class="button button-small stagebridge-btn" data-action="stagebridge_backup_restore" data-backup_id="<?php echo esc_attr( $stagebridge_backup_item['id'] ); ?>" data-backup_source="<?php echo esc_attr( $stagebridge_backup_item['source'] ); ?>">Restore</button>
                         <button class="button button-small stagebridge-btn stagebridge-btn-danger" data-action="stagebridge_backup_delete" data-backup_id="<?php echo esc_attr( $stagebridge_backup_item['id'] ); ?>">Delete</button>
                     </td>
                 </tr>

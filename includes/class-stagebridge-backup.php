@@ -593,16 +593,15 @@ class StageBridge_Backup {
      * Refresh the database portion of an existing safety backup after the
      * production lock is acquired, closing the pre-lock consistency gap.
      */
-    public function refresh_database_snapshot( $backup_id, $source = 'production', $step_callback = null ) {
+    public function refresh_database_snapshot( $backup_id, $source = 'production', $step_callback = null, $backup_dir_hint = '' ) {
         $backup_id = sanitize_file_name( (string) $backup_id );
         if ( '' === $backup_id ) {
             return new WP_Error( 'backup_id_missing', 'Safety backup ID is missing.' );
         }
 
-        $root = trailingslashit( wp_normalize_path( $this->get_backup_dir() ) );
-        $dir  = realpath( $root . $backup_id );
-        if ( false === $dir || 0 !== strpos( wp_normalize_path( trailingslashit( $dir ) ), $root ) ) {
-            return new WP_Error( 'backup_not_found', 'The prepared safety backup could not be found.' );
+        $dir = $this->resolve_backup_dir( $backup_id, $backup_dir_hint );
+        if ( is_wp_error( $dir ) ) {
+            return $dir;
         }
 
         $manifest_path = trailingslashit( $dir ) . 'manifest.json';
@@ -650,6 +649,39 @@ class StageBridge_Backup {
         }
 
         return $manifest;
+    }
+
+    private function resolve_backup_dir( $backup_id, $backup_dir_hint = '' ) {
+        $backup_id = sanitize_file_name( (string) $backup_id );
+        $root      = trailingslashit( wp_normalize_path( $this->get_backup_dir() ) );
+        $dir       = realpath( $root . $backup_id );
+
+        if ( false !== $dir && 0 === strpos( wp_normalize_path( trailingslashit( $dir ) ), $root ) ) {
+            return wp_normalize_path( $dir );
+        }
+
+        $hint = trim( (string) $backup_dir_hint );
+        if ( '' === $hint ) {
+            return new WP_Error( 'backup_not_found', 'The prepared safety backup could not be found.' );
+        }
+
+        $hint_dir = realpath( wp_normalize_path( $hint ) );
+        if ( false === $hint_dir ) {
+            return new WP_Error( 'backup_not_found', 'The prepared safety backup could not be found.' );
+        }
+
+        $hint_dir = wp_normalize_path( $hint_dir );
+        $expected_suffix = '/stagebridge/backups/' . $backup_id . '/';
+        if ( substr( trailingslashit( $hint_dir ), -strlen( $expected_suffix ) ) !== $expected_suffix ) {
+            return new WP_Error( 'backup_not_found', 'The prepared safety backup could not be found.' );
+        }
+
+        $manifest = wp_json_file_decode( trailingslashit( $hint_dir ) . 'manifest.json', array( 'associative' => true ) );
+        if ( ! is_array( $manifest ) || (string) ( $manifest['id'] ?? '' ) !== $backup_id ) {
+            return new WP_Error( 'backup_not_found', 'The prepared safety backup could not be found.' );
+        }
+
+        return $hint_dir;
     }
 
     /**
@@ -818,6 +850,11 @@ class StageBridge_Backup {
     }
 
     private function build_backup_finish_response( $job, $done, $stage, $progress_percent, $progress_label, $phase_percent, $log_message = '', $manifest = array() ) {
+        $response_manifest = is_array( $manifest ) ? $manifest : array();
+        if ( ! empty( $job['backup_dir'] ) && ! empty( $response_manifest['id'] ) ) {
+            $response_manifest['backup_dir'] = wp_normalize_path( (string) $job['backup_dir'] );
+        }
+
         return array(
             'done'             => (bool) $done,
             'stage'            => (string) $stage,
@@ -832,7 +869,7 @@ class StageBridge_Backup {
             'progress_label'   => (string) $progress_label,
             'phase_percent'    => (int) $phase_percent,
             'log_message'      => (string) $log_message,
-            'manifest'         => is_array( $manifest ) ? $manifest : array(),
+            'manifest'         => $response_manifest,
         );
     }
 
@@ -999,7 +1036,7 @@ class StageBridge_Backup {
         return $this->fs->delete_directory( $dir );
     }
 
-    public function restore_init( $backup_id ) {
+    public function restore_init( $backup_id, $pre_restore_backup_id = '' ) {
         $dir        = $this->get_backup_dir() . '/' . sanitize_file_name( $backup_id );
         $manifest_f = $dir . '/manifest.json';
         if ( ! file_exists( $manifest_f ) ) {
@@ -1016,6 +1053,7 @@ class StageBridge_Backup {
 
         $source = sanitize_key( (string) ( $manifest['source'] ?? 'production' ) );
         $source = in_array( $source, array( 'production', 'staging' ), true ) ? $source : 'production';
+        $pre_restore_backup_id = sanitize_file_name( (string) $pre_restore_backup_id );
         $dest   = $this->get_source_dir( $source );
         $zip    = $dir . '/files.zip';
         $files_dir = $dir . '/files';
@@ -1069,6 +1107,7 @@ class StageBridge_Backup {
             'sql_index'    => 0,
             'import_state' => array( 'prepared_tables' => array() ),
             'current_user_access' => $this->capture_restore_user_access( $this->get_source_prefix( $source ) ),
+            'pre_restore_backup_id' => $pre_restore_backup_id,
             'phase'        => $phase,
             'stage'        => 'none' !== $file_mode ? 'files' : ( ! empty( $sql_files ) ? 'db' : 'normalize' ),
             'created_at'   => time(),
@@ -1085,6 +1124,11 @@ class StageBridge_Backup {
             'label'   => $phase['labels'][0] ?? 'Restoring backup',
             'labels'  => $phase['labels'],
         ) );
+        if ( '' !== $pre_restore_backup_id ) {
+            StageBridge_Progress::log( 'Pre-restore safety backup completed: ' . $pre_restore_backup_id, 'info', 'restore' );
+        } else {
+            StageBridge_Progress::log( 'Pre-restore safety backup skipped by user choice.', 'warning', 'restore' );
+        }
         StageBridge_Progress::log( 'Restore job prepared: ' . sanitize_file_name( $backup_id ), 'info', 'restore' );
 
         return array(

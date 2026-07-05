@@ -569,19 +569,27 @@ class StageBridge_Cloner {
 
             if ( empty( $job['final_files_prepared'] ) ) {
                 StageBridge_Progress::update( 'Checking generated files...', 95, 100, 0 );
+                $warmup_started = time() - 1;
                 $this->warm_generated_assets( $prod_url, $staging_url );
-                $missing_files = $this->fs->build_missing_file_list( $job['source_root'], $staging_dir, $job['excludes'] );
-                if ( is_wp_error( $missing_files ) ) {
-                    StageBridge_Progress::fail( $missing_files->get_error_message() );
-                    return $missing_files;
+                $recent_files = $this->fs->build_recent_file_path_list(
+                    $job['source_root'],
+                    $job['excludes'],
+                    $warmup_started,
+                    function( $checked ) {
+                        StageBridge_Progress::update( 'Checking generated files: ' . (int) $checked . ' file(s) scanned', 95, 100 );
+                    }
+                );
+                if ( is_wp_error( $recent_files ) ) {
+                    StageBridge_Progress::fail( $recent_files->get_error_message() );
+                    return $recent_files;
                 }
 
-                $job['final_files_total'] = count( $missing_files );
+                $job['final_files_total'] = count( $recent_files );
                 $job['final_files_done_count'] = 0;
                 $job['final_files_list_path'] = '';
 
                 if ( $job['final_files_total'] > 0 ) {
-                    $final_path = $this->fs->write_file_list( $missing_files, $job_id . '_final_files' );
+                    $final_path = $this->fs->write_file_list( $recent_files, $job_id . '_final_files' );
                     if ( is_wp_error( $final_path ) ) {
                         StageBridge_Progress::fail( $final_path->get_error_message() );
                         return $final_path;
@@ -589,7 +597,7 @@ class StageBridge_Cloner {
                     $job['final_files_list_path'] = $final_path;
                 }
 
-                unset( $missing_files );
+                unset( $recent_files );
                 $job['final_files_prepared'] = true;
                 StageBridge_Progress::log( $job['final_files_total'] . ' generated or late file(s) queued for final copy.', 'info', 'cloner' );
 
@@ -617,26 +625,11 @@ class StageBridge_Cloner {
                 return $slice;
             }
 
-            foreach ( $slice as $real_path ) {
-                if ( ! file_exists( $real_path ) ) {
-                    $job['final_files_done_count']++;
-                    continue;
-                }
-                $source_real = isset( $job['source_root'] ) ? $job['source_root'] : dirname( $real_path );
-                $relative    = substr( wp_normalize_path( $real_path ), strlen( wp_normalize_path( $source_real ) ) + 1 );
-                $dest_path   = trailingslashit( $staging_dir ) . $relative;
-                if ( file_exists( $dest_path ) ) {
-                    $job['final_files_done_count']++;
-                    continue;
-                }
-                $copied_result = $this->fs->copy_file_preserving_mtime( $real_path, $dest_path, $staging_dir );
-                if ( true !== $copied_result ) {
-                    return is_wp_error( $copied_result )
-                        ? $copied_result
-                        : new WP_Error( 'clone_generated_copy_failed', 'Clone stopped because a generated file could not be copied: ' . $relative );
-                }
-                $job['final_files_done_count']++;
+            $copied_result = $this->fs->copy_planned_files( $job['source_root'], $staging_dir, $slice );
+            if ( is_wp_error( $copied_result ) ) {
+                return $copied_result;
             }
+            $job['final_files_done_count'] += count( $slice );
 
             $total     = max( 1, (int) ( $job['final_files_total'] ?? 0 ) );
             $done      = min( $total, (int) ( $job['final_files_done_count'] ?? 0 ) );
@@ -788,10 +781,19 @@ class StageBridge_Cloner {
         }
 
         update_option( 'stagebridge_push_file_baseline', $baseline, false );
+        $prod_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest ), '', 'production-file-inventory' );
+        if ( ! is_wp_error( $prod_inventory ) ) {
+            update_option( 'stagebridge_production_file_inventory', $prod_inventory, false );
+        }
         if ( $staging_dir ) {
             $staging_baseline = $this->fs->write_file_baseline( $manifest, $staging_dir );
             if ( ! is_wp_error( $staging_baseline ) ) {
                 $this->store_staging_option( $staging_prefix, 'stagebridge_push_file_baseline', $staging_baseline );
+            }
+            $staging_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest ), $staging_dir, 'staging-file-inventory' );
+            if ( ! is_wp_error( $staging_inventory ) ) {
+                update_option( 'stagebridge_staging_file_inventory', $staging_inventory, false );
+                $this->store_staging_option( $staging_prefix, 'stagebridge_staging_file_inventory', $staging_inventory );
             }
         }
         StageBridge_Progress::log( 'Push conflict baseline stored for ' . count( $manifest ) . ' files.', 'info', 'cloner' );

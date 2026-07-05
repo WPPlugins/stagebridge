@@ -45,7 +45,10 @@ if ( ! defined( 'ABSPATH' ) ) exit;
         <!-- Footer: close button (only shown on error or when done) -->
         <div class="stagebridge-pm-footer">
             <div class="stagebridge-pm-result" style="display:none;" aria-live="polite"></div>
-            <button id="stagebridge-pm-close" class="button stagebridge-pm-close-btn">Close</button>
+            <div class="stagebridge-pm-actions">
+                <button id="stagebridge-pm-stop" class="button stagebridge-pm-stop-btn" type="button">Stop Operation</button>
+                <button id="stagebridge-pm-close" class="button stagebridge-pm-close-btn" type="button">Close</button>
+            </div>
         </div>
 
     </div>
@@ -62,6 +65,24 @@ if ( ! defined( 'ABSPATH' ) ) exit;
         <button type="button" class="stagebridge-notice-modal-close" aria-label="Close notice">&times;</button>
         <div class="stagebridge-notice-modal-actions">
             <button type="button" class="button button-primary stagebridge-notice-modal-ok">OK</button>
+        </div>
+    </div>
+</div>
+
+<div id="stagebridge-restore-confirm" class="stagebridge-push-confirm" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="stagebridge-restore-confirm-title">
+    <div class="stagebridge-confirm-box">
+        <button type="button" class="stagebridge-push-confirm-close" id="stagebridge-restore-confirm-close" aria-label="Close restore confirmation">&times;</button>
+        <h3 id="stagebridge-restore-confirm-title">Confirm Backup Restore</h3>
+        <p id="stagebridge-restore-confirm-message">Restoring this backup will overwrite the selected environment with the saved backup data.</p>
+        <div class="stagebridge-confirm-options">
+            <label><input type="checkbox" id="stagebridge-restore-pre-backup" checked> <span id="stagebridge-restore-pre-backup-label">Take safety backup before restore</span></label>
+            <p class="stagebridge-force-note" id="stagebridge-restore-pre-backup-note">Recommended. This creates a full backup of the target environment before the restore starts.</p>
+        </div>
+        <input type="hidden" id="stagebridge-restore-backup-id" value="">
+        <input type="hidden" id="stagebridge-restore-backup-source" value="production">
+        <div class="stagebridge-confirm-actions">
+            <button type="button" class="button button-primary" id="stagebridge-restore-go">Restore Backup</button>
+            <button type="button" class="button" id="stagebridge-restore-cancel">Cancel</button>
         </div>
     </div>
 </div>

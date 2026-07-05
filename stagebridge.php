@@ -2,7 +2,7 @@
 /**
  * Plugin Name: StageBridge
  * Description: WordPress staging workflow manager. Clone, sync, push, and backup your site with confidence.
- * Version:     1.7.1
+ * Version:     1.7.2
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * Tested up to: 7.0
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'STAGEBRIDGE_VERSION', '1.7.1' );
+define( 'STAGEBRIDGE_VERSION', '1.7.2' );
 define( 'STAGEBRIDGE_PLUGIN_FILE',   __FILE__ );
 define( 'STAGEBRIDGE_PLUGIN_DIR',    plugin_dir_path( __FILE__ ) );
 define( 'STAGEBRIDGE_PLUGIN_URL',    plugin_dir_url( __FILE__ ) );
@@ -283,6 +283,13 @@ function stagebridge_record_content_change( $post_id ) {
     update_option( 'stagebridge_content_change_journal', $journal, false );
 }
 
+function stagebridge_record_global_content_change( ...$args ) {
+    $journal = get_option( 'stagebridge_content_change_journal', array() );
+    $journal = is_array( $journal ) ? $journal : array();
+    $journal['*'] = time();
+    update_option( 'stagebridge_content_change_journal', $journal, false );
+}
+
 function stagebridge_record_saved_post( $post_id, $post = null ) {
     if ( $post instanceof WP_Post && 'revision' === $post->post_type && $post->post_parent ) {
         $post_id = $post->post_parent;
@@ -300,7 +307,13 @@ function stagebridge_record_term_change( $object_id ) {
 
 add_action( 'save_post', 'stagebridge_record_saved_post', 10, 2 );
 add_action( 'before_delete_post', 'stagebridge_record_content_change' );
+add_action( 'delete_attachment', 'stagebridge_record_content_change' );
+add_action( 'wp_trash_post', 'stagebridge_record_content_change' );
+add_action( 'untrash_post', 'stagebridge_record_content_change' );
 add_action( 'added_post_meta', 'stagebridge_record_meta_change', 10, 2 );
 add_action( 'updated_post_meta', 'stagebridge_record_meta_change', 10, 2 );
 add_action( 'deleted_post_meta', 'stagebridge_record_meta_change', 10, 2 );
 add_action( 'set_object_terms', 'stagebridge_record_term_change', 10, 1 );
+add_action( 'created_term', 'stagebridge_record_global_content_change' );
+add_action( 'edited_term', 'stagebridge_record_global_content_change' );
+add_action( 'delete_term', 'stagebridge_record_global_content_change' );

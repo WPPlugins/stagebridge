@@ -46,21 +46,24 @@ class StageBridge_Operation_Lock {
 
         $existing = $this->read();
         if ( $existing ) {
-            if ( hash_equals( (string) ( $existing['owner'] ?? '' ), $owner ) ) {
-                return $this->heartbeat( $owner );
-            }
-            $age = time() - (int) ( $existing['heartbeat'] ?? $existing['created_at'] ?? time() );
-            if ( $age < self::STALE_AFTER ) {
-                if ( $this->appears_abandoned( $existing ) ) {
-                    $filesystem->rmdir( $this->directory, true );
-                } else {
-                    return new WP_Error(
-                        'stagebridge_operation_busy',
-                        sprintf( 'Another StageBridge %s operation is already running.', sanitize_text_field( $existing['operation'] ?? 'site' ) )
-                    );
-                }
-            } else {
+            if ( $this->has_finished_progress( $existing ) ) {
                 $filesystem->rmdir( $this->directory, true );
+            } elseif ( hash_equals( (string) ( $existing['owner'] ?? '' ), $owner ) ) {
+                return $this->heartbeat( $owner );
+            } else {
+                $age = time() - (int) ( $existing['heartbeat'] ?? $existing['created_at'] ?? time() );
+                if ( $age < self::STALE_AFTER ) {
+                    if ( $this->appears_abandoned( $existing ) ) {
+                        $filesystem->rmdir( $this->directory, true );
+                    } else {
+                        return new WP_Error(
+                            'stagebridge_operation_busy',
+                            sprintf( 'Another StageBridge %s operation is already running.', sanitize_text_field( $existing['operation'] ?? 'site' ) )
+                        );
+                    }
+                } else {
+                    $filesystem->rmdir( $this->directory, true );
+                }
             }
         } elseif ( $filesystem->is_dir( $this->directory ) ) {
             $mtime = method_exists( $filesystem, 'mtime' ) ? (int) $filesystem->mtime( $this->directory ) : time();
@@ -87,6 +90,18 @@ class StageBridge_Operation_Lock {
         }
 
         return true;
+    }
+
+    public function force_release() {
+        $state = $this->read();
+        $filesystem = stagebridge_wp_filesystem();
+        if ( is_wp_error( $filesystem ) ) {
+            return $filesystem;
+        }
+        if ( $filesystem->is_dir( $this->directory ) ) {
+            $filesystem->rmdir( $this->directory, true );
+        }
+        return $state;
     }
 
     public function heartbeat( $owner ) {
@@ -151,6 +166,26 @@ class StageBridge_Operation_Lock {
         }
 
         return time() - $updated > self::QUIET_PROGRESS_STALE_AFTER;
+    }
+
+    private function has_finished_progress( $state ) {
+        if ( ! class_exists( 'StageBridge_Progress' ) ) {
+            return false;
+        }
+
+        $progress = StageBridge_Progress::get_raw();
+        if ( ! is_array( $progress ) ) {
+            return false;
+        }
+
+        $status = (string) ( $progress['status'] ?? '' );
+        if ( ! in_array( $status, array( 'complete', 'failed' ), true ) ) {
+            return false;
+        }
+
+        $operation = sanitize_key( (string) ( $state['operation'] ?? '' ) );
+        $progress_operation = sanitize_key( (string) ( $progress['operation'] ?? '' ) );
+        return '' === $operation || '' === $progress_operation || $operation === $progress_operation;
     }
 
     private function encode_state( $state ) {

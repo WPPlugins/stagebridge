@@ -28,6 +28,7 @@ class StageBridge_Admin {
             'stagebridge_clone_finish',
             'stagebridge_clone_abort',
             'stagebridge_operation_preview',
+            'stagebridge_operation_kill',
             'stagebridge_sync',
             'stagebridge_push_request',
             'stagebridge_push_resume_status',
@@ -506,6 +507,14 @@ class StageBridge_Admin {
                 $this->send_result( $result, 'Preview ready.', true );
                 break;
 
+            case 'operation_kill':
+                $result = $this->kill_running_operation(
+                    $this->post_text( 'operation' ),
+                    $this->post_text( 'job_id' )
+                );
+                $this->send_result( $result, 'Running operation cleared.', true );
+                break;
+
             case 'sync':
                 $sync            = new StageBridge_Sync();
                 $excluded_paths  = $this->post_json_array( 'excluded_paths' );
@@ -549,6 +558,7 @@ class StageBridge_Admin {
                     'include_live_store_data' => $this->post_bool( 'include_live_store_data' ),
                     'skip_pre_backup' => $this->post_bool( 'skip_pre_backup' ),
                     'pre_backup_id'   => $this->post_text( 'pre_backup_id' ),
+                    'pre_backup_dir'  => $this->post_text( 'pre_backup_dir' ),
                 ) );
                 $this->send_result( $result, 'Push initialised.', true );
                 break;
@@ -634,7 +644,10 @@ class StageBridge_Admin {
 
             case 'backup_restore_init':
                 $backup = new StageBridge_Backup();
-                $result = $backup->restore_init( $this->post_text( 'backup_id' ) );
+                $result = $backup->restore_init(
+                    $this->post_text( 'backup_id' ),
+                    $this->post_text( 'pre_restore_backup_id' )
+                );
                 $this->send_result( $result, 'Restore initialised.', true );
                 break;
 
@@ -1199,6 +1212,16 @@ class StageBridge_Admin {
             $baseline_files = $fs->read_file_baseline( $baseline );
             $file_plan = $fs->build_changed_file_plan( $source_dir, $dest_dir, $baseline_files, $excludes, 'push', false );
             if ( ! is_wp_error( $file_plan ) ) {
+                $conflict_examples = array_map(
+                    static function( $path ) {
+                        return array(
+                            'type' => 'conflict',
+                            'path' => $path,
+                        );
+                    },
+                    array_slice( (array) $file_plan['conflict_paths'], 0, 12 )
+                );
+
                 $files['execution_plan'] = array(
                     'checked'         => (int) $file_plan['checked'],
                     'copy'            => count( $file_plan['copy_paths'] ),
@@ -1206,6 +1229,11 @@ class StageBridge_Admin {
                     'production_only' => count( $file_plan['production_only_paths'] ),
                     'copy_examples'   => array_slice( $file_plan['copy_paths'], 0, 12 ),
                     'conflict_examples'=> array_slice( $file_plan['conflict_paths'], 0, 12 ),
+                );
+                $files['conflicts'] = array(
+                    'baseline_available' => ! empty( $file_plan['baseline_available'] ),
+                    'both_changed'       => count( $file_plan['conflict_paths'] ),
+                    'examples'           => $conflict_examples,
                 );
             }
         }
@@ -1222,7 +1250,11 @@ class StageBridge_Admin {
                 }
             }
             $table_total = count( $tables );
-            $changed_tables = $db->get_changed_tables( $source_prefix, $dest_prefix, $tables );
+            $baseline = $db->read_push_baseline( get_option( 'stagebridge_push_db_baseline', array() ) );
+            $changed_tables = $is_push
+                ? $db->get_changed_tables_since_baseline( $source_prefix, $dest_prefix, $tables, $baseline, 'source_signature' )
+                : $db->get_changed_tables_since_baseline( $source_prefix, $dest_prefix, $tables, $baseline, 'dest_signature' );
+            if ( is_wp_error( $changed_tables ) ) return $changed_tables;
         }
 
         $db_plan = array();
@@ -1231,7 +1263,7 @@ class StageBridge_Admin {
                 $source_prefix,
                 $dest_prefix,
                 $changed_tables,
-                $db->read_push_baseline( get_option( 'stagebridge_push_db_baseline', array() ) )
+                isset( $baseline ) ? $baseline : $db->read_push_baseline( get_option( 'stagebridge_push_db_baseline', array() ) )
             );
         }
 
@@ -1343,6 +1375,67 @@ class StageBridge_Admin {
         }
 
         return false;
+    }
+
+    private function kill_running_operation( $operation = '', $job_id = '' ) {
+        $operation = sanitize_key( (string) $operation );
+        $job_id    = sanitize_key( (string) $job_id );
+        $lock      = new StageBridge_Operation_Lock();
+        $state     = $lock->read();
+
+        if ( '' === $operation && ! empty( $state['operation'] ) ) {
+            $operation = sanitize_key( $state['operation'] );
+        }
+        if ( '' === $job_id && ! empty( $state['owner'] ) ) {
+            $job_id = sanitize_key( $state['owner'] );
+        }
+
+        $cleanup = array();
+        if ( '' !== $job_id && 0 === strpos( $job_id, 'stagebridge_clone_' ) ) {
+            $result = ( new StageBridge_Cloner() )->abort_job( $job_id );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+            $cleanup[] = 'clone';
+        } elseif ( '' !== $job_id && 0 === strpos( $job_id, 'stagebridge_job_' ) ) {
+            $result = ( new StageBridge_Backup() )->backup_abort( $job_id );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+            $cleanup[] = 'backup';
+        } elseif ( '' !== $job_id && 0 === strpos( $job_id, 'stagebridge_restore_' ) ) {
+            $result = ( new StageBridge_Backup() )->restore_abort( $job_id );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+            $cleanup[] = 'restore';
+        }
+
+        if ( 'push' === $operation || ( '' !== $job_id && 0 === strpos( $job_id, 'push_' ) ) ) {
+            $result = ( new StageBridge_Push() )->abort_active_job( $job_id );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+            $cleanup[] = 'push';
+        }
+
+        if ( '' !== $job_id ) {
+            delete_transient( $job_id );
+        }
+
+        $released = $lock->force_release();
+        if ( is_wp_error( $released ) ) {
+            return $released;
+        }
+
+        StageBridge_Progress::clear();
+        StageBridge_Logger::log( 'Running operation lock cleared by an administrator.', 'warning', 'admin' );
+
+        return array(
+            'operation' => $operation,
+            'job_id'    => $job_id,
+            'cleanup'   => $cleanup,
+        );
     }
 
     /** Unified AJAX response helper. */

@@ -1,6 +1,19 @@
 StageBridge Changelog
 =======================
 
+1.7.2
+-----
+* Speeds up Smart Push and sync by using persistent file inventory caches, baseline-aware database planning, and cheaper file-change checks.
+* Improves generated-file catch-up after clone, sync, and push without relying on plugin-specific folders.
+* Speeds up URL and path replacement by skipping tables that do not contain staging references.
+* Makes Smart Push content detection more reliable when the lightweight change journal is incomplete.
+* Adds a Stop Operation control for clearing stale StageBridge locks from long-running operation modals.
+* Improves progress modal behavior with smoother phase pills and persistent gradient fills.
+* Fixes pre-push safety backup handoff for subdomain staging environments.
+* Adds a restore confirmation modal with an enabled-by-default safety backup option.
+* Shows the exact restore target environment and names pre-restore safety backups by environment.
+* Keeps restore progress visually continuous from safety backup through final restore.
+
 1.7.1
 -----
 * Added cross-operation locking, resumable restore, backup integrity checks, immutable push plans, and stricter fail-closed copy/database handling.

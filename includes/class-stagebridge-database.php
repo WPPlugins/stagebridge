@@ -230,6 +230,59 @@ class StageBridge_Database {
         return $changed;
     }
 
+    public function get_changed_tables_since_baseline( $source_prefix, $dest_prefix, $specific_tables = null, $baseline = array(), $signature_key = 'source_signature', $heartbeat_callback = null ) {
+        $source_tables = null === $specific_tables ? $this->get_tables( $source_prefix ) : (array) $specific_tables;
+        $source_tables = $this->filter_stagebridge_operational_tables( $source_tables, $source_prefix );
+        $baseline_tables = is_array( $baseline ) && isset( $baseline['tables'] ) && is_array( $baseline['tables'] )
+            ? $baseline['tables']
+            : array();
+        $signature_key = in_array( $signature_key, array( 'source_signature', 'dest_signature', 'signature' ), true ) ? $signature_key : 'source_signature';
+        $changed       = array();
+
+        foreach ( $source_tables as $source_table ) {
+            $heartbeat = $this->run_optional_heartbeat( $heartbeat_callback );
+            if ( is_wp_error( $heartbeat ) ) {
+                return $heartbeat;
+            }
+
+            $suffix     = substr( (string) $source_table, strlen( (string) $source_prefix ) );
+            $dest_table = $dest_prefix . $suffix;
+            $base       = isset( $baseline_tables[ $suffix ] ) && is_array( $baseline_tables[ $suffix ] )
+                ? $baseline_tables[ $suffix ]
+                : array();
+
+            if ( ! $this->table_exists( $source_table ) ) {
+                continue;
+            }
+
+            if ( ! $this->table_exists( $dest_table ) ) {
+                $changed[] = $source_table;
+                continue;
+            }
+
+            $base_sig = isset( $base[ $signature_key ] ) ? (string) $base[ $signature_key ] : '';
+            if ( '' === $base_sig && 'dest_signature' === $signature_key ) {
+                $base_sig = isset( $base['signature'] ) ? (string) $base['signature'] : '';
+            }
+            if ( '' === $base_sig && 'source_signature' === $signature_key ) {
+                $base_sig = isset( $base['signature'] ) ? (string) $base['signature'] : '';
+            }
+
+            if ( '' !== $base_sig ) {
+                if ( ! $this->table_matches_signature( $source_table, $base_sig ) ) {
+                    $changed[] = $source_table;
+                }
+                continue;
+            }
+
+            if ( $this->table_has_changed( $source_table, $dest_table ) ) {
+                $changed[] = $source_table;
+            }
+        }
+
+        return $changed;
+    }
+
     public function clone_changed_tables( $source_prefix, $dest_prefix, $specific_tables = null, $heartbeat_callback = null ) {
         $changed = $this->get_changed_tables( $source_prefix, $dest_prefix, $specific_tables, $heartbeat_callback );
         if ( is_wp_error( $changed ) ) {
@@ -1186,19 +1239,27 @@ class StageBridge_Database {
             }
         }
 
-        $journal_ids = $this->get_content_change_journal_ids( $source_prefix );
+        $journal_ids  = $this->get_content_change_journal_ids( $source_prefix );
+        $modified_ids = $this->get_changed_post_object_ids_since( $source_prefix, $baseline_time );
         if ( is_array( $journal_ids ) ) {
-            $source_ids = $journal_ids;
+            $source_ids = $this->merge_post_object_ids( $journal_ids, $modified_ids );
         } else {
-            $source_ids = $this->get_changed_post_object_ids_since( $source_prefix, $baseline_time );
+            $source_ids = $modified_ids;
         }
 
         $auxiliary_changed = $this->content_auxiliary_tables_changed( $source_prefix, $dest_prefix, $baseline );
         if ( $auxiliary_changed ) {
             $source_ids = array_values( array_unique( array_merge( $source_ids, $this->get_post_object_ids( $source_prefix ) ) ) );
             StageBridge_Logger::log( 'Smart content push expanded to all content objects because metadata changed outside the content journal.', 'info', 'db_push' );
+        } elseif ( empty( $source_ids ) && $this->content_source_table_changed( $source_prefix, $baseline, 'posts' ) ) {
+            $source_ids = $this->get_post_object_ids( $source_prefix );
+            StageBridge_Logger::log( 'Smart content push expanded to all content objects because the posts table changed but no journal or timestamp candidates were found.', 'warning', 'db_push' );
         } elseif ( is_array( $journal_ids ) ) {
-            StageBridge_Logger::log( 'Smart content push using the content change journal (' . count( $journal_ids ) . ' object(s)).', 'info', 'db_push' );
+            StageBridge_Logger::log(
+                'Smart content push using ' . count( $source_ids ) . ' candidate object(s) from the change journal and modified timestamps.',
+                'info',
+                'db_push'
+            );
         }
 
         sort( $source_ids, SORT_NUMERIC );
@@ -1528,6 +1589,13 @@ class StageBridge_Database {
         return array_values( array_filter( array_map( 'absint', array_keys( $journal ) ) ) );
     }
 
+    private function merge_post_object_ids( $first, $second ) {
+        $ids = array_merge( (array) $first, (array) $second );
+        $ids = array_values( array_unique( array_filter( array_map( 'absint', $ids ) ) ) );
+        sort( $ids, SORT_NUMERIC );
+        return $ids;
+    }
+
     private function rewrite_post_object_references( $source_prefix, $dest_prefix, $source_id, $target_id, $id_map ) {
         global $wpdb;
 
@@ -1643,6 +1711,22 @@ class StageBridge_Database {
         }
 
         return false;
+    }
+
+    private function content_source_table_changed( $source_prefix, $baseline, $suffix ) {
+        $baseline_tables = isset( $baseline['tables'] ) && is_array( $baseline['tables'] ) ? $baseline['tables'] : array();
+        $suffix          = (string) $suffix;
+        $base_source_sig = (string) ( $baseline_tables[ $suffix ]['source_signature'] ?? $baseline_tables[ $suffix ]['signature'] ?? '' );
+        if ( '' === $base_source_sig ) {
+            return false;
+        }
+
+        $source_table = $source_prefix . $suffix;
+        if ( ! $this->table_exists( $source_table ) ) {
+            return true;
+        }
+
+        return ! $this->table_signature_matches_baseline( $this->get_table_signature( $source_table ), $base_source_sig );
     }
 
     private function get_changed_post_object_ids_since( $prefix, $baseline_time = '' ) {
@@ -2572,6 +2656,13 @@ class StageBridge_Database {
 
         foreach ( $tables as $index => $table ) {
             $offset = 0;
+            $candidate_columns = $this->get_search_replace_candidate_columns( $table, array( array( $search, $replace ) ) );
+            if ( is_wp_error( $candidate_columns ) ) {
+                return $candidate_columns;
+            }
+            if ( empty( $candidate_columns ) ) {
+                continue;
+            }
             do {
                 if ( $start || $end ) {
                     $pct = $start + (int) round( ( ( $index / $total_tables ) * max( 1, $end - $start ) ) );
@@ -2586,7 +2677,8 @@ class StageBridge_Database {
                     $table,
                     array( array( $search, $replace ) ),
                     $offset,
-                    300
+                    300,
+                    $candidate_columns
                 );
                 if ( is_wp_error( $result ) ) {
                     return $result;
@@ -2633,7 +2725,7 @@ class StageBridge_Database {
      * @param int    $limit        Rows to process.
      * @return array|WP_Error
      */
-    public function search_replace_table_chunk( $table, $replacements, $offset = 0, $limit = 200 ) {
+    public function search_replace_table_chunk( $table, $replacements, $offset = 0, $limit = 200, $candidate_columns = null ) {
         global $wpdb;
 
         $offset = max( 0, (int) $offset );
@@ -2650,6 +2742,15 @@ class StageBridge_Database {
         $text_cols = $this->get_text_columns_from_columns( $columns );
         if ( empty( $text_cols ) ) {
             return array( 'done' => true, 'processed' => 0, 'next_offset' => $offset );
+        }
+        if ( is_array( $candidate_columns ) ) {
+            $allowed = array_fill_keys( array_map( 'strval', $candidate_columns ), true );
+            $text_cols = array_values( array_filter( $text_cols, static function( $column ) use ( $allowed ) {
+                return isset( $allowed[ (string) $column ] );
+            } ) );
+            if ( empty( $text_cols ) ) {
+                return array( 'done' => true, 'processed' => 0, 'next_offset' => $offset );
+            }
         }
 
         $candidate_where = $this->build_search_replace_candidate_where( $text_cols, $replacements );
@@ -2716,6 +2817,92 @@ class StageBridge_Database {
         );
     }
 
+    /**
+     * Find text columns that actually contain one of the replacement needles.
+     *
+     * This allows long operations to skip URL replacement for plugin tables that
+     * were swapped but never contained staging URLs or filesystem paths.
+     *
+     * @param string $table        Full table name.
+     * @param array  $replacements Array of [ search, replace ] pairs.
+     * @return array|WP_Error
+     */
+    public function get_search_replace_candidate_columns( $table, $replacements ) {
+        global $wpdb;
+
+        $table_sql = stagebridge_sql_identifier( $table );
+        if ( '' === $table_sql ) {
+            return array();
+        }
+
+        $columns = $this->get_described_columns( $table );
+        if ( empty( $columns ) ) {
+            return array();
+        }
+
+        $text_cols = $this->get_text_columns_from_columns( $columns );
+        $needles   = $this->get_search_replace_needles( $replacements );
+        if ( empty( $text_cols ) || empty( $needles ) ) {
+            return array();
+        }
+
+        $candidate_where = $this->build_search_replace_candidate_where( $text_cols, $replacements );
+        if ( empty( $candidate_where['sql'] ) ) {
+            return array();
+        }
+
+        $found = $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT 1 FROM %i WHERE {$candidate_where['sql']} LIMIT 1",
+                array_merge( array( $table_sql ), $candidate_where['params'] )
+            )
+        );
+        if ( '' !== $wpdb->last_error ) {
+            return new WP_Error( 'search_replace_candidate_check_failed', 'Could not check URL replacement candidates for table: ' . $table );
+        }
+        if ( null === $found ) {
+            return array();
+        }
+
+        /*
+         * If a table has many text columns or search variants, another round of
+         * per-column probing can cost more than it saves. Returning all text
+         * columns still gives the caller the important win: skip tables with no
+         * staging URL/path candidates at all.
+         */
+        if ( count( $text_cols ) > 4 || count( $needles ) > 2 ) {
+            return array_values( $text_cols );
+        }
+
+        $candidate_columns = array();
+        foreach ( $text_cols as $col ) {
+            $col_sql = stagebridge_sql_identifier( $col );
+            if ( '' === $col_sql ) {
+                continue;
+            }
+
+            foreach ( $needles as $needle ) {
+                $found = $wpdb->get_var(
+                    $wpdb->prepare(
+                        'SELECT 1 FROM %i WHERE %i LIKE %s LIMIT 1',
+                        $table_sql,
+                        $col_sql,
+                        '%' . $wpdb->esc_like( $needle ) . '%'
+                    )
+                );
+                if ( '' !== $wpdb->last_error ) {
+                    return new WP_Error( 'search_replace_candidate_check_failed', 'Could not check URL replacement candidates for table: ' . $table );
+                }
+                if ( null !== $found ) {
+                    $candidate_columns[] = (string) $col;
+                    break;
+                }
+            }
+        }
+
+        return array_values( array_unique( $candidate_columns ) );
+    }
+
     private function get_described_columns( $table ) {
         global $wpdb;
         $table_sql = stagebridge_sql_identifier( $table );
@@ -2776,12 +2963,7 @@ class StageBridge_Database {
 
         $clauses = array();
         $params  = array();
-        $needles = array();
-        foreach ( (array) $replacements as $pair ) {
-            if ( ! is_array( $pair ) || count( $pair ) < 2 || ! is_string( $pair[0] ) || '' === $pair[0] ) continue;
-            $needles[] = $pair[0];
-        }
-        $needles = array_values( array_unique( $needles ) );
+        $needles = $this->get_search_replace_needles( $replacements );
         if ( empty( $needles ) ) {
             return array( 'sql' => '', 'params' => array() );
         }
@@ -2802,6 +2984,29 @@ class StageBridge_Database {
             'sql'    => implode( ' OR ', $clauses ),
             'params' => $params,
         );
+    }
+
+    private function get_search_replace_needles( $replacements ) {
+        $needles = array();
+        foreach ( (array) $replacements as $pair ) {
+            if ( ! is_array( $pair ) || count( $pair ) < 2 || ! is_string( $pair[0] ) || '' === $pair[0] ) {
+                continue;
+            }
+
+            $search = $pair[0];
+            $needles[] = $search;
+            $needles[] = rawurlencode( $search );
+
+            $json_escaped = str_replace( '/', '\\/', $search );
+            if ( $json_escaped !== $search ) {
+                $needles[] = $json_escaped;
+                $needles[] = rawurlencode( $json_escaped );
+            }
+        }
+
+        return array_values( array_filter( array_unique( $needles ), static function( $needle ) {
+            return is_string( $needle ) && '' !== $needle;
+        } ) );
     }
 
     /**

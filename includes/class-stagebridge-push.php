@@ -63,6 +63,7 @@ class StageBridge_Push {
             'selected_tables' => null,
             'skip_pre_backup' => false,
             'pre_backup_id'   => '',
+            'pre_backup_dir'  => '',
             'force_overwrite' => false,
             'include_live_store_data' => false,
         );
@@ -184,7 +185,8 @@ class StageBridge_Push {
                 'production',
                 function() use ( $prod_dir, $job_id ) {
                     return $this->lock_production( $prod_dir, $job_id, true );
-                }
+                },
+                sanitize_text_field( $options['pre_backup_dir'] )
             );
             if ( is_wp_error( $locked_checkpoint ) ) {
                 $this->unlock_production( $prod_dir, $job_id );
@@ -198,6 +200,7 @@ class StageBridge_Push {
         $staging_tables = array();
         $smart_tables   = array();
         $whole_tables   = array();
+        $db_plan_mode   = '';
         $plan           = array(
             'smart_tables'     => array(),
             'whole_tables'     => array(),
@@ -220,7 +223,14 @@ class StageBridge_Push {
                 $staging_tables = StageBridge_WooCommerce::filter_protected_tables( $staging_tables, $staging_prefix );
                 $protected_table_count = $before - count( $staging_tables );
             }
-            $staging_tables = $this->db->get_changed_tables( $staging_prefix, $prod_prefix, $staging_tables );
+            $baseline = $this->db->read_push_baseline( get_option( 'stagebridge_push_db_baseline', array() ) );
+            $staging_tables = ! empty( $options['force_overwrite'] )
+                ? $this->db->get_changed_tables( $staging_prefix, $prod_prefix, $staging_tables )
+                : $this->db->get_changed_tables_since_baseline( $staging_prefix, $prod_prefix, $staging_tables, $baseline, 'source_signature' );
+            if ( is_wp_error( $staging_tables ) ) {
+                return $staging_tables;
+            }
+            $db_plan_mode = ! empty( $options['force_overwrite'] ) ? 'force_overwrite' : 'baseline';
 
             if ( $options['force_overwrite'] ) {
                 $smart_force_tables = array_values( array_filter( $staging_tables, function( $table ) use ( $staging_prefix ) {
@@ -237,7 +247,7 @@ class StageBridge_Push {
                     $staging_prefix,
                     $prod_prefix,
                     $staging_tables,
-                    $this->db->read_push_baseline( get_option( 'stagebridge_push_db_baseline', array() ) )
+                    $baseline
                 );
             }
             $smart_tables = $plan['smart_tables'];
@@ -264,6 +274,7 @@ class StageBridge_Push {
                 'selected_tables' => $options['selected_tables'],
                 'skip_pre_backup' => (bool) $options['skip_pre_backup'],
                 'pre_backup_id'   => sanitize_text_field( $options['pre_backup_id'] ),
+                'pre_backup_dir'  => sanitize_text_field( $options['pre_backup_dir'] ),
                 'force_overwrite' => (bool) $options['force_overwrite'],
                 'include_live_store_data' => (bool) $options['include_live_store_data'],
                 'protect_woocommerce_data' => $protect_woocommerce,
@@ -332,6 +343,15 @@ class StageBridge_Push {
         }
         if ( $options['force_overwrite'] ) {
             StageBridge_Progress::log( 'Force overwrite enabled. Production conflict protection will be bypassed for this push.', 'warning', 'push' );
+        }
+        if ( $has_db_selection ) {
+            StageBridge_Progress::log(
+                'baseline' === $db_plan_mode
+                    ? count( $staging_tables ) . ' database table(s) changed on staging since the last safe baseline.'
+                    : count( $staging_tables ) . ' database table difference(s) found for force overwrite.',
+                'info',
+                'push'
+            );
         }
         if ( ! empty( $stagebridge_protected_table_count ) ) {
             StageBridge_Progress::log( (int) $stagebridge_protected_table_count . ' StageBridge operational table(s) protected from push.', 'info', 'push' );
@@ -500,6 +520,34 @@ class StageBridge_Push {
         return $job_id && $this->load_job( $job_id ) ? $job_id : '';
     }
 
+    public function abort_active_job( $job_id = '' ) {
+        $job_id = sanitize_key( (string) $job_id );
+        $active = get_option( 'stagebridge_active_push_job', array() );
+        if ( '' === $job_id && is_array( $active ) && ! empty( $active['job_id'] ) ) {
+            $job_id = sanitize_key( $active['job_id'] );
+        }
+
+        if ( '' !== $job_id ) {
+            $job = $this->load_job( $job_id );
+            $prod_dir = is_array( $job ) && ! empty( $job['env']['prod_dir'] )
+                ? trailingslashit( wp_normalize_path( $job['env']['prod_dir'] ) )
+                : trailingslashit( wp_normalize_path( $this->get_production_path( get_option( 'stagebridge_staging_slug', 'staging' ) ) ) );
+            if ( '' !== $prod_dir ) {
+                $this->unlock_production( $prod_dir, $job_id );
+            }
+            $this->release_push_mutex( $job_id );
+            $this->operation_lock->release( $job_id );
+            $this->delete_job( $job_id );
+            delete_option( 'stagebridge_push_step_lock_' . $job_id );
+            delete_transient( $this->completed_job_key( $job_id ) );
+        } else {
+            delete_option( 'stagebridge_active_push_job' );
+        }
+
+        delete_transient( $this->push_token_key() );
+        return true;
+    }
+
     private function run_job_files_step( &$job, $batch_size = 0 ) {
         $env = $job['env'];
         $options = $job['options'];
@@ -546,15 +594,26 @@ class StageBridge_Push {
             }
 
             $baseline = $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) );
-            $cleanup = $this->fs->delete_stale_files_from_baseline(
-                $env['staging_dir'],
-                $env['prod_dir'],
-                $baseline,
-                (array) $job['generated_excludes'],
-                ! empty( $options['force_overwrite'] )
-            );
-            if ( is_wp_error( $cleanup ) ) {
-                return $cleanup;
+            $stale_candidate_paths = ! empty( $job['file_inventory_fast_path'] ) ? (array) ( $job['file_inventory_deleted_paths'] ?? array() ) : array();
+            if ( ! empty( $job['file_inventory_fast_path'] ) && empty( $stale_candidate_paths ) ) {
+                $cleanup = array(
+                    'deleted'       => 0,
+                    'skipped'       => 0,
+                    'deleted_paths' => array(),
+                    'skipped_paths' => array(),
+                );
+            } else {
+                $cleanup = $this->fs->delete_stale_files_from_baseline(
+                    $env['staging_dir'],
+                    $env['prod_dir'],
+                    $baseline,
+                    (array) $job['generated_excludes'],
+                    ! empty( $options['force_overwrite'] ),
+                    $stale_candidate_paths
+                );
+                if ( is_wp_error( $cleanup ) ) {
+                    return $cleanup;
+                }
             }
             $stored = $this->fs->merge_file_baseline( $baseline, $env['staging_dir'], array(), (array) $cleanup['deleted_paths'] );
             if ( is_wp_error( $stored ) ) {
@@ -587,21 +646,80 @@ class StageBridge_Push {
         $baseline_option = get_option( 'stagebridge_push_file_baseline', array() );
         $baseline_files  = $this->fs->read_file_baseline( $baseline_option );
 
-        $smart_plan = $this->fs->build_changed_file_plan(
-            $env['staging_dir'],
-            $env['prod_dir'],
-            $baseline_files,
-            $excludes,
-            'push',
-            ! empty( $options['force_overwrite'] ),
-            function( $checked ) use ( $env, $job ) {
-                $heartbeat = $this->heartbeat_job_locks( $env['prod_dir'], $job['job_id'] );
-                if ( is_wp_error( $heartbeat ) ) {
-                    throw new RuntimeException( $heartbeat->get_error_message() );
+        $inventory_delta = null;
+        $relative_roots  = array();
+        $using_inventory = false;
+        if ( empty( $options['force_overwrite'] ) ) {
+            $previous_inventory = $this->fs->read_file_inventory( get_option( 'stagebridge_staging_file_inventory', array() ) );
+            if ( ! empty( $previous_inventory ) ) {
+                $inventory_delta = $this->fs->build_file_inventory_delta(
+                    $env['staging_dir'],
+                    $previous_inventory,
+                    $excludes,
+                    function( $checked ) use ( $env, $job ) {
+                        $heartbeat = $this->heartbeat_job_locks( $env['prod_dir'], $job['job_id'] );
+                        if ( is_wp_error( $heartbeat ) ) {
+                            throw new RuntimeException( $heartbeat->get_error_message() );
+                        }
+                        StageBridge_Progress::update( 'Checking file inventory: ' . (int) $checked . ' file(s) checked', 15, 100 );
+                    }
+                );
+                if ( is_wp_error( $inventory_delta ) ) {
+                    StageBridge_Progress::log( 'File inventory cache unavailable: ' . $inventory_delta->get_error_message() . ' Continuing with a full safe file check.', 'warning', 'push' );
+                    $inventory_delta = null;
+                } else {
+                    $using_inventory = true;
+                    $relative_roots = (array) $inventory_delta['changed_paths'];
+                    StageBridge_Progress::log(
+                        'File inventory cache narrowed push check to ' . count( $relative_roots ) . ' changed path(s)' .
+                        ( ! empty( $inventory_delta['deleted'] ) ? ' and ' . (int) $inventory_delta['deleted'] . ' deleted path(s)' : '' ) . '.',
+                        'info',
+                        'push'
+                    );
                 }
-                StageBridge_Progress::update( 'Checking file changes: ' . (int) $checked . ' file(s) checked', 15, 100 );
             }
-        );
+        }
+
+        if ( $using_inventory && empty( $relative_roots ) ) {
+            $smart_plan = array(
+                'baseline_available' => ! empty( $baseline_files ),
+                'checked'            => (int) $inventory_delta['checked'],
+                'copy_paths'         => array(),
+                'conflict_paths'     => array(),
+                'equal_paths'        => array(),
+                'production_only_paths' => array(),
+                'source_changed'     => 0,
+                'dest_changed'       => 0,
+                'new_files'          => 0,
+                'unchanged'          => (int) $inventory_delta['unchanged'],
+            );
+        } else {
+            $smart_plan = $this->fs->build_changed_file_plan(
+                $env['staging_dir'],
+                $env['prod_dir'],
+                $baseline_files,
+                $excludes,
+                'push',
+                ! empty( $options['force_overwrite'] ),
+                function( $checked ) use ( $env, $job ) {
+                    $heartbeat = $this->heartbeat_job_locks( $env['prod_dir'], $job['job_id'] );
+                    if ( is_wp_error( $heartbeat ) ) {
+                        throw new RuntimeException( $heartbeat->get_error_message() );
+                    }
+                    StageBridge_Progress::update( 'Checking file changes: ' . (int) $checked . ' file(s) checked', 15, 100 );
+                },
+                $relative_roots
+            );
+        }
+
+        if ( $using_inventory && ! empty( $inventory_delta['current'] ) ) {
+            $inventory_pointer = $this->fs->write_file_inventory( $inventory_delta['current'], '', 'staging-file-inventory' );
+            if ( is_wp_error( $inventory_pointer ) ) {
+                StageBridge_Progress::log( $inventory_pointer->get_error_message(), 'warning', 'push' );
+            } else {
+                update_option( 'stagebridge_staging_file_inventory', $inventory_pointer, false );
+            }
+        }
 
         if ( is_wp_error( $smart_plan ) ) {
             return $smart_plan;
@@ -626,6 +744,8 @@ class StageBridge_Push {
         $job['files_copy_total'] = count( (array) $smart_plan['copy_paths'] );
         $job['report']['files_compared'] = (int) $smart_plan['checked'];
         $job['generated_excludes'] = $excludes;
+        $job['file_inventory_fast_path'] = $using_inventory;
+        $job['file_inventory_deleted_paths'] = $using_inventory ? (array) $inventory_delta['deleted_paths'] : array();
         if ( $job['files_copy_total'] > 0 ) {
             $planned_records = $this->fs->create_planned_file_records(
                 $env['staging_dir'],
@@ -687,10 +807,21 @@ class StageBridge_Push {
         $job['report']['files_copied'] = (int) $result;
         $baseline = get_option( 'stagebridge_push_file_baseline', array() );
         $baseline = $this->fs->read_file_baseline( $baseline );
-        $cleanup = $this->fs->delete_stale_files_from_baseline( $env['staging_dir'], $env['prod_dir'], $baseline, $excludes, ! empty( $options['force_overwrite'] ) );
-        if ( is_wp_error( $cleanup ) ) {
-            StageBridge_Progress::log( 'Could not delete stale files: ' . $cleanup->get_error_message(), 'warning', 'push' );
+        $stale_candidate_paths = $using_inventory ? (array) $inventory_delta['deleted_paths'] : array();
+        if ( $using_inventory && empty( $stale_candidate_paths ) ) {
+            $cleanup = array(
+                'deleted'       => 0,
+                'skipped'       => 0,
+                'deleted_paths' => array(),
+                'skipped_paths' => array(),
+            );
         } else {
+            $cleanup = $this->fs->delete_stale_files_from_baseline( $env['staging_dir'], $env['prod_dir'], $baseline, $excludes, ! empty( $options['force_overwrite'] ), $stale_candidate_paths );
+            if ( is_wp_error( $cleanup ) ) {
+                StageBridge_Progress::log( 'Could not delete stale files: ' . $cleanup->get_error_message(), 'warning', 'push' );
+            }
+        }
+        if ( ! is_wp_error( $cleanup ) ) {
             $job['report']['files_deleted'] = (int) $cleanup['deleted'];
             $job['report']['stale_files_skipped'] = (int) $cleanup['skipped'];
         }
@@ -721,26 +852,44 @@ class StageBridge_Push {
                 ? (array) $job['generated_excludes']
                 : $this->prepare_push_excludes( $env['staging_dir'], (array) $options['excluded_paths'] );
 
+            $warmup_started = time() - 1;
             $this->warm_generated_assets( $env['staging_url'], $env['prod_url'] );
-            $baseline_option = get_option( 'stagebridge_push_file_baseline', array() );
-            $baseline_files  = $this->fs->read_file_baseline( $baseline_option );
-            $generated_plan  = $this->fs->build_changed_file_plan(
+            $recent_paths = $this->fs->build_recent_file_path_list(
                 $env['staging_dir'],
-                $env['prod_dir'],
-                $baseline_files,
                 $excludes,
-                'push',
-                ! empty( $options['force_overwrite'] ),
+                $warmup_started,
                 function( $checked ) use ( $env, $job ) {
                     $heartbeat = $this->heartbeat_job_locks( $env['prod_dir'], $job['job_id'] );
                     if ( is_wp_error( $heartbeat ) ) {
                         throw new RuntimeException( $heartbeat->get_error_message() );
                     }
-                    StageBridge_Progress::update( 'Checking generated files: ' . (int) $checked . ' file(s) checked', 95, 100 );
+                    StageBridge_Progress::update( 'Checking generated files: ' . (int) $checked . ' file(s) scanned', 95, 100 );
                 }
             );
-            if ( is_wp_error( $generated_plan ) ) {
-                return $generated_plan;
+            if ( is_wp_error( $recent_paths ) ) {
+                return $recent_paths;
+            }
+            $baseline_option = get_option( 'stagebridge_push_file_baseline', array() );
+            $baseline_files  = $this->fs->read_file_baseline( $baseline_option );
+            $generated_plan = array(
+                'copy_paths'     => array(),
+                'equal_paths'    => array(),
+                'conflict_paths' => array(),
+            );
+            if ( ! empty( $recent_paths ) ) {
+                $generated_plan = $this->fs->build_changed_file_plan(
+                    $env['staging_dir'],
+                    $env['prod_dir'],
+                    $baseline_files,
+                    $excludes,
+                    'push',
+                    ! empty( $options['force_overwrite'] ),
+                    null,
+                    $recent_paths
+                );
+                if ( is_wp_error( $generated_plan ) ) {
+                    return $generated_plan;
+                }
             }
 
             $missing_files = $this->fs->create_planned_file_records(
@@ -953,6 +1102,22 @@ class StageBridge_Push {
         $job['replace_table'] = $env['prod_prefix'] . $suffix;
         $job['replace_offset'] = 0;
         $job['swap_in_progress_suffix'] = '';
+        if ( ! isset( $job['replace_candidate_columns'] ) || ! is_array( $job['replace_candidate_columns'] ) ) {
+            $job['replace_candidate_columns'] = array();
+        }
+        $replace_table = $job['replace_table'];
+        $replacements = array(
+            array( $env['staging_url'], $env['prod_url'] ),
+            array( rtrim( $env['staging_dir'], '/' ), rtrim( $env['prod_dir'], '/' ) ),
+        );
+        $candidate_columns = $this->db->get_search_replace_candidate_columns( $replace_table, $replacements );
+        if ( is_wp_error( $candidate_columns ) ) {
+            throw new Exception( esc_html( $candidate_columns->get_error_message() ) );
+        }
+        $job['replace_candidate_columns'][ $replace_table ] = array_values( array_map( 'strval', (array) $candidate_columns ) );
+        if ( empty( $candidate_columns ) ) {
+            return $this->finish_job_replace_table( $job, $replace_table, 'Safely swapped table ' . $suffix . '; URL replacement skipped because no staging URL or path references were found.' );
+        }
         $this->normalize_production_environment_options( $env['prod_prefix'], $env['prod_url'], $env['staging_slug'], $env['staging_prefix'], $env['staging_url'] );
         StageBridge_Progress::log( 'Safely swapped table ' . $suffix . ' into production.', 'info', 'push' );
     }
@@ -965,39 +1130,61 @@ class StageBridge_Push {
             array( $env['staging_url'], $env['prod_url'] ),
             array( rtrim( $env['staging_dir'], '/' ), rtrim( $env['prod_dir'], '/' ) ),
         );
+        if ( ! isset( $job['replace_candidate_columns'] ) || ! is_array( $job['replace_candidate_columns'] ) ) {
+            $job['replace_candidate_columns'] = array();
+        }
+        if ( ! array_key_exists( $table, $job['replace_candidate_columns'] ) ) {
+            $candidate_columns = $this->db->get_search_replace_candidate_columns( $table, $replacements );
+            if ( is_wp_error( $candidate_columns ) ) {
+                throw new Exception( esc_html( $candidate_columns->get_error_message() ) );
+            }
+            $job['replace_candidate_columns'][ $table ] = array_values( array_map( 'strval', (array) $candidate_columns ) );
+            $this->save_job( $job );
+        }
+
+        $candidate_columns = (array) $job['replace_candidate_columns'][ $table ];
+        if ( empty( $candidate_columns ) ) {
+            return $this->finish_job_replace_table( $job, $table, 'URL replacement skipped for ' . $table . '; no staging URL or path references were found.' );
+        }
 
         $limit  = $this->normalize_db_batch_size( $batch_size );
         $total_tables = max( 1, count( (array) $job['whole_tables'] ) );
-        $table_rows   = $this->count_table_rows( $table );
-        $table_ratio  = $table_rows > 0 ? min( 1, $offset / $table_rows ) : 0;
-        $overall      = min( 1, ( (int) $job['whole_index'] + $table_ratio ) / $total_tables );
+        $overall      = min( 1, (int) $job['whole_index'] / $total_tables );
         $pct          = 82 + (int) round( $overall * 10 );
-        $label        = $table_rows > 0
-            ? 'Updating URLs: table ' . ( (int) $job['whole_index'] + 1 ) . ' / ' . $total_tables . ', row ' . min( $offset, $table_rows ) . ' / ' . $table_rows
+        $label        = $offset > 0
+            ? 'Updating URLs: table ' . ( (int) $job['whole_index'] + 1 ) . ' / ' . $total_tables . ', row offset ' . $offset
             : 'Updating URLs: table ' . ( (int) $job['whole_index'] + 1 ) . ' / ' . $total_tables;
         $phase_pct = 35 + (int) round( $overall * 60 );
         StageBridge_Progress::update( $label, $pct, 100, $phase_pct );
-        $result = $this->db->search_replace_table_chunk( $table, $replacements, $offset, $limit );
+        $result = $this->db->search_replace_table_chunk( $table, $replacements, $offset, $limit, $candidate_columns );
         if ( is_wp_error( $result ) ) {
             throw new Exception( esc_html( $result->get_error_message() ) );
         }
 
         if ( ! empty( $result['done'] ) ) {
-            $completed_suffix = substr( $table, strlen( $env['prod_prefix'] ) );
-            $job['replace_table'] = '';
-            $job['replace_offset'] = 0;
-            $job['whole_index'] = (int) $job['whole_index'] + 1;
-            $this->db->fix_prefix_references( $env['staging_prefix'], $env['prod_prefix'] );
-            $this->db->repair_user_capabilities( $env['staging_prefix'], $env['prod_prefix'], get_current_user_id() );
-            $this->restore_current_user_access( $job['current_user_access'], $env['prod_prefix'] );
-            $this->normalize_production_environment_options( $env['prod_prefix'], $env['prod_url'], $env['staging_slug'], $env['staging_prefix'], $env['staging_url'] );
-            $this->advance_db_baseline_for_suffix( $env['staging_prefix'], $env['prod_prefix'], $completed_suffix );
-            StageBridge_Progress::log( 'Table URL replacement complete for ' . $table . '.', 'info', 'push' );
-            return true;
+            return $this->finish_job_replace_table( $job, $table, 'Table URL replacement complete for ' . $table . '.' );
         }
 
         $job['replace_offset'] = (int) $result['next_offset'];
         return false;
+    }
+
+    private function finish_job_replace_table( &$job, $table, $log_message ) {
+        $env = $job['env'];
+        $completed_suffix = substr( $table, strlen( $env['prod_prefix'] ) );
+        $job['replace_table'] = '';
+        $job['replace_offset'] = 0;
+        $job['whole_index'] = (int) $job['whole_index'] + 1;
+        if ( isset( $job['replace_candidate_columns'][ $table ] ) ) {
+            unset( $job['replace_candidate_columns'][ $table ] );
+        }
+        $this->db->fix_prefix_references( $env['staging_prefix'], $env['prod_prefix'] );
+        $this->db->repair_user_capabilities( $env['staging_prefix'], $env['prod_prefix'], get_current_user_id() );
+        $this->restore_current_user_access( $job['current_user_access'], $env['prod_prefix'] );
+        $this->normalize_production_environment_options( $env['prod_prefix'], $env['prod_url'], $env['staging_slug'], $env['staging_prefix'], $env['staging_url'] );
+        $this->advance_db_baseline_for_suffix( $env['staging_prefix'], $env['prod_prefix'], $completed_suffix );
+        StageBridge_Progress::log( $log_message, 'info', 'push' );
+        return true;
     }
 
     private function finish_job( &$job ) {
@@ -1094,17 +1281,6 @@ class StageBridge_Push {
         $default    = (int) get_option( 'stagebridge_db_batch_size', 300 );
         $batch_size = $batch_size > 0 ? (int) $batch_size : $default;
         return max( 50, min( 5000, $batch_size ) );
-    }
-
-    private function count_table_rows( $table ) {
-        global $wpdb;
-
-        $table = stagebridge_sql_identifier( $table );
-        if ( '' === $table ) {
-            return 0;
-        }
-        $count = $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i', $table ) );
-        return null === $count ? 0 : max( 0, (int) $count );
     }
 
     private function verify_source_tables_unchanged( $job, $tables ) {
