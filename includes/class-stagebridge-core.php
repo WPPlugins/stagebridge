@@ -81,6 +81,8 @@ class StageBridge_Core {
         add_option( 'stagebridge_retry_attempts',           3 );
         add_option( 'stagebridge_file_batch_size',          150 );
         add_option( 'stagebridge_batch_cooldown_ms',        500 );
+        add_option( 'stagebridge_large_file_threshold_mb',  256 );
+        add_option( 'stagebridge_large_table_threshold_mb', 100 );
         add_option( 'stagebridge_staging_block_emails',     true );
         add_option( 'stagebridge_staging_block_webhooks',   true );
         add_option( 'stagebridge_staging_pause_actions',    true );

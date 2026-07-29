@@ -9,6 +9,26 @@ if ( ! defined( 'ABSPATH' ) ) exit;
 class StageBridge_Database {
 
     /**
+     * Return the configured table-size safety threshold in bytes.
+     *
+     * @return int
+     */
+    public static function get_large_table_threshold() {
+        $threshold_mb = max(
+            1,
+            min( 102400, (int) get_option( 'stagebridge_large_table_threshold_mb', 100 ) )
+        );
+        $threshold = $threshold_mb * 1024 * 1024;
+
+        /**
+         * Filters the large-table safety threshold.
+         *
+         * @param int $threshold Size in bytes.
+         */
+        return max( 1024 * 1024, (int) apply_filters( 'stagebridge_large_table_threshold', $threshold ) );
+    }
+
+    /**
      * Return table names, row counts, and sizes for all tables with $prefix.
      * Used by the backup selector UI.
      *
@@ -17,6 +37,7 @@ class StageBridge_Database {
      */
     public function get_table_info( $prefix ) {
         global $wpdb;
+        $large_table_threshold = self::get_large_table_threshold();
         $like   = $wpdb->esc_like( $prefix ) . '%';
         $rows   = $wpdb->get_results(
             $wpdb->prepare( "SHOW TABLE STATUS LIKE %s", $like ),
@@ -25,12 +46,16 @@ class StageBridge_Database {
         $result = array();
         foreach ( (array) $rows as $t ) {
             $table_name = isset( $t['Name'] ) ? (string) $t['Name'] : '';
+            $size = (int) $t['Data_length'] + (int) $t['Index_length'];
+            $is_essential = $this->is_essential_wordpress_table( $table_name, $prefix );
             $result[] = array(
                 'name'   => $table_name,
                 'rows'   => (int) $t['Rows'],
-                'size'   => (int) $t['Data_length'] + (int) $t['Index_length'],
+                'size'   => $size,
                 'engine' => $t['Engine'],
                 'default_selected' => $this->is_backup_table_selected_by_default( $table_name, $prefix ),
+                'is_large' => $size >= $large_table_threshold,
+                'is_essential' => $is_essential,
             );
         }
         return $result;
@@ -45,10 +70,103 @@ class StageBridge_Database {
      * @param string $prefix Database table prefix.
      * @return array
      */
-    public function get_default_backup_tables( $prefix ) {
-        return array_values( array_filter( $this->get_tables( $prefix ), function( $table ) use ( $prefix ) {
-            return $this->is_backup_table_selected_by_default( $table, $prefix );
-        } ) );
+    public function get_default_backup_tables( $prefix, $include_large_tables = false ) {
+        $selected = array();
+        foreach ( $this->get_table_info( $prefix ) as $table ) {
+            if (
+                ! empty( $table['default_selected'] ) &&
+                (
+                    $include_large_tables ||
+                    empty( $table['is_large'] ) ||
+                    ! empty( $table['is_essential'] )
+                )
+            ) {
+                $selected[] = (string) $table['name'];
+            }
+        }
+        return $selected;
+    }
+
+    /**
+     * Return large-table omission details for a table selection.
+     *
+     * @param string $prefix          Source table prefix.
+     * @param array  $selected_tables Selected full table names.
+     * @return array
+     */
+    public function get_large_table_omissions( $prefix, $selected_tables ) {
+        $selected = array_fill_keys( array_map( 'strval', (array) $selected_tables ), true );
+        $omitted  = array();
+        $size     = 0;
+
+        foreach ( $this->get_table_info( $prefix ) as $table ) {
+            if (
+                empty( $table['is_large'] ) ||
+                ! empty( $table['is_essential'] ) ||
+                isset( $selected[ $table['name'] ] )
+            ) {
+                continue;
+            }
+            $omitted[] = array(
+                'table' => (string) $table['name'],
+                'size'  => (int) $table['size'],
+                'rows'  => (int) $table['rows'],
+            );
+            $size += (int) $table['size'];
+        }
+
+        return array(
+            'count'     => count( $omitted ),
+            'size'      => $size,
+            'threshold' => self::get_large_table_threshold(),
+            'examples'  => array_slice( $omitted, 0, 12 ),
+        );
+    }
+
+    /**
+     * Check whether a table contains core WordPress site data.
+     *
+     * Core tables remain selected regardless of the automatic large-table
+     * threshold. Administrators can still deliberately uncheck them in the
+     * selector when performing a partial operation.
+     *
+     * @param string $table  Full table name.
+     * @param string $prefix Database prefix for the current environment.
+     * @return bool
+     */
+    public function is_essential_wordpress_table( $table, $prefix ) {
+        $table  = (string) $table;
+        $prefix = (string) $prefix;
+        $suffix = 0 === strpos( $table, $prefix ) ? substr( $table, strlen( $prefix ) ) : $table;
+
+        // Also recognize site-specific tables when a multisite base prefix is supplied.
+        $suffix = preg_replace( '/^\d+_/', '', $suffix );
+
+        return in_array(
+            $suffix,
+            array(
+                'commentmeta',
+                'comments',
+                'links',
+                'options',
+                'postmeta',
+                'posts',
+                'termmeta',
+                'terms',
+                'term_relationships',
+                'term_taxonomy',
+                'usermeta',
+                'users',
+                'blogmeta',
+                'blogs',
+                'registration_log',
+                'signups',
+                'site',
+                'sitemeta',
+                'sitecategories',
+            ),
+            true
+        );
     }
 
     /**
@@ -133,6 +251,65 @@ class StageBridge_Database {
         return array_values( array_filter( (array) $tables, function( $table ) use ( $prefix ) {
             return ! $this->is_stagebridge_operational_table( $table, $prefix );
         } ) );
+    }
+
+    /**
+     * Create fresh StageBridge runtime tables for a cloned environment.
+     *
+     * Runtime logs and state are intentionally not cloned from production.
+     * The staging copy still needs empty tables under its own prefix.
+     *
+     * @param string $prefix Destination database prefix.
+     * @return true|WP_Error
+     */
+    public function ensure_stagebridge_runtime_tables( $prefix ) {
+        global $wpdb;
+
+        $prefix = (string) $prefix;
+        if ( '' === $prefix || ! preg_match( '/^[A-Za-z0-9_]+$/', $prefix ) ) {
+            return new WP_Error( 'invalid_runtime_prefix', 'StageBridge could not prepare its staging database tables.' );
+        }
+        if ( ! stagebridge_include_wp_admin_file( 'includes/upgrade.php' ) ) {
+            return new WP_Error( 'upgrade_api_unavailable', 'WordPress could not load its database upgrade tools.' );
+        }
+
+        $logs_table  = stagebridge_sql_identifier( $prefix . 'stagebridge_logs' );
+        $state_table = stagebridge_sql_identifier( $prefix . 'stagebridge_state' );
+        if ( '' === $logs_table || '' === $state_table ) {
+            return new WP_Error( 'invalid_runtime_table', 'StageBridge could not prepare its staging database tables.' );
+        }
+
+        $logs_sql  = $wpdb->prepare( '%i', $logs_table );
+        $state_sql = $wpdb->prepare( '%i', $state_table );
+        $collation = $wpdb->get_charset_collate();
+
+        dbDelta(
+            "CREATE TABLE {$logs_sql} (
+                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                level VARCHAR(20) NOT NULL DEFAULT 'info',
+                message TEXT NOT NULL,
+                context VARCHAR(100) NOT NULL DEFAULT '',
+                created_at DATETIME NOT NULL,
+                PRIMARY KEY (id),
+                KEY level (level)
+            ) {$collation};"
+        );
+        dbDelta(
+            "CREATE TABLE {$state_sql} (
+                option_name VARCHAR(191) NOT NULL,
+                option_value LONGTEXT NOT NULL,
+                PRIMARY KEY (option_name)
+            ) {$collation};"
+        );
+
+        if (
+            $logs_table !== $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $logs_table ) ) ) ||
+            $state_table !== $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $state_table ) ) )
+        ) {
+            return new WP_Error( 'runtime_table_create_failed', 'StageBridge could not create its staging runtime tables.' );
+        }
+
+        return true;
     }
 
     /** Return all table names that begin with the given prefix. */
@@ -3225,6 +3402,7 @@ class StageBridge_Database {
             'offset'              => 0,
             'cursor_column'       => '',
             'cursor_value'        => null,
+            'page_size'           => 100,
             'table_started'       => false,
             'header_written'      => false,
             'footer_written'      => false,
@@ -3259,6 +3437,8 @@ class StageBridge_Database {
         $buffer      = '';
         $remaining   = $batch_size;
         $completed   = array();
+        $budget      = new StageBridge_Request_Budget( 5 );
+        $request_rows = 0;
 
         if ( empty( $state['header_written'] ) ) {
             $buffer .= "-- StageBridge SQL Export\n";
@@ -3268,6 +3448,9 @@ class StageBridge_Database {
         }
 
         while ( $remaining > 0 && (int) $state['table_index'] < $table_count ) {
+            if ( $budget->should_yield( $request_rows ) ) {
+                break;
+            }
             $table     = $tables[ (int) $state['table_index'] ];
             $table_sql = stagebridge_sql_identifier( $table );
             if ( '' === $table_sql ) {
@@ -3275,6 +3458,7 @@ class StageBridge_Database {
                 $state['offset']        = 0;
                 $state['cursor_column'] = '';
                 $state['cursor_value']  = null;
+                $state['page_size']     = 100;
                 $state['table_started'] = false;
                 continue;
             }
@@ -3285,8 +3469,18 @@ class StageBridge_Database {
             $select_cols      = array_values( array_filter( array_map( static function( $column ) {
                 return stagebridge_sql_identifier( $column );
             }, $column_names ) ) );
-            $order_columns    = $this->get_order_columns_from_columns( $columns );
-            $cursor_column    = 1 === count( $order_columns ) ? $order_columns[0] : '';
+            $primary_columns  = array();
+            foreach ( $columns as $column ) {
+                if ( isset( $column->Key, $column->Field ) && 'PRI' === $column->Key ) {
+                    $primary_columns[] = (string) $column->Field;
+                }
+            }
+            $order_columns = ! empty( $primary_columns )
+                ? $primary_columns
+                : $this->get_order_columns_from_columns( $columns );
+
+            // Keyset pagination is safe only when the cursor uniquely identifies a row.
+            $cursor_column = 1 === count( $primary_columns ) ? $primary_columns[0] : '';
             $cursor_sql       = '' !== $cursor_column ? stagebridge_sql_identifier( $cursor_column ) : '';
 
             if ( empty( $select_cols ) ) {
@@ -3294,6 +3488,7 @@ class StageBridge_Database {
                 $state['offset']        = 0;
                 $state['cursor_column'] = '';
                 $state['cursor_value']  = null;
+                $state['page_size']     = 100;
                 $state['table_started'] = false;
                 continue;
             }
@@ -3313,7 +3508,8 @@ class StageBridge_Database {
                 $state['table_started'] = true;
             }
 
-            $query_limit = min( $remaining, 250 );
+            $page_size   = max( 10, min( 250, (int) ( $state['page_size'] ?? 100 ) ) );
+            $query_limit = min( $remaining, $page_size );
             $offset      = max( 0, (int) $state['offset'] );
             $select_sql  = implode( ', ', array_fill( 0, count( $select_cols ), '%i' ) );
 
@@ -3369,8 +3565,21 @@ class StageBridge_Database {
                 $state['offset']         = 0;
                 $state['cursor_column']  = '';
                 $state['cursor_value']   = null;
+                $state['page_size']      = 100;
                 $state['table_started']  = false;
                 continue;
+            }
+
+            $row_payload_bytes = 0;
+            foreach ( $rows as $row ) {
+                foreach ( $row as $value ) {
+                    $row_payload_bytes += null === $value ? 4 : strlen( (string) $value );
+                }
+            }
+            if ( $row_payload_bytes > 768 * 1024 ) {
+                $state['page_size'] = max( 10, (int) floor( $query_limit * ( ( 512 * 1024 ) / $row_payload_bytes ) ) );
+            } elseif ( $row_payload_bytes < 128 * 1024 && count( $rows ) === $query_limit ) {
+                $state['page_size'] = min( 250, max( 10, (int) ceil( $page_size * 1.25 ) ) );
             }
 
             $written_rows = 0;
@@ -3380,6 +3589,9 @@ class StageBridge_Database {
                 return new WP_Error( 'table_export_columns', 'Could not prepare table columns for export: ' . $table );
             }
             foreach ( $rows as $row ) {
+                if ( $budget->should_yield( $request_rows + $written_rows ) ) {
+                    break;
+                }
                 $values = array_map( array( $this, 'sql_export_value' ), array_values( $row ) );
                 $line   = 'INSERT INTO ' . $table_identifier . ' (' . $insert_sql . ') VALUES (' . implode( ', ', $values ) . ");\n";
 
@@ -3398,6 +3610,7 @@ class StageBridge_Database {
             $state['offset']    = $offset + $written_rows;
             $state['rows_done'] = (int) $state['rows_done'] + $written_rows;
             $remaining         -= $written_rows;
+            $request_rows      += $written_rows;
             if ( '' !== $cursor_sql ) {
                 $last_row = $rows[ $written_rows - 1 ];
                 if ( isset( $last_row[ $cursor_column ] ) ) {
@@ -3420,6 +3633,7 @@ class StageBridge_Database {
                 $state['offset']         = 0;
                 $state['cursor_column']  = '';
                 $state['cursor_value']   = null;
+                $state['page_size']      = 100;
                 $state['table_started']  = false;
             }
         }
@@ -3466,6 +3680,9 @@ class StageBridge_Database {
             'rows_total_estimate' => $rows_total,
             'progress'            => $overall,
             'batch_size'          => $batch_size,
+            'query_page_size'     => max( 10, min( 250, (int) ( $state['page_size'] ?? 100 ) ) ),
+            'rows_exported'       => $request_rows,
+            'request_seconds'     => $budget->elapsed(),
             'bytes_written'       => (int) ( $state['bytes_written'] ?? 0 ),
             'files'               => array_values( array_map( 'strval', (array) ( $state['files'] ?? array() ) ) ),
             'completed_tables'    => $completed,
@@ -3571,7 +3788,7 @@ class StageBridge_Database {
 
     private function normalize_export_batch_size( $batch_size = 0 ) {
         $batch_size = $batch_size > 0 ? (int) $batch_size : 300;
-        return max( 50, min( 5000, $batch_size ) );
+        return max( 25, min( 5000, $batch_size ) );
     }
 
     private function sql_export_value( $value ) {

@@ -98,17 +98,18 @@ function stagebridge_post( params, options ) {
     var timeoutMs   = options.timeout || stagebridge_retryDefaults.timeout;
     var silent      = !! options.silent;
     var retryKey    = ( options.retryKey || params.action || 'request' );
-    var body = new URLSearchParams();
-    Object.keys( params ).forEach( function( k ) { body.append( k, params[k] ); } );
-    var bodyString = body.toString();
-
     function attempt( attemptNumber ) {
         var controller = null;
         var timeoutHandle = null;
+        if ( typeof options.beforeAttempt === 'function' ) {
+            options.beforeAttempt( params, attemptNumber );
+        }
+        var body = new URLSearchParams();
+        Object.keys( params ).forEach( function( k ) { body.append( k, params[k] ); } );
         var requestOptions = {
             method:  'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body:    bodyString,
+            body:    body.toString(),
         };
 
         if ( timeoutMs > 0 && typeof AbortController !== 'undefined' ) {
@@ -193,10 +194,10 @@ function stagebridge_adaptive_state( key, type ) {
         : 150;
     safeFile = Math.max( 25, safeFile || 150 );
 
-    var safeDb = 300;
+    var safeDb = 25;
     var floor = type === 'db' ? safeDb : safeFile;
     var ceiling = type === 'db'
-        ? Math.max( 1500, floor * 6 )
+        ? Math.max( 1200, floor * 12 )
         : Math.max( 2500, floor * 12 );
     ceiling = Math.min( 5000, ceiling );
 
@@ -823,6 +824,14 @@ function stagebridge_modal_append_report( report ) {
     if ( report.db_row_conflicts ) stagebridge_modal_append_log( stagebridge_time(), 'warning', 'Content conflicts skipped: ' + report.db_row_conflicts );
     if ( report.db_table_conflicts ) stagebridge_modal_append_log( stagebridge_time(), 'warning', 'Changed production tables skipped: ' + report.db_table_conflicts );
     if ( report.db_tables_untracked ) stagebridge_modal_append_log( stagebridge_time(), 'warning', 'Untracked tables skipped: ' + report.db_tables_untracked );
+    if ( report.large_files_skipped ) {
+        stagebridge_modal_append_log(
+            stagebridge_time(),
+            'warning',
+            'Large files omitted: ' + report.large_files_skipped +
+                ( report.large_files_skipped_size ? ' (' + stagebridge_fmt_size( report.large_files_skipped_size ) + ')' : '' )
+        );
+    }
 }
 
 function stagebridge_escape_html( text ) {
@@ -831,13 +840,15 @@ function stagebridge_escape_html( text ) {
     } );
 }
 
-function stagebridge_preview_operation( operation, excludedPaths, selectedTables ) {
+function stagebridge_preview_operation( operation, excludedPaths, selectedTables, includeLargeFiles, includeLargeTables ) {
     return stagebridge_post( {
         action:          'stagebridge_operation_preview',
         nonce:           StageBridge.nonce,
         operation:       operation,
         excluded_paths:  JSON.stringify( excludedPaths || [] ),
         selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
+        include_large_files: includeLargeFiles ? 1 : 0,
+        include_large_tables: includeLargeTables ? 1 : 0,
     } ).then( function( data ) {
         if ( ! data.success ) throw new Error( ( data.data && data.data.message ) || 'Preview failed.' );
         return ( data.data && data.data.data ) ? data.data.data : data.data;
@@ -878,6 +889,7 @@ function stagebridge_selector_show_preview( preview, onContinue ) {
     var files = preview.files || {};
     var db = preview.database || {};
     var woo = preview.woocommerce || {};
+    var largeFiles = preview.large_files || {};
     var conflicts = files.conflicts || {};
     var isPush = preview.operation === 'push';
     var conflictCount = conflicts.both_changed || 0;
@@ -898,6 +910,10 @@ function stagebridge_selector_show_preview( preview, onContinue ) {
                 ( isPush && woo.detected ? stagebridge_preview_tile( 'Customers protected', woo.customers || 0 ) : '' ) +
             '</div>' +
             ( isPush && woo.detected ? stagebridge_preview_woocommerce_html( woo ) : '' ) +
+            ( largeFiles.count ? '<div class="stagebridge-preview-warning"><strong>Large files omitted.</strong> ' +
+                stagebridge_escape_html( largeFiles.count ) + ' file(s), totalling ' +
+                stagebridge_escape_html( stagebridge_fmt_size( largeFiles.size || 0 ) ) +
+                ', will not be copied unless “Include large files” is enabled.</div>' : '' ) +
             ( isPush ? stagebridge_preview_conflicts_html( conflicts ) : '' ) +
             stagebridge_preview_examples_html( 'File changes shown', ( files.examples || [] ).slice( 0, 8 ), function( item ) {
                 return item.type + ': ' + item.path;
@@ -1036,7 +1052,8 @@ function stagebridge_run( action, params, title, onSuccess, options ) {
     } else {
         stagebridge_modal_show( title );
     }
-    stagebridge_set_active_operation( String( action || '' ).replace( /^stagebridge_/, '' ), '' );
+    var runnerJobId = params && ( params.file_job_id || params.job_id ) ? ( params.file_job_id || params.job_id ) : '';
+    stagebridge_set_active_operation( String( action || '' ).replace( /^stagebridge_/, '' ), runnerJobId );
     stagebridge_poll_start();
 
     stagebridge_post(
@@ -1067,6 +1084,7 @@ function stagebridge_run( action, params, title, onSuccess, options ) {
                             var msg = ( data.data && data.data.message ) || 'An error occurred. Check the Logs page.';
                             stagebridge_modal_set_progress( 0, 'Failed: ' + msg );
                             stagebridge_modal_set_state( 'error' );
+                            if ( typeof options.onError === 'function' ) options.onError( msg );
                         }
                     }, 500 );
                 } );
@@ -1077,6 +1095,7 @@ function stagebridge_run( action, params, title, onSuccess, options ) {
             stagebridge_poll_stop();
             stagebridge_modal_set_progress( 0, 'Network error: ' + err.message );
             stagebridge_modal_set_state( 'error' );
+            if ( typeof options.onError === 'function' ) options.onError( err.message );
         } );
 }
 
@@ -1085,7 +1104,7 @@ function stagebridge_run( action, params, title, onSuccess, options ) {
    Drives the init → chunk loop → finish sequence entirely from JS.
    Each step is a short AJAX call, so the server never sees a long request.
    ---------------------------------------------------------------- */
-function stagebridge_run_backup( backupType, backupSource, backupLabel, excludedPaths, selectedTables ) {
+function stagebridge_run_backup( backupType, backupSource, backupLabel, excludedPaths, selectedTables, includeLargeFiles, includeLargeTables ) {
     excludedPaths  = excludedPaths  || [];
     selectedTables = ( selectedTables !== undefined ) ? selectedTables : null;
     var activeJobId = '';
@@ -1113,6 +1132,8 @@ function stagebridge_run_backup( backupType, backupSource, backupLabel, excluded
         backup_label:    backupLabel,
         excluded_paths:  JSON.stringify( excludedPaths ),
         selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
+        include_large_files: includeLargeFiles ? 1 : 0,
+        include_large_tables: includeLargeTables ? 1 : 0,
     } )
     .then( function( data ) {
         if ( stagebridge_stopRequested ) return Promise.resolve();
@@ -1123,6 +1144,22 @@ function stagebridge_run_backup( backupType, backupSource, backupLabel, excluded
         activeJobId = job.job_id || '';
         stagebridge_set_active_operation( 'backup', activeJobId );
         stagebridge_modal_append_log( stagebridge_time(), 'info', ( job.total_files || 0 ) + ' files found for compression.' );
+        if ( job.large_files_omitted && job.large_files_omitted.count ) {
+            stagebridge_modal_append_log(
+                stagebridge_time(),
+                'warning',
+                job.large_files_omitted.count + ' large file(s) omitted from this backup (' +
+                    stagebridge_fmt_size( job.large_files_omitted.size || 0 ) + ').'
+            );
+        }
+        if ( job.large_tables_omitted && job.large_tables_omitted.count ) {
+            stagebridge_modal_append_log(
+                stagebridge_time(),
+                'warning',
+                job.large_tables_omitted.count + ' large database table(s) omitted from this backup (' +
+                    stagebridge_fmt_size( job.large_tables_omitted.size || 0 ) + ').'
+            );
+        }
 
         if ( ! job.needs_files || job.total_files === 0 ) {
             // Nothing to zip — go straight to finish.
@@ -1218,6 +1255,17 @@ function stagebridge_restore_confirm_close() {
     if ( modal ) modal.style.display = 'none';
 }
 
+function stagebridge_restore_preflight( backupId ) {
+    return stagebridge_post( {
+        action: 'stagebridge_backup_restore_preflight',
+        nonce: StageBridge.nonce,
+        backup_id: backupId
+    }, { retries: 0 } ).then( function( response ) {
+        if ( ! response.success ) throw new Error( ( response.data && response.data.message ) || 'Could not inspect backup before restore.' );
+        return response.data && response.data.data ? response.data.data : response.data;
+    } );
+}
+
 var stagebridge_restoreSafetyBackupLabel = 'Backing up current site';
 var stagebridge_restoreActiveSafetyBackupLabel = stagebridge_restoreSafetyBackupLabel;
 var stagebridge_restoreDefaultPhaseLabels = [ 'Restoring files', 'Restoring database', 'Normalizing site data', 'Finishing restore' ];
@@ -1262,46 +1310,58 @@ function stagebridge_restore_progress_with_safety_backup( data ) {
 function stagebridge_run_restore( backupId, takeSafetyBackup, backupSource ) {
     takeSafetyBackup = takeSafetyBackup !== false;
     backupSource = stagebridge_restore_source_key( backupSource );
-    stagebridge_restoreActiveSafetyBackupLabel = stagebridge_restore_safety_phase_label( backupSource );
-    var restoreLabels = stagebridge_restore_phase_labels( null, takeSafetyBackup );
     stagebridge_modal_show( 'Restoring backup...' );
-    stagebridge_modal_set_phase( {
-        current: 1,
-        total: restoreLabels.length,
-        label: takeSafetyBackup ? stagebridge_restoreSafetyBackupLabel : restoreLabels[0],
-        labels: restoreLabels,
-        percent: 0
-    } );
-    if ( takeSafetyBackup ) {
-        stagebridge_modal_set_progress( 1, 'Starting pre-restore safety backup...', 0 );
-        return stagebridge_run_background_backup( 'full', backupSource, stagebridge_restore_safety_backup_label( backupSource ), [], null )
-            .then( function( manifest ) {
-                if ( stagebridge_stopRequested ) return Promise.resolve();
-                stagebridge_modalProgressTransform = stagebridge_restore_progress_with_safety_backup;
-                restoreLabels = stagebridge_restore_phase_labels( null, true );
-                stagebridge_modal_set_phase( {
-                    current: 2,
-                    total: restoreLabels.length,
-                    label: restoreLabels[1] || 'Restoring backup',
-                    labels: restoreLabels,
-                    percent: 0
-                } );
-                stagebridge_modal_set_progress( stagebridge_modalProgress, 'Safety backup complete. Preparing restore...', 0 );
-                return stagebridge_start_restore_job( backupId, manifest && manifest.id ? manifest.id : '', { safetyBackup: true } );
-            } )
-            .catch( function( err ) {
-                if ( stagebridge_stopRequested ) return Promise.resolve();
-                stagebridge_modalProgressTransform = null;
-                stagebridge_opDone = true;
-                stagebridge_poll_stop();
-                stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
-                stagebridge_modal_set_progress( 0, 'Failed: ' + err.message );
-                stagebridge_modal_set_state( 'error' );
-            } );
-    }
+    stagebridge_modal_set_progress( 1, 'Checking selected backup...', 0 );
+    stagebridge_modal_append_log( stagebridge_time(), 'info', 'Checking restore target from backup manifest...' );
 
-    stagebridge_modalProgressTransform = null;
-    return stagebridge_start_restore_job( backupId, '', { safetyBackup: false } );
+    return stagebridge_restore_preflight( backupId ).then( function( preflight ) {
+        backupSource = stagebridge_restore_source_key( preflight && preflight.source ? preflight.source : backupSource );
+        var envLabel = stagebridge_restore_environment_label( backupSource );
+        var baseLabels = preflight && Array.isArray( preflight.phase_labels ) && preflight.phase_labels.length
+            ? preflight.phase_labels.slice()
+            : null;
+        stagebridge_restoreActiveSafetyBackupLabel = stagebridge_restore_safety_phase_label( backupSource );
+        var restoreLabels = stagebridge_restore_phase_labels( baseLabels, takeSafetyBackup );
+
+        stagebridge_modal_append_log( stagebridge_time(), 'info', 'Restore target confirmed: ' + envLabel + '.' );
+        stagebridge_modal_set_phase( {
+            current: 1,
+            total: restoreLabels.length,
+            label: takeSafetyBackup ? stagebridge_restoreActiveSafetyBackupLabel : restoreLabels[0],
+            labels: restoreLabels,
+            percent: 0
+        } );
+
+        if ( takeSafetyBackup ) {
+            stagebridge_modal_set_progress( 1, 'Starting ' + envLabel.toLowerCase() + ' safety backup...', 0 );
+            return stagebridge_run_background_backup( 'full', backupSource, stagebridge_restore_safety_backup_label( backupSource ), [], null )
+                .then( function( manifest ) {
+                    if ( stagebridge_stopRequested ) return Promise.resolve();
+                    stagebridge_modalProgressTransform = stagebridge_restore_progress_with_safety_backup;
+                    restoreLabels = stagebridge_restore_phase_labels( baseLabels, true );
+                    stagebridge_modal_set_phase( {
+                        current: 2,
+                        total: restoreLabels.length,
+                        label: restoreLabels[1] || 'Restoring backup',
+                        labels: restoreLabels,
+                        percent: 0
+                    } );
+                    stagebridge_modal_set_progress( stagebridge_modalProgress, 'Safety backup complete. Preparing restore...', 0 );
+                    return stagebridge_start_restore_job( backupId, manifest && manifest.id ? manifest.id : '', { safetyBackup: true, phaseLabels: baseLabels } );
+                } );
+        }
+
+        stagebridge_modalProgressTransform = null;
+        return stagebridge_start_restore_job( backupId, '', { safetyBackup: false, phaseLabels: baseLabels } );
+    } ).catch( function( err ) {
+        if ( stagebridge_stopRequested ) return Promise.resolve();
+        stagebridge_modalProgressTransform = null;
+        stagebridge_opDone = true;
+        stagebridge_poll_stop();
+        stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
+        stagebridge_modal_set_progress( 0, 'Failed: ' + err.message );
+        stagebridge_modal_set_state( 'error' );
+    } );
 }
 
 function stagebridge_start_restore_job( backupId, preRestoreBackupId, options ) {
@@ -1320,8 +1380,8 @@ function stagebridge_start_restore_job( backupId, preRestoreBackupId, options ) 
         if ( ! response.success ) throw new Error( ( response.data && response.data.message ) || 'Could not prepare restore.' );
         var job = response.data && response.data.data ? response.data.data : response.data;
         stagebridge_set_active_operation( 'restore', job.job_id || '' );
-        if ( job.phase_labels ) {
-            var labels = stagebridge_restore_phase_labels( job.phase_labels, !! options.safetyBackup );
+        if ( job.phase_labels || options.phaseLabels ) {
+            var labels = stagebridge_restore_phase_labels( job.phase_labels || options.phaseLabels, !! options.safetyBackup );
             var current = options.safetyBackup ? 2 : 1;
             stagebridge_modal_set_phase( {
                 current: current,
@@ -1354,6 +1414,7 @@ function stagebridge_restore_step_loop( jobId ) {
         batch_size: state.batch
     }, {
         retryKey: 'restore-step:' + jobId,
+        beforeAttempt: function( requestParams ) { requestParams.batch_size = state.batch; },
         onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); }
     } ).then( function( response ) {
         if ( stagebridge_stopRequested ) return Promise.resolve();
@@ -1393,6 +1454,7 @@ function stagebridge_backup_chunk_loop( job_id, total, done ) {
     stagebridge_modal_set_progress( pct, 'Zipping files: ' + done + ' / ' + total + ' (batch ' + state.batch + ')', total ? Math.round( ( done / total ) * 100 ) : 0 );
 
     return stagebridge_post( { action: 'stagebridge_backup_chunk', nonce: StageBridge.nonce, job_id: job_id, batch_size: state.batch }, {
+        beforeAttempt: function( requestParams ) { requestParams.batch_size = state.batch; },
         onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); }
     } )
         .then( function( data ) {
@@ -1423,7 +1485,7 @@ function stagebridge_backup_chunk_loop( job_id, total, done ) {
    same filesystem transfer used by production-to-staging sync.
    ================================================================ */
 
-function stagebridge_run_clone( stagingSlug, excludedPaths, stagingUrlMode, stagingSubdomain ) {
+function stagebridge_run_clone( stagingSlug, excludedPaths, selectedTables, stagingUrlMode, stagingSubdomain, includeLargeFiles, includeLargeTables ) {
     excludedPaths = excludedPaths || [];
     stagingUrlMode = stagingUrlMode || 'subdirectory';
     stagingSubdomain = stagingSubdomain || 'staging';
@@ -1450,6 +1512,9 @@ function stagebridge_run_clone( stagingSlug, excludedPaths, stagingUrlMode, stag
         staging_url_mode: stagingUrlMode,
         staging_subdomain: stagingSubdomain,
         excluded_paths: JSON.stringify( excludedPaths ),
+        selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
+        include_large_files: includeLargeFiles ? 1 : 0,
+        include_large_tables: includeLargeTables ? 1 : 0,
     } )
     .then( function( data ) {
         if ( ! data.success ) throw new Error( ( data.data && data.data.message ) || 'Init failed.' );
@@ -1457,6 +1522,14 @@ function stagebridge_run_clone( stagingSlug, excludedPaths, stagingUrlMode, stag
         activeJobId = job.job_id || '';
         stagebridge_set_active_operation( 'clone', activeJobId );
         stagebridge_modal_append_log( stagebridge_time(), 'info', ( job.total_files || 0 ) + ' files to copy.' );
+        if ( job.large_tables_skipped && job.large_tables_skipped.count ) {
+            stagebridge_modal_append_log(
+                stagebridge_time(),
+                'warning',
+                job.large_tables_skipped.count + ' large database table(s) omitted from this clone (' +
+                    stagebridge_fmt_size( job.large_tables_skipped.size || 0 ) + ').'
+            );
+        }
         stagebridge_modal_set_phase( {
             current: 2,
             total: stagebridge_clonePhaseLabels.length,
@@ -1482,6 +1555,7 @@ function stagebridge_clone_chunk_loop( job_id, total, done ) {
     stagebridge_modal_set_progress( pct, 'Copying files: ' + done + ' / ' + total + ' (batch ' + state.batch + ')', total ? Math.round( ( done / total ) * 100 ) : 0 );
 
     return stagebridge_post( { action: 'stagebridge_clone_chunk', nonce: StageBridge.nonce, job_id: job_id, batch_size: state.batch }, {
+        beforeAttempt: function( requestParams ) { requestParams.batch_size = state.batch; },
         onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); }
     } )
         .then( function( data ) {
@@ -1513,6 +1587,7 @@ function stagebridge_clone_finish( job_id ) {
     }
 
     return stagebridge_post( { action: 'stagebridge_clone_finish', nonce: StageBridge.nonce, job_id: job_id, batch_size: state.batch }, {
+        beforeAttempt: function( requestParams ) { requestParams.batch_size = state.batch; },
         onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); }
     } )
         .then( function( data ) {
@@ -1572,6 +1647,9 @@ function stagebridge_clone_finish_update_ui( step, progressPercent, progressLabe
 function stagebridge_backup_finish( job_id, options ) {
     options = options || {};
     var state = stagebridge_adaptive_state( ( options.retryKey || 'backup-finish:' ) + job_id, 'db' );
+    if ( options.managePhase !== false ) {
+        stagebridge_modal_set_progress( 93, 'Preparing database export...', 0 );
+    }
     return stagebridge_backup_finish_loop( job_id, state, options );
 }
 
@@ -1579,16 +1657,13 @@ function stagebridge_backup_finish_loop( job_id, state, options ) {
     options = options || {};
     if ( stagebridge_stopRequested ) return Promise.resolve();
 
-    if ( options.managePhase !== false ) {
-        stagebridge_modal_set_progress( 95, 'Finalising backup...', 0 );
-    }
-
     return stagebridge_post( {
         action: 'stagebridge_backup_finish',
         nonce: StageBridge.nonce,
         job_id: job_id,
         batch_size: state.batch
     }, {
+        beforeAttempt: function( requestParams ) { requestParams.batch_size = state.batch; },
         onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); },
         retryKey: ( options.retryKey || 'backup-finish:' ) + job_id
     } ).then( function( data ) {
@@ -1646,7 +1721,7 @@ function stagebridge_backup_finish_loop( job_id, state, options ) {
     } );
 }
 
-function stagebridge_run_background_backup( backupType, backupSource, backupLabel, excludedPaths, selectedTables ) {
+function stagebridge_run_background_backup( backupType, backupSource, backupLabel, excludedPaths, selectedTables, includeLargeFiles, includeLargeTables ) {
     excludedPaths  = excludedPaths || [];
     selectedTables = selectedTables !== undefined ? selectedTables : null;
     var activeJobId = '';
@@ -1660,6 +1735,8 @@ function stagebridge_run_background_backup( backupType, backupSource, backupLabe
         backup_label:    backupLabel,
         excluded_paths:  JSON.stringify( excludedPaths ),
         selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
+        include_large_files: includeLargeFiles ? 1 : 0,
+        include_large_tables: includeLargeTables ? 1 : 0,
     } ).then( function( data ) {
         if ( stagebridge_stopRequested ) return Promise.resolve();
         if ( ! data.success ) throw new Error( ( data.data && data.data.message ) || 'Backup initialisation failed.' );
@@ -1667,6 +1744,22 @@ function stagebridge_run_background_backup( backupType, backupSource, backupLabe
         activeJobId = job.job_id || '';
         stagebridge_set_active_operation( 'backup', activeJobId );
         stagebridge_modal_append_log( stagebridge_time(), 'info', ( job.total_files || 0 ) + ' files to compress.' );
+        if ( job.large_files_omitted && job.large_files_omitted.count ) {
+            stagebridge_modal_append_log(
+                stagebridge_time(),
+                'warning',
+                job.large_files_omitted.count + ' large file(s) omitted from the safety backup (' +
+                    stagebridge_fmt_size( job.large_files_omitted.size || 0 ) + ').'
+            );
+        }
+        if ( job.large_tables_omitted && job.large_tables_omitted.count ) {
+            stagebridge_modal_append_log(
+                stagebridge_time(),
+                'warning',
+                job.large_tables_omitted.count + ' large database table(s) omitted from the safety backup (' +
+                    stagebridge_fmt_size( job.large_tables_omitted.size || 0 ) + ').'
+            );
+        }
         if ( ! job.needs_files || job.total_files === 0 ) {
             return stagebridge_finish_background_backup( job.job_id );
         }
@@ -1686,6 +1779,7 @@ function stagebridge_background_backup_chunk_loop( job_id, total, done ) {
     stagebridge_modal_set_progress( pct, 'Compressing files: ' + done + ' / ' + total + ' (batch ' + state.batch + ')', total ? Math.round( ( done / total ) * 100 ) : 0 );
 
     return stagebridge_post( { action: 'stagebridge_backup_chunk', nonce: StageBridge.nonce, job_id: job_id, batch_size: state.batch }, {
+        beforeAttempt: function( requestParams ) { requestParams.batch_size = state.batch; },
         onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); }
     } )
         .then( function( data ) {
@@ -1713,40 +1807,160 @@ function stagebridge_finish_background_backup( job_id ) {
     } );
 }
 
-function stagebridge_run_sync_safe( excludedPaths, selectedTables, takeBackup ) {
+var stagebridge_syncActiveFileJobId = '';
+
+function stagebridge_prepare_sync_files( excludedPaths, includeLargeFiles ) {
+    return stagebridge_post( {
+        action: 'stagebridge_sync_files_init',
+        nonce: StageBridge.nonce,
+        excluded_paths: JSON.stringify( excludedPaths || [] ),
+        include_large_files: includeLargeFiles ? 1 : 0
+    } ).then( function( response ) {
+        if ( ! response.success ) {
+            throw new Error( ( response.data && response.data.message ) || 'Could not prepare the sync file transfer.' );
+        }
+        var job = response.data && response.data.data ? response.data.data : response.data;
+        stagebridge_syncActiveFileJobId = job.job_id || '';
+        stagebridge_set_active_operation( 'sync', job.job_id || '' );
+        stagebridge_modal_append_log(
+            stagebridge_time(),
+            'info',
+            ( job.files_total || 0 ) + ' changed file(s) queued for resumable sync.'
+        );
+        return stagebridge_sync_file_step_loop( job.job_id, job.files_total || 0, 0 )
+            .then( function() { return job.job_id; } );
+    } );
+}
+
+function stagebridge_sync_file_step_loop( jobId, total, done ) {
+    if ( stagebridge_stopRequested ) return Promise.resolve();
+    var state = stagebridge_adaptive_state( 'sync-files:' + jobId, 'file' );
+    var pct = stagebridge_progress_between( 5, 50, done, total );
+    stagebridge_modal_set_progress(
+        pct,
+        'Copying changed files: ' + done + ' / ' + total + ' (batch ' + state.batch + ')',
+        total ? Math.round( ( done / total ) * 100 ) : 100
+    );
+
+    return stagebridge_post( {
+        action: 'stagebridge_sync_files_step',
+        nonce: StageBridge.nonce,
+        job_id: jobId,
+        batch_size: state.batch
+    }, {
+        retryKey: 'sync-files:' + jobId,
+        beforeAttempt: function( requestParams ) { requestParams.batch_size = state.batch; },
+        onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); }
+    } ).then( function( response ) {
+        if ( stagebridge_stopRequested ) return;
+        if ( ! response.success ) {
+            throw new Error( ( response.data && response.data.message ) || 'Sync file batch failed.' );
+        }
+        stagebridge_adaptive_success( state );
+        var result = response.data && response.data.data ? response.data.data : response.data;
+        if ( result.files_done ) {
+            stagebridge_modal_set_progress( 50, 'Changed file transfer complete.', 100 );
+            return;
+        }
+        return stagebridge_adaptive_delay( state ).then( function() {
+            return stagebridge_sync_file_step_loop( jobId, result.total_files, result.done_files );
+        } );
+    } );
+}
+
+function stagebridge_abort_sync_files( jobId ) {
+    if ( ! jobId ) return Promise.resolve();
+    return stagebridge_post( {
+        action: 'stagebridge_sync_files_abort',
+        nonce: StageBridge.nonce,
+        job_id: jobId
+    }, { retries: 0, silent: true } )
+        .catch( function() {} )
+        .finally( function() {
+            if ( stagebridge_syncActiveFileJobId === jobId ) {
+                stagebridge_syncActiveFileJobId = '';
+            }
+        } );
+}
+
+function stagebridge_run_sync_safe( excludedPaths, selectedTables, takeBackup, includeLargeFiles, includeLargeTables ) {
     takeBackup = takeBackup !== false;
-    if ( ! takeBackup ) {
-        stagebridge_run( 'stagebridge_sync', {
-            backup_first:    0,
-            pre_backup_id:   '',
-            excluded_paths:  JSON.stringify( excludedPaths || [] ),
-            selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
-        }, 'Syncing production to staging...', null, { requestOptions: { retries: 0 } } );
-        return;
-    }
+    var fileJobId = '';
+    var phaseLabels = takeBackup
+        ? [ 'Backing up staging', 'Checking file changes', 'Syncing database', 'Writing config', 'Checking generated files', 'Saving metadata' ]
+        : [ 'Checking file changes', 'Syncing database', 'Writing config', 'Checking generated files', 'Saving metadata' ];
 
     stagebridge_modal_show( 'Syncing production to staging...' );
     stagebridge_set_active_operation( 'sync', '' );
+    stagebridge_poll_start();
     stagebridge_modal_set_phase( {
         current: 1,
-        total: 6,
-        label: 'Backing up staging',
-        labels: [ 'Backing up staging', 'Checking file changes', 'Syncing database', 'Writing config', 'Checking generated files', 'Saving metadata' ]
+        total: phaseLabels.length,
+        label: phaseLabels[0],
+        labels: phaseLabels
     } );
 
-    stagebridge_run_background_backup( 'full', 'staging', 'Pre-Sync Staging Backup', [], null )
+    if ( ! takeBackup ) {
+        stagebridge_prepare_sync_files( excludedPaths, includeLargeFiles )
+            .then( function( preparedJobId ) {
+                fileJobId = preparedJobId;
+                stagebridge_run( 'stagebridge_sync', {
+                    backup_first:    0,
+                    pre_backup_id:   '',
+                    file_job_id:     fileJobId,
+                    excluded_paths:  JSON.stringify( excludedPaths || [] ),
+                    selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
+                    include_large_files: includeLargeFiles ? 1 : 0,
+                }, 'Syncing production to staging...', function() {
+                    stagebridge_syncActiveFileJobId = '';
+                }, {
+                    continueModal: true,
+                    requestOptions: { retries: 0 },
+                    onError: function() { stagebridge_abort_sync_files( fileJobId ); }
+                } );
+            } )
+            .catch( function( err ) {
+                if ( stagebridge_stopRequested ) return;
+                stagebridge_abort_sync_files( fileJobId || stagebridge_syncActiveFileJobId );
+                stagebridge_poll_stop();
+                stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
+                stagebridge_modal_set_progress( 0, 'Failed: ' + err.message );
+                stagebridge_modal_set_state( 'error' );
+            } );
+        return;
+    }
+
+    stagebridge_run_background_backup( 'full', 'staging', 'Pre-Sync Staging Backup', [], null, includeLargeFiles, includeLargeTables )
         .then( function( manifest ) {
             if ( stagebridge_stopRequested ) return;
-            stagebridge_set_active_operation( 'sync', '' );
-            stagebridge_run( 'stagebridge_sync', {
-                backup_first:    0,
-                pre_backup_id:   manifest.id || '',
-                excluded_paths:  JSON.stringify( excludedPaths || [] ),
-                selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
-            }, 'Syncing production to staging...', null, { continueModal: true, requestOptions: { retries: 0 } } );
+            stagebridge_modal_set_phase( {
+                current: 2,
+                total: phaseLabels.length,
+                label: 'Checking file changes',
+                labels: phaseLabels
+            } );
+            return stagebridge_prepare_sync_files( excludedPaths, includeLargeFiles ).then( function( preparedJobId ) {
+                fileJobId = preparedJobId;
+                stagebridge_run( 'stagebridge_sync', {
+                    backup_first:    0,
+                    pre_backup_id:   manifest.id || '',
+                    file_job_id:     fileJobId,
+                    excluded_paths:  JSON.stringify( excludedPaths || [] ),
+                    selected_tables: selectedTables !== null ? JSON.stringify( selectedTables ) : '',
+                    include_large_files: includeLargeFiles ? 1 : 0,
+                }, 'Syncing production to staging...', function() {
+                    stagebridge_syncActiveFileJobId = '';
+                }, {
+                    continueModal: true,
+                    requestOptions: { retries: 0 },
+                    onError: function() { stagebridge_abort_sync_files( fileJobId ); }
+                } );
+            } );
         } )
         .catch( function( err ) {
             if ( stagebridge_stopRequested ) return;
+            stagebridge_abort_sync_files( fileJobId || stagebridge_syncActiveFileJobId );
+            stagebridge_poll_stop();
             stagebridge_modal_append_log( stagebridge_time(), 'error', err.message );
             stagebridge_modal_set_progress( 0, 'Failed: ' + err.message );
             stagebridge_modal_set_state( 'error' );
@@ -1837,7 +2051,7 @@ function stagebridge_run_push_safe( params ) {
         labels: phaseLabels
     } );
 
-    stagebridge_run_background_backup( 'full', 'production', 'Pre-Push Production Backup', [], null )
+    stagebridge_run_background_backup( 'full', 'production', 'Pre-Push Production Backup', [], null, !! params.include_large_files, !! params.include_large_tables )
         .then( function( manifest ) {
             if ( stagebridge_stopRequested ) return;
             stagebridge_set_active_operation( 'push', '' );
@@ -1919,6 +2133,7 @@ function stagebridge_push_step_loop( job_id ) {
     if ( stagebridge_stopRequested ) return Promise.resolve();
     var state = stagebridge_adaptive_state( 'push-db:' + job_id, 'db' );
     return stagebridge_post( { action: 'stagebridge_push_step', nonce: StageBridge.nonce, job_id: job_id, batch_size: state.batch }, {
+        beforeAttempt: function( requestParams ) { requestParams.batch_size = state.batch; },
         onRetry: function( err ) { stagebridge_adaptive_retry( state, err ); }
     } )
         .then( function( data ) {
@@ -2054,6 +2269,8 @@ document.addEventListener( 'DOMContentLoaded', function() {
                 var pb     = document.getElementById( 'stagebridge-push-pre-backup' );
                 var ep     = document.getElementById( 'stagebridge-push-excluded-paths' );
                 var st     = document.getElementById( 'stagebridge-push-selected-tables' );
+                var ilf    = document.getElementById( 'stagebridge-push-include-large-files' );
+                var ilt    = document.getElementById( 'stagebridge-push-include-large-tables' );
                 var box2   = document.getElementById( 'stagebridge-push-confirm' );
                 if ( pb && ! pb.checked && ! window.confirm( 'Continue without a safety backup? If the push is interrupted, StageBridge may not be able to restore production automatically.' ) ) {
                     return;
@@ -2069,6 +2286,8 @@ document.addEventListener( 'DOMContentLoaded', function() {
                     pre_backup_dir:  '',
                     excluded_paths:  ep ? ep.value : '[]',
                     selected_tables: st ? st.value : '',
+                    include_large_files: ilf && ilf.value === '1' ? 1 : 0,
+                    include_large_tables: ilt && ilt.value === '1' ? 1 : 0,
                 } );
                 return;
             }
@@ -2142,23 +2361,23 @@ document.addEventListener( 'DOMContentLoaded', function() {
                 if ( ! slug ) { stagebridge_notice( 'Please enter a staging folder.', 'error' ); return; }
 
                 stagebridge_create_modal_close();
-                stagebridge_selector_open( 'files', 'production', '', function( excludedPaths ) {
+                stagebridge_selector_open( 'full', 'production', '', function( excludedPaths, selectedTables, includeLargeFiles, includeLargeTables ) {
                     stagebridge_selector_close();
-                    stagebridge_run_clone( slug, excludedPaths, mode, subdomain );
-                } );
+                    stagebridge_run_clone( slug, excludedPaths, selectedTables, mode, subdomain, includeLargeFiles, includeLargeTables );
+                }, 'clone' );
                 var selTitle   = document.querySelector( '.stagebridge-sel-title' );
                 var startBtnEl = document.getElementById( 'stagebridge-sel-start' );
-                if ( selTitle   ) selTitle.textContent   = 'Select Files to Clone';
+                if ( selTitle   ) selTitle.textContent   = 'Select Files & Tables to Clone';
                 if ( startBtnEl ) startBtnEl.textContent = 'Start Clone \u2192';
                 return;
             }
 
             if ( action === 'stagebridge_sync' ) {
-                stagebridge_selector_open( 'full', 'production', '', function( excludedPaths, selectedTables ) {
+                stagebridge_selector_open( 'full', 'production', '', function( excludedPaths, selectedTables, includeLargeFiles, includeLargeTables ) {
                     var backupEl = document.getElementById( 'stagebridge-sync-pre-backup' );
                     var takeBackup = ! backupEl || backupEl.checked;
                     stagebridge_selector_close();
-                    stagebridge_run_sync_safe( excludedPaths, selectedTables, takeBackup );
+                    stagebridge_run_sync_safe( excludedPaths, selectedTables, takeBackup, includeLargeFiles, includeLargeTables );
                 }, 'sync' );
                 var selTitle   = document.querySelector( '.stagebridge-sel-title' );
                 var startBtnEl = document.getElementById( 'stagebridge-sel-start' );
@@ -2175,15 +2394,19 @@ document.addEventListener( 'DOMContentLoaded', function() {
             }
 
             if ( action === 'stagebridge_push_init' ) {
-                stagebridge_selector_open( 'full', 'staging', '', function( excludedPaths, selectedTables ) {
+                stagebridge_selector_open( 'full', 'staging', '', function( excludedPaths, selectedTables, includeLargeFiles, includeLargeTables ) {
                     var epInput = document.getElementById( 'stagebridge-push-excluded-paths' );
                     var stInput = document.getElementById( 'stagebridge-push-selected-tables' );
+                    var largeInput = document.getElementById( 'stagebridge-push-include-large-files' );
+                    var largeTablesInput = document.getElementById( 'stagebridge-push-include-large-tables' );
                     var forceInput = document.getElementById( 'stagebridge-push-force-overwrite' );
                     var liveStoreInput = document.getElementById( 'stagebridge-push-include-live-store-data' );
                     var liveStoreOption = document.getElementById( 'stagebridge-live-store-option' );
                     var backupInput = document.getElementById( 'stagebridge-push-pre-backup' );
                     if ( epInput ) epInput.value = JSON.stringify( excludedPaths );
                     if ( stInput ) stInput.value = selectedTables !== null ? JSON.stringify( selectedTables ) : '';
+                    if ( largeInput ) largeInput.value = includeLargeFiles ? '1' : '0';
+                    if ( largeTablesInput ) largeTablesInput.value = includeLargeTables ? '1' : '0';
                     if ( forceInput ) forceInput.checked = false;
                     if ( liveStoreInput ) liveStoreInput.checked = false;
                     if ( liveStoreOption ) liveStoreOption.style.display = 'none';
@@ -2487,6 +2710,10 @@ var stagebridge_sel = {
     previewOperation: '',
     previewLoadingTitle: '',
     fileSelectionContext: '',
+    preferenceContext: '',
+    includeLargeFiles: false,
+    largeFileSummary: null,
+    largeTableSummary: null,
 };
 
 /* ---- Open selector ---- */
@@ -2512,7 +2739,11 @@ function stagebridge_selector_open( type, source, label, onStart, context ) {
     stagebridge_sel.previewTitle = '';
     stagebridge_sel.previewOperation = '';
     stagebridge_sel.previewLoadingTitle = '';
-    stagebridge_sel.fileSelectionContext = context || '';
+    stagebridge_sel.fileSelectionContext = context || ( typeof onStart === 'function' ? '' : 'backup' );
+    stagebridge_sel.preferenceContext = context || ( 'backup-' + source );
+    stagebridge_sel.includeLargeFiles = false;
+    stagebridge_sel.largeFileSummary = null;
+    stagebridge_sel.largeTableSummary = null;
 
     // Reset title and button to backup defaults (clone overrides these after open).
     var selTitle = document.querySelector( '.stagebridge-sel-title' );
@@ -2523,11 +2754,19 @@ function stagebridge_selector_open( type, source, label, onStart, context ) {
     var previewBtnEl = document.getElementById( 'stagebridge-sel-preview' );
     var syncBackupOption = document.getElementById( 'stagebridge-sync-pre-backup-option' );
     var syncBackupInput = document.getElementById( 'stagebridge-sync-pre-backup' );
+    var largeFilesOption = document.getElementById( 'stagebridge-large-files-option' );
+    var largeFilesInput = document.getElementById( 'stagebridge-include-large-files' );
+    var largeTablesOption = document.getElementById( 'stagebridge-large-tables-option' );
+    var largeTablesInput = document.getElementById( 'stagebridge-include-large-tables' );
     if ( selTitle   ) selTitle.textContent   = 'Configure Backup';
     if ( startBtnEl ) startBtnEl.textContent = 'Start Backup \u2192';
     if ( previewBtnEl ) previewBtnEl.style.display = 'none';
     if ( syncBackupOption ) syncBackupOption.style.display = context === 'sync' ? '' : 'none';
     if ( syncBackupInput ) syncBackupInput.checked = true;
+    if ( largeFilesOption ) largeFilesOption.style.display = 'none';
+    if ( largeFilesInput ) largeFilesInput.checked = false;
+    if ( largeTablesOption ) largeTablesOption.style.display = 'none';
+    if ( largeTablesInput ) largeTablesInput.checked = false;
     if ( treeWrap ) treeWrap.style.display = 'none';
     if ( treeToggle ) treeToggle.textContent = 'Show File Tree';
     if ( sizeNote ) sizeNote.textContent = type !== 'db' ? 'Calculating file size...' : '';
@@ -2595,7 +2834,8 @@ function stagebridge_sel_load_dir( relPath, containerEl, isRoot ) {
             nonce: StageBridge.nonce,
             path: relPath,
             source: stagebridge_sel.backupSource,
-            context: stagebridge_sel.fileSelectionContext
+            context: stagebridge_sel.fileSelectionContext,
+            preference_context: stagebridge_sel.preferenceContext
         } )
         .then( function( data ) {
             if ( ! data.success ) throw new Error( 'Tree load failed.' );
@@ -2619,6 +2859,26 @@ function stagebridge_sel_update_file_summary( summary ) {
     var count = Number( summary.file_count || 0 ).toLocaleString();
     var size  = summary.total_size_formatted || '';
     note.textContent = 'Estimated selected source size: ' + size + ' across ' + count + ' files. File tree is collapsed by default.';
+    stagebridge_sel.largeFileSummary = summary;
+
+    var option = document.getElementById( 'stagebridge-large-files-option' );
+    var label = document.getElementById( 'stagebridge-large-files-label' );
+    var largeNote = document.getElementById( 'stagebridge-large-files-note' );
+    var operationContext = [ 'backup', 'clone', 'sync', 'push' ].indexOf( stagebridge_sel.fileSelectionContext ) !== -1;
+    var largeCount = Number( summary.large_file_count || 0 );
+    if ( option ) option.style.display = operationContext && largeCount > 0 ? '' : 'none';
+    if ( label && largeCount > 0 ) {
+        label.textContent = 'Include ' + largeCount + ' large file(s) (' +
+            ( summary.large_file_size_formatted || stagebridge_fmt_size( summary.large_file_size || 0 ) ) +
+            ', ' + ( summary.large_file_threshold_formatted || 'the safety limit' ) + ' or larger)';
+    }
+    if ( largeNote && largeCount > 0 ) {
+        var examples = ( summary.large_file_examples || [] ).slice( 0, 3 ).map( function( file ) {
+            return file.path;
+        } );
+        largeNote.textContent = 'Omitted by default to protect the server' +
+            ( examples.length ? ': ' + examples.join( ', ' ) + ( largeCount > examples.length ? ', and more.' : '.' ) : '.' );
+    }
 }
 
 function stagebridge_sel_toggle_tree() {
@@ -2637,10 +2897,12 @@ function stagebridge_sel_render_items( items, containerEl, parentRel ) {
         // backups folder, staging folder, and .zip files anywhere.
         var serverDefault = item.default_checked !== false;
         var isChecked     = stagebridge_sel_is_checked( item.rel, item.type, serverDefault );
+        var includeLargeFiles = !! ( document.getElementById( 'stagebridge-include-large-files' ) && document.getElementById( 'stagebridge-include-large-files' ).checked );
+        var omittedBySizePolicy = !! item.is_large && ! includeLargeFiles;
 
         // Pre-populate folderState so excluded paths are collected even
         // if the user never touches the checkbox.
-        if ( ! isChecked && ! ( item.rel in stagebridge_sel.folderState ) ) {
+        if ( ! omittedBySizePolicy && ! isChecked && ! ( item.rel in stagebridge_sel.folderState ) ) {
             stagebridge_sel.folderState[ item.rel ] = false;
         }
 
@@ -2651,10 +2913,12 @@ function stagebridge_sel_render_items( items, containerEl, parentRel ) {
 
         var cb = document.createElement( 'input' );
         cb.type      = 'checkbox';
-        cb.checked   = isChecked;
+        cb.checked   = isChecked && ! omittedBySizePolicy;
+        cb.disabled  = omittedBySizePolicy;
         cb.className = 'stagebridge-sel-cb';
         cb.setAttribute( 'data-rel', item.rel );
         cb.setAttribute( 'data-type', item.type );
+        if ( item.is_large ) cb.setAttribute( 'data-large-file', '1' );
 
         var icon = document.createElement( 'span' );
         icon.className   = 'stagebridge-sel-icon';
@@ -2664,7 +2928,7 @@ function stagebridge_sel_render_items( items, containerEl, parentRel ) {
         name.className   = 'stagebridge-sel-name';
         name.textContent = item.name;
         // Grey out items that are unchecked by default so they stand out visually.
-        if ( ! isChecked ) name.style.opacity = '0.45';
+        if ( ! isChecked || omittedBySizePolicy ) name.style.opacity = '0.45';
 
         var meta = document.createElement( 'span' );
         meta.className = 'stagebridge-sel-meta';
@@ -2672,6 +2936,10 @@ function stagebridge_sel_render_items( items, containerEl, parentRel ) {
             meta.textContent = item.child_count + ' item' + ( item.child_count !== 1 ? 's' : '' );
         } else if ( item.type === 'file' && item.size ) {
             meta.textContent = stagebridge_fmt_size( item.size );
+        }
+        if ( item.type === 'file' && item.is_large ) {
+            meta.textContent += includeLargeFiles ? ' · Large file included' : ' · Omitted by size policy';
+            meta.classList.add( 'stagebridge-sel-large-file' );
         }
 
         row.appendChild( cb );
@@ -2722,6 +2990,52 @@ function stagebridge_sel_render_items( items, containerEl, parentRel ) {
         containerEl.appendChild( row );
         if ( childWrap ) containerEl.appendChild( childWrap );
     } );
+}
+
+function stagebridge_sel_update_large_file_rows() {
+    var includeInput = document.getElementById( 'stagebridge-include-large-files' );
+    var includeLargeFiles = !! ( includeInput && includeInput.checked );
+
+    document.querySelectorAll( '.stagebridge-sel-cb[data-large-file="1"]' ).forEach( function( cb ) {
+        var rel = cb.getAttribute( 'data-rel' ) || '';
+        var type = cb.getAttribute( 'data-type' ) || 'file';
+        var row = cb.closest( '.stagebridge-sel-row' );
+        var name = row ? row.querySelector( '.stagebridge-sel-name' ) : null;
+        var meta = row ? row.querySelector( '.stagebridge-sel-meta' ) : null;
+
+        cb.disabled = ! includeLargeFiles;
+        cb.checked = includeLargeFiles
+            ? stagebridge_sel_is_checked( rel, type, true )
+            : false;
+        if ( name ) name.style.opacity = cb.checked ? '1' : '0.45';
+        if ( meta ) {
+            meta.textContent = meta.textContent.replace( / · (Large file included|Omitted by size policy)$/, '' ) +
+                ( includeLargeFiles ? ' · Large file included' : ' · Omitted by size policy' );
+        }
+    } );
+    stagebridge_selector_update_counts();
+}
+
+function stagebridge_sel_update_large_table_rows() {
+    var includeInput = document.getElementById( 'stagebridge-include-large-tables' );
+    var includeLargeTables = !! ( includeInput && includeInput.checked );
+
+    document.querySelectorAll( '.stagebridge-sel-table-cb[data-large-table="1"]' ).forEach( function( cb ) {
+        var table = cb.getAttribute( 'data-table' ) || '';
+        var baseDefault = cb.getAttribute( 'data-base-default' ) === '1';
+        var row = cb.closest( 'tr' );
+        var note = row ? row.querySelector( '.stagebridge-sel-table-note' ) : null;
+
+        cb.disabled = ! includeLargeTables;
+        cb.checked = includeLargeTables ? baseDefault : false;
+        stagebridge_sel.tableState[ table ] = cb.checked;
+        if ( note ) {
+            note.textContent = includeLargeTables
+                ? ( baseDefault ? 'large table included' : 'remembered exclusion' )
+                : 'large table omitted';
+        }
+    } );
+    stagebridge_selector_update_counts();
 }
 
 function stagebridge_sel_is_checked( rel, type, serverDefault ) {
@@ -2791,15 +3105,43 @@ function stagebridge_sel_load_tables() {
     var tbody = document.querySelector( '#stagebridge-sel-table-list tbody' );
     if ( ! tbody ) return;
 
-    stagebridge_post( { action: 'stagebridge_get_db_tables', nonce: StageBridge.nonce, source: stagebridge_sel.backupSource } )
+    stagebridge_post( {
+        action: 'stagebridge_get_db_tables',
+        nonce: StageBridge.nonce,
+        source: stagebridge_sel.backupSource,
+        preference_context: stagebridge_sel.preferenceContext
+    } )
         .then( function( data ) {
             if ( ! data.success ) throw new Error( 'Table load failed.' );
             stagebridge_sel.tablesLoaded = true;
             var tables = data.data.tables;
+            stagebridge_sel.largeTableSummary = {
+                count: Number( data.data.large_table_count || 0 ),
+                size: Number( data.data.large_table_size || 0 ),
+                threshold: Number( data.data.large_table_threshold || 0 )
+            };
+            var largeTablesOption = document.getElementById( 'stagebridge-large-tables-option' );
+            var largeTablesLabel = document.getElementById( 'stagebridge-large-tables-label' );
+            var largeTablesNote = document.getElementById( 'stagebridge-large-tables-note' );
+            if ( largeTablesOption ) {
+                largeTablesOption.style.display = stagebridge_sel.largeTableSummary.count > 0 ? '' : 'none';
+            }
+            if ( largeTablesLabel && stagebridge_sel.largeTableSummary.count > 0 ) {
+                largeTablesLabel.textContent = 'Include ' + stagebridge_sel.largeTableSummary.count +
+                    ' large table(s) (' + stagebridge_fmt_size( stagebridge_sel.largeTableSummary.size ) +
+                    ', ' + stagebridge_fmt_size( stagebridge_sel.largeTableSummary.threshold ) + ' or larger)';
+            }
+            if ( largeTablesNote && stagebridge_sel.largeTableSummary.count > 0 ) {
+                largeTablesNote.textContent = 'Unchecked by default to reduce database load and timeout risk.';
+            }
             tbody.innerHTML = '';
 
             tables.forEach( function( t ) {
                 var selectedByDefault = t.default_selected !== false;
+                var baseDefaultSelected = t.base_default_selected !== false;
+                var includeLargeTables = !! ( document.getElementById( 'stagebridge-include-large-tables' ) && document.getElementById( 'stagebridge-include-large-tables' ).checked );
+                var omittedBySizePolicy = !! t.is_large && ! t.is_essential && ! includeLargeTables;
+                if ( omittedBySizePolicy ) selectedByDefault = false;
                 stagebridge_sel.tableState[ t.name ] = selectedByDefault;
 
                 var tr = document.createElement( 'tr' );
@@ -2810,8 +3152,11 @@ function stagebridge_sel_load_tables() {
                 var cb     = document.createElement( 'input' );
                 cb.type    = 'checkbox';
                 cb.checked = selectedByDefault;
+                cb.disabled = omittedBySizePolicy;
                 cb.className = 'stagebridge-sel-table-cb';
                 cb.setAttribute( 'data-table', t.name );
+                cb.setAttribute( 'data-base-default', baseDefaultSelected ? '1' : '0' );
+                if ( t.is_large && ! t.is_essential ) cb.setAttribute( 'data-large-table', '1' );
                 cb.addEventListener( 'change', function() {
                     stagebridge_sel.tableState[ t.name ] = cb.checked;
                     stagebridge_selector_update_counts();
@@ -2821,10 +3166,16 @@ function stagebridge_sel_load_tables() {
                 var tdName = document.createElement( 'td' );
                 tdName.textContent = t.name;
                 tdName.style.fontFamily = 'monospace';
-                if ( ! selectedByDefault ) {
+                if ( ! selectedByDefault || ( t.is_large && t.is_essential ) ) {
                     var note = document.createElement( 'span' );
                     note.className = 'stagebridge-sel-table-note';
-                    note.textContent = 'operational log/cache';
+                    note.textContent = t.is_large && t.is_essential
+                        ? 'core WordPress table · kept despite size'
+                        : (
+                            t.is_large
+                                ? 'large table omitted'
+                                : ( t.remembered_excluded ? 'remembered exclusion' : 'operational log/cache' )
+                        );
                     tdName.appendChild( note );
                 }
 
@@ -2854,18 +3205,32 @@ function stagebridge_sel_load_tables() {
 function stagebridge_selector_update_counts() {
     // Files count = unchecked files/folders count.
     var excludedCount = Object.values( stagebridge_sel.folderState ).filter( function(v){ return v === false; } ).length;
+    var largeOmitted = ! ( document.getElementById( 'stagebridge-include-large-files' ) && document.getElementById( 'stagebridge-include-large-files' ).checked )
+        ? Number( ( stagebridge_sel.largeFileSummary || {} ).large_file_count || 0 )
+        : 0;
+    var fileParts = [];
     var filesBadge    = document.getElementById( 'stagebridge-sel-files-badge' );
     var filesCount    = document.getElementById( 'stagebridge-sel-files-count' );
-    if ( filesBadge ) filesBadge.textContent = excludedCount > 0 ? excludedCount + ' excluded' : '';
-    if ( filesCount ) filesCount.textContent = excludedCount > 0 ? excludedCount + ' item(s) excluded' : 'All files included';
+    if ( excludedCount > 0 ) fileParts.push( excludedCount + ' item(s) excluded' );
+    if ( largeOmitted > 0 ) fileParts.push( largeOmitted + ' large file(s) omitted' );
+    if ( filesBadge ) filesBadge.textContent = ( excludedCount + largeOmitted ) > 0 ? ( excludedCount + largeOmitted ) + ' omitted' : '';
+    if ( filesCount ) filesCount.textContent = fileParts.length ? fileParts.join( ' · ' ) : 'All files included';
 
     // Tables count.
     var totalTables    = Object.keys( stagebridge_sel.tableState ).length;
     var selectedTables = Object.values( stagebridge_sel.tableState ).filter( Boolean ).length;
+    var largeTablesOmitted = ! ( document.getElementById( 'stagebridge-include-large-tables' ) && document.getElementById( 'stagebridge-include-large-tables' ).checked )
+        ? Number( ( stagebridge_sel.largeTableSummary || {} ).count || 0 )
+        : 0;
     var dbBadge  = document.getElementById( 'stagebridge-sel-db-badge' );
     var dbCount  = document.getElementById( 'stagebridge-sel-db-count' );
     if ( dbBadge ) dbBadge.textContent = totalTables > 0 ? selectedTables + '/' + totalTables : '';
-    if ( dbCount ) dbCount.textContent = totalTables > 0 ? selectedTables + ' of ' + totalTables + ' tables selected' : '';
+    if ( dbCount ) {
+        dbCount.textContent = totalTables > 0
+            ? selectedTables + ' of ' + totalTables + ' tables selected' +
+                ( largeTablesOmitted > 0 ? ' · ' + largeTablesOmitted + ' large omitted' : '' )
+            : '';
+    }
 
     stagebridge_selector_update_summary();
 }
@@ -2877,12 +3242,21 @@ function stagebridge_selector_update_summary() {
     var type  = stagebridge_sel.backupType;
     if ( type !== 'db' ) {
         var excl = Object.values( stagebridge_sel.folderState ).filter( function(v){ return v === false; } ).length;
-        parts.push( excl > 0 ? excl + ' item(s) excluded' : 'All files' );
+        var largeOmitted = ! ( document.getElementById( 'stagebridge-include-large-files' ) && document.getElementById( 'stagebridge-include-large-files' ).checked )
+            ? Number( ( stagebridge_sel.largeFileSummary || {} ).large_file_count || 0 )
+            : 0;
+        if ( excl > 0 ) parts.push( excl + ' item(s) excluded' );
+        if ( largeOmitted > 0 ) parts.push( largeOmitted + ' large file(s) omitted' );
+        if ( 0 === excl && 0 === largeOmitted ) parts.push( 'All files' );
     }
     if ( type !== 'files' ) {
         var total = Object.keys( stagebridge_sel.tableState ).length;
         var sel   = Object.values( stagebridge_sel.tableState ).filter( Boolean ).length;
         parts.push( total > 0 ? sel + '/' + total + ' tables' : 'All tables' );
+        var omittedLargeTables = ! ( document.getElementById( 'stagebridge-include-large-tables' ) && document.getElementById( 'stagebridge-include-large-tables' ).checked )
+            ? Number( ( stagebridge_sel.largeTableSummary || {} ).count || 0 )
+            : 0;
+        if ( omittedLargeTables > 0 ) parts.push( omittedLargeTables + ' large table(s) omitted' );
     }
     el.textContent = parts.join( ' · ' );
 }
@@ -2890,6 +3264,10 @@ function stagebridge_selector_update_summary() {
 /* ---- Select all / none helpers ---- */
 function stagebridge_sel_files_select_all( checked ) {
     document.querySelectorAll( '.stagebridge-sel-cb' ).forEach( function( cb ) {
+        if ( cb.disabled ) {
+            cb.checked = false;
+            return;
+        }
         cb.checked = checked;
         if ( checked ) delete stagebridge_sel.folderState[ cb.getAttribute( 'data-rel' ) ];
         else stagebridge_sel.folderState[ cb.getAttribute( 'data-rel' ) ] = false;
@@ -2900,6 +3278,11 @@ function stagebridge_sel_files_select_all( checked ) {
 
 function stagebridge_sel_tables_select_all( checked ) {
     document.querySelectorAll( '.stagebridge-sel-table-cb' ).forEach( function( cb ) {
+        if ( cb.disabled ) {
+            cb.checked = false;
+            stagebridge_sel.tableState[ cb.getAttribute( 'data-table' ) ] = false;
+            return;
+        }
         cb.checked = checked;
         stagebridge_sel.tableState[ cb.getAttribute( 'data-table' ) ] = checked;
     } );
@@ -2921,7 +3304,43 @@ function stagebridge_selector_get_selection() {
     return {
         excludedPaths:  excludedPaths,
         selectedTables: selectedTables,
+        includeLargeFiles: !! ( document.getElementById( 'stagebridge-include-large-files' ) && document.getElementById( 'stagebridge-include-large-files' ).checked ),
+        includeLargeTables: !! ( document.getElementById( 'stagebridge-include-large-tables' ) && document.getElementById( 'stagebridge-include-large-tables' ).checked ),
     };
+}
+
+function stagebridge_selector_save_preferences( selection, reset ) {
+    return stagebridge_post( {
+        action: 'stagebridge_save_selection_preferences',
+        nonce: StageBridge.nonce,
+        preference_context: stagebridge_sel.preferenceContext,
+        source: stagebridge_sel.backupSource,
+        excluded_paths: JSON.stringify( reset ? [] : ( selection.excludedPaths || [] ) ),
+        selected_tables: reset || selection.selectedTables === null ? '' : JSON.stringify( selection.selectedTables ),
+        include_large_tables: ! reset && selection.includeLargeTables ? 1 : 0,
+        reset: reset ? 1 : 0
+    }, { retries: 1, silent: true } );
+}
+
+function stagebridge_selector_reload_choices() {
+    stagebridge_sel.folderState = {};
+    stagebridge_sel.loadedDirs = {};
+    stagebridge_sel.tableState = {};
+    stagebridge_sel.tablesLoaded = false;
+    stagebridge_sel.largeFileSummary = null;
+    stagebridge_sel.largeTableSummary = null;
+
+    var tree = document.getElementById( 'stagebridge-sel-tree' );
+    var tbody = document.querySelector( '#stagebridge-sel-table-list tbody' );
+    if ( tree && stagebridge_sel.backupType !== 'db' ) {
+        stagebridge_sel_load_dir( '', tree, true );
+    }
+    if ( tbody ) {
+        tbody.innerHTML = '<tr><td colspan="4" class="stagebridge-sel-loading">&#8987; Loading tables...</td></tr>';
+    }
+    if ( stagebridge_sel.backupType !== 'files' ) {
+        stagebridge_sel_load_tables();
+    }
 }
 
 /* ---- Format bytes ---- */
@@ -2964,11 +3383,26 @@ document.addEventListener( 'DOMContentLoaded', function() {
             if ( ! stagebridge_sel.previewOperation ) return;
             var selection = stagebridge_selector_get_selection();
             stagebridge_selector_show_preview_loading( stagebridge_sel.previewLoadingTitle || 'Preparing Preview' );
-            stagebridge_preview_operation( stagebridge_sel.previewOperation, selection.excludedPaths, selection.selectedTables )
+            stagebridge_preview_operation(
+                stagebridge_sel.previewOperation,
+                selection.excludedPaths,
+                selection.selectedTables,
+                selection.includeLargeFiles,
+                selection.includeLargeTables
+            )
                 .then( function( preview ) {
                     stagebridge_selector_show_preview( preview, function() {
                         if ( stagebridge_sel.onStart ) {
-                            stagebridge_sel.onStart( selection.excludedPaths, selection.selectedTables );
+                            stagebridge_selector_save_preferences( selection, false )
+                                .catch( function() {} )
+                                .finally( function() {
+                                    stagebridge_sel.onStart(
+                                        selection.excludedPaths,
+                                        selection.selectedTables,
+                                        selection.includeLargeFiles,
+                                        selection.includeLargeTables
+                                    );
+                                } );
                         }
                     } );
                 } )
@@ -2994,36 +3428,90 @@ document.addEventListener( 'DOMContentLoaded', function() {
     var fa = document.getElementById( 'stagebridge-sel-files-all' );
     var fn = document.getElementById( 'stagebridge-sel-files-none' );
     var ft = document.getElementById( 'stagebridge-sel-tree-toggle' );
+    var includeLargeFiles = document.getElementById( 'stagebridge-include-large-files' );
+    var includeLargeTables = document.getElementById( 'stagebridge-include-large-tables' );
     if ( fa ) fa.addEventListener( 'click', function() { stagebridge_sel_files_select_all( true ); } );
     if ( fn ) fn.addEventListener( 'click', function() { stagebridge_sel_files_select_all( false ); } );
     if ( ft ) ft.addEventListener( 'click', stagebridge_sel_toggle_tree );
+    if ( includeLargeFiles ) {
+        includeLargeFiles.addEventListener( 'change', function() {
+            if (
+                includeLargeFiles.checked &&
+                ! window.confirm( 'Large files can exhaust PHP memory, disk I/O, or request time limits. Include them in this transfer anyway?' )
+            ) {
+                includeLargeFiles.checked = false;
+            }
+            stagebridge_sel_update_large_file_rows();
+        } );
+    }
+    if ( includeLargeTables ) {
+        includeLargeTables.addEventListener( 'change', function() {
+            if (
+                includeLargeTables.checked &&
+                ! window.confirm( 'Large database tables can substantially increase database load, backup size, and request time. Include them in this operation anyway?' )
+            ) {
+                includeLargeTables.checked = false;
+            }
+            stagebridge_sel_update_large_table_rows();
+        } );
+    }
 
     /* Select all / none — tables */
     var da = document.getElementById( 'stagebridge-sel-db-all' );
     var dn = document.getElementById( 'stagebridge-sel-db-none' );
+    var resetPreferences = document.getElementById( 'stagebridge-sel-reset-preferences' );
     if ( da ) da.addEventListener( 'click', function() { stagebridge_sel_tables_select_all( true ); } );
     if ( dn ) dn.addEventListener( 'click', function() { stagebridge_sel_tables_select_all( false ); } );
+    if ( resetPreferences ) {
+        resetPreferences.addEventListener( 'click', function() {
+            if ( ! window.confirm( 'Reset remembered file and table choices for this operation?' ) ) return;
+            resetPreferences.disabled = true;
+            stagebridge_selector_save_preferences( stagebridge_selector_get_selection(), true )
+                .then( function() {
+                    stagebridge_selector_reload_choices();
+                    stagebridge_notice( 'Remembered choices reset for this operation.', 'success' );
+                } )
+                .catch( function( err ) {
+                    stagebridge_notice( 'Could not reset choices: ' + err.message, 'error' );
+                } )
+                .finally( function() {
+                    resetPreferences.disabled = false;
+                } );
+        } );
+    }
 
     /* Start backup button */
     var startBtn = document.getElementById( 'stagebridge-sel-start' );
     if ( startBtn ) {
         startBtn.addEventListener( 'click', function() {
             var selection = stagebridge_selector_get_selection();
-
-            // If a custom onStart callback was supplied (e.g. for cloning),
-            // call that instead of the default backup runner.
-            if ( stagebridge_sel.onStart ) {
-                stagebridge_sel.onStart( selection.excludedPaths, selection.selectedTables );
-            } else {
-                stagebridge_selector_close();
-                stagebridge_run_backup(
-                    stagebridge_sel.backupType,
-                    stagebridge_sel.backupSource,
-                    stagebridge_sel.backupLabel,
-                    selection.excludedPaths,
-                    selection.selectedTables
-                );
-            }
+            startBtn.disabled = true;
+            stagebridge_selector_save_preferences( selection, false )
+                .catch( function() {} )
+                .finally( function() {
+                    startBtn.disabled = false;
+                    // If a custom onStart callback was supplied (e.g. for cloning),
+                    // call that instead of the default backup runner.
+                    if ( stagebridge_sel.onStart ) {
+                        stagebridge_sel.onStart(
+                            selection.excludedPaths,
+                            selection.selectedTables,
+                            selection.includeLargeFiles,
+                            selection.includeLargeTables
+                        );
+                    } else {
+                        stagebridge_selector_close();
+                        stagebridge_run_backup(
+                            stagebridge_sel.backupType,
+                            stagebridge_sel.backupSource,
+                            stagebridge_sel.backupLabel,
+                            selection.excludedPaths,
+                            selection.selectedTables,
+                            selection.includeLargeFiles,
+                            selection.includeLargeTables
+                        );
+                    }
+                } );
         } );
     }
 

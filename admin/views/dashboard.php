@@ -127,6 +127,8 @@ $stagebridge_woocommerce = StageBridge_WooCommerce::get_summary( $stagebridge_pr
                         <input type="hidden" id="stagebridge-push-token" value="">
                         <input type="hidden" id="stagebridge-push-excluded-paths" value="[]">
                         <input type="hidden" id="stagebridge-push-selected-tables" value="">
+                        <input type="hidden" id="stagebridge-push-include-large-files" value="0">
+                        <input type="hidden" id="stagebridge-push-include-large-tables" value="0">
                         <div class="stagebridge-confirm-actions">
                             <button class="button" id="stagebridge-push-cancel">Cancel</button>
                             <button class="button button-primary stagebridge-btn" id="stagebridge-push-go">Confirm Push</button>
@@ -161,6 +163,11 @@ $stagebridge_woocommerce = StageBridge_WooCommerce::get_summary( $stagebridge_pr
                         <input type="text" id="stagebridge-staging-subdomain" value="<?php echo esc_attr( $stagebridge_staging_subdomain ); ?>" placeholder="staging" class="regular-text" />
                         <p class="description">Create the subdomain in your hosting panel first. StageBridge will use this prefix for the staging document-root folder.</p>
                     </div>
+
+                    <p class="description">
+                        <strong>Hosting requirement:</strong>
+                        StageBridge requires a conventional writable WordPress installation where staging can use its own wp-config.php. Flywheel and similar locked or split-filesystem platforms are not currently supported.
+                    </p>
                 </div>
                 <div class="stagebridge-create-actions">
                     <button type="button" class="button" id="stagebridge-create-cancel">Cancel</button>
@@ -238,7 +245,33 @@ $stagebridge_woocommerce = StageBridge_WooCommerce::get_summary( $stagebridge_pr
             <tbody>
                 <?php foreach ( array_slice( $stagebridge_backups, 0, 5 ) as $stagebridge_backup_item ) : ?>
                 <tr>
-                    <td><?php echo esc_html( $stagebridge_backup_item['label'] ); ?></td>
+                    <td>
+                        <?php echo esc_html( $stagebridge_backup_item['label'] ); ?>
+                        <?php if ( ! empty( $stagebridge_backup_item['large_files_omitted']['count'] ) ) : ?>
+                            <br><small class="stagebridge-backup-omission">
+                                <?php
+                                echo esc_html(
+                                    sprintf(
+                                        '%d large file(s) omitted',
+                                        (int) $stagebridge_backup_item['large_files_omitted']['count']
+                                    )
+                                );
+                                ?>
+                            </small>
+                        <?php endif; ?>
+                        <?php if ( ! empty( $stagebridge_backup_item['large_tables_omitted']['count'] ) ) : ?>
+                            <br><small class="stagebridge-backup-omission">
+                                <?php
+                                echo esc_html(
+                                    sprintf(
+                                        '%d large table(s) omitted',
+                                        (int) $stagebridge_backup_item['large_tables_omitted']['count']
+                                    )
+                                );
+                                ?>
+                            </small>
+                        <?php endif; ?>
+                    </td>
                     <td><span class="stagebridge-badge stagebridge-badge-<?php echo esc_attr( $stagebridge_backup_item['type'] ); ?>"><?php echo esc_html( strtoupper( $stagebridge_backup_item['type'] ) ); ?></span></td>
                     <td><?php echo esc_html( ucfirst( $stagebridge_backup_item['source'] ) ); ?></td>
                     <td><?php echo esc_html( $stagebridge_backup_item['created_at'] ); ?></td>

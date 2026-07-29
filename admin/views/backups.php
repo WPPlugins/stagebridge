@@ -74,7 +74,34 @@ $stagebridge_backups    = isset( $stagebridge_backups ) && is_array( $stagebridg
                 <?php foreach ( $stagebridge_backups as $stagebridge_backup_item ) : ?>
                 <tr id="stagebridge-backup-row-<?php echo esc_attr( $stagebridge_backup_item['id'] ); ?>">
                     <td class="stagebridge-check-col"><input type="checkbox" class="stagebridge-backup-check" value="<?php echo esc_attr( $stagebridge_backup_item['id'] ); ?>" aria-label="Select backup <?php echo esc_attr( $stagebridge_backup_item['label'] ); ?>"></td>
-                    <td><strong><?php echo esc_html( $stagebridge_backup_item['label'] ); ?></strong><br><code class="stagebridge-code"><?php echo esc_html( $stagebridge_backup_item['id'] ); ?></code></td>
+                    <td>
+                        <strong><?php echo esc_html( $stagebridge_backup_item['label'] ); ?></strong><br>
+                        <code class="stagebridge-code"><?php echo esc_html( $stagebridge_backup_item['id'] ); ?></code>
+                        <?php if ( ! empty( $stagebridge_backup_item['large_files_omitted']['count'] ) ) : ?>
+                            <br><small class="stagebridge-backup-omission">
+                                <?php
+                                echo esc_html(
+                                    sprintf(
+                                        '%d large file(s) omitted',
+                                        (int) $stagebridge_backup_item['large_files_omitted']['count']
+                                    )
+                                );
+                                ?>
+                            </small>
+                        <?php endif; ?>
+                        <?php if ( ! empty( $stagebridge_backup_item['large_tables_omitted']['count'] ) ) : ?>
+                            <br><small class="stagebridge-backup-omission">
+                                <?php
+                                echo esc_html(
+                                    sprintf(
+                                        '%d large table(s) omitted',
+                                        (int) $stagebridge_backup_item['large_tables_omitted']['count']
+                                    )
+                                );
+                                ?>
+                            </small>
+                        <?php endif; ?>
+                    </td>
                     <td><span class="stagebridge-badge stagebridge-badge-<?php echo esc_attr( $stagebridge_backup_item['type'] ); ?>"><?php echo esc_html( strtoupper( $stagebridge_backup_item['type'] ) ); ?></span></td>
                     <td><?php echo esc_html( ucfirst( $stagebridge_backup_item['source'] ) ); ?></td>
                     <td><?php echo esc_html( $stagebridge_backup_item['created_at'] ); ?></td>

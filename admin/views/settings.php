@@ -13,6 +13,8 @@ $stagebridge_staging_subdomain = get_option( 'stagebridge_staging_subdomain', 's
 $stagebridge_retry_attempts = max( 1, min( 10, (int) get_option( 'stagebridge_retry_attempts', 3 ) ) );
 $stagebridge_batch_size = max( 25, min( 1000, (int) get_option( 'stagebridge_file_batch_size', 150 ) ) );
 $stagebridge_batch_cooldown = max( 0, min( 5000, (int) get_option( 'stagebridge_batch_cooldown_ms', 500 ) ) );
+$stagebridge_large_file_threshold_mb = max( 1, min( 102400, (int) get_option( 'stagebridge_large_file_threshold_mb', 256 ) ) );
+$stagebridge_large_table_threshold_mb = max( 1, min( 102400, (int) get_option( 'stagebridge_large_table_threshold_mb', 100 ) ) );
 ?>
 <div class="wrap stagebridge-wrap">
 
@@ -31,6 +33,10 @@ $stagebridge_batch_cooldown = max( 0, min( 5000, (int) get_option( 'stagebridge_
         <!-- Staging -->
         <div class="stagebridge-section">
             <h2>Staging Environment</h2>
+            <p>
+                <strong>Hosting requirement:</strong>
+                StageBridge requires a conventional writable WordPress installation where staging can use its own <code>wp-config.php</code>. Flywheel and similar locked or split-filesystem platforms are not currently supported.
+            </p>
             <table class="form-table">
                 <tr>
                     <th><label for="stagebridge_staging_url_mode">Staging URL Type</label></th>
@@ -118,6 +124,22 @@ $stagebridge_batch_cooldown = max( 0, min( 5000, (int) get_option( 'stagebridge_
                         <input type="number" name="stagebridge_batch_cooldown_ms" id="stagebridge_batch_cooldown_ms" min="0" max="5000" step="100" value="<?php echo esc_attr( $stagebridge_batch_cooldown ); ?>" style="width:90px;">
                         <span> ms</span>
                         <p class="description">Adds breathing room between file batches so large operations are less likely to overload the server.</p>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="stagebridge_large_file_threshold_mb">Large File Threshold</label></th>
+                    <td>
+                        <input type="number" name="stagebridge_large_file_threshold_mb" id="stagebridge_large_file_threshold_mb" min="1" max="102400" step="1" value="<?php echo esc_attr( $stagebridge_large_file_threshold_mb ); ?>" style="width:110px;">
+                        <span> MB</span>
+                        <p class="description">Files at or above this size are omitted from clone, sync, push, and file backups unless you explicitly include large files before starting. Default: 256 MB.</p>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="stagebridge_large_table_threshold_mb">Large Table Threshold</label></th>
+                    <td>
+                        <input type="number" name="stagebridge_large_table_threshold_mb" id="stagebridge_large_table_threshold_mb" min="1" max="102400" step="1" value="<?php echo esc_attr( $stagebridge_large_table_threshold_mb ); ?>" style="width:110px;">
+                        <span> MB</span>
+                        <p class="description">Database tables at or above this size are unchecked by default for clone, sync, push, and backups. You can explicitly include them before starting. Default: 100 MB.</p>
                     </td>
                 </tr>
             </table>

@@ -16,6 +16,57 @@ if ( ! defined( 'ABSPATH' ) ) exit;
 class StageBridge_Filesystem {
 
     private $wp_filesystem = null;
+    private $large_file_limit = 0;
+    private $skipped_large_files = array();
+
+    /**
+     * Files at or above this size are omitted from staging transfers by default.
+     *
+     * Clone, sync, push, and backup callers enable this policy unless the
+     * administrator explicitly opts in to transferring large files.
+     *
+     * @return int Bytes.
+     */
+    public static function get_large_file_threshold() {
+        $threshold_mb = max(
+            1,
+            min( 102400, (int) get_option( 'stagebridge_large_file_threshold_mb', 256 ) )
+        );
+        $threshold = $threshold_mb * 1024 * 1024;
+
+        /**
+         * Filters the staging-transfer large-file threshold.
+         *
+         * @param int $threshold Size in bytes.
+         */
+        $threshold = (int) apply_filters( 'stagebridge_large_file_threshold', $threshold );
+        return max( 1024 * 1024, $threshold );
+    }
+
+    /**
+     * Configure large-file omission for this filesystem operation.
+     *
+     * @param bool $include_large_files Whether the administrator opted in.
+     */
+    public function configure_large_file_policy( $include_large_files = false ) {
+        $this->large_file_limit    = $include_large_files ? 0 : self::get_large_file_threshold();
+        $this->skipped_large_files = array();
+    }
+
+    public function get_skipped_large_files() {
+        $files = array_values( $this->skipped_large_files );
+        $size  = 0;
+        foreach ( $files as $file ) {
+            $size += (int) ( $file['size'] ?? 0 );
+        }
+
+        return array(
+            'count'     => count( $files ),
+            'size'      => $size,
+            'threshold' => self::get_large_file_threshold(),
+            'examples'  => array_slice( $files, 0, 12 ),
+        );
+    }
 
     public static function get_default_excludes() {
         $content = trim( stagebridge_content_relative_path(), '/' );
@@ -440,7 +491,7 @@ class StageBridge_Filesystem {
         $allowed  = trailingslashit( $base ) . stagebridge_uploads_relative_path( 'stagebridge/baselines' );
         $real     = realpath( $path );
 
-        if ( false === $real || 0 !== strpos( wp_normalize_path( $real ), wp_normalize_path( $allowed ) ) ) {
+        if ( false === $real || 0 !== strpos( wp_normalize_path( $real ), wp_normalize_path( trailingslashit( $allowed ) ) ) ) {
             return array();
         }
 
@@ -484,7 +535,7 @@ class StageBridge_Filesystem {
         $allowed  = trailingslashit( $base ) . stagebridge_uploads_relative_path( 'stagebridge/baselines' );
         $real     = realpath( $path );
 
-        if ( false === $real || 0 !== strpos( wp_normalize_path( $real ), wp_normalize_path( $allowed ) ) ) {
+        if ( false === $real || 0 !== strpos( wp_normalize_path( $real ), wp_normalize_path( trailingslashit( $allowed ) ) ) ) {
             return array();
         }
 
@@ -508,6 +559,9 @@ class StageBridge_Filesystem {
             );
             if ( isset( $signature['ctime'] ) ) {
                 $inventory[ $relative ]['ctime'] = (int) $signature['ctime'];
+            }
+            if ( isset( $signature['hash'] ) ) {
+                $inventory[ $relative ]['hash'] = (string) $signature['hash'];
             }
         }
 
@@ -546,7 +600,7 @@ class StageBridge_Filesystem {
                     }
 
                     $relative = str_replace( '\\', '/', substr( wp_normalize_path( $real_path ), strlen( $source_base ) ) );
-                    $inventory[ $relative ] = $this->get_file_inventory_metadata( $file );
+                    $inventory[ $relative ] = $this->get_file_inventory_metadata( $file, $relative );
                     $checked++;
 
                     if ( is_callable( $progress_callback ) && 0 === $checked % 500 ) {
@@ -596,7 +650,12 @@ class StageBridge_Filesystem {
 
         foreach ( $previous_inventory as $relative => $metadata ) {
             $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
-            if ( '' === $relative || isset( $current_inventory[ $relative ] ) || $this->is_excluded( $relative, $excludes ) ) {
+            if (
+                '' === $relative ||
+                isset( $current_inventory[ $relative ] ) ||
+                isset( $this->skipped_large_files[ $relative ] ) ||
+                $this->is_excluded( $relative, $excludes )
+            ) {
                 continue;
             }
             $deleted_paths[] = $relative;
@@ -894,6 +953,12 @@ class StageBridge_Filesystem {
                     $source_meta_matches   = $has_baseline_metadata && $this->signatures_match( $source_meta, $base_sig );
                     if ( $source_meta_matches ) {
                         if ( 'push' === $mode && ! $force_overwrite ) {
+                            $dest_meta    = $dest_exists ? $this->get_file_metadata( $dest_path ) : array();
+                            $dest_changed = ! $dest_exists || ! $this->signatures_match( $dest_meta, $base_sig );
+                            if ( $dest_changed ) {
+                                $plan['dest_changed']++;
+                                $plan['production_only_paths'][] = $relative;
+                            }
                             $plan['unchanged']++;
                             continue;
                         }
@@ -978,7 +1043,7 @@ class StageBridge_Filesystem {
         return $plan;
     }
 
-    public function copy_planned_files( $source, $dest, $paths, $progress_callback = null ) {
+    public function copy_planned_files( $source, $dest, $paths, $progress_callback = null, $request_budget = null, $return_details = false ) {
         $source_real = realpath( rtrim( $source, '/\\' ) );
         if ( false === $source_real || ! is_dir( $source_real ) ) {
             return new WP_Error( 'source_missing', 'Source path not found: ' . $source );
@@ -1008,6 +1073,9 @@ class StageBridge_Filesystem {
         $failed = array();
 
         foreach ( $paths as $record ) {
+            if ( $request_budget instanceof StageBridge_Request_Budget && $request_budget->should_yield( $done ) ) {
+                break;
+            }
             $relative = $record['path'];
             $source_path = $source_base . $relative;
             $dest_path   = $dest_base . $relative;
@@ -1070,13 +1138,21 @@ class StageBridge_Filesystem {
             }
         }
 
-        StageBridge_Progress::log( "Smart file plan copied {$copied}/{$total} changed file(s).", 'info', 'filesystem' );
+        StageBridge_Progress::log( "Smart file plan copied {$copied}/{$done} processed changed file(s).", 'info', 'filesystem' );
 
         if ( ! empty( $failed ) ) {
             return new WP_Error(
                 'planned_file_copy_failed',
-                sprintf( '%d of %d planned file copies failed.', count( $failed ), $total ),
+                sprintf( '%d of %d processed file copies failed.', count( $failed ), $done ),
                 array( 'failed_paths' => array_slice( $failed, 0, 50 ) )
+            );
+        }
+
+        if ( $return_details ) {
+            return array(
+                'copied'    => $copied,
+                'processed' => $done,
+                'yielded'   => $done < $total,
             );
         }
 
@@ -1642,7 +1718,29 @@ class StageBridge_Filesystem {
             return new WP_Error( 'zip_open', 'Cannot open ZIP: ' . $zip_file );
         }
         wp_mkdir_p( $dest );
-        $zip->extractTo( $dest );
+        for ( $index = 0; $index < (int) $zip->numFiles; $index++ ) {
+            $name           = (string) $zip->getNameIndex( $index );
+            $raw_normalized = wp_normalize_path( $name );
+            $normalized     = ltrim( $raw_normalized, '/' );
+            $opsys          = 0;
+            $attributes     = 0;
+            $zip->getExternalAttributesIndex( $index, $opsys, $attributes );
+            $unix_mode = ( $attributes >> 16 ) & 0xF000;
+            if (
+                '' === $normalized ||
+                0 === strpos( $raw_normalized, '/' ) ||
+                preg_match( '#(^|/)\.\.(/|$)#', $normalized ) ||
+                preg_match( '#^[A-Za-z]:/#', $normalized ) ||
+                0xA000 === $unix_mode
+            ) {
+                $zip->close();
+                return new WP_Error( 'unsafe_zip_entry', 'The ZIP contains an unsafe path and cannot be extracted.' );
+            }
+            if ( ! $zip->extractTo( $dest, array( $name ) ) ) {
+                $zip->close();
+                return new WP_Error( 'zip_extract_failed', 'Could not extract ZIP entry: ' . $normalized );
+            }
+        }
         $zip->close();
         return true;
     }
@@ -1788,6 +1886,20 @@ class StageBridge_Filesystem {
             }
         }
 
+        if ( $this->large_file_limit > 0 && is_file( $real_path ) ) {
+            $size = (int) filesize( $real_path );
+            if ( $size >= $this->large_file_limit ) {
+                $relative = strpos( $real_path, $source_base ) === 0
+                    ? ltrim( substr( $real_path, strlen( $source_base ) ), '/' )
+                    : basename( $real_path );
+                $this->skipped_large_files[ $relative ] = array(
+                    'path' => $relative,
+                    'size' => $size,
+                );
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -1829,20 +1941,32 @@ class StageBridge_Filesystem {
         );
     }
 
-    private function get_file_inventory_metadata( $file ) {
+    private function get_file_inventory_metadata( $file, $relative = '' ) {
         if ( $file instanceof SplFileInfo ) {
-            return array(
+            $path = $file->getRealPath();
+            $metadata = array(
                 'size'  => (int) $file->getSize(),
                 'mtime' => (int) $file->getMTime(),
                 'ctime' => (int) $file->getCTime(),
             );
+        } else {
+            $path = (string) $file;
+            $metadata = array(
+                'size'  => is_file( $file ) ? (int) filesize( $file ) : 0,
+                'mtime' => is_file( $file ) ? (int) filemtime( $file ) : 0,
+                'ctime' => is_file( $file ) ? (int) filectime( $file ) : 0,
+            );
         }
 
-        return array(
-            'size'  => is_file( $file ) ? (int) filesize( $file ) : 0,
-            'mtime' => is_file( $file ) ? (int) filemtime( $file ) : 0,
-            'ctime' => is_file( $file ) ? (int) filectime( $file ) : 0,
-        );
+        $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
+        if ( '' !== $relative && ! empty( $path ) && is_file( $path ) && $metadata['size'] <= 2 * 1024 * 1024 && $this->should_hash_baseline_path( $relative ) ) {
+            $hash = sha1_file( $path );
+            if ( false !== $hash ) {
+                $metadata['hash'] = $hash;
+            }
+        }
+
+        return $metadata;
     }
 
     private function file_inventory_metadata_matches( $current, $previous ) {
@@ -1856,7 +1980,12 @@ class StageBridge_Filesystem {
             return false;
         }
         if ( isset( $current['ctime'], $previous['ctime'] ) ) {
-            return (int) $current['ctime'] === (int) $previous['ctime'];
+            if ( (int) $current['ctime'] !== (int) $previous['ctime'] ) {
+                return false;
+            }
+        }
+        if ( isset( $current['hash'], $previous['hash'] ) ) {
+            return hash_equals( (string) $previous['hash'], (string) $current['hash'] );
         }
 
         return true;

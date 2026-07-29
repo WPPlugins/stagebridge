@@ -31,7 +31,7 @@ if ( ! defined( 'ABSPATH' ) ) exit;
                 <button class="button button-small" id="stagebridge-sel-files-all">Select All</button>
                 <button class="button button-small" id="stagebridge-sel-files-none">Deselect All</button>
                 <button class="button button-small" id="stagebridge-sel-tree-toggle">Show File Tree</button>
-                <span class="stagebridge-sel-hint">Uncheck folders to exclude them from the backup.</span>
+                <span class="stagebridge-sel-hint">Unchecked choices are remembered separately for this operation.</span>
                 <span class="stagebridge-sel-count" id="stagebridge-sel-files-count"></span>
             </div>
             <div class="stagebridge-sel-size-note" id="stagebridge-sel-size-note">Calculating file size...</div>
@@ -47,7 +47,8 @@ if ( ! defined( 'ABSPATH' ) ) exit;
             <div class="stagebridge-sel-toolbar">
                 <button class="button button-small" id="stagebridge-sel-db-all">Select All</button>
                 <button class="button button-small" id="stagebridge-sel-db-none">Deselect All</button>
-                <span class="stagebridge-sel-hint">Operational log and cache tables are unchecked by default. Select them only when needed.</span>
+                <button class="button button-small" id="stagebridge-sel-reset-preferences">Reset Remembered Choices</button>
+                <span class="stagebridge-sel-hint">Operational, large, and remembered exclusions stay unchecked until you choose otherwise.</span>
                 <span class="stagebridge-sel-count" id="stagebridge-sel-db-count"></span>
             </div>
             <div class="stagebridge-sel-table-wrap">
@@ -84,6 +85,16 @@ if ( ! defined( 'ABSPATH' ) ) exit;
                 <label class="stagebridge-pre-backup-option" id="stagebridge-sync-pre-backup-option" style="display:none;">
                     <input type="checkbox" id="stagebridge-sync-pre-backup" checked>
                     Take safety backup before sync
+                </label>
+                <label class="stagebridge-large-files-option" id="stagebridge-large-files-option" style="display:none;">
+                    <input type="checkbox" id="stagebridge-include-large-files">
+                    <span id="stagebridge-large-files-label">Include large files</span>
+                    <small id="stagebridge-large-files-note">Large files are omitted by default to reduce server timeout and storage pressure.</small>
+                </label>
+                <label class="stagebridge-large-files-option" id="stagebridge-large-tables-option" style="display:none;">
+                    <input type="checkbox" id="stagebridge-include-large-tables">
+                    <span id="stagebridge-large-tables-label">Include large database tables</span>
+                    <small id="stagebridge-large-tables-note">Large tables are unchecked by default to reduce database load and timeout risk.</small>
                 </label>
             </div>
             <div class="stagebridge-sel-footer-actions">

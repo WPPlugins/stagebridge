@@ -18,7 +18,7 @@ class StageBridge_Operation_Lock {
 
     public function __construct( $root = '' ) {
         $this->root = $root ? trailingslashit( wp_normalize_path( $root ) ) : $this->get_coordinator_root();
-        $this->directory = $this->root . trailingslashit( stagebridge_content_relative_path() ) . 'uploads/stagebridge/locks/active-operation';
+        $this->directory = $this->get_coordinator_directory();
     }
 
     public function acquire( $operation, $owner ) {
@@ -197,5 +197,19 @@ class StageBridge_Operation_Lock {
             return trailingslashit( wp_normalize_path( STAGEBRIDGE_PRODUCTION_PATH ) );
         }
         return stagebridge_site_root_path();
+    }
+
+    private function get_coordinator_directory() {
+        $is_staging = defined( 'STAGEBRIDGE_IS_STAGING' ) && STAGEBRIDGE_IS_STAGING;
+
+        if ( $is_staging && defined( 'STAGEBRIDGE_PRODUCTION_UPLOADS_PATH' ) && STAGEBRIDGE_PRODUCTION_UPLOADS_PATH ) {
+            $uploads = trailingslashit( wp_normalize_path( STAGEBRIDGE_PRODUCTION_UPLOADS_PATH ) );
+        } elseif ( ! $is_staging ) {
+            $uploads = stagebridge_uploads_base_dir();
+        } else {
+            $uploads = $this->root . trailingslashit( stagebridge_uploads_relative_path() );
+        }
+
+        return trailingslashit( wp_normalize_path( $uploads ) ) . 'stagebridge/locks/active-operation';
     }
 }

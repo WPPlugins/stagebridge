@@ -66,10 +66,15 @@ class StageBridge_Push {
             'pre_backup_dir'  => '',
             'force_overwrite' => false,
             'include_live_store_data' => false,
+            'include_large_files' => false,
+            'include_large_tables' => false,
         );
         $options = wp_parse_args( $options, $defaults );
         $options['force_overwrite'] = ! empty( $options['force_overwrite'] );
         $options['include_live_store_data'] = $options['force_overwrite'] && ! empty( $options['include_live_store_data'] );
+        $options['include_large_files'] = ! empty( $options['include_large_files'] );
+        $options['include_large_tables'] = ! empty( $options['include_large_tables'] );
+        $this->fs->configure_large_file_policy( $options['include_large_files'] );
 
         $token_state = $this->get_push_token_state();
         if ( empty( $token_state['token'] ) || ! hash_equals( (string) $token_state['token'], (string) $options['token'] ) ) {
@@ -210,7 +215,7 @@ class StageBridge_Push {
         if ( $has_db_selection ) {
             $staging_tables = $options['selected_tables']
                 ? (array) $options['selected_tables']
-                : $this->db->get_tables( $staging_prefix );
+                : $this->db->get_default_backup_tables( $staging_prefix, false );
             $before_stagebridge = count( $staging_tables );
             $staging_tables = $this->db->filter_stagebridge_operational_tables( $staging_tables, $staging_prefix );
             $stagebridge_protected_table_count = $before_stagebridge - count( $staging_tables );
@@ -277,6 +282,8 @@ class StageBridge_Push {
                 'pre_backup_dir'  => sanitize_text_field( $options['pre_backup_dir'] ),
                 'force_overwrite' => (bool) $options['force_overwrite'],
                 'include_live_store_data' => (bool) $options['include_live_store_data'],
+                'include_large_files' => (bool) $options['include_large_files'],
+                'include_large_tables' => (bool) $options['include_large_tables'],
                 'protect_woocommerce_data' => $protect_woocommerce,
             ),
             'env'           => array(
@@ -327,6 +334,8 @@ class StageBridge_Push {
                 'woocommerce_tables_protected' => isset( $protected_table_count ) ? (int) $protected_table_count : 0,
                 'core_operational_tables_protected' => isset( $core_protected_table_count ) ? (int) $core_protected_table_count : 0,
                 'stagebridge_operational_tables_protected' => isset( $stagebridge_protected_table_count ) ? (int) $stagebridge_protected_table_count : 0,
+                'large_files_skipped' => 0,
+                'large_files_skipped_size' => 0,
             ),
         );
 
@@ -385,6 +394,7 @@ class StageBridge_Push {
         if ( ! $job ) {
             return new WP_Error( 'push_job_missing', 'Push job not found or expired.' );
         }
+        $this->fs->configure_large_file_policy( ! empty( $job['options']['include_large_files'] ) );
         if ( ! empty( $job['completed'] ) ) {
             return $this->job_response( $job, true, 'Push complete. Production has been updated.' );
         }
@@ -568,14 +578,17 @@ class StageBridge_Push {
                     if ( is_wp_error( $heartbeat ) ) {
                         throw new RuntimeException( $heartbeat->get_error_message() );
                     }
-                }
+                },
+                new StageBridge_Request_Budget(),
+                true
             );
             if ( is_wp_error( $copied ) ) {
                 return $copied;
             }
+            $processed_slice = array_slice( $slice, 0, (int) $copied['processed'] );
             $copied_paths = array_map( function( $record ) {
                 return is_array( $record ) ? (string) ( $record['path'] ?? '' ) : (string) $record;
-            }, $slice );
+            }, $processed_slice );
             $baseline = $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) );
             $stored = $this->fs->merge_file_baseline( $baseline, $env['staging_dir'], $copied_paths );
             if ( is_wp_error( $stored ) ) {
@@ -583,8 +596,8 @@ class StageBridge_Push {
             }
             update_option( 'stagebridge_push_file_baseline', $stored, false );
 
-            $job['files_copy_offset'] = $offset + count( $slice );
-            $job['report']['files_copied'] += (int) $copied;
+            $job['files_copy_offset'] = $offset + (int) $copied['processed'];
+            $job['report']['files_copied'] += (int) $copied['copied'];
             $total = max( 1, (int) ( $job['files_copy_total'] ?? 0 ) );
             $done  = min( $total, (int) $job['files_copy_offset'] );
             $phase_pct = (int) round( ( $done / $total ) * 100 );
@@ -746,6 +759,16 @@ class StageBridge_Push {
         $job['generated_excludes'] = $excludes;
         $job['file_inventory_fast_path'] = $using_inventory;
         $job['file_inventory_deleted_paths'] = $using_inventory ? (array) $inventory_delta['deleted_paths'] : array();
+        $large_files = $this->fs->get_skipped_large_files();
+        $job['report']['large_files_skipped'] = (int) $large_files['count'];
+        $job['report']['large_files_skipped_size'] = (int) $large_files['size'];
+        if ( ! empty( $large_files['count'] ) ) {
+            StageBridge_Progress::log(
+                (int) $large_files['count'] . ' large file(s) omitted from push by default (' . $this->fs->format_size( (int) $large_files['size'] ) . ').',
+                'warning',
+                'push'
+            );
+        }
         if ( $job['files_copy_total'] > 0 ) {
             $planned_records = $this->fs->create_planned_file_records(
                 $env['staging_dir'],
@@ -954,13 +977,15 @@ class StageBridge_Push {
                 if ( is_wp_error( $heartbeat ) ) {
                     throw new RuntimeException( $heartbeat->get_error_message() );
                 }
-            }
+            },
+            new StageBridge_Request_Budget(),
+            true
         );
         if ( is_wp_error( $copied ) ) {
             return $copied;
         }
-        $job['report']['generated_files_copied'] = (int) ( $job['report']['generated_files_copied'] ?? 0 ) + (int) $copied;
-        $job['generated_done_count'] += count( $slice );
+        $job['report']['generated_files_copied'] = (int) ( $job['report']['generated_files_copied'] ?? 0 ) + (int) $copied['copied'];
+        $job['generated_done_count'] += (int) $copied['processed'];
 
         $total     = max( 1, (int) ( $job['generated_total'] ?? 0 ) );
         $done      = min( $total, (int) ( $job['generated_done_count'] ?? 0 ) );

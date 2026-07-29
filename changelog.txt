@@ -1,6 +1,19 @@
 StageBridge Changelog
 =======================
 
+1.7.3
+-----
+* Made clone, sync, push, backup, restore, and database export use shorter resumable work steps.
+* Added adaptive retries and server-friendly file and database batch sizing.
+* Added configurable large-file and large-table thresholds with explicit administrator opt-ins.
+* Kept essential WordPress tables selected regardless of configured table-size limits.
+* Remembered operation-specific file and table choices.
+* Added clone table selection and omission details in backup manifests.
+* Made file backups adapt to elapsed time, source bytes, and observed throughput.
+* Avoided recompressing media and archive formats that are already compressed.
+* Added bounded multipart ZIP backups and resumable cross-part restoration.
+* Kept existing single-ZIP backups restorable.
+
 1.7.2
 -----
 * Speeds up Smart Push and sync by using persistent file inventory caches, baseline-aware database planning, and cheaper file-change checks.

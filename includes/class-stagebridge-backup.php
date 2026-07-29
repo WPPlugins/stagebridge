@@ -11,7 +11,7 @@
  *   2. backup_chunk()  — called repeatedly; processes one batch, returns progress
  *   3. backup_finish() — resumable final phases for DB export, manifest, cleanup
  *
- * DB-only backups still run in a single call (SQL export is fast).
+ * Database export is also checkpointed across short requests.
  */
 
 if ( ! defined( 'ABSPATH' ) ) exit;
@@ -21,6 +21,10 @@ class StageBridge_Backup {
     /** Files processed per chunk. Keep conservative for shared hosting. */
     const CHUNK_SIZE = 150;
     const DB_CHUNK_SIZE = 300;
+    const DEFAULT_ARCHIVE_PART_BYTES = 268435456;
+    const DEFAULT_REQUEST_BYTES      = 67108864;
+    const MIN_REQUEST_BYTES          = 8388608;
+    const MAX_REQUEST_BYTES          = 268435456;
 
     /** Transient TTL for job state (2 hours). */
     const JOB_TTL = 7200;
@@ -62,8 +66,11 @@ class StageBridge_Backup {
      *
      * @return array|WP_Error  { job_id, total_files, backup_id, type, needs_db }
      */
-    public function backup_init( $type = 'full', $label = '', $source = 'production', $excluded_paths = array(), $selected_tables = null ) {
+    public function backup_init( $type = 'full', $label = '', $source = 'production', $excluded_paths = array(), $selected_tables = null, $include_large_files = false, $include_large_tables = false ) {
         global $wpdb;
+
+        $include_large_files = (bool) $include_large_files;
+        $this->fs->configure_large_file_policy( $include_large_files );
 
         $timestamp  = gmdate( 'Ymd-His' );
         $backup_id  = $this->unique_backup_id( $source . '-' . $type . '-' . $timestamp );
@@ -83,9 +90,17 @@ class StageBridge_Backup {
         $default_excluded_tables = array();
         if ( $needs_db && null === $selected_tables ) {
             $all_tables              = $this->db->get_tables( $db_prefix );
-            $selected_tables         = $this->db->get_default_backup_tables( $db_prefix );
+            $selected_tables         = $this->db->get_default_backup_tables( $db_prefix, (bool) $include_large_tables );
             $default_excluded_tables = array_values( array_diff( $all_tables, $selected_tables ) );
         }
+        $large_tables = $needs_db && is_array( $selected_tables )
+            ? $this->db->get_large_table_omissions( $db_prefix, $selected_tables )
+            : array(
+                'count' => 0,
+                'size' => 0,
+                'threshold' => StageBridge_Database::get_large_table_threshold(),
+                'examples' => array(),
+            );
 
         $needs_db_export = $needs_db && ! ( is_array( $selected_tables ) && empty( $selected_tables ) );
 
@@ -116,8 +131,15 @@ class StageBridge_Backup {
         StageBridge_Progress::log( "Backup initialising: {$backup_id}", 'info', 'backup' );
         if ( ! empty( $default_excluded_tables ) ) {
             StageBridge_Progress::log(
-                count( $default_excluded_tables ) . ' operational log/cache table(s) excluded by default.',
+                count( $default_excluded_tables ) . ' operational, log/cache, or large table(s) excluded by default.',
                 'info',
+                'backup'
+            );
+        }
+        if ( ! empty( $large_tables['count'] ) ) {
+            StageBridge_Progress::log(
+                (int) $large_tables['count'] . ' large database table(s) omitted from backup by default (' . $this->fs->format_size( (int) $large_tables['size'] ) . ').',
+                'warning',
                 'backup'
             );
         }
@@ -125,6 +147,12 @@ class StageBridge_Backup {
         $file_list    = array();
         $list_path    = '';
         $total_files  = 0;
+        $large_files  = array(
+            'count'     => 0,
+            'size'      => 0,
+            'threshold' => StageBridge_Filesystem::get_large_file_threshold(),
+            'examples'  => array(),
+        );
         if ( $needs_files ) {
             if ( ! class_exists( 'ZipArchive' ) ) {
                 $error = new WP_Error(
@@ -148,7 +176,15 @@ class StageBridge_Backup {
             }
             $file_list = $result;
             $total_files = count( $file_list );
+            $large_files = $this->fs->get_skipped_large_files();
             StageBridge_Progress::log( $total_files . ' files to compress.', 'info', 'backup' );
+            if ( ! empty( $large_files['count'] ) ) {
+                StageBridge_Progress::log(
+                    (int) $large_files['count'] . ' large file(s) omitted from backup by default (' . $this->fs->format_size( (int) $large_files['size'] ) . ').',
+                    'warning',
+                    'backup'
+                );
+            }
         }
 
         if ( $needs_files ) {
@@ -175,7 +211,13 @@ class StageBridge_Backup {
             'file_list_path'  => $list_path,
             'total_files'     => $total_files,
             'done_files'      => 0,
-            'zip_path'        => $backup_dir . '/files.zip',
+            'zip_path'        => $backup_dir . '/files-00001.zip',
+            'archive_parts'   => array(),
+            'archive_part'    => 1,
+            'part_source_bytes' => 0,
+            'request_bytes'   => self::DEFAULT_REQUEST_BYTES,
+            'bytes_processed' => 0,
+            'stored_files'    => 0,
             'files_size'      => 0,
             'files_done'      => false,
             'db_done'         => ! $needs_db_export,
@@ -183,6 +225,10 @@ class StageBridge_Backup {
             'db_files'        => array(),
             'db_export_state' => array(),
             'selected_tables' => $selected_tables, // null = all tables
+            'include_large_files' => $include_large_files,
+            'large_files_omitted' => $large_files,
+            'include_large_tables' => (bool) $include_large_tables,
+            'large_tables_omitted' => $large_tables,
             'finish_stage'    => $needs_db_export ? 'db' : 'manifest',
             'manifest'        => array(),
             'completed'       => false,
@@ -205,6 +251,8 @@ class StageBridge_Backup {
             'needs_db'         => $needs_db,
             'needs_db_export'  => $needs_db_export,
             'phase_labels'     => $this->get_backup_phase_labels( $job ),
+            'large_files_omitted' => $large_files,
+            'large_tables_omitted' => $large_tables,
         );
     }
 
@@ -230,7 +278,7 @@ class StageBridge_Backup {
             return array( 'files_done' => true, 'done_files' => $job['done_files'], 'total_files' => $job['total_files'] );
         }
 
-        $offset = $job['done_files'];
+        $offset = (int) $job['done_files'];
         $batch_size = $this->get_chunk_size( $batch_size );
         $slice = $this->fs->read_file_list_slice( $job['file_list_path'] ?? '', $offset, $batch_size );
         if ( is_wp_error( $slice ) ) {
@@ -256,28 +304,79 @@ class StageBridge_Backup {
             return new WP_Error( 'backup_dir', 'Cannot create backup directory.' );
         }
 
-        $zip_path = $job['zip_path'] ?? ( $job['backup_dir'] . '/files.zip' );
-        $zip = new ZipArchive();
-        $mode = 0 === (int) $offset ? ZipArchive::CREATE | ZipArchive::OVERWRITE : ZipArchive::CREATE;
-        $rc = $zip->open( $zip_path, $mode );
-        if ( true !== $rc ) {
-            return new WP_Error( 'zip_open', 'Cannot open backup ZIP for writing. Error code: ' . $rc );
+        $part_number = max( 1, (int) ( $job['archive_part'] ?? 1 ) );
+        $zip_path    = $this->get_archive_part_path( $job['backup_dir'], $part_number );
+        $zip         = $this->open_backup_archive_part( $zip_path );
+        if ( is_wp_error( $zip ) ) {
+            return $zip;
         }
 
-        $errors = array();
-        $missing = 0;
+        $errors           = array();
+        $missing          = 0;
+        $processed        = 0;
+        $processed_bytes  = 0;
+        $stored_files     = 0;
+        $part_bytes       = max( 0, (int) ( $job['part_source_bytes'] ?? 0 ) );
+        $part_limit       = $this->get_archive_part_size();
+        $request_limit    = $this->get_backup_request_byte_limit( $job );
+        $budget           = new StageBridge_Request_Budget();
         foreach ( $slice as $real_path ) {
-            if ( ! file_exists( $real_path ) ) { $missing++; continue; }
+            if (
+                $processed > 0 &&
+                ( $budget->should_yield( $processed ) || $processed_bytes >= $request_limit )
+            ) {
+                break;
+            }
+            $resolved_path = realpath( $real_path );
+            if ( false === $resolved_path || ! is_file( $resolved_path ) ) {
+                $missing++;
+                $processed++;
+                continue;
+            }
+            $real_path = $resolved_path;
+            $file_size = max( 0, (int) stagebridge_local_file_size( $real_path ) );
+            if ( $processed > 0 && $processed_bytes + $file_size > $request_limit ) {
+                break;
+            }
+            if ( $part_bytes > 0 && $part_bytes + $file_size > $part_limit ) {
+                if ( ! $zip->close() ) {
+                    return new WP_Error( 'zip_close', 'Could not finalise backup archive part ' . $part_number . '.' );
+                }
+                $this->register_archive_part( $job, $zip_path );
+                $part_number++;
+                $part_bytes = 0;
+                $zip_path   = $this->get_archive_part_path( $job['backup_dir'], $part_number );
+                $zip        = $this->open_backup_archive_part( $zip_path );
+                if ( is_wp_error( $zip ) ) {
+                    return $zip;
+                }
+            }
+
             $relative = str_replace( '\\', '/', substr( $real_path, strlen( $source_real ) + 1 ) );
             if ( ! $zip->addFile( $real_path, $relative ) ) {
                 $errors[] = $relative;
+                $processed++;
                 continue;
+            }
+            if ( $this->should_store_without_compression( $relative ) ) {
+                $stored = method_exists( $zip, 'setCompressionIndex' )
+                    ? $zip->setCompressionIndex( max( 0, $zip->numFiles - 1 ), ZipArchive::CM_STORE )
+                    : ( method_exists( $zip, 'setCompressionName' ) && $zip->setCompressionName( $relative, ZipArchive::CM_STORE ) );
+                if ( $stored ) {
+                    $stored_files++;
+                }
             }
             if ( method_exists( $zip, 'setMtimeName' ) ) {
                 $zip->setMtimeName( $relative, is_file( $real_path ) ? (int) filemtime( $real_path ) : 0 );
             }
+            $part_bytes      += $file_size;
+            $processed_bytes += $file_size;
+            $processed++;
         }
-        $zip->close();
+        if ( ! $zip->close() ) {
+            return new WP_Error( 'zip_close', 'Could not finalise backup archive part ' . $part_number . '.' );
+        }
+        $this->register_archive_part( $job, $zip_path );
 
         if ( ! empty( $errors ) ) {
             return new WP_Error(
@@ -287,8 +386,14 @@ class StageBridge_Backup {
             );
         }
 
-        $job['done_files'] += count( $slice );
-        $job['files_size']  = stagebridge_local_file_size( $zip_path );
+        $job['done_files'] += $processed;
+        $job['archive_part'] = $part_number;
+        $job['zip_path'] = $zip_path;
+        $job['part_source_bytes'] = $part_bytes;
+        $job['bytes_processed'] = (int) ( $job['bytes_processed'] ?? 0 ) + $processed_bytes;
+        $job['stored_files'] = (int) ( $job['stored_files'] ?? 0 ) + $stored_files;
+        $job['files_size'] = $this->get_archive_parts_size( $job['backup_dir'], $job['archive_parts'] ?? array() );
+        $job['request_bytes'] = $this->calculate_next_backup_request_bytes( $processed_bytes, $budget->elapsed(), $request_limit );
         $pct = $job['total_files'] > 0
             ? min( 95, (int) round( ( $job['done_files'] / $job['total_files'] ) * 90 ) + 5 )
             : 50;
@@ -302,11 +407,26 @@ class StageBridge_Backup {
         if ( $missing ) {
             StageBridge_Progress::log( "ZIP chunk: {$missing} source file(s) disappeared before compression and were omitted.", 'warning', 'backup' );
         }
+        if ( $stored_files ) {
+            StageBridge_Progress::log(
+                sprintf( 'Stored %d already-compressed file(s) without recompressing them.', $stored_files ),
+                'info',
+                'backup'
+            );
+        }
 
         // Check if this was the last chunk.
         if ( $job['done_files'] >= $job['total_files'] ) {
             $job['files_done'] = true;
-            StageBridge_Progress::log( 'File compression complete (' . $job['done_files'] . ' files).', 'info', 'backup' );
+            StageBridge_Progress::log(
+                sprintf(
+                    'File compression complete (%1$d files across %2$d archive part(s)).',
+                    $job['done_files'],
+                    count( (array) $job['archive_parts'] )
+                ),
+                'info',
+                'backup'
+            );
         }
 
         set_transient( $job_id, $job, self::JOB_TTL );
@@ -317,6 +437,9 @@ class StageBridge_Backup {
             'total_files' => $job['total_files'],
             'percent'     => $pct,
             'batch_size'  => $batch_size,
+            'bytes_processed' => $processed_bytes,
+            'request_bytes'   => $job['request_bytes'],
+            'archive_parts'   => count( (array) $job['archive_parts'] ),
         );
     }
 
@@ -414,6 +537,9 @@ class StageBridge_Backup {
                     StageBridge_Progress::log( $log_message, 'info', 'backup' );
                 } elseif ( ! empty( $result['done'] ) ) {
                     $log_message = 'Database export complete.';
+                    StageBridge_Progress::log( $log_message, 'info', 'backup' );
+                } elseif ( ! empty( $result['rows_exported'] ) ) {
+                    $log_message = $progress_label;
                     StageBridge_Progress::log( $log_message, 'info', 'backup' );
                 }
 
@@ -554,8 +680,10 @@ class StageBridge_Backup {
 
         $db_prefix = $this->get_source_prefix( $source );
 
+        $selected_tables = $this->db->get_default_backup_tables( $db_prefix, false );
+        $large_tables = $this->db->get_large_table_omissions( $db_prefix, $selected_tables );
         $sql_path = $backup_dir . '/database.sql';
-        $result   = $this->db->export_to_sql( $db_prefix, $sql_path, $this->db->get_default_backup_tables( $db_prefix ) );
+        $result   = $this->db->export_to_sql( $db_prefix, $sql_path, $selected_tables );
         if ( is_wp_error( $result ) ) {
             StageBridge_Progress::fail( $result->get_error_message() );
             return $result;
@@ -572,6 +700,7 @@ class StageBridge_Backup {
             'created_at' => current_time( 'mysql' ),
             'files'      => array_values( array_map( 'strval', (array) ( $result['files'] ?? array() ) ) ),
             'size'       => (int) ( $result['size'] ?? 0 ),
+            'large_tables_omitted' => $large_tables,
         );
         $manifest = $this->finalize_manifest_size( $backup_dir, $manifest );
         $manifest = $this->add_backup_checksums( $backup_dir, $manifest );
@@ -611,10 +740,11 @@ class StageBridge_Backup {
         }
 
         $db_prefix = $this->get_source_prefix( $source );
+        $include_large_tables = ! empty( $manifest['include_large_tables'] );
         $result = $this->db->export_to_sql(
             $db_prefix,
             trailingslashit( $dir ) . 'database-checkpoint.sql',
-            $this->db->get_default_backup_tables( $db_prefix ),
+            $this->db->get_default_backup_tables( $db_prefix, $include_large_tables ),
             $step_callback
         );
         if ( is_wp_error( $result ) ) {
@@ -706,6 +836,7 @@ class StageBridge_Backup {
 
         StageBridge_Progress::start( 'backup', 0, $progress_phase );
         StageBridge_Progress::log( "Backup started: {$backup_id}", 'info', 'backup' );
+        $this->fs->configure_large_file_policy( false );
 
         $manifest = array(
             'id'         => $backup_id,
@@ -720,10 +851,9 @@ class StageBridge_Backup {
             'size'       => 0,
         );
 
-        $zip_path = $backup_dir . '/files.zip';
-        $result   = $this->fs->zip_directory(
+        $result = $this->create_multipart_archive(
             $source_dir,
-            $zip_path,
+            $backup_dir,
             $this->fs->prepare_excludes( $source_dir, (array) get_option( 'stagebridge_excludes', array() ) ),
             function( $done, $total ) {
                 $pct = $total > 0 ? min( 80, (int) round( ( $done / $total ) * 75 ) + 5 ) : 5;
@@ -734,12 +864,25 @@ class StageBridge_Backup {
             StageBridge_Progress::fail( $result->get_error_message() );
             return $result;
         }
-        $manifest['files'][] = 'files.zip';
+        $large_files = $this->fs->get_skipped_large_files();
+        $manifest['large_files_omitted'] = $large_files;
+        if ( ! empty( $large_files['count'] ) ) {
+            StageBridge_Progress::log(
+                (int) $large_files['count'] . ' large file(s) omitted from scheduled backup by default (' . $this->fs->format_size( (int) $large_files['size'] ) . ').',
+                'warning',
+                'backup'
+            );
+        }
+        $manifest['file_archive_format'] = 'multipart-zip-v1';
+        $manifest['file_archive_parts']  = array_values( (array) ( $result['parts'] ?? array() ) );
+        $manifest['files'] = array_merge( $manifest['files'], $manifest['file_archive_parts'] );
 
         if ( 'full' === $type ) {
             StageBridge_Progress::update( 'Exporting database...', 85, 100 );
             $sql_path = $backup_dir . '/database.sql';
-            $result   = $this->db->export_to_sql( $db_prefix, $sql_path, $this->db->get_default_backup_tables( $db_prefix ) );
+            $selected_tables = $this->db->get_default_backup_tables( $db_prefix, false );
+            $manifest['large_tables_omitted'] = $this->db->get_large_table_omissions( $db_prefix, $selected_tables );
+            $result   = $this->db->export_to_sql( $db_prefix, $sql_path, $selected_tables );
             if ( is_wp_error( $result ) ) {
                 StageBridge_Progress::fail( $result->get_error_message() );
                 return $result;
@@ -748,7 +891,7 @@ class StageBridge_Backup {
             $manifest['size'] += (int) ( $result['size'] ?? 0 );
         }
 
-        $manifest['size'] += stagebridge_local_file_size( $zip_path );
+        $manifest['size'] += (int) ( $result['size'] ?? 0 );
         $manifest = $this->finalize_manifest_size( $backup_dir, $manifest );
         $manifest = $this->add_backup_checksums( $backup_dir, $manifest );
         $manifest = $this->finalize_manifest_size( $backup_dir, $manifest );
@@ -771,6 +914,167 @@ class StageBridge_Backup {
         return max( 25, min( 5000, $batch_size ) );
     }
 
+    private function get_archive_part_size() {
+        $bytes = (int) apply_filters( 'stagebridge_backup_archive_part_bytes', self::DEFAULT_ARCHIVE_PART_BYTES );
+        return max( 32 * MB_IN_BYTES, min( 2 * GB_IN_BYTES, $bytes ) );
+    }
+
+    private function get_archive_part_name( $part_number ) {
+        return sprintf( 'files-%05d.zip', max( 1, (int) $part_number ) );
+    }
+
+    private function get_archive_part_path( $backup_dir, $part_number ) {
+        return trailingslashit( $backup_dir ) . $this->get_archive_part_name( $part_number );
+    }
+
+    private function open_backup_archive_part( $path ) {
+        $archive = new ZipArchive();
+        $mode    = file_exists( $path ) ? ZipArchive::CREATE : ZipArchive::CREATE | ZipArchive::OVERWRITE;
+        $result  = $archive->open( $path, $mode );
+        if ( true !== $result ) {
+            return new WP_Error( 'zip_open', 'Cannot open backup ZIP part for writing. Error code: ' . $result );
+        }
+        return $archive;
+    }
+
+    private function register_archive_part( &$job, $path ) {
+        if ( ! file_exists( $path ) ) {
+            return;
+        }
+        $name = sanitize_file_name( basename( $path ) );
+        if ( '' === $name ) {
+            return;
+        }
+        $parts = array_values( array_unique( array_merge( (array) ( $job['archive_parts'] ?? array() ), array( $name ) ) ) );
+        natsort( $parts );
+        $job['archive_parts'] = array_values( $parts );
+    }
+
+    private function get_archive_parts_size( $backup_dir, $parts ) {
+        $size = 0;
+        foreach ( (array) $parts as $part ) {
+            $size += stagebridge_local_file_size( trailingslashit( $backup_dir ) . sanitize_file_name( (string) $part ) );
+        }
+        return $size;
+    }
+
+    private function get_backup_request_byte_limit( $job ) {
+        $bytes = (int) ( $job['request_bytes'] ?? self::DEFAULT_REQUEST_BYTES );
+        $bytes = (int) apply_filters( 'stagebridge_backup_request_byte_limit', $bytes, $job );
+        return max( self::MIN_REQUEST_BYTES, min( self::MAX_REQUEST_BYTES, $bytes ) );
+    }
+
+    private function calculate_next_backup_request_bytes( $bytes, $elapsed, $previous_limit ) {
+        $bytes          = max( 0, (int) $bytes );
+        $elapsed        = max( 0.001, (float) $elapsed );
+        $previous_limit = max( self::MIN_REQUEST_BYTES, (int) $previous_limit );
+        if ( 0 === $bytes ) {
+            return max( self::MIN_REQUEST_BYTES, (int) floor( $previous_limit * 0.75 ) );
+        }
+
+        $observed_per_second = $bytes / $elapsed;
+        $target              = (int) round( $observed_per_second * 6.0 );
+        $smoothed            = (int) round( ( $previous_limit * 0.4 ) + ( $target * 0.6 ) );
+        return max( self::MIN_REQUEST_BYTES, min( self::MAX_REQUEST_BYTES, $smoothed ) );
+    }
+
+    private function should_store_without_compression( $relative_path ) {
+        $extension = strtolower( (string) pathinfo( $relative_path, PATHINFO_EXTENSION ) );
+        return in_array(
+            $extension,
+            array(
+                '7z', 'avif', 'bz2', 'flac', 'gif', 'gz', 'heic', 'heif', 'jpeg', 'jpg',
+                'm4a', 'm4v', 'mkv', 'mov', 'mp3', 'mp4', 'ogg', 'ogv', 'pdf', 'png',
+                'rar', 'tgz', 'webm', 'webp', 'woff', 'woff2', 'xz', 'zip',
+            ),
+            true
+        );
+    }
+
+    private function create_multipart_archive( $source_dir, $backup_dir, $excludes, $progress_callback = null ) {
+        $files = $this->fs->build_file_list( $source_dir, $excludes );
+        if ( is_wp_error( $files ) ) {
+            return $files;
+        }
+
+        $source_real = realpath( rtrim( $source_dir, '/\\' ) );
+        if ( false === $source_real ) {
+            return new WP_Error( 'source_missing', 'Backup source not found or unreadable.' );
+        }
+
+        $part_limit  = $this->get_archive_part_size();
+        $part_number = 1;
+        $part_bytes  = 0;
+        $parts       = array();
+        $total       = count( $files );
+        $done        = 0;
+        $archive     = null;
+        $archive_path = '';
+
+        foreach ( $files as $real_path ) {
+            $resolved_path = realpath( $real_path );
+            if ( false === $resolved_path || ! is_file( $resolved_path ) ) {
+                $done++;
+                continue;
+            }
+            $real_path = $resolved_path;
+
+            $file_size = max( 0, (int) stagebridge_local_file_size( $real_path ) );
+            if ( $archive instanceof ZipArchive && $part_bytes > 0 && $part_bytes + $file_size > $part_limit ) {
+                if ( ! $archive->close() ) {
+                    return new WP_Error( 'zip_close', 'Could not finalise scheduled backup archive part.' );
+                }
+                $parts[] = basename( $archive_path );
+                $archive = null;
+                $part_number++;
+                $part_bytes = 0;
+            }
+
+            if ( ! ( $archive instanceof ZipArchive ) ) {
+                $archive_path = $this->get_archive_part_path( $backup_dir, $part_number );
+                $archive      = $this->open_backup_archive_part( $archive_path );
+                if ( is_wp_error( $archive ) ) {
+                    return $archive;
+                }
+            }
+
+            $relative = str_replace( '\\', '/', substr( $real_path, strlen( $source_real ) + 1 ) );
+            if ( ! $archive->addFile( $real_path, $relative ) ) {
+                $archive->close();
+                return new WP_Error( 'backup_zip_write_failed', 'Could not add file to scheduled backup: ' . $relative );
+            }
+            if ( $this->should_store_without_compression( $relative ) ) {
+                if ( method_exists( $archive, 'setCompressionIndex' ) ) {
+                    $archive->setCompressionIndex( max( 0, $archive->numFiles - 1 ), ZipArchive::CM_STORE );
+                } elseif ( method_exists( $archive, 'setCompressionName' ) ) {
+                    $archive->setCompressionName( $relative, ZipArchive::CM_STORE );
+                }
+            }
+            if ( method_exists( $archive, 'setMtimeName' ) ) {
+                $archive->setMtimeName( $relative, (int) filemtime( $real_path ) );
+            }
+
+            $part_bytes += $file_size;
+            $done++;
+            if ( is_callable( $progress_callback ) && ( 0 === $done % 100 || $done === $total ) ) {
+                call_user_func( $progress_callback, $done, $total );
+            }
+        }
+
+        if ( $archive instanceof ZipArchive ) {
+            if ( ! $archive->close() ) {
+                return new WP_Error( 'zip_close', 'Could not finalise scheduled backup archive part.' );
+            }
+            $parts[] = basename( $archive_path );
+        }
+
+        $parts = array_values( array_unique( array_map( 'sanitize_file_name', $parts ) ) );
+        return array(
+            'parts' => $parts,
+            'size'  => $this->get_archive_parts_size( $backup_dir, $parts ),
+        );
+    }
+
     private function unique_backup_id( $base_id ) {
         $base_id = sanitize_file_name( (string) $base_id );
         $candidate = $base_id;
@@ -784,7 +1088,7 @@ class StageBridge_Backup {
 
     private function normalize_db_chunk_size( $batch_size = 0 ) {
         $batch_size = $batch_size > 0 ? (int) $batch_size : self::DB_CHUNK_SIZE;
-        return max( 50, min( 5000, $batch_size ) );
+        return max( 25, min( 5000, $batch_size ) );
     }
 
     private function job_needs_db_export( $job ) {
@@ -884,7 +1188,12 @@ class StageBridge_Backup {
             'label'      => $job['label'],
             'created_at' => $job['created_at'],
             'files'      => $this->get_backup_manifest_files( $job ),
+            'file_archive_format' => 'multipart-zip-v1',
+            'file_archive_parts'  => array_values( (array) ( $job['archive_parts'] ?? array() ) ),
             'size'       => (int) ( $job['files_size'] ?? 0 ) + (int) ( $job['db_size'] ?? 0 ),
+            'large_files_omitted' => (array) ( $job['large_files_omitted'] ?? array() ),
+            'large_tables_omitted' => (array) ( $job['large_tables_omitted'] ?? array() ),
+            'include_large_tables' => ! empty( $job['include_large_tables'] ),
         );
 
         $manifest = $this->finalize_manifest_size( $job['backup_dir'], $manifest );
@@ -966,8 +1275,16 @@ class StageBridge_Backup {
 
     private function get_backup_manifest_files( $job ) {
         $files = array();
-        if ( ! empty( $job['needs_files'] ) && ! empty( $job['zip_path'] ) && file_exists( $job['zip_path'] ) ) {
-            $files[] = 'files.zip';
+        if ( ! empty( $job['needs_files'] ) ) {
+            foreach ( (array) ( $job['archive_parts'] ?? array() ) as $part ) {
+                $part = sanitize_file_name( (string) $part );
+                if ( '' !== $part && file_exists( trailingslashit( $job['backup_dir'] ) . $part ) ) {
+                    $files[] = $part;
+                }
+            }
+            if ( empty( $files ) && ! empty( $job['zip_path'] ) && file_exists( $job['zip_path'] ) ) {
+                $files[] = sanitize_file_name( basename( $job['zip_path'] ) );
+            }
         }
 
         foreach ( (array) ( $job['db_files'] ?? array() ) as $file_name ) {
@@ -978,6 +1295,26 @@ class StageBridge_Backup {
         }
 
         return array_values( array_unique( $files ) );
+    }
+
+    private function get_backup_archive_files( $backup_dir, $manifest ) {
+        $files = array();
+        foreach ( $this->get_backup_manifest_files_from_manifest( $manifest ) as $file_name ) {
+            if ( 'files.zip' !== $file_name && ! preg_match( '/^files-\d{5}\.zip$/', $file_name ) ) {
+                continue;
+            }
+            $path = trailingslashit( $backup_dir ) . $file_name;
+            if ( is_file( $path ) ) {
+                $files[] = $path;
+            }
+        }
+
+        if ( empty( $files ) && is_file( trailingslashit( $backup_dir ) . 'files.zip' ) ) {
+            $files[] = trailingslashit( $backup_dir ) . 'files.zip';
+        }
+
+        natsort( $files );
+        return array_values( $files );
     }
 
     private function get_backup_manifest_files_from_manifest( $manifest ) {
@@ -1036,6 +1373,43 @@ class StageBridge_Backup {
         return $this->fs->delete_directory( $dir );
     }
 
+    public function restore_preflight( $backup_id ) {
+        $backup_id  = sanitize_file_name( $backup_id );
+        $dir        = $this->get_backup_dir() . '/' . $backup_id;
+        $manifest_f = $dir . '/manifest.json';
+        if ( ! file_exists( $manifest_f ) ) {
+            return new WP_Error( 'not_found', 'Backup not found: ' . $backup_id );
+        }
+
+        $manifest = wp_json_file_decode( $manifest_f, array( 'associative' => true ) );
+        if ( ! is_array( $manifest ) ) {
+            return new WP_Error( 'corrupt', 'Corrupt backup manifest.' );
+        }
+
+        $source = sanitize_key( (string) ( $manifest['source'] ?? 'production' ) );
+        $source = in_array( $source, array( 'production', 'staging' ), true ) ? $source : 'production';
+        $archive_files = $this->get_backup_archive_files( $dir, $manifest );
+        $files_dir     = $dir . '/files';
+        $sql_files     = array_values( $this->get_backup_database_files( $dir, $manifest ) );
+        $has_files     = ! empty( $archive_files ) || is_dir( $files_dir );
+        $has_db    = ! empty( $sql_files );
+        $phase     = $this->get_restore_phase_plan( $has_files, $has_db );
+
+        return array(
+            'backup_id'      => $backup_id,
+            'label'          => sanitize_text_field( (string) ( $manifest['label'] ?? $backup_id ) ),
+            'type'           => sanitize_key( (string) ( $manifest['type'] ?? 'full' ) ),
+            'source'         => $source,
+            'source_label'   => ucfirst( $source ),
+            'created_at'     => sanitize_text_field( (string) ( $manifest['created_at'] ?? '' ) ),
+            'size'           => (int) ( $manifest['size'] ?? 0 ),
+            'size_formatted' => $this->fs->format_size( (int) ( $manifest['size'] ?? 0 ) ),
+            'has_files'      => $has_files,
+            'has_database'   => $has_db,
+            'phase_labels'   => $phase['labels'],
+        );
+    }
+
     public function restore_init( $backup_id, $pre_restore_backup_id = '' ) {
         $dir        = $this->get_backup_dir() . '/' . sanitize_file_name( $backup_id );
         $manifest_f = $dir . '/manifest.json';
@@ -1055,26 +1429,31 @@ class StageBridge_Backup {
         $source = in_array( $source, array( 'production', 'staging' ), true ) ? $source : 'production';
         $pre_restore_backup_id = sanitize_file_name( (string) $pre_restore_backup_id );
         $dest   = $this->get_source_dir( $source );
-        $zip    = $dir . '/files.zip';
-        $files_dir = $dir . '/files';
-        $sql_files = array_values( $this->get_backup_database_files( $dir, $manifest ) );
+        $archive_files = $this->get_backup_archive_files( $dir, $manifest );
+        $files_dir     = $dir . '/files';
+        $sql_files     = array_values( $this->get_backup_database_files( $dir, $manifest ) );
         $job_id = 'stagebridge_restore_' . wp_generate_password( 12, false );
         $operation_lock = new StageBridge_Operation_Lock();
         $operation_result = $operation_lock->acquire( 'restore_' . $source, $job_id );
         if ( is_wp_error( $operation_result ) ) {
             return $operation_result;
         }
-        $file_mode  = file_exists( $zip ) ? 'zip' : ( is_dir( $files_dir ) ? 'directory' : 'none' );
+        $file_mode  = ! empty( $archive_files ) ? 'zip' : ( is_dir( $files_dir ) ? 'directory' : 'none' );
         $file_total = 0;
+        $archive_counts = array();
         $file_list_path = '';
         if ( 'zip' === $file_mode ) {
-            $archive = new ZipArchive();
-            if ( true !== $archive->open( $zip ) ) {
-                $operation_lock->release( $job_id );
-                return new WP_Error( 'zip_open', 'Cannot open the backup ZIP.' );
+            foreach ( $archive_files as $archive_path ) {
+                $archive = new ZipArchive();
+                if ( true !== $archive->open( $archive_path ) ) {
+                    $operation_lock->release( $job_id );
+                    return new WP_Error( 'zip_open', 'Cannot open backup archive part: ' . basename( $archive_path ) );
+                }
+                $part_total = (int) $archive->numFiles;
+                $archive_counts[] = $part_total;
+                $file_total += $part_total;
+                $archive->close();
             }
-            $file_total = (int) $archive->numFiles;
-            $archive->close();
         } elseif ( 'directory' === $file_mode ) {
             $file_list = $this->fs->build_file_list( $files_dir, array() );
             if ( is_wp_error( $file_list ) ) {
@@ -1098,7 +1477,11 @@ class StageBridge_Backup {
             'source'       => $source,
             'dest'         => $dest,
             'file_mode'    => $file_mode,
-            'zip_path'     => $zip,
+            'zip_path'     => $archive_files[0] ?? '',
+            'archive_files'=> $archive_files,
+            'archive_counts'=> $archive_counts,
+            'archive_index'=> 0,
+            'archive_offset'=> 0,
             'files_dir'    => $files_dir,
             'file_list_path'=> $file_list_path,
             'file_offset'  => 0,
@@ -1339,40 +1722,68 @@ class StageBridge_Backup {
     }
 
     private function restore_zip_chunk( &$job, $limit ) {
-        $archive = new ZipArchive();
-        if ( true !== $archive->open( $job['zip_path'] ) ) {
-            return new WP_Error( 'zip_open', 'Cannot open the backup ZIP.' );
+        $archive_files = array_values( (array) ( $job['archive_files'] ?? array() ) );
+        if ( empty( $archive_files ) && ! empty( $job['zip_path'] ) ) {
+            $archive_files[] = $job['zip_path'];
         }
-        $end = min( (int) $job['file_total'], (int) $job['file_offset'] + $limit );
-        for ( $index = (int) $job['file_offset']; $index < $end; $index++ ) {
-            $name = (string) $archive->getNameIndex( $index );
-            $raw_normalized = wp_normalize_path( $name );
-            $normalized = ltrim( $raw_normalized, '/' );
-            $opsys = 0;
-            $attributes = 0;
-            $archive->getExternalAttributesIndex( $index, $opsys, $attributes );
-            $unix_mode = ( $attributes >> 16 ) & 0xF000;
-            if (
-                '' === $normalized ||
-                0 === strpos( $raw_normalized, '/' ) ||
-                preg_match( '#(^|/)\.\.(/|$)#', $normalized ) ||
-                preg_match( '#^[A-Za-z]:/#', $normalized ) ||
-                0xA000 === $unix_mode
-            ) {
-                $archive->close();
-                return new WP_Error( 'unsafe_zip_entry', 'The backup contains an unsafe ZIP path and cannot be restored.' );
+
+        $budget    = new StageBridge_Request_Budget();
+        $processed = 0;
+        while ( $processed < $limit && (int) $job['file_offset'] < (int) $job['file_total'] ) {
+            $archive_index = max( 0, (int) ( $job['archive_index'] ?? 0 ) );
+            $archive_path  = $archive_files[ $archive_index ] ?? '';
+            if ( '' === $archive_path ) {
+                return new WP_Error( 'zip_part_missing', 'A multipart backup archive is missing.' );
             }
-            if ( $this->is_stagebridge_plugin_relative_path( $normalized ) ) {
+
+            $archive = new ZipArchive();
+            if ( true !== $archive->open( $archive_path ) ) {
+                return new WP_Error( 'zip_open', 'Cannot open backup archive part: ' . basename( $archive_path ) );
+            }
+
+            $part_offset = max( 0, (int) ( $job['archive_offset'] ?? 0 ) );
+            $part_total  = (int) $archive->numFiles;
+            while ( $part_offset < $part_total && $processed < $limit ) {
+                if ( $budget->should_yield( $processed ) ) {
+                    $archive->close();
+                    return true;
+                }
+
+                $name           = (string) $archive->getNameIndex( $part_offset );
+                $raw_normalized = wp_normalize_path( $name );
+                $normalized     = ltrim( $raw_normalized, '/' );
+                $opsys          = 0;
+                $attributes     = 0;
+                $archive->getExternalAttributesIndex( $part_offset, $opsys, $attributes );
+                $unix_mode = ( $attributes >> 16 ) & 0xF000;
+                if (
+                    '' === $normalized ||
+                    0 === strpos( $raw_normalized, '/' ) ||
+                    preg_match( '#(^|/)\.\.(/|$)#', $normalized ) ||
+                    preg_match( '#^[A-Za-z]:/#', $normalized ) ||
+                    0xA000 === $unix_mode
+                ) {
+                    $archive->close();
+                    return new WP_Error( 'unsafe_zip_entry', 'The backup contains an unsafe ZIP path and cannot be restored.' );
+                }
+
+                if ( ! $this->is_stagebridge_plugin_relative_path( $normalized ) && ! $archive->extractTo( $job['dest'], array( $name ) ) ) {
+                    $archive->close();
+                    return new WP_Error( 'zip_extract', 'Could not restore file: ' . $normalized );
+                }
+
+                $part_offset++;
+                $job['archive_offset'] = $part_offset;
                 $job['file_offset']++;
-                continue;
+                $processed++;
             }
-            if ( ! $archive->extractTo( $job['dest'], array( $name ) ) ) {
-                $archive->close();
-                return new WP_Error( 'zip_extract', 'Could not restore file: ' . $normalized );
+
+            $archive->close();
+            if ( $part_offset >= $part_total ) {
+                $job['archive_index'] = $archive_index + 1;
+                $job['archive_offset'] = 0;
             }
-            $job['file_offset']++;
         }
-        $archive->close();
         return true;
     }
 
@@ -1382,7 +1793,12 @@ class StageBridge_Backup {
             return $slice;
         }
         $source_root = trailingslashit( wp_normalize_path( $job['files_dir'] ) );
+        $budget      = new StageBridge_Request_Budget();
+        $processed   = 0;
         foreach ( $slice as $source ) {
+            if ( $budget->should_yield( $processed ) ) {
+                break;
+            }
             $real = realpath( $source );
             if ( false === $real || 0 !== strpos( wp_normalize_path( $real ), $source_root ) ) {
                 return new WP_Error( 'restore_source_invalid', 'A legacy backup file path is invalid.' );
@@ -1390,6 +1806,7 @@ class StageBridge_Backup {
             $relative = substr( wp_normalize_path( $real ), strlen( $source_root ) );
             if ( $this->is_stagebridge_plugin_relative_path( $relative ) ) {
                 $job['file_offset']++;
+                $processed++;
                 continue;
             }
             $copied = $this->fs->copy_file_preserving_mtime( $real, trailingslashit( $job['dest'] ) . $relative, $job['dest'] );
@@ -1397,6 +1814,7 @@ class StageBridge_Backup {
                 return is_wp_error( $copied ) ? $copied : new WP_Error( 'restore_copy_failed', 'Could not restore file: ' . $relative );
             }
             $job['file_offset']++;
+            $processed++;
         }
         return true;
     }
@@ -1442,11 +1860,11 @@ class StageBridge_Backup {
             $source = 'production';
         }
 
-        $dest      = $this->get_source_dir( $source );
-        $files_dir = $dir . '/files';
-        $zip       = $dir . '/files.zip';
-        $sql_files = $this->get_backup_database_files( $dir, $manifest );
-        $has_files = is_dir( $files_dir ) || file_exists( $zip );
+        $dest          = $this->get_source_dir( $source );
+        $files_dir     = $dir . '/files';
+        $archive_files = $this->get_backup_archive_files( $dir, $manifest );
+        $sql_files     = $this->get_backup_database_files( $dir, $manifest );
+        $has_files     = is_dir( $files_dir ) || ! empty( $archive_files );
         $has_db    = ! empty( $sql_files );
         $phase     = $this->get_restore_phase_plan( $has_files, $has_db );
         $restore_owner = 'restore_' . wp_generate_password( 12, false );
@@ -1489,10 +1907,12 @@ class StageBridge_Backup {
             StageBridge_Progress::log( 'Files restored.', 'info', 'restore' );
         }
 
-        if ( file_exists( $zip ) ) {
-            StageBridge_Progress::update( 'Restoring files...', 10, 100 );
-            $r = $this->fs->unzip( $zip, $dest );
-            if ( is_wp_error( $r ) ) { StageBridge_Progress::fail( $r->get_error_message() ); return $r; }
+        if ( ! empty( $archive_files ) ) {
+            foreach ( $archive_files as $archive_file ) {
+                StageBridge_Progress::update( 'Restoring files from ' . basename( $archive_file ) . '...', 10, 100 );
+                $r = $this->fs->unzip( $archive_file, $dest );
+                if ( is_wp_error( $r ) ) { StageBridge_Progress::fail( $r->get_error_message() ); return $r; }
+            }
             StageBridge_Progress::log( 'Files restored.', 'info', 'restore' );
         }
 

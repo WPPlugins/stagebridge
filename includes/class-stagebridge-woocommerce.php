@@ -164,6 +164,8 @@ class StageBridge_WooCommerce {
             '_backorders',
             '_low_stock_amount',
             'total_sales',
+            '_edit_lock',
+            '_edit_last',
         );
     }
 

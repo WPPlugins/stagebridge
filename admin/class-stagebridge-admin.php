@@ -29,6 +29,9 @@ class StageBridge_Admin {
             'stagebridge_clone_abort',
             'stagebridge_operation_preview',
             'stagebridge_operation_kill',
+            'stagebridge_sync_files_init',
+            'stagebridge_sync_files_step',
+            'stagebridge_sync_files_abort',
             'stagebridge_sync',
             'stagebridge_push_request',
             'stagebridge_push_resume_status',
@@ -41,6 +44,7 @@ class StageBridge_Admin {
             'stagebridge_backup_abort',
             'stagebridge_backup_create',
             'stagebridge_backup_restore',
+            'stagebridge_backup_restore_preflight',
             'stagebridge_backup_restore_init',
             'stagebridge_backup_restore_step',
             'stagebridge_backup_restore_abort',
@@ -48,6 +52,7 @@ class StageBridge_Admin {
             'stagebridge_backup_delete_bulk',
             'stagebridge_delete_staging',
             'stagebridge_save_settings',
+            'stagebridge_save_selection_preferences',
             'stagebridge_clear_logs',
             'stagebridge_get_status',
             'stagebridge_staging_diagnostic',
@@ -309,6 +314,11 @@ class StageBridge_Admin {
         $rel_path  = $this->post_text( 'path' );
         $source    = $this->post_text( 'source', 'production' );
         $context   = $this->post_key( 'context' );
+        $preference_context = $this->normalize_selection_context(
+            $this->post_key( 'preference_context' ),
+            $source
+        );
+        $selection_preferences = $this->get_selection_preferences( $preference_context );
         $abs_base  = realpath( $this->get_source_base_path( $source ) );
         $full_path = $rel_path
             ? realpath( $abs_base . DIRECTORY_SEPARATOR . ltrim( $rel_path, '/\\' ) )
@@ -333,6 +343,8 @@ class StageBridge_Admin {
         $is_root       = ( '' === $rel_path );
         $backups_rel   = StageBridge_Backup::get_backup_relative_path();
         $staging_slug  = get_option( 'stagebridge_staging_slug', 'staging' );
+        $large_file_context = in_array( $context, array( 'backup', 'clone', 'sync', 'push' ), true );
+        $large_file_threshold = StageBridge_Filesystem::get_large_file_threshold();
 
         $entries = is_readable( $full_path ) ? scandir( $full_path ) : false;
         if ( false === $entries ) {
@@ -369,6 +381,9 @@ class StageBridge_Admin {
             if ( ! is_dir( $item_full ) && preg_match( '/\.(zip|tar|tar\.gz|tgz|gz|sql|sql\.gz|wpress|log)$/i', $entry ) ) {
                 $default_checked = false;
             }
+            if ( $this->is_remembered_path_excluded( $item_rel, $selection_preferences['excluded_paths'] ) ) {
+                $default_checked = false;
+            }
 
             if ( is_dir( $item_full ) ) {
                 $children = is_readable( $item_full ) ? scandir( $item_full ) : false;
@@ -382,11 +397,13 @@ class StageBridge_Admin {
                     'default_checked' => $default_checked,
                 );
             } else {
+                $file_size = is_file( $item_full ) ? (int) filesize( $item_full ) : 0;
                 $files[] = array(
                     'name'            => $entry,
                     'rel'             => $item_rel,
                     'type'            => 'file',
-                    'size'            => is_file( $item_full ) ? (int) filesize( $item_full ) : 0,
+                    'size'            => $file_size,
+                    'is_large'        => $large_file_context && $file_size >= $large_file_threshold,
                     'default_checked' => $default_checked,
                 );
             }
@@ -406,11 +423,21 @@ class StageBridge_Admin {
                 (array) get_option( 'stagebridge_excludes', array() ),
                 array_merge( array( $staging_slug, $backups_rel ), stagebridge_runtime_exclude_paths() )
             ) );
-            $summary = $this->get_source_file_summary( $abs_base, $summary_excludes );
+            $summary = $this->get_source_file_summary(
+                $abs_base,
+                $summary_excludes,
+                $large_file_context ? $large_file_threshold : 0
+            );
             $response['summary'] = array(
                 'file_count' => $summary['file_count'],
                 'total_size' => $summary['total_size'],
                 'total_size_formatted' => $fs->format_size( $summary['total_size'] ),
+                'large_file_count' => $summary['large_file_count'],
+                'large_file_size' => $summary['large_file_size'],
+                'large_file_size_formatted' => $fs->format_size( $summary['large_file_size'] ),
+                'large_file_threshold' => $large_file_threshold,
+                'large_file_threshold_formatted' => $fs->format_size( $large_file_threshold ),
+                'large_file_examples' => $summary['large_file_examples'],
             );
         }
 
@@ -429,11 +456,42 @@ class StageBridge_Admin {
         global $wpdb;
         $source = $this->post_text( 'source', 'production' );
         $prefix = $this->get_source_db_prefix( $source );
+        $preference_context = $this->normalize_selection_context(
+            $this->post_key( 'preference_context' ),
+            $source
+        );
+        $selection_preferences = $this->get_selection_preferences( $preference_context );
+        $remembered_excluded = array_fill_keys(
+            array_map( 'strval', (array) $selection_preferences['excluded_table_suffixes'] ),
+            true
+        );
 
         $db     = new StageBridge_Database();
         $tables = $db->get_table_info( $prefix );
+        $large_count = 0;
+        $large_size  = 0;
+        foreach ( $tables as &$table ) {
+            $name   = (string) ( $table['name'] ?? '' );
+            $suffix = 0 === strpos( $name, $prefix ) ? substr( $name, strlen( $prefix ) ) : $name;
+            $base_default = ! empty( $table['default_selected'] ) && ! isset( $remembered_excluded[ $suffix ] );
+            $size_policy_applies = ! empty( $table['is_large'] ) && empty( $table['is_essential'] );
+            $table['base_default_selected'] = $base_default;
+            $table['remembered_excluded']   = isset( $remembered_excluded[ $suffix ] );
+            $table['default_selected']      = $base_default && ! $size_policy_applies;
+            if ( $size_policy_applies ) {
+                $large_count++;
+                $large_size += (int) ( $table['size'] ?? 0 );
+            }
+        }
+        unset( $table );
 
-        wp_send_json_success( array( 'tables' => $tables, 'prefix' => $prefix ) );
+        wp_send_json_success( array(
+            'tables' => $tables,
+            'prefix' => $prefix,
+            'large_table_count' => $large_count,
+            'large_table_size' => $large_size,
+            'large_table_threshold' => StageBridge_Database::get_large_table_threshold(),
+        ) );
     }
 
     // ----------------------------------------------------------------
@@ -466,6 +524,11 @@ class StageBridge_Admin {
                     'staging_url_mode' => $this->post_text( 'staging_url_mode', 'subdirectory' ),
                     'staging_subdomain' => $this->post_text( 'staging_subdomain', 'staging' ),
                     'excluded_paths' => $excluded_paths,
+                    'selected_tables' => '' !== $this->post_text( 'selected_tables' )
+                        ? $this->post_json_array( 'selected_tables' )
+                        : null,
+                    'include_large_files' => $this->post_bool( 'include_large_files' ),
+                    'include_large_tables' => $this->post_bool( 'include_large_tables' ),
                 ) );
                 $this->send_result( $result, 'Clone initialised.', true );
                 break;
@@ -502,7 +565,9 @@ class StageBridge_Admin {
                 $result = $this->operation_preview(
                     $this->post_text( 'operation', 'sync' ),
                     $excluded_paths,
-                    $selected_tables
+                    $selected_tables,
+                    $this->post_bool( 'include_large_files' ),
+                    $this->post_bool( 'include_large_tables' )
                 );
                 $this->send_result( $result, 'Preview ready.', true );
                 break;
@@ -525,9 +590,35 @@ class StageBridge_Admin {
                     $this->post_bool( 'backup_first' ),
                     $excluded_paths,
                     $selected_tables,
-                    $this->post_text( 'pre_backup_id' )
+                    $this->post_text( 'pre_backup_id' ),
+                    $this->post_text( 'file_job_id' ),
+                    $this->post_bool( 'include_large_files' )
                 );
                 $this->send_result( $result, 'Production synced to staging.', true );
+                break;
+
+            case 'sync_files_init':
+                $sync   = new StageBridge_Sync();
+                $result = $sync->prepare_file_job(
+                    $this->post_json_array( 'excluded_paths' ),
+                    $this->post_bool( 'include_large_files' )
+                );
+                $this->send_result( $result, 'Sync file transfer prepared.', true );
+                break;
+
+            case 'sync_files_step':
+                $sync   = new StageBridge_Sync();
+                $result = $sync->step_file_job(
+                    $this->post_text( 'job_id' ),
+                    $this->post_int( 'batch_size' )
+                );
+                $this->send_result( $result, 'Sync file batch complete.', true );
+                break;
+
+            case 'sync_files_abort':
+                $sync   = new StageBridge_Sync();
+                $result = $sync->abort_file_job( $this->post_text( 'job_id' ) );
+                $this->send_result( $result, 'Incomplete sync file transfer cleaned up.', true );
                 break;
 
             case 'push_request':
@@ -556,6 +647,8 @@ class StageBridge_Admin {
                     'selected_tables' => $selected_tables,
                     'force_overwrite' => $this->post_bool( 'force_overwrite' ),
                     'include_live_store_data' => $this->post_bool( 'include_live_store_data' ),
+                    'include_large_files' => $this->post_bool( 'include_large_files' ),
+                    'include_large_tables' => $this->post_bool( 'include_large_tables' ),
                     'skip_pre_backup' => $this->post_bool( 'skip_pre_backup' ),
                     'pre_backup_id'   => $this->post_text( 'pre_backup_id' ),
                     'pre_backup_dir'  => $this->post_text( 'pre_backup_dir' ),
@@ -591,7 +684,9 @@ class StageBridge_Admin {
                     $this->post_text( 'backup_label' ),
                     $this->post_text( 'backup_source', 'production' ),
                     $excluded_paths,
-                    $selected_tables
+                    $selected_tables,
+                    $this->post_bool( 'include_large_files' ),
+                    $this->post_bool( 'include_large_tables' )
                 );
                 $this->send_result( $result, 'Backup initialised.', true );
                 break;
@@ -649,6 +744,12 @@ class StageBridge_Admin {
                     $this->post_text( 'pre_restore_backup_id' )
                 );
                 $this->send_result( $result, 'Restore initialised.', true );
+                break;
+
+            case 'backup_restore_preflight':
+                $backup = new StageBridge_Backup();
+                $result = $backup->restore_preflight( $this->post_text( 'backup_id' ) );
+                $this->send_result( $result, 'Restore preflight ready.', true );
                 break;
 
             case 'backup_restore_step':
@@ -732,6 +833,11 @@ class StageBridge_Admin {
             case 'save_settings':
                 $result = $this->save_settings();
                 $this->send_result( $result, 'Settings saved.' );
+                break;
+
+            case 'save_selection_preferences':
+                $result = $this->save_selection_preferences();
+                $this->send_result( $result, 'Selection preferences saved.' );
                 break;
 
             case 'clear_logs':
@@ -1112,11 +1218,14 @@ class StageBridge_Admin {
         return 'wp_';
     }
 
-    private function get_source_file_summary( $base_path, $excludes ) {
+    private function get_source_file_summary( $base_path, $excludes, $large_file_threshold = 0 ) {
         $base_path = realpath( $base_path );
         $summary = array(
             'file_count' => 0,
             'total_size' => 0,
+            'large_file_count' => 0,
+            'large_file_size' => 0,
+            'large_file_examples' => array(),
         );
 
         if ( ! $base_path || ! is_dir( $base_path ) ) {
@@ -1135,8 +1244,19 @@ class StageBridge_Admin {
                 $rel  = strpos( $real, $base ) === 0 ? substr( $real, strlen( $base ) ) : basename( $real );
                 if ( $this->is_excluded_rel_path( $rel, $excludes ) ) continue;
 
+                $file_size = (int) $file->getSize();
                 $summary['file_count']++;
-                $summary['total_size'] += (int) $file->getSize();
+                $summary['total_size'] += $file_size;
+                if ( $large_file_threshold > 0 && $file_size >= $large_file_threshold ) {
+                    $summary['large_file_count']++;
+                    $summary['large_file_size'] += $file_size;
+                    if ( count( $summary['large_file_examples'] ) < 8 ) {
+                        $summary['large_file_examples'][] = array(
+                            'path' => $rel,
+                            'size' => $file_size,
+                        );
+                    }
+                }
             }
         } catch ( Exception $e ) {
             StageBridge_Logger::log( 'Could not calculate file summary: ' . $e->getMessage(), 'warning', 'admin' );
@@ -1168,7 +1288,7 @@ class StageBridge_Admin {
         return false;
     }
 
-    private function operation_preview( $operation, $excluded_paths = array(), $selected_tables = null ) {
+    private function operation_preview( $operation, $excluded_paths = array(), $selected_tables = null, $include_large_files = false, $include_large_tables = false ) {
         $is_staging = defined( 'STAGEBRIDGE_IS_STAGING' ) && STAGEBRIDGE_IS_STAGING;
         if ( ! $is_staging && ! get_option( 'stagebridge_staging_exists', false ) ) {
             return new WP_Error( 'no_staging', 'No staging environment found.' );
@@ -1189,6 +1309,7 @@ class StageBridge_Admin {
         $woocommerce   = StageBridge_WooCommerce::get_summary( $is_push ? $dest_prefix : $source_prefix );
 
         $fs = new StageBridge_Filesystem();
+        $fs->configure_large_file_policy( (bool) $include_large_files );
         $excludes = $fs->prepare_excludes( $source_dir, array_merge(
             (array) get_option( 'stagebridge_excludes', array() ),
             (array) $excluded_paths,
@@ -1205,44 +1326,22 @@ class StageBridge_Admin {
 
         $db = new StageBridge_Database();
 
-        $files = $fs->preview_directory_changes( $source_dir, $dest_dir, $excludes, ! $is_push );
-        if ( is_wp_error( $files ) ) return $files;
         if ( $is_push ) {
-            $baseline = get_option( 'stagebridge_push_file_baseline', array() );
-            $baseline_files = $fs->read_file_baseline( $baseline );
-            $file_plan = $fs->build_changed_file_plan( $source_dir, $dest_dir, $baseline_files, $excludes, 'push', false );
-            if ( ! is_wp_error( $file_plan ) ) {
-                $conflict_examples = array_map(
-                    static function( $path ) {
-                        return array(
-                            'type' => 'conflict',
-                            'path' => $path,
-                        );
-                    },
-                    array_slice( (array) $file_plan['conflict_paths'], 0, 12 )
-                );
-
-                $files['execution_plan'] = array(
-                    'checked'         => (int) $file_plan['checked'],
-                    'copy'            => count( $file_plan['copy_paths'] ),
-                    'conflicts'       => count( $file_plan['conflict_paths'] ),
-                    'production_only' => count( $file_plan['production_only_paths'] ),
-                    'copy_examples'   => array_slice( $file_plan['copy_paths'], 0, 12 ),
-                    'conflict_examples'=> array_slice( $file_plan['conflict_paths'], 0, 12 ),
-                );
-                $files['conflicts'] = array(
-                    'baseline_available' => ! empty( $file_plan['baseline_available'] ),
-                    'both_changed'       => count( $file_plan['conflict_paths'] ),
-                    'examples'           => $conflict_examples,
-                );
-            }
+            $files = $this->operation_preview_push_files( $fs, $source_dir, $dest_dir, $excludes );
+            if ( is_wp_error( $files ) ) return $files;
+        } else {
+            $files = $fs->preview_directory_changes( $source_dir, $dest_dir, $excludes, true );
+            if ( is_wp_error( $files ) ) return $files;
         }
+        $large_files = $fs->get_skipped_large_files();
 
         if ( is_array( $selected_tables ) && empty( $selected_tables ) ) {
             $table_total = 0;
             $changed_tables = array();
         } else {
-            $tables = null === $selected_tables ? $db->get_tables( $source_prefix ) : (array) $selected_tables;
+            $tables = null === $selected_tables
+                ? $db->get_default_backup_tables( $source_prefix, (bool) $include_large_tables )
+                : (array) $selected_tables;
             if ( $is_push ) {
                 $tables = StageBridge_WooCommerce::filter_core_operational_tables( $tables, $source_prefix );
                 if ( ! empty( $woocommerce['detected'] ) ) {
@@ -1280,7 +1379,201 @@ class StageBridge_Admin {
                 'untracked' => count( (array) ( $db_plan['untracked_tables'] ?? array() ) ),
             ),
             'woocommerce' => $woocommerce,
+            'large_files' => $large_files,
         );
+    }
+
+    private function operation_preview_push_files( $fs, $source_dir, $dest_dir, $excludes ) {
+        $baseline_option = get_option( 'stagebridge_push_file_baseline', array() );
+        $baseline_files  = $fs->read_file_baseline( $baseline_option );
+        $inventory_delta = null;
+        $relative_roots  = array();
+        $using_inventory = false;
+
+        $previous_inventory = $fs->read_file_inventory( get_option( 'stagebridge_staging_file_inventory', array() ) );
+        if ( ! empty( $previous_inventory ) ) {
+            $inventory_delta = $fs->build_file_inventory_delta( $source_dir, $previous_inventory, $excludes );
+            if ( ! is_wp_error( $inventory_delta ) ) {
+                $using_inventory = true;
+                $relative_roots  = (array) ( $inventory_delta['changed_paths'] ?? array() );
+            }
+        }
+
+        if ( $using_inventory && empty( $relative_roots ) ) {
+            $file_plan = array(
+                'baseline_available'    => ! empty( $baseline_files ),
+                'checked'               => (int) ( $inventory_delta['checked'] ?? 0 ),
+                'copy_paths'            => array(),
+                'conflict_paths'        => array(),
+                'equal_paths'           => array(),
+                'production_only_paths' => array(),
+                'source_changed'        => 0,
+                'dest_changed'          => 0,
+                'new_files'             => 0,
+                'unchanged'             => (int) ( $inventory_delta['unchanged'] ?? 0 ),
+            );
+        } else {
+            $file_plan = $fs->build_changed_file_plan(
+                $source_dir,
+                $dest_dir,
+                $baseline_files,
+                $excludes,
+                'push',
+                false,
+                null,
+                $relative_roots
+            );
+            if ( is_wp_error( $file_plan ) ) {
+                return $file_plan;
+            }
+        }
+
+        $deleted_paths = $using_inventory ? (array) ( $inventory_delta['deleted_paths'] ?? array() ) : array();
+        $copy_paths    = array_values( (array) ( $file_plan['copy_paths'] ?? array() ) );
+        $checked_count = $using_inventory ? (int) ( $inventory_delta['checked'] ?? 0 ) : (int) ( $file_plan['checked'] ?? 0 );
+        $new_paths     = array_values( array_filter( $copy_paths, static function( $path ) use ( $baseline_files ) {
+            return ! isset( $baseline_files[ $path ] );
+        } ) );
+        $changed_paths = array_values( array_diff( $copy_paths, $new_paths ) );
+        $examples      = array();
+
+        foreach ( array_slice( $new_paths, 0, 8 ) as $path ) {
+            $examples[] = array( 'type' => 'new', 'path' => $path );
+        }
+        foreach ( array_slice( $changed_paths, 0, max( 0, 8 - count( $examples ) ) ) as $path ) {
+            $examples[] = array( 'type' => 'changed', 'path' => $path );
+        }
+        foreach ( array_slice( $deleted_paths, 0, max( 0, 8 - count( $examples ) ) ) as $path ) {
+            $examples[] = array( 'type' => 'deleted', 'path' => $path );
+        }
+
+        $conflict_examples = array_map(
+            static function( $path ) {
+                return array(
+                    'type' => 'conflict',
+                    'path' => $path,
+                );
+            },
+            array_slice( (array) ( $file_plan['conflict_paths'] ?? array() ), 0, 12 )
+        );
+
+        return array(
+            'total'    => $checked_count,
+            'new'      => count( $new_paths ),
+            'changed'  => count( $changed_paths ),
+            'deleted'  => count( $deleted_paths ),
+            'examples' => $examples,
+            'execution_plan' => array(
+                'checked'          => (int) ( $file_plan['checked'] ?? 0 ),
+                'inventory_checked'=> $checked_count,
+                'copy'             => count( $copy_paths ),
+                'conflicts'        => count( (array) ( $file_plan['conflict_paths'] ?? array() ) ),
+                'production_only'  => count( (array) ( $file_plan['production_only_paths'] ?? array() ) ),
+                'copy_examples'    => array_slice( $copy_paths, 0, 12 ),
+                'conflict_examples'=> array_slice( (array) ( $file_plan['conflict_paths'] ?? array() ), 0, 12 ),
+                'using_inventory'  => $using_inventory,
+                'deleted_candidates'=> count( $deleted_paths ),
+            ),
+            'conflicts' => array(
+                'baseline_available' => ! empty( $file_plan['baseline_available'] ),
+                'both_changed'       => count( (array) ( $file_plan['conflict_paths'] ?? array() ) ),
+                'examples'           => $conflict_examples,
+            ),
+        );
+    }
+
+    private function normalize_selection_context( $context, $source = 'production' ) {
+        $context = sanitize_key( (string) $context );
+        $source  = 'staging' === $source ? 'staging' : 'production';
+        if ( 'backup' === $context || '' === $context ) {
+            $context = 'backup-' . $source;
+        }
+
+        $allowed = array(
+            'clone',
+            'sync',
+            'push',
+            'backup-production',
+            'backup-staging',
+        );
+        return in_array( $context, $allowed, true ) ? $context : 'backup-' . $source;
+    }
+
+    private function get_selection_preferences( $context ) {
+        $all = get_option( 'stagebridge_selection_preferences', array() );
+        $preferences = is_array( $all ) && isset( $all[ $context ] ) && is_array( $all[ $context ] )
+            ? $all[ $context ]
+            : array();
+
+        return array(
+            'excluded_paths' => array_values( array_filter( array_map( 'strval', (array) ( $preferences['excluded_paths'] ?? array() ) ) ) ),
+            'excluded_table_suffixes' => array_values( array_filter( array_map( 'strval', (array) ( $preferences['excluded_table_suffixes'] ?? array() ) ) ) ),
+        );
+    }
+
+    private function is_remembered_path_excluded( $path, $excluded_paths ) {
+        $path = trim( wp_normalize_path( (string) $path ), '/' );
+        foreach ( (array) $excluded_paths as $excluded ) {
+            $excluded = trim( wp_normalize_path( (string) $excluded ), '/' );
+            if ( '' !== $excluded && ( $path === $excluded || 0 === strpos( $path, $excluded . '/' ) ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function save_selection_preferences() {
+        $source  = 'staging' === $this->post_text( 'source' ) ? 'staging' : 'production';
+        $context = $this->normalize_selection_context( $this->post_key( 'preference_context' ), $source );
+        $all     = get_option( 'stagebridge_selection_preferences', array() );
+        $all     = is_array( $all ) ? $all : array();
+
+        if ( $this->post_bool( 'reset' ) ) {
+            unset( $all[ $context ] );
+            update_option( 'stagebridge_selection_preferences', $all, false );
+            return true;
+        }
+
+        $current = $this->get_selection_preferences( $context );
+        $paths   = array();
+        foreach ( $this->post_json_array( 'excluded_paths' ) as $path ) {
+            $path = trim( wp_normalize_path( (string) $path ), '/' );
+            if ( '' !== $path && false === strpos( $path, '..' ) ) {
+                $paths[] = $path;
+            }
+        }
+        $current['excluded_paths'] = array_values( array_unique( $paths ) );
+
+        if ( isset( $_POST['selected_tables'] ) && '' !== $this->post_text( 'selected_tables' ) ) {
+            $selected = array_fill_keys( array_map( 'strval', $this->post_json_array( 'selected_tables' ) ), true );
+            $prefix   = $this->get_source_db_prefix( $source );
+            $include_large_tables = $this->post_bool( 'include_large_tables' );
+            $excluded_suffixes = array();
+            $db = new StageBridge_Database();
+
+            foreach ( $db->get_table_info( $prefix ) as $table ) {
+                $name = (string) ( $table['name'] ?? '' );
+                if ( '' === $name || isset( $selected[ $name ] ) ) {
+                    continue;
+                }
+                // A policy-omitted large table is not a remembered user choice.
+                if (
+                    ! $include_large_tables &&
+                    ! empty( $table['is_large'] ) &&
+                    empty( $table['is_essential'] )
+                ) {
+                    continue;
+                }
+                $excluded_suffixes[] = 0 === strpos( $name, $prefix )
+                    ? substr( $name, strlen( $prefix ) )
+                    : $name;
+            }
+            $current['excluded_table_suffixes'] = array_values( array_unique( $excluded_suffixes ) );
+        }
+
+        $all[ $context ] = $current;
+        update_option( 'stagebridge_selection_preferences', $all, false );
+        return true;
     }
 
     /** Save settings from the settings page. */
@@ -1295,6 +1588,8 @@ class StageBridge_Admin {
             'stagebridge_retry_attempts'           => 'intval',
             'stagebridge_file_batch_size'          => 'intval',
             'stagebridge_batch_cooldown_ms'        => 'intval',
+            'stagebridge_large_file_threshold_mb'  => 'intval',
+            'stagebridge_large_table_threshold_mb' => 'intval',
             'stagebridge_notify_email'             => 'sanitize_email',
             'stagebridge_staging_password_user'    => 'sanitize_text_field',
             'stagebridge_staging_password'         => 'sanitize_text_field',
@@ -1320,6 +1615,12 @@ class StageBridge_Admin {
                 }
                 if ( 'stagebridge_batch_cooldown_ms' === $key ) {
                     $value = max( 0, min( 5000, (int) $value ) );
+                }
+                if ( 'stagebridge_large_file_threshold_mb' === $key ) {
+                    $value = max( 1, min( 102400, (int) $value ) );
+                }
+                if ( 'stagebridge_large_table_threshold_mb' === $key ) {
+                    $value = max( 1, min( 102400, (int) $value ) );
                 }
                 $this->update_known_setting( $key, $value );
             }
@@ -1366,6 +1667,10 @@ class StageBridge_Admin {
                 return update_option( 'stagebridge_file_batch_size', $value );
             case 'stagebridge_batch_cooldown_ms':
                 return update_option( 'stagebridge_batch_cooldown_ms', $value );
+            case 'stagebridge_large_file_threshold_mb':
+                return update_option( 'stagebridge_large_file_threshold_mb', $value );
+            case 'stagebridge_large_table_threshold_mb':
+                return update_option( 'stagebridge_large_table_threshold_mb', $value );
             case 'stagebridge_notify_email':
                 return update_option( 'stagebridge_notify_email', $value );
             case 'stagebridge_staging_password_user':
@@ -1409,6 +1714,12 @@ class StageBridge_Admin {
                 return $result;
             }
             $cleanup[] = 'restore';
+        } elseif ( '' !== $job_id && 0 === strpos( $job_id, 'stagebridge_sync_' ) ) {
+            $result = ( new StageBridge_Sync() )->abort_file_job( $job_id );
+            if ( is_wp_error( $result ) ) {
+                return $result;
+            }
+            $cleanup[] = 'sync';
         }
 
         if ( 'push' === $operation || ( '' !== $job_id && 0 === strpos( $job_id, 'push_' ) ) ) {

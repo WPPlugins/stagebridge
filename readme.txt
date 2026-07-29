@@ -5,7 +5,7 @@ Tags:              staging, clone, backup, deployment, development
 Requires at least: 6.2
 Tested up to:      7.0
 Requires PHP:      7.4
-Stable tag:        1.7.2
+Stable tag:        1.7.3
 License:           GPL-2.0+
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -84,6 +84,9 @@ StageBridge is intended for site owners, maintainers, and developers who need a 
 * ZipArchive PHP extension for file and full backups
 * mod_rewrite for optional staging password protection on Apache-compatible servers
 * Sufficient disk space for staging copies and backups
+* A conventional writable WordPress installation where staging can use its own `wp-config.php`
+
+**Hosting compatibility:** StageBridge does not support managed platforms that lock or regenerate `wp-config.php`, share the production configuration with subfolder installations, or expose WordPress through split read-only core mounts. Flywheel is currently unsupported.
 
 == Installation ==
 
@@ -152,6 +155,9 @@ StageBridge runs locally inside your WordPress installation. It does not send si
 The plugin stores settings, logs, backup metadata, operation progress, and staging metadata in the WordPress database. Backup archives and temporary job files are stored on your server under wp-content/uploads/stagebridge/. Email notifications are sent through your WordPress site's configured mail system.
 
 == Upgrade Notice ==
+
+= 1.7.3 =
+Speeds up backups and long operations while adding configurable safeguards for oversized files and database tables.
 
 = 1.7.2 =
 Speeds up Smart Push, sync, and generated-file checks, improves progress modals, adds a Stop Operation control, and makes restores safer with enabled-by-default pre-restore backups.
@@ -241,6 +247,18 @@ Review hardening for large-site file baseline storage.
 Review hardening for WordPress.org compatibility checks.
 
 == Changelog ==
+
+= 1.7.3 =
+* Makes clone, sync, push, backup, restore, and database export work in shorter resumable steps.
+* Adapts retries and batch sizes when a server slows down or returns a temporary error.
+* Adds configurable large-file and large-table thresholds with clear warned opt-ins.
+* Keeps essential WordPress content, configuration, taxonomy, comment, and user tables selected regardless of size.
+* Remembers unchecked files, folders, and database tables separately for each operation.
+* Adds database-table selection to clone and records omitted files and tables in backup manifests.
+* Makes file backups adapt to elapsed time, source bytes, and observed server throughput.
+* Avoids recompressing media and archive formats that are already compressed.
+* Splits file backups into bounded multipart ZIP archives and restores them in resumable steps.
+* Retains restore support for backups created with the earlier single `files.zip` format.
 
 = 1.7.2 =
 * Speeds up Smart Push and sync by using persistent file inventory caches, baseline-aware database planning, and cheaper file-change checks.
