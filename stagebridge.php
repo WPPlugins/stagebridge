@@ -2,7 +2,7 @@
 /**
  * Plugin Name: StageBridge
  * Description: WordPress staging workflow manager. Clone, sync, push, and backup your site with confidence.
- * Version:     1.7.3
+ * Version:     1.7.4
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * Tested up to: 7.0
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
-define( 'STAGEBRIDGE_VERSION', '1.7.3' );
+define( 'STAGEBRIDGE_VERSION', '1.7.4' );
 define( 'STAGEBRIDGE_PLUGIN_FILE',   __FILE__ );
 define( 'STAGEBRIDGE_PLUGIN_DIR',    plugin_dir_path( __FILE__ ) );
 define( 'STAGEBRIDGE_PLUGIN_URL',    plugin_dir_url( __FILE__ ) );
@@ -108,6 +108,66 @@ function stagebridge_runtime_exclude_paths() {
         stagebridge_uploads_relative_path( 'stagebridge/autologin' ),
         trailingslashit( stagebridge_content_relative_path() ) . 'uploads/stagebridge',
     );
+}
+
+function stagebridge_get_universal_selection_preferences() {
+    $stored = get_option( 'stagebridge_selection_preferences', array() );
+    $stored = is_array( $stored ) ? $stored : array();
+
+    if ( isset( $stored['excluded_paths'] ) || isset( $stored['excluded_table_suffixes'] ) ) {
+        $preferences = $stored;
+    } elseif ( isset( $stored['universal'] ) && is_array( $stored['universal'] ) ) {
+        $preferences = $stored['universal'];
+    } else {
+        $preferences = array(
+            'excluded_paths'          => array(),
+            'excluded_table_suffixes' => array(),
+        );
+        foreach ( $stored as $legacy_preferences ) {
+            if ( ! is_array( $legacy_preferences ) ) {
+                continue;
+            }
+            $preferences['excluded_paths'] = array_merge(
+                $preferences['excluded_paths'],
+                (array) ( $legacy_preferences['excluded_paths'] ?? array() )
+            );
+            $preferences['excluded_table_suffixes'] = array_merge(
+                $preferences['excluded_table_suffixes'],
+                (array) ( $legacy_preferences['excluded_table_suffixes'] ?? array() )
+            );
+        }
+    }
+
+    $paths = array();
+    foreach ( (array) ( $preferences['excluded_paths'] ?? array() ) as $path ) {
+        $path = trim( wp_normalize_path( (string) $path ), '/' );
+        if ( '' !== $path && false === strpos( $path, '..' ) ) {
+            $paths[] = $path;
+        }
+    }
+
+    $suffixes = array();
+    foreach ( (array) ( $preferences['excluded_table_suffixes'] ?? array() ) as $suffix ) {
+        $suffix = preg_replace( '/[^A-Za-z0-9_]/', '', (string) $suffix );
+        if ( '' !== $suffix ) {
+            $suffixes[] = $suffix;
+        }
+    }
+
+    return array(
+        'excluded_paths'          => array_values( array_unique( $paths ) ),
+        'excluded_table_suffixes' => array_values( array_unique( $suffixes ) ),
+    );
+}
+
+function stagebridge_universal_excluded_paths() {
+    $preferences = stagebridge_get_universal_selection_preferences();
+    return $preferences['excluded_paths'];
+}
+
+function stagebridge_universal_excluded_table_suffixes() {
+    $preferences = stagebridge_get_universal_selection_preferences();
+    return $preferences['excluded_table_suffixes'];
 }
 
 function stagebridge_content_code_relative_prefixes() {

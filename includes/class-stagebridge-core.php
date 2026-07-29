@@ -78,6 +78,10 @@ class StageBridge_Core {
         add_option( 'stagebridge_staging_password_user',    'staging' );
         add_option( 'stagebridge_staging_password',         '' );
         add_option( 'stagebridge_excludes',                 StageBridge_Filesystem::get_default_excludes() );
+        add_option( 'stagebridge_selection_preferences',    array(
+            'excluded_paths'          => array(),
+            'excluded_table_suffixes' => array(),
+        ) );
         add_option( 'stagebridge_retry_attempts',           3 );
         add_option( 'stagebridge_file_batch_size',          150 );
         add_option( 'stagebridge_batch_cooldown_ms',        500 );

@@ -182,10 +182,13 @@ class StageBridge_Cloner {
             'selected_tables' => $selected_tables,
             'large_tables_skipped' => $large_tables,
             'file_list_path'  => $list_path,
+            'cloned_tables'   => array(),
             'phase_labels'    => $phase_labels,
             'total_files'     => $total_files,
             'done_files'      => 0,
             'files_done'      => false,
+            'transfer_baseline_capture' => true,
+            'transfer_baseline_chunks'  => array(),
             'started_at_ts'    => time(),
             'created_at'      => current_time( 'mysql' ),
         );
@@ -247,8 +250,9 @@ class StageBridge_Cloner {
             return $slice;
         }
 
-        $budget    = new StageBridge_Request_Budget();
-        $processed = 0;
+        $budget         = new StageBridge_Request_Budget();
+        $processed      = 0;
+        $baseline_paths = array();
         foreach ( $slice as $real_path ) {
             if ( $budget->should_yield( $processed ) ) {
                 break;
@@ -269,6 +273,13 @@ class StageBridge_Cloner {
             }
             $job['done_files']++;
             $processed++;
+            $baseline_paths[] = $relative;
+        }
+        if ( ! empty( $baseline_paths ) ) {
+            $captured = $this->append_transfer_baseline_chunk( $job_id, $job, $baseline_paths );
+            if ( is_wp_error( $captured ) ) {
+                return $captured;
+            }
         }
 
         $total = (int) $job['total_files'];
@@ -305,6 +316,10 @@ class StageBridge_Cloner {
             $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
             $this->fs->delete_file_list( $job['reconcile_file_list_path'] ?? '' );
             $this->fs->delete_file_list( $job['final_files_list_path'] ?? '' );
+            $this->fs->delete_file_list( $job['metadata_content_ids_path'] ?? '' );
+            $this->delete_job_chunks( $job['metadata_file_chunks'] ?? array() );
+            $this->delete_job_chunks( $job['transfer_baseline_chunks'] ?? array() );
+            $this->delete_job_chunks( $job['metadata_db_chunks'] ?? array() );
             $source_root = trailingslashit( wp_normalize_path( $source_root ) );
             $staging_dir = ! empty( $job['staging_dir'] ) ? trailingslashit( wp_normalize_path( $job['staging_dir'] ) ) : '';
             if ( '' !== $staging_dir && $staging_dir !== $source_root && 0 === strpos( $staging_dir, $source_root ) ) {
@@ -412,8 +427,9 @@ class StageBridge_Cloner {
                 return $slice;
             }
 
-            $budget    = new StageBridge_Request_Budget();
-            $processed = 0;
+            $budget         = new StageBridge_Request_Budget();
+            $processed      = 0;
+            $baseline_paths = array();
             foreach ( $slice as $real_path ) {
                 if ( $budget->should_yield( $processed ) ) {
                     break;
@@ -434,6 +450,13 @@ class StageBridge_Cloner {
                 }
                 $job['reconcile_done_files']++;
                 $processed++;
+                $baseline_paths[] = $relative;
+            }
+            if ( ! empty( $baseline_paths ) ) {
+                $captured = $this->append_transfer_baseline_chunk( $job_id, $job, $baseline_paths );
+                if ( is_wp_error( $captured ) ) {
+                    return $captured;
+                }
             }
 
             $total     = max( 1, (int) ( $job['reconcile_total'] ?? 0 ) );
@@ -443,7 +466,6 @@ class StageBridge_Cloner {
 
             if ( $done >= $total ) {
                 $job['reconcile_done'] = true;
-                $this->fs->delete_file_list( $job['reconcile_file_list_path'] ?? '' );
                 StageBridge_Progress::log( 'File reconciliation complete.', 'info', 'cloner' );
                 set_transient( $job_id, $job, self::JOB_TTL );
                 return array(
@@ -505,6 +527,8 @@ class StageBridge_Cloner {
                         return $result;
                     }
 
+                    $job['cloned_tables'][] = $source_table;
+                    $job['cloned_tables']   = array_values( array_unique( array_map( 'strval', $job['cloned_tables'] ) ) );
                     $table_index++;
                     $processed++;
                     $job['db_table_index'] = $table_index;
@@ -543,7 +567,13 @@ class StageBridge_Cloner {
             StageBridge_Progress::phase( 5, $phase_total, 'Updating URLs', $phase_labels );
             $raw_tables = isset( $job['url_replace_tables'] ) && is_array( $job['url_replace_tables'] )
                 ? $job['url_replace_tables']
-                : $this->db->get_tables( $staging_prefix );
+                : $this->map_cloned_tables_to_staging(
+                    isset( $job['cloned_tables'] ) && is_array( $job['cloned_tables'] )
+                        ? $job['cloned_tables']
+                        : (array) ( $job['db_tables'] ?? array() ),
+                    $prod_prefix,
+                    $staging_prefix
+                );
             $tables = $this->filter_url_replace_tables( $raw_tables, $staging_prefix );
             $table_index = isset( $job['url_replace_table_index'] ) ? (int) $job['url_replace_table_index'] : 0;
             if ( $tables !== $raw_tables && $table_index > 0 ) {
@@ -731,6 +761,13 @@ class StageBridge_Cloner {
             if ( is_wp_error( $copied_result ) ) {
                 return $copied_result;
             }
+            $processed_slice = array_slice( $slice, 0, (int) $copied_result['processed'] );
+            if ( ! empty( $processed_slice ) ) {
+                $captured = $this->append_transfer_baseline_chunk( $job_id, $job, $processed_slice );
+                if ( is_wp_error( $captured ) ) {
+                    return $captured;
+                }
+            }
             $job['final_files_done_count'] += (int) $copied_result['processed'];
 
             $total     = max( 1, (int) ( $job['final_files_total'] ?? 0 ) );
@@ -740,7 +777,6 @@ class StageBridge_Cloner {
 
             if ( $done >= $total ) {
                 $job['final_files_done'] = true;
-                $this->fs->delete_file_list( $job['final_files_list_path'] ?? '' );
                 StageBridge_Progress::log( 'Generated file check complete.', 'info', 'cloner' );
                 set_transient( $job_id, $job, self::JOB_TTL );
                 return array(
@@ -763,30 +799,79 @@ class StageBridge_Cloner {
         }
 
         StageBridge_Progress::phase( 8, $phase_total, 'Saving metadata', $phase_labels );
-        StageBridge_Progress::update( 'Saving staging metadata...', 97, 100, 0 );
-        update_option( 'stagebridge_staging_exists',    true );
-        update_option( 'stagebridge_staging_slug',      $staging_slug );
-        update_option( 'stagebridge_staging_url_mode',  $job['staging_mode'] ?? 'subdirectory' );
-        update_option( 'stagebridge_staging_subdomain', $job['staging_subdomain'] ?? 'staging' );
-        update_option( 'stagebridge_staging_prefix',    $staging_prefix );
-        update_option( 'stagebridge_staging_url',       $staging_url );
-        update_option( 'stagebridge_staging_created',   current_time( 'mysql' ) );
-        update_option( 'stagebridge_staging_last_sync', current_time( 'mysql' ) );
-        $this->store_staging_environment_options(
-            $staging_prefix,
-            $staging_slug,
-            $staging_url,
-            $job['staging_mode'] ?? 'subdirectory',
-            $job['staging_subdomain'] ?? 'staging',
-            current_time( 'mysql' ),
-            current_time( 'mysql' )
-        );
-        $this->store_push_file_baseline( stagebridge_site_root_path(), $job['excludes'], $staging_prefix, $staging_dir );
-        $this->store_push_db_baseline( $prod_prefix, $staging_prefix, $staging_dir );
+
+        if ( empty( $job['metadata_options_done'] ) ) {
+            StageBridge_Progress::update( 'Saving staging details...', 97, 100, 5 );
+            $created_at = current_time( 'mysql' );
+            update_option( 'stagebridge_staging_exists',    true );
+            update_option( 'stagebridge_staging_slug',      $staging_slug );
+            update_option( 'stagebridge_staging_url_mode',  $job['staging_mode'] ?? 'subdirectory' );
+            update_option( 'stagebridge_staging_subdomain', $job['staging_subdomain'] ?? 'staging' );
+            update_option( 'stagebridge_staging_prefix',    $staging_prefix );
+            update_option( 'stagebridge_staging_url',       $staging_url );
+            update_option( 'stagebridge_staging_created',   $created_at );
+            update_option( 'stagebridge_staging_last_sync', $created_at );
+            $this->store_staging_environment_options(
+                $staging_prefix,
+                $staging_slug,
+                $staging_url,
+                $job['staging_mode'] ?? 'subdirectory',
+                $job['staging_subdomain'] ?? 'staging',
+                $created_at,
+                $created_at
+            );
+            $job['metadata_options_done'] = true;
+            set_transient( $job_id, $job, self::JOB_TTL );
+            StageBridge_Progress::log( 'Staging environment details saved.', 'info', 'cloner' );
+            return array(
+                'finished'         => false,
+                'step'             => 'metadata_options',
+                'next_step'        => 'metadata_files',
+                'progress_percent' => 97,
+                'progress_label'   => 'Staging details saved. Preparing file safety baseline...',
+            );
+        }
+
+        if ( empty( $job['metadata_file_baseline_done'] ) ) {
+            $file_result = $this->build_clone_file_baseline_step(
+                $job_id,
+                $job,
+                $batch_size,
+                $staging_prefix,
+                $staging_dir
+            );
+            if ( is_wp_error( $file_result ) ) {
+                StageBridge_Progress::fail( $file_result->get_error_message() );
+                return $file_result;
+            }
+            return $file_result;
+        }
+
+        if ( empty( $job['metadata_db_baseline_done'] ) ) {
+            $db_result = $this->build_clone_db_baseline_step(
+                $job_id,
+                $job,
+                $batch_size,
+                $prod_prefix,
+                $staging_prefix,
+                $staging_dir
+            );
+            if ( is_wp_error( $db_result ) ) {
+                StageBridge_Progress::fail( $db_result->get_error_message() );
+                return $db_result;
+            }
+            return $db_result;
+        }
+
+        StageBridge_Progress::update( 'Finalising staging metadata...', 99, 100, 95 );
 
         $this->fs->delete_file_list( $job['file_list_path'] ?? '' );
         $this->fs->delete_file_list( $job['reconcile_file_list_path'] ?? '' );
         $this->fs->delete_file_list( $job['final_files_list_path'] ?? '' );
+        $this->delete_job_chunks( $job['metadata_file_chunks'] ?? array() );
+        $this->delete_job_chunks( $job['transfer_baseline_chunks'] ?? array() );
+        $this->delete_job_chunks( $job['metadata_db_chunks'] ?? array() );
+        $this->fs->delete_file_list( $job['metadata_content_ids_path'] ?? '' );
         $job['completed'] = true;
         set_transient( $job_id, $job, self::JOB_TTL );
         $operation_lock->release( $job_id );
@@ -800,6 +885,469 @@ class StageBridge_Cloner {
     // ================================================================
     // Private helpers
     // ================================================================
+
+    private function build_clone_file_baseline_step( $job_id, &$job, $batch_size, $staging_prefix, $staging_dir ) {
+        if ( ! empty( $job['transfer_baseline_capture'] ) ) {
+            $manifest = array();
+            foreach ( (array) ( $job['transfer_baseline_chunks'] ?? array() ) as $chunk_path ) {
+                $chunk = $this->fs->read_job_data_chunk( $chunk_path );
+                if ( is_wp_error( $chunk ) ) {
+                    return $chunk;
+                }
+                $manifest = array_replace( $manifest, $chunk );
+            }
+
+            $stored = $this->store_push_file_baseline_manifest( $manifest, $staging_prefix, $staging_dir );
+            if ( is_wp_error( $stored ) ) {
+                return $stored;
+            }
+            $job['metadata_file_baseline_done'] = true;
+            set_transient( $job_id, $job, self::JOB_TTL );
+            StageBridge_Progress::log(
+                'File safety baseline saved from ' . count( $manifest ) . ' transfer records without a second file scan.',
+                'info',
+                'cloner'
+            );
+            return array(
+                'finished'         => false,
+                'step'             => 'metadata_files',
+                'next_step'        => 'metadata_database',
+                'progress_percent' => 98,
+                'progress_label'   => 'File safety baseline saved. Preparing database baseline...',
+            );
+        }
+
+        if ( ! isset( $job['metadata_file_sources'] ) || ! is_array( $job['metadata_file_sources'] ) ) {
+            $sources = array(
+                array(
+                    'path'  => (string) ( $job['file_list_path'] ?? '' ),
+                    'total' => (int) ( $job['total_files'] ?? 0 ),
+                ),
+                array(
+                    'path'  => (string) ( $job['reconcile_file_list_path'] ?? '' ),
+                    'total' => (int) ( $job['reconcile_total'] ?? 0 ),
+                ),
+                array(
+                    'path'  => (string) ( $job['final_files_list_path'] ?? '' ),
+                    'total' => (int) ( $job['final_files_total'] ?? 0 ),
+                ),
+            );
+            $job['metadata_file_sources'] = array_values( array_filter( $sources, function( $source ) {
+                return ! empty( $source['path'] ) && (int) $source['total'] > 0;
+            } ) );
+            $job['metadata_file_source_index']  = 0;
+            $job['metadata_file_source_offset'] = 0;
+            $job['metadata_file_processed']     = 0;
+            $job['metadata_file_total']         = array_sum( array_map( function( $source ) {
+                return (int) $source['total'];
+            }, $job['metadata_file_sources'] ) );
+            $job['metadata_file_chunks'] = array();
+            set_transient( $job_id, $job, self::JOB_TTL );
+        }
+
+        $sources      = $job['metadata_file_sources'];
+        $source_index = (int) ( $job['metadata_file_source_index'] ?? 0 );
+        if ( $source_index < count( $sources ) ) {
+            $source = $sources[ $source_index ];
+            $offset = (int) ( $job['metadata_file_source_offset'] ?? 0 );
+            $limit  = $this->normalize_file_batch_size( $batch_size );
+            $slice  = $this->fs->read_file_list_slice( $source['path'], $offset, $limit );
+            if ( is_wp_error( $slice ) ) {
+                return $slice;
+            }
+
+            if ( empty( $slice ) || $offset >= (int) $source['total'] ) {
+                $job['metadata_file_source_index']  = $source_index + 1;
+                $job['metadata_file_source_offset'] = 0;
+                set_transient( $job_id, $job, self::JOB_TTL );
+                return array(
+                    'finished'         => false,
+                    'step'             => 'metadata_files',
+                    'next_step'        => 'metadata_files',
+                    'progress_percent' => 98,
+                    'progress_label'   => 'Continuing file safety baseline...',
+                );
+            }
+
+            $request_budget = new StageBridge_Request_Budget();
+            $processed      = 0;
+            $manifest = $this->fs->create_file_manifest_slice(
+                $job['source_root'],
+                $slice,
+                $job['excludes'] ?? array(),
+                $request_budget,
+                $processed
+            );
+            if ( is_wp_error( $manifest ) ) {
+                return $manifest;
+            }
+            if ( $processed <= 0 ) {
+                return new WP_Error( 'baseline_no_progress', 'The file safety baseline could not make progress. Please retry the operation.' );
+            }
+
+            $chunk_index = count( (array) $job['metadata_file_chunks'] );
+            $chunk_path  = $this->fs->write_job_data_chunk(
+                $job_id,
+                'file-baseline-' . $chunk_index,
+                $manifest
+            );
+            if ( is_wp_error( $chunk_path ) ) {
+                return $chunk_path;
+            }
+
+            $job['metadata_file_chunks'][]       = $chunk_path;
+            $job['metadata_file_source_offset']  = $offset + $processed;
+            $job['metadata_file_processed']      = (int) ( $job['metadata_file_processed'] ?? 0 ) + $processed;
+            if ( $job['metadata_file_source_offset'] >= (int) $source['total'] ) {
+                $job['metadata_file_source_index']  = $source_index + 1;
+                $job['metadata_file_source_offset'] = 0;
+            }
+            set_transient( $job_id, $job, self::JOB_TTL );
+
+            $total     = max( 1, (int) ( $job['metadata_file_total'] ?? 0 ) );
+            $done      = min( $total, (int) $job['metadata_file_processed'] );
+            $phase_pct = min( 45, 5 + (int) round( ( $done / $total ) * 40 ) );
+            StageBridge_Progress::update(
+                "Building file safety baseline: {$done} / {$total}",
+                97 + (int) floor( $phase_pct / 40 ),
+                100,
+                $phase_pct
+            );
+            return array(
+                'finished'         => false,
+                'step'             => 'metadata_files',
+                'next_step'        => 'metadata_files',
+                'progress_percent' => 97 + (int) floor( $phase_pct / 40 ),
+                'progress_label'   => "Building file safety baseline: {$done} / {$total}",
+            );
+        }
+
+        $manifest = array();
+        foreach ( (array) ( $job['metadata_file_chunks'] ?? array() ) as $chunk_path ) {
+            $chunk = $this->fs->read_job_data_chunk( $chunk_path );
+            if ( is_wp_error( $chunk ) ) {
+                return $chunk;
+            }
+            $manifest = array_replace( $manifest, $chunk );
+        }
+
+        $stored = $this->store_push_file_baseline_manifest( $manifest, $staging_prefix, $staging_dir );
+        if ( is_wp_error( $stored ) ) {
+            return $stored;
+        }
+        $job['metadata_file_baseline_done'] = true;
+        set_transient( $job_id, $job, self::JOB_TTL );
+        StageBridge_Progress::log( 'Resumable file safety baseline complete.', 'info', 'cloner' );
+        return array(
+            'finished'         => false,
+            'step'             => 'metadata_files',
+            'next_step'        => 'metadata_database',
+            'progress_percent' => 98,
+            'progress_label'   => 'File safety baseline saved. Preparing database baseline...',
+        );
+    }
+
+    private function append_transfer_baseline_chunk( $job_id, &$job, $paths ) {
+        $processed = 0;
+        $manifest  = $this->fs->create_dual_environment_manifest_slice(
+            $job['source_root'],
+            $job['staging_dir'],
+            $paths,
+            $job['excludes'] ?? array(),
+            null,
+            $processed
+        );
+        if ( is_wp_error( $manifest ) ) {
+            return $manifest;
+        }
+        if ( empty( $manifest ) ) {
+            return true;
+        }
+
+        $chunk_path = $this->fs->write_job_data_chunk(
+            $job_id,
+            'transfer-baseline-' . count( (array) ( $job['transfer_baseline_chunks'] ?? array() ) ),
+            $manifest
+        );
+        if ( is_wp_error( $chunk_path ) ) {
+            return $chunk_path;
+        }
+        $job['transfer_baseline_chunks'][] = $chunk_path;
+        return true;
+    }
+
+    private function build_clone_db_baseline_step( $job_id, &$job, $batch_size, $prod_prefix, $staging_prefix, $staging_dir ) {
+        if ( ! isset( $job['metadata_db_suffixes'] ) || ! is_array( $job['metadata_db_suffixes'] ) ) {
+            $suffixes = array();
+            $baseline_tables = isset( $job['cloned_tables'] ) && is_array( $job['cloned_tables'] )
+                ? $job['cloned_tables']
+                : (array) ( $job['db_tables'] ?? array() );
+            foreach ( $baseline_tables as $table ) {
+                $table = (string) $table;
+                if ( 0 === strpos( $table, $prod_prefix ) ) {
+                    $suffixes[] = substr( $table, strlen( $prod_prefix ) );
+                }
+            }
+            $job['metadata_db_suffixes'] = array_values( array_unique( array_filter( $suffixes ) ) );
+            $content_suffixes            = $this->db->smart_push_table_suffixes();
+            $job['metadata_content_baseline_enabled'] =
+                count( array_intersect( $content_suffixes, $job['metadata_db_suffixes'] ) ) === count( $content_suffixes );
+            $job['metadata_db_table_index']    = 0;
+            $job['metadata_db_last_key']       = null;
+            $job['metadata_db_current_header'] = array();
+            $job['metadata_db_chunks']         = array();
+            set_transient( $job_id, $job, self::JOB_TTL );
+        }
+
+        $suffixes    = $job['metadata_db_suffixes'];
+        $table_count = count( $suffixes );
+        $table_index = (int) ( $job['metadata_db_table_index'] ?? 0 );
+        if ( $table_index < $table_count ) {
+            $budget        = new StageBridge_Request_Budget();
+            $processed     = 0;
+            $request_chunk = array( 'tables' => array() );
+            $active_suffix = (string) $suffixes[ $table_index ];
+
+            while ( $table_index < $table_count && $processed < 10000 && ! $budget->should_yield( $processed ) ) {
+                $suffix        = (string) $suffixes[ $table_index ];
+                $active_suffix = $suffix;
+                $header        = isset( $job['metadata_db_current_header'] ) && is_array( $job['metadata_db_current_header'] )
+                    ? $job['metadata_db_current_header']
+                    : array();
+
+                if ( empty( $header ) ) {
+                    $header = $this->db->create_push_table_baseline_header( $prod_prefix, $staging_prefix, $suffix );
+                    if ( empty( $header ) ) {
+                        $table_index++;
+                        $job['metadata_db_table_index']    = $table_index;
+                        $job['metadata_db_last_key']       = null;
+                        $job['metadata_db_current_header'] = array();
+                        $processed++;
+                        continue;
+                    }
+                    $request_chunk['tables'][ $suffix ] = $header;
+                    $job['metadata_db_current_header']  = $header;
+                    $job['metadata_db_last_key']        = null;
+                } elseif ( ! isset( $request_chunk['tables'][ $suffix ] ) ) {
+                    $request_chunk['tables'][ $suffix ] = array( 'rows' => array() );
+                }
+
+                $primary_key = (string) ( $header['primary_key'] ?? '' );
+                $uses_object_baseline =
+                    ! empty( $job['metadata_content_baseline_enabled'] ) &&
+                    in_array( $suffix, $this->db->smart_push_table_suffixes(), true );
+                if ( '' === $primary_key || $uses_object_baseline ) {
+                    $table_index++;
+                    $job['metadata_db_table_index']    = $table_index;
+                    $job['metadata_db_last_key']       = null;
+                    $job['metadata_db_current_header'] = array();
+                    $processed++;
+                    continue;
+                }
+
+                $limit = max( 100, min( 1000, $this->normalize_db_batch_size( $batch_size ) * 2 ) );
+                $slice = $this->db->create_push_row_baseline_slice_after_key(
+                    $prod_prefix . $suffix,
+                    $primary_key,
+                    $job['metadata_db_last_key'] ?? null,
+                    $limit
+                );
+                $request_chunk['tables'][ $suffix ]['rows'] = array_replace(
+                    (array) ( $request_chunk['tables'][ $suffix ]['rows'] ?? array() ),
+                    (array) $slice['rows']
+                );
+                $job['metadata_db_last_key'] = $slice['last_key'];
+                $processed += max( 1, (int) $slice['processed'] );
+
+                if ( ! empty( $slice['done'] ) ) {
+                    $table_index++;
+                    $job['metadata_db_table_index']    = $table_index;
+                    $job['metadata_db_last_key']       = null;
+                    $job['metadata_db_current_header'] = array();
+                }
+            }
+
+            if ( ! empty( $request_chunk['tables'] ) ) {
+                $chunk_path = $this->fs->write_job_data_chunk(
+                    $job_id,
+                    'db-baseline-' . count( (array) $job['metadata_db_chunks'] ),
+                    $request_chunk
+                );
+                if ( is_wp_error( $chunk_path ) ) {
+                    return $chunk_path;
+                }
+                $job['metadata_db_chunks'][] = $chunk_path;
+            }
+            set_transient( $job_id, $job, self::JOB_TTL );
+
+            $completed_tables = min( $table_count, $table_index );
+            $phase_pct        = 45 + (int) round( ( $completed_tables / max( 1, $table_count ) ) * 35 );
+            StageBridge_Progress::update(
+                'Building database safety baseline: ' . $active_suffix . ' (' . min( $table_count, $table_index + 1 ) . ' / ' . $table_count . ')',
+                98,
+                100,
+                $phase_pct
+            );
+            if ( $table_index >= $table_count ) {
+                StageBridge_Progress::log(
+                    'Database baseline rows captured in ' . count( (array) $job['metadata_db_chunks'] ) . ' time-budgeted checkpoint(s).',
+                    'info',
+                    'cloner'
+                );
+            } else {
+                return array(
+                    'finished'         => false,
+                    'step'             => 'metadata_database',
+                    'next_step'        => 'metadata_database',
+                    'progress_percent' => 98,
+                    'progress_label'   => 'Building database safety baseline: ' . $active_suffix . ' (' . min( $table_count, $table_index + 1 ) . ' / ' . $table_count . ')',
+                );
+            }
+        }
+
+        if ( empty( $job['metadata_content_ids_prepared'] ) ) {
+            $content_ids = ! empty( $job['metadata_content_baseline_enabled'] )
+                ? $this->db->get_push_content_object_ids( $prod_prefix )
+                : array();
+            $content_path = '';
+            if ( ! empty( $content_ids ) ) {
+                $content_path = $this->fs->write_file_list( $content_ids, $job_id . '_content_baseline' );
+                if ( is_wp_error( $content_path ) ) {
+                    return $content_path;
+                }
+            }
+            $job['metadata_content_ids_path']     = $content_path;
+            $job['metadata_content_total']        = count( $content_ids );
+            $job['metadata_content_offset']       = 0;
+            $job['metadata_content_ids_prepared'] = true;
+            set_transient( $job_id, $job, self::JOB_TTL );
+            return array(
+                'finished'         => false,
+                'step'             => 'metadata_database',
+                'next_step'        => 'metadata_content',
+                'progress_percent' => 99,
+                'progress_label'   => 'Database tables checkpointed. Preparing content safety baseline...',
+            );
+        }
+
+        $content_total  = (int) ( $job['metadata_content_total'] ?? 0 );
+        $content_offset = (int) ( $job['metadata_content_offset'] ?? 0 );
+        if ( $content_offset < $content_total ) {
+            $budget        = new StageBridge_Request_Budget();
+            $processed     = 0;
+            $content_map   = array();
+            $content_limit = max( 10, min( 50, (int) floor( $this->normalize_db_batch_size( $batch_size ) / 20 ) ) );
+            while ( $content_offset < $content_total && $processed < 500 && ! $budget->should_yield( $processed ) ) {
+                $content_ids = $this->fs->read_file_list_slice(
+                    $job['metadata_content_ids_path'] ?? '',
+                    $content_offset,
+                    $content_limit
+                );
+                if ( is_wp_error( $content_ids ) ) {
+                    return $content_ids;
+                }
+                if ( empty( $content_ids ) ) {
+                    $content_offset = $content_total;
+                    break;
+                }
+
+                $content_map = array_replace(
+                    $content_map,
+                    $this->db->create_push_content_object_baseline_slice( $prod_prefix, $content_ids )
+                );
+                $content_offset += count( $content_ids );
+                $processed      += count( $content_ids );
+            }
+
+            if ( ! empty( $content_map ) ) {
+                $chunk_path = $this->fs->write_job_data_chunk(
+                    $job_id,
+                    'db-baseline-' . count( (array) $job['metadata_db_chunks'] ),
+                    array( 'content_objects' => $content_map )
+                );
+                if ( is_wp_error( $chunk_path ) ) {
+                    return $chunk_path;
+                }
+                $job['metadata_db_chunks'][] = $chunk_path;
+            }
+
+            $job['metadata_content_offset'] = $content_offset;
+            set_transient( $job_id, $job, self::JOB_TTL );
+            $done      = min( $content_total, $content_offset );
+            $phase_pct = 80 + (int) round( ( $done / max( 1, $content_total ) ) * 15 );
+            StageBridge_Progress::update(
+                "Building content safety baseline: {$done} / {$content_total}",
+                99,
+                100,
+                $phase_pct
+            );
+            return array(
+                'finished'         => false,
+                'step'             => 'metadata_content',
+                'next_step'        => 'metadata_content',
+                'progress_percent' => 99,
+                'progress_label'   => "Building content safety baseline: {$done} / {$content_total}",
+            );
+        }
+
+        $baseline = array(
+            'created_at'      => current_time( 'mysql' ),
+            'tables'          => array(),
+            'content_objects' => array(),
+        );
+        foreach ( (array) ( $job['metadata_db_chunks'] ?? array() ) as $chunk_path ) {
+            $chunk = $this->fs->read_job_data_chunk( $chunk_path );
+            if ( is_wp_error( $chunk ) ) {
+                return $chunk;
+            }
+            foreach ( (array) ( $chunk['tables'] ?? array() ) as $suffix => $entry ) {
+                if ( ! isset( $baseline['tables'][ $suffix ] ) ) {
+                    $baseline['tables'][ $suffix ] = array(
+                        'primary_key'      => '',
+                        'signature'        => '',
+                        'source_signature' => '',
+                        'dest_signature'   => '',
+                        'rows'             => array(),
+                    );
+                }
+                foreach ( array( 'primary_key', 'signature', 'source_signature', 'dest_signature' ) as $key ) {
+                    if ( isset( $entry[ $key ] ) && '' !== (string) $entry[ $key ] ) {
+                        $baseline['tables'][ $suffix ][ $key ] = $entry[ $key ];
+                    }
+                }
+                if ( ! empty( $entry['rows'] ) && is_array( $entry['rows'] ) ) {
+                    $baseline['tables'][ $suffix ]['rows'] = array_replace(
+                        $baseline['tables'][ $suffix ]['rows'],
+                        $entry['rows']
+                    );
+                }
+            }
+            if ( ! empty( $chunk['content_objects'] ) && is_array( $chunk['content_objects'] ) ) {
+                $baseline['content_objects'] = array_replace( $baseline['content_objects'], $chunk['content_objects'] );
+            }
+        }
+
+        $stored = $this->store_push_db_baseline_data( $baseline, $staging_prefix, $staging_dir );
+        if ( is_wp_error( $stored ) ) {
+            return $stored;
+        }
+        $job['metadata_db_baseline_done'] = true;
+        set_transient( $job_id, $job, self::JOB_TTL );
+        StageBridge_Progress::log( 'Resumable database safety baseline complete.', 'info', 'cloner' );
+        return array(
+            'finished'         => false,
+            'step'             => 'metadata_database',
+            'next_step'        => 'metadata_complete',
+            'progress_percent' => 99,
+            'progress_label'   => 'Database safety baseline saved.',
+        );
+    }
+
+    private function delete_job_chunks( $paths ) {
+        foreach ( array_unique( array_filter( (array) $paths ) ) as $path ) {
+            $this->fs->delete_file_list( $path );
+        }
+    }
 
     private function warm_generated_assets( $prod_url, $staging_url ) {
         $urls = array_filter( array_unique( array( $prod_url, $staging_url ) ) );
@@ -877,14 +1425,19 @@ class StageBridge_Cloner {
             return;
         }
 
+        return $this->store_push_file_baseline_manifest( $manifest, $staging_prefix, $staging_dir );
+    }
+
+    private function store_push_file_baseline_manifest( $manifest, $staging_prefix = '', $staging_dir = '' ) {
+        $manifest = is_array( $manifest ) ? $manifest : array();
         $baseline = $this->fs->write_file_baseline( $manifest );
         if ( is_wp_error( $baseline ) ) {
             StageBridge_Progress::log( $baseline->get_error_message(), 'warning', 'cloner' );
-            return;
+            return $baseline;
         }
 
         update_option( 'stagebridge_push_file_baseline', $baseline, false );
-        $prod_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest ), '', 'production-file-inventory' );
+        $prod_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest, 'production' ), '', 'production-file-inventory' );
         if ( ! is_wp_error( $prod_inventory ) ) {
             update_option( 'stagebridge_production_file_inventory', $prod_inventory, false );
         }
@@ -893,13 +1446,14 @@ class StageBridge_Cloner {
             if ( ! is_wp_error( $staging_baseline ) ) {
                 $this->store_staging_option( $staging_prefix, 'stagebridge_push_file_baseline', $staging_baseline );
             }
-            $staging_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest ), $staging_dir, 'staging-file-inventory' );
+            $staging_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest, 'staging' ), $staging_dir, 'staging-file-inventory' );
             if ( ! is_wp_error( $staging_inventory ) ) {
                 update_option( 'stagebridge_staging_file_inventory', $staging_inventory, false );
                 $this->store_staging_option( $staging_prefix, 'stagebridge_staging_file_inventory', $staging_inventory );
             }
         }
         StageBridge_Progress::log( 'Push conflict baseline stored for ' . count( $manifest ) . ' files.', 'info', 'cloner' );
+        return true;
     }
 
     private function store_staging_option( $staging_prefix, $option_name, $value ) {
@@ -919,15 +1473,22 @@ class StageBridge_Cloner {
     private function store_push_db_baseline( $prod_prefix, $staging_prefix = '', $staging_dir = '' ) {
         $baseline = $this->db->create_push_row_baseline( $prod_prefix );
         $baseline = $this->db->prepare_pair_baseline( $baseline, $staging_prefix, $prod_prefix );
+        return $this->store_push_db_baseline_data( $baseline, $staging_prefix, $staging_dir );
+    }
+
+    private function store_push_db_baseline_data( $baseline, $staging_prefix = '', $staging_dir = '' ) {
+        $baseline = is_array( $baseline ) ? $baseline : array();
         $stored = $this->db->write_push_baseline( $baseline );
-        if ( ! is_wp_error( $stored ) ) {
-            update_option( 'stagebridge_push_db_baseline', $stored, false );
+        if ( is_wp_error( $stored ) ) {
+            return $stored;
         }
+        update_option( 'stagebridge_push_db_baseline', $stored, false );
         if ( $staging_dir ) {
             $staging_stored = $this->db->write_push_baseline( $baseline, $staging_dir );
-            if ( ! is_wp_error( $staging_stored ) ) {
-                $this->store_staging_option( $staging_prefix, 'stagebridge_push_db_baseline', $staging_stored );
+            if ( is_wp_error( $staging_stored ) ) {
+                return $staging_stored;
             }
+            $this->store_staging_option( $staging_prefix, 'stagebridge_push_db_baseline', $staging_stored );
         }
         update_option( 'stagebridge_content_change_journal', array(), false );
         $this->store_staging_option( $staging_prefix, 'stagebridge_content_change_journal', array() );
@@ -936,6 +1497,7 @@ class StageBridge_Cloner {
             $count += isset( $table['rows'] ) ? count( $table['rows'] ) : 0;
         }
         StageBridge_Progress::log( 'Push database row baseline stored for ' . $count . ' content rows.', 'info', 'cloner' );
+        return true;
     }
 
     private function store_staging_environment_options( $staging_prefix, $staging_slug, $staging_url, $staging_mode, $staging_subdomain, $created_at = '', $last_sync = '' ) {
@@ -1042,6 +1604,26 @@ class StageBridge_Cloner {
         }
 
         return $filtered;
+    }
+
+    /**
+     * Map only successfully cloned production tables to their staging names.
+     *
+     * @param array  $tables         Production table names.
+     * @param string $prod_prefix    Production table prefix.
+     * @param string $staging_prefix Staging table prefix.
+     * @return array
+     */
+    private function map_cloned_tables_to_staging( $tables, $prod_prefix, $staging_prefix ) {
+        $mapped = array();
+        foreach ( (array) $tables as $table ) {
+            $table = (string) $table;
+            if ( '' === $table || 0 !== strpos( $table, $prod_prefix ) ) {
+                continue;
+            }
+            $mapped[] = $staging_prefix . substr( $table, strlen( $prod_prefix ) );
+        }
+        return array_values( array_unique( $mapped ) );
     }
 
     private function remap_filtered_table_index( $raw_tables, $filtered_tables, $old_index ) {

@@ -5,7 +5,7 @@ Tags:              staging, clone, backup, deployment, development
 Requires at least: 6.2
 Tested up to:      7.0
 Requires PHP:      7.4
-Stable tag:        1.7.3
+Stable tag:        1.7.4
 License:           GPL-2.0+
 License URI:       https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -156,6 +156,9 @@ The plugin stores settings, logs, backup metadata, operation progress, and stagi
 
 == Upgrade Notice ==
 
+= 1.7.4 =
+Faster safety baselines and database backups, unified operation exclusions, clearer selectors, and resilient Smart Push planning without weakening production conflict protection.
+
 = 1.7.3 =
 Speeds up backups and long operations while adding configurable safeguards for oversized files and database tables.
 
@@ -247,6 +250,27 @@ Review hardening for large-site file baseline storage.
 Review hardening for WordPress.org compatibility checks.
 
 == Changelog ==
+
+= 1.7.4-beta5 =
+* Keeps clone file-safety baseline requests within the shared server time budget.
+* Checkpoints partial baseline batches so large clones resume without repeating completed files.
+* Retries unexplained HTTP 400 responses during clone finalization with a smaller adaptive batch while preserving genuine WordPress error messages.
+
+= 1.7.4-beta4 =
+* Records the exact database table scope inside new backup manifests.
+* Restricts restore URL and path normalization to tables that were included in the restored backup.
+* Keeps compatibility with older backup manifests while preventing partial backups from expanding into unrelated target tables.
+
+= 1.7.4-beta3 =
+* Saves staging identity before expensive final metadata work.
+* Builds clone file conflict baselines from the existing clone file lists in resumable slices.
+* Builds database row and content-object conflict baselines in checkpointed batches.
+* Resumes final metadata work after temporary server errors instead of restarting it.
+* Disables clone, sync, push, and backup actions until file sizes, large-file warnings, table sizes, and saved exclusions finish loading.
+* Prevents operations from bypassing the safety selector if its interface is unavailable.
+* Restricts clone URL replacement and safety baselines to tables successfully cloned from the user's checked selection.
+* Restricts sync database baselines to the tables checked for that sync.
+* Keeps excluded files outside clone file baselines by reusing the filtered transfer and reconciliation lists.
 
 = 1.7.3 =
 * Makes clone, sync, push, backup, restore, and database export work in shorter resumable steps.

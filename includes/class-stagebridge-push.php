@@ -590,7 +590,7 @@ class StageBridge_Push {
                 return is_array( $record ) ? (string) ( $record['path'] ?? '' ) : (string) $record;
             }, $processed_slice );
             $baseline = $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) );
-            $stored = $this->fs->merge_file_baseline( $baseline, $env['staging_dir'], $copied_paths );
+            $stored = $this->fs->merge_file_baseline( $baseline, $env['staging_dir'], $copied_paths, array(), '', $env['prod_dir'] );
             if ( is_wp_error( $stored ) ) {
                 return $stored;
             }
@@ -628,7 +628,7 @@ class StageBridge_Push {
                     return $cleanup;
                 }
             }
-            $stored = $this->fs->merge_file_baseline( $baseline, $env['staging_dir'], array(), (array) $cleanup['deleted_paths'] );
+            $stored = $this->fs->merge_file_baseline( $baseline, $env['staging_dir'], array(), (array) $cleanup['deleted_paths'], '', $env['prod_dir'] );
             if ( is_wp_error( $stored ) ) {
                 return $stored;
             }
@@ -747,7 +747,7 @@ class StageBridge_Push {
             StageBridge_Progress::log( count( $smart_plan['conflict_paths'] ) . ' file conflict(s) skipped to protect production changes.', 'warning', 'push' );
         }
 
-        $baseline_result = $this->fs->merge_file_baseline( $baseline_files, $env['staging_dir'], (array) $smart_plan['equal_paths'] );
+        $baseline_result = $this->fs->merge_file_baseline( $baseline_files, $env['staging_dir'], (array) $smart_plan['equal_paths'], array(), '', $env['prod_dir'] );
         if ( is_wp_error( $baseline_result ) ) {
             return $baseline_result;
         }
@@ -852,7 +852,7 @@ class StageBridge_Push {
         if ( ! is_wp_error( $smart_plan ) ) {
             $set_paths    = array_merge( (array) $smart_plan['copy_paths'], (array) $smart_plan['equal_paths'] );
             $delete_paths = ! is_wp_error( $cleanup ) ? (array) $cleanup['deleted_paths'] : array();
-            $baseline_result = $this->fs->merge_file_baseline( $baseline_files, $env['staging_dir'], $set_paths, $delete_paths );
+            $baseline_result = $this->fs->merge_file_baseline( $baseline_files, $env['staging_dir'], $set_paths, $delete_paths, '', $env['prod_dir'] );
             if ( is_wp_error( $baseline_result ) ) {
                 return $baseline_result;
             }
@@ -950,7 +950,10 @@ class StageBridge_Push {
                 $baseline_result = $this->fs->merge_file_baseline(
                     $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) ),
                     $env['staging_dir'],
-                    (array) $job['generated_equal_paths']
+                    (array) $job['generated_equal_paths'],
+                    array(),
+                    '',
+                    $env['prod_dir']
                 );
                 if ( is_wp_error( $baseline_result ) ) {
                     return $baseline_result;
@@ -998,7 +1001,10 @@ class StageBridge_Push {
             $baseline_result = $this->fs->merge_file_baseline(
                 $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) ),
                 $env['staging_dir'],
-                array_merge( (array) $job['generated_equal_paths'], (array) $job['generated_copy_paths'] )
+                array_merge( (array) $job['generated_equal_paths'], (array) $job['generated_copy_paths'] ),
+                array(),
+                '',
+                $env['prod_dir']
             );
             if ( is_wp_error( $baseline_result ) ) {
                 return $baseline_result;
@@ -1308,7 +1314,7 @@ class StageBridge_Push {
         return max( 50, min( 5000, $batch_size ) );
     }
 
-    private function verify_source_tables_unchanged( $job, $tables ) {
+    private function verify_source_tables_unchanged( &$job, $tables ) {
         $prefix     = (string) ( $job['env']['staging_prefix'] ?? '' );
         $signatures = (array) ( $job['source_table_signatures'] ?? array() );
         foreach ( (array) $tables as $table ) {
@@ -1317,9 +1323,11 @@ class StageBridge_Push {
                 continue;
             }
             if ( ! $this->db->table_matches_signature( $table, $signatures[ $suffix ] ) ) {
-                return new WP_Error(
-                    'push_source_database_changed',
-                    'Staging database content changed while the push was running. Restart the push so StageBridge can prepare a fresh safety plan.'
+                $job['source_table_signatures'][ $suffix ] = $this->db->table_signature( $table );
+                StageBridge_Progress::log(
+                    'Staging table ' . $suffix . ' changed after planning. Its source plan was refreshed before applying database changes.',
+                    'warning',
+                    'push'
                 );
             }
         }

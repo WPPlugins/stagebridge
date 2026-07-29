@@ -90,7 +90,7 @@ class StageBridge_Sync {
         $previous_prod_inventory = $this->fs->read_file_inventory( get_option( 'stagebridge_production_file_inventory', array() ), $prod_inventory_root );
         $previous_staging_inventory = $this->fs->read_file_inventory( get_option( 'stagebridge_staging_file_inventory', array() ), $staging_inventory_root );
 
-        if ( ! empty( $previous_prod_inventory ) && ! empty( $previous_staging_inventory ) ) {
+        if ( ! empty( $baseline_files ) && ! empty( $previous_prod_inventory ) && ! empty( $previous_staging_inventory ) ) {
             $prod_delta = $this->fs->build_file_inventory_delta(
                 $prod_dir,
                 $previous_prod_inventory,
@@ -184,6 +184,19 @@ class StageBridge_Sync {
             }
         }
 
+        // Copied paths are captured during transfer. Only already-equal paths
+        // need this small follow-up metadata list.
+        $baseline_paths = array_values( array_unique( (array) $smart_plan['equal_paths'] ) );
+        $baseline_list_path = '';
+        if ( ! empty( $baseline_paths ) ) {
+            $baseline_list_path = $this->fs->write_file_list( $baseline_paths, $job_id . '_baseline' );
+            if ( is_wp_error( $baseline_list_path ) ) {
+                $this->fs->delete_file_list( $list_path );
+                $operation_lock->release( $job_id );
+                return $baseline_list_path;
+            }
+        }
+
         $large_files = $this->fs->get_skipped_large_files();
         $job = array(
             'job_id'          => $job_id,
@@ -200,11 +213,20 @@ class StageBridge_Sync {
             'stale_paths'     => $using_inventory ? (array) $prod_delta['deleted_paths'] : array(),
             'include_large_files' => $include_large_files,
             'large_files_skipped' => $large_files,
+            'baseline_list_path' => $baseline_list_path,
+            'baseline_total'     => count( $baseline_paths ),
+            'baseline_offset'    => 0,
+            'baseline_chunks'    => array(),
+            'baseline_seed_empty'=> empty( $baseline_files ),
+            'baseline_done'      => false,
+            'cleanup_done'       => false,
+            'baseline_delete_paths' => array(),
             'done'            => false,
             'created_at'      => time(),
         );
         if ( ! set_transient( $job_id, $job, self::JOB_TTL ) ) {
             $this->fs->delete_file_list( $list_path );
+            $this->fs->delete_file_list( $baseline_list_path );
             $operation_lock->release( $job_id );
             return new WP_Error( 'sync_job_store_failed', 'StageBridge could not save the resumable sync job. Please try again.' );
         }
@@ -273,6 +295,31 @@ class StageBridge_Sync {
             }
             $job['copy_offset'] += (int) $result['processed'];
             $job['files_copied'] += (int) $result['copied'];
+
+            $processed_slice = array_slice( $slice, 0, (int) $result['processed'] );
+            $processed_paths = array_map( static function( $record ) {
+                return is_array( $record ) ? (string) ( $record['path'] ?? '' ) : (string) $record;
+            }, $processed_slice );
+            $captured = $this->fs->create_dual_environment_manifest_slice(
+                $job['prod_dir'],
+                $job['staging_dir'],
+                $processed_paths,
+                $job['excludes']
+            );
+            if ( is_wp_error( $captured ) ) {
+                return $captured;
+            }
+            if ( ! empty( $captured ) ) {
+                $chunk_path = $this->fs->write_job_data_chunk(
+                    $job['job_id'],
+                    'baseline-copy-' . count( $job['baseline_chunks'] ),
+                    $captured
+                );
+                if ( is_wp_error( $chunk_path ) ) {
+                    return $chunk_path;
+                }
+                $job['baseline_chunks'][] = $chunk_path;
+            }
         }
 
         $total     = max( 1, (int) $job['copy_total'] );
@@ -280,24 +327,91 @@ class StageBridge_Sync {
         $phase_pct = (int) round( ( $done / $total ) * 100 );
         StageBridge_Progress::update( "Copying changed files: {$done} / {$job['copy_total']}", 5 + (int) round( $phase_pct * 0.45 ), 100, $phase_pct );
 
-        if ( $job['copy_offset'] >= $job['copy_total'] ) {
+        if ( $job['copy_offset'] >= $job['copy_total'] && empty( $job['cleanup_done'] ) ) {
             $baseline = $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) );
             $cleanup  = ( ! empty( $job['using_inventory'] ) && empty( $job['stale_paths'] ) )
-                ? array( 'deleted' => 0 )
+                ? array( 'deleted' => 0, 'deleted_paths' => array() )
                 : $this->fs->delete_stale_files_from_baseline(
                     $job['prod_dir'],
                     $job['staging_dir'],
                     $baseline,
                     $job['excludes'],
                     true,
-                    (array) $job['stale_paths']
+                    (array) $job['stale_paths'],
+                    'sync'
                 );
             if ( is_wp_error( $cleanup ) ) {
                 StageBridge_Progress::log( 'Could not remove stale staging files: ' . $cleanup->get_error_message(), 'warning', 'sync' );
+                $cleanup = array( 'deleted' => 0, 'deleted_paths' => array() );
             }
-            $job['done'] = true;
+            $job['baseline_delete_paths'] = (array) ( $cleanup['deleted_paths'] ?? array() );
+            $job['cleanup_done'] = true;
             $this->fs->delete_file_list( $job['list_path'] );
             StageBridge_Progress::log( 'Time-limited sync file batches complete.', 'info', 'sync' );
+        }
+
+        if ( ! empty( $job['cleanup_done'] ) && empty( $job['baseline_done'] ) ) {
+            $baseline_total  = (int) $job['baseline_total'];
+            $baseline_offset = (int) $job['baseline_offset'];
+
+            if ( $baseline_offset < $baseline_total ) {
+                $baseline_slice = $this->fs->read_file_list_slice(
+                    $job['baseline_list_path'],
+                    $baseline_offset,
+                    $batch_size
+                );
+                if ( is_wp_error( $baseline_slice ) ) {
+                    return $baseline_slice;
+                }
+
+                $processed = 0;
+                $manifest  = $this->fs->create_dual_environment_manifest_slice(
+                    $job['prod_dir'],
+                    $job['staging_dir'],
+                    $baseline_slice,
+                    $job['excludes'],
+                    new StageBridge_Request_Budget(),
+                    $processed
+                );
+                if ( is_wp_error( $manifest ) ) {
+                    return $manifest;
+                }
+                if ( 0 === $processed && $baseline_offset < $baseline_total ) {
+                    return new WP_Error( 'sync_baseline_stalled', 'The resumable sync safety baseline could not make progress.' );
+                }
+
+                $chunk_path = $this->fs->write_job_data_chunk(
+                    $job['job_id'],
+                    'baseline-' . count( $job['baseline_chunks'] ),
+                    $manifest
+                );
+                if ( is_wp_error( $chunk_path ) ) {
+                    return $chunk_path;
+                }
+                $job['baseline_chunks'][] = $chunk_path;
+                $job['baseline_offset']  += $processed;
+            }
+
+            if ( (int) $job['baseline_offset'] >= $baseline_total ) {
+                $stored = $this->finish_file_job_baseline( $job );
+                if ( is_wp_error( $stored ) ) {
+                    return $stored;
+                }
+                $job['baseline_done'] = true;
+                $job['done']          = true;
+                $this->fs->delete_file_list( $job['baseline_list_path'] );
+                StageBridge_Progress::log( 'Resumable file safety baseline stored.', 'info', 'sync' );
+            } else {
+                $baseline_pct = $baseline_total > 0
+                    ? (int) round( ( (int) $job['baseline_offset'] / $baseline_total ) * 100 )
+                    : 100;
+                StageBridge_Progress::update(
+                    'Building file safety baseline: ' . (int) $job['baseline_offset'] . ' / ' . $baseline_total,
+                    47 + (int) round( $baseline_pct * 0.03 ),
+                    100,
+                    $baseline_pct
+                );
+            }
         }
 
         set_transient( $job_id, $job, self::JOB_TTL );
@@ -308,6 +422,10 @@ class StageBridge_Sync {
         $job = get_transient( $job_id );
         if ( is_array( $job ) ) {
             $this->fs->delete_file_list( $job['list_path'] ?? '' );
+            $this->fs->delete_file_list( $job['baseline_list_path'] ?? '' );
+            foreach ( (array) ( $job['baseline_chunks'] ?? array() ) as $chunk_path ) {
+                $this->fs->delete_file_list( $chunk_path );
+            }
             ( new StageBridge_Operation_Lock( $job['prod_dir'] ?? '' ) )->release( $job_id );
         }
         delete_transient( $job_id );
@@ -322,7 +440,67 @@ class StageBridge_Sync {
             'total_files'    => (int) $job['copy_total'],
             'files_compared' => (int) $job['files_compared'],
             'files_copied'   => (int) $job['files_copied'],
+            'stage'          => ! empty( $job['baseline_done'] ) ? 'done' : ( ! empty( $job['cleanup_done'] ) ? 'baseline' : 'copy' ),
+            'baseline_done'  => (int) ( $job['baseline_offset'] ?? 0 ),
+            'baseline_total' => (int) ( $job['baseline_total'] ?? 0 ),
         );
+    }
+
+    private function finish_file_job_baseline( $job ) {
+        $manifest = ! empty( $job['baseline_seed_empty'] )
+            ? array()
+            : $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) );
+        $affected_paths = array();
+
+        foreach ( (array) $job['baseline_chunks'] as $chunk_path ) {
+            $chunk = $this->fs->read_job_data_chunk( $chunk_path );
+            if ( is_wp_error( $chunk ) ) {
+                return $chunk;
+            }
+            $manifest = array_replace( $manifest, $chunk );
+            $affected_paths = array_merge( $affected_paths, array_keys( $chunk ) );
+        }
+        foreach ( (array) $job['baseline_delete_paths'] as $relative ) {
+            unset( $manifest[ ltrim( wp_normalize_path( (string) $relative ), '/' ) ] );
+        }
+        $affected_paths = array_merge( $affected_paths, (array) $job['baseline_delete_paths'] );
+        if ( ! empty( $job['baseline_seed_empty'] ) ) {
+            $affected_paths = array();
+        }
+
+        $baseline = $this->fs->write_file_baseline( $manifest, '', $affected_paths );
+        if ( is_wp_error( $baseline ) ) {
+            return $baseline;
+        }
+        update_option( 'stagebridge_push_file_baseline', $baseline, false );
+
+        $prod_inventory_data = $this->fs->manifest_to_file_inventory( $manifest, 'production' );
+        $staging_inventory_data = $this->fs->manifest_to_file_inventory( $manifest, 'staging' );
+        $prod_inventory = $this->fs->write_file_inventory( $prod_inventory_data, '', 'production-file-inventory' );
+        if ( ! is_wp_error( $prod_inventory ) ) {
+            update_option( 'stagebridge_production_file_inventory', $prod_inventory, false );
+        }
+
+        $staging_baseline = $this->fs->write_file_baseline( $manifest, $job['staging_dir'], $affected_paths );
+        if ( is_wp_error( $staging_baseline ) ) {
+            return $staging_baseline;
+        }
+        $this->store_staging_option( $job['staging_prefix'], 'stagebridge_push_file_baseline', $staging_baseline );
+
+        $staging_inventory = $this->fs->write_file_inventory(
+            $staging_inventory_data,
+            $job['staging_dir'],
+            'staging-file-inventory'
+        );
+        if ( ! is_wp_error( $staging_inventory ) ) {
+            update_option( 'stagebridge_staging_file_inventory', $staging_inventory, false );
+            $this->store_staging_option( $job['staging_prefix'], 'stagebridge_staging_file_inventory', $staging_inventory );
+        }
+
+        foreach ( (array) $job['baseline_chunks'] as $chunk_path ) {
+            $this->fs->delete_file_list( $chunk_path );
+        }
+        return true;
     }
 
     /**
@@ -622,7 +800,7 @@ class StageBridge_Sync {
             if ( $using_inventory && empty( $stale_candidate_paths ) ) {
                 $cleanup = array( 'deleted' => 0, 'skipped' => 0, 'deleted_paths' => array(), 'skipped_paths' => array() );
             } else {
-                $cleanup = $this->fs->delete_stale_files_from_baseline( $prod_dir, $staging_dir, $baseline_files, $excludes, true, $stale_candidate_paths );
+                $cleanup = $this->fs->delete_stale_files_from_baseline( $prod_dir, $staging_dir, $baseline_files, $excludes, true, $stale_candidate_paths, 'sync' );
                 if ( is_wp_error( $cleanup ) ) {
                     StageBridge_Progress::log( 'Could not delete stale staging files: ' . $cleanup->get_error_message(), 'warning', 'sync' );
                 } elseif ( ! empty( $cleanup['deleted'] ) ) {
@@ -653,6 +831,7 @@ class StageBridge_Sync {
             $selected_tables = $this->db->get_default_backup_tables( $prod_prefix, false );
         }
         $has_db_selection = ! ( is_array( $selected_tables ) && empty( $selected_tables ) );
+        $changed_tables   = array();
         $phase_index++;
         if ( $has_db_selection ) {
             // ---- Database ----
@@ -759,15 +938,44 @@ class StageBridge_Sync {
             StageBridge_Progress::fail( $generated_result->get_error_message() );
             return $generated_result;
         }
-        $report['generated_files_copied'] = (int) $generated_result;
+        $report['generated_files_copied'] = (int) ( $generated_result['copied'] ?? 0 );
+        $generated_paths = array_values( array_unique( array_merge(
+            (array) ( $generated_result['copy_paths'] ?? array() ),
+            (array) ( $generated_result['equal_paths'] ?? array() )
+        ) ) );
+        if ( ! empty( $generated_paths ) ) {
+            $current_baseline = $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) );
+            $updated_baseline = $this->fs->merge_file_baseline(
+                $current_baseline,
+                $prod_dir,
+                $generated_paths,
+                array(),
+                '',
+                $staging_dir,
+                'sync'
+            );
+            if ( is_wp_error( $updated_baseline ) ) {
+                return $updated_baseline;
+            }
+            update_option( 'stagebridge_push_file_baseline', $updated_baseline, false );
+            $updated_manifest = $this->fs->read_file_baseline( $updated_baseline );
+            $staging_baseline = $this->fs->write_file_baseline( $updated_manifest, $staging_dir, $generated_paths );
+            if ( ! is_wp_error( $staging_baseline ) ) {
+                $this->store_staging_option( $staging_prefix, 'stagebridge_push_file_baseline', $staging_baseline );
+            }
+        }
 
         // ---- Metadata ----
         $phase_index++;
         StageBridge_Progress::phase( $phase_index, $phase_total, $phase_labels[ $phase_index - 1 ] );
         StageBridge_Progress::update( 'Saving sync metadata...', 97, 100, 0 );
-        $this->store_push_file_baseline( $prod_dir, $excludes, $staging_prefix, $staging_dir );
+        if ( ! empty( $prepared_file_job ) && ! empty( $prepared_file_job['baseline_done'] ) ) {
+            StageBridge_Progress::log( 'Resumable file safety baseline retained from the completed file job.', 'info', 'sync' );
+        } else {
+            $this->store_push_file_baseline( $prod_dir, $excludes, $staging_prefix, $staging_dir );
+        }
         if ( $has_db_selection && ( ! empty( $report['tables_synced'] ) || ! empty( $report['tables_removed'] ) || empty( get_option( 'stagebridge_push_db_baseline', array() ) ) ) ) {
-            $this->store_push_db_baseline( $prod_prefix, $staging_prefix, $staging_dir );
+            $this->store_push_db_baseline( $prod_prefix, $staging_prefix, $staging_dir, $selected_tables, $changed_tables );
         } elseif ( $has_db_selection ) {
             StageBridge_Progress::log( 'Existing push database baseline retained because no database tables changed during sync.', 'info', 'sync' );
         }
@@ -790,6 +998,10 @@ class StageBridge_Sync {
         $operation_lock->release( $operation_owner );
         if ( ! empty( $prepared_file_job ) ) {
             $this->fs->delete_file_list( $prepared_file_job['list_path'] ?? '' );
+            $this->fs->delete_file_list( $prepared_file_job['baseline_list_path'] ?? '' );
+            foreach ( (array) ( $prepared_file_job['baseline_chunks'] ?? array() ) as $chunk_path ) {
+                $this->fs->delete_file_list( $chunk_path );
+            }
             delete_transient( $prepared_file_job_id );
         }
 
@@ -822,7 +1034,7 @@ class StageBridge_Sync {
         }
 
         $baseline = $this->fs->read_file_baseline( get_option( 'stagebridge_push_file_baseline', array() ) );
-        $plan = array( 'copy_paths' => array() );
+        $plan = array( 'copy_paths' => array(), 'equal_paths' => array() );
         if ( ! empty( $recent_paths ) ) {
             $plan = $this->fs->build_changed_file_plan(
                 $prod_dir,
@@ -844,7 +1056,11 @@ class StageBridge_Sync {
         if ( 0 === $total ) {
             StageBridge_Progress::log( 'Generated file check complete: no changed included files found.', 'info', 'sync' );
             StageBridge_Progress::update( 'Generated files checked.', 96, 100, 100 );
-            return 0;
+            return array(
+                'copied'      => 0,
+                'copy_paths'  => array(),
+                'equal_paths' => (array) ( $plan['equal_paths'] ?? array() ),
+            );
         }
 
         StageBridge_Progress::log( $total . ' generated or late changed file(s) queued for final sync copy.', 'info', 'sync' );
@@ -869,7 +1085,11 @@ class StageBridge_Sync {
         }
 
         StageBridge_Progress::log( 'Generated file check complete: ' . (int) $copied . ' changed file(s) copied.', 'info', 'sync' );
-        return (int) $copied;
+        return array(
+            'copied'      => (int) $copied,
+            'copy_paths'  => $relative_paths,
+            'equal_paths' => (array) ( $plan['equal_paths'] ?? array() ),
+        );
     }
 
     private function warm_generated_assets( $prod_url, $staging_url ) {
@@ -1002,7 +1222,7 @@ class StageBridge_Sync {
         }
 
         update_option( 'stagebridge_push_file_baseline', $baseline, false );
-        $prod_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest ), '', 'production-file-inventory' );
+        $prod_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest, 'production' ), '', 'production-file-inventory' );
         if ( ! is_wp_error( $prod_inventory ) ) {
             update_option( 'stagebridge_production_file_inventory', $prod_inventory, false );
         }
@@ -1011,7 +1231,7 @@ class StageBridge_Sync {
             if ( ! is_wp_error( $staging_baseline ) ) {
                 $this->store_staging_option( $staging_prefix, 'stagebridge_push_file_baseline', $staging_baseline );
             }
-            $staging_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest ), $staging_dir, 'staging-file-inventory' );
+            $staging_inventory = $this->fs->write_file_inventory( $this->fs->manifest_to_file_inventory( $manifest, 'staging' ), $staging_dir, 'staging-file-inventory' );
             if ( ! is_wp_error( $staging_inventory ) ) {
                 update_option( 'stagebridge_staging_file_inventory', $staging_inventory, false );
                 $this->store_staging_option( $staging_prefix, 'stagebridge_staging_file_inventory', $staging_inventory );
@@ -1034,9 +1254,84 @@ class StageBridge_Sync {
         ) );
     }
 
-    private function store_push_db_baseline( $prod_prefix, $staging_prefix = '', $staging_dir = '' ) {
-        $baseline = $this->db->create_push_row_baseline( $prod_prefix );
-        $baseline = $this->db->prepare_pair_baseline( $baseline, $staging_prefix, $prod_prefix );
+    private function store_push_db_baseline( $prod_prefix, $staging_prefix = '', $staging_dir = '', $selected_tables = null, $changed_tables = null ) {
+        $suffixes = null;
+        if ( is_array( $selected_tables ) ) {
+            $suffixes = array();
+            foreach ( $selected_tables as $table ) {
+                $table = (string) $table;
+                if ( 0 === strpos( $table, $prod_prefix ) ) {
+                    $suffixes[] = substr( $table, strlen( $prod_prefix ) );
+                }
+            }
+            $suffixes = array_values( array_unique( array_filter( $suffixes ) ) );
+        }
+
+        $existing = $this->db->read_push_baseline( get_option( 'stagebridge_push_db_baseline', array() ) );
+        if ( empty( $existing['tables'] ) || ! is_array( $changed_tables ) ) {
+            $baseline = $this->db->create_push_row_baseline( $prod_prefix, $suffixes );
+            $baseline = $this->db->prepare_pair_baseline( $baseline, $staging_prefix, $prod_prefix );
+        } else {
+            $baseline               = $existing;
+            $baseline['created_at'] = current_time( 'mysql' );
+            $baseline['tables']     = isset( $baseline['tables'] ) && is_array( $baseline['tables'] )
+                ? $baseline['tables']
+                : array();
+
+            $baseline_scope_suffixes = is_array( $suffixes )
+                ? $suffixes
+                : array_map( function( $table ) use ( $prod_prefix ) {
+                    return substr( (string) $table, strlen( $prod_prefix ) );
+                }, $this->db->get_tables( $prod_prefix ) );
+            $selected_lookup = array_fill_keys( array_filter( $baseline_scope_suffixes ), true );
+            foreach ( array_keys( $baseline['tables'] ) as $baseline_suffix ) {
+                if ( ! isset( $selected_lookup[ $baseline_suffix ] ) ) {
+                    unset( $baseline['tables'][ $baseline_suffix ] );
+                }
+            }
+
+            $changed_suffixes = array();
+            foreach ( $changed_tables as $table ) {
+                $table = (string) $table;
+                if ( 0 === strpos( $table, $prod_prefix ) ) {
+                    $changed_suffixes[] = substr( $table, strlen( $prod_prefix ) );
+                }
+            }
+            $changed_suffixes = array_values( array_unique( array_filter( $changed_suffixes ) ) );
+            $content_suffixes = $this->db->smart_push_table_suffixes();
+
+            foreach ( $changed_suffixes as $suffix ) {
+                if ( in_array( $suffix, $content_suffixes, true ) ) {
+                    $header = $this->db->create_push_table_baseline_header( $prod_prefix, $staging_prefix, $suffix );
+                    if ( ! empty( $header ) ) {
+                        $baseline['tables'][ $suffix ] = $header;
+                    }
+                } else {
+                    $partial = $this->db->create_push_row_baseline( $prod_prefix, array( $suffix ) );
+                    $partial = $this->db->prepare_pair_baseline( $partial, $staging_prefix, $prod_prefix );
+                    if ( isset( $partial['tables'][ $suffix ] ) ) {
+                        $baseline['tables'][ $suffix ] = $partial['tables'][ $suffix ];
+                    }
+                }
+            }
+
+            if (
+                count( array_intersect( $content_suffixes, $baseline_scope_suffixes ) ) === count( $content_suffixes ) &&
+                ! empty( array_intersect( $content_suffixes, $changed_suffixes ) )
+            ) {
+                $content_baseline = array(
+                    'tables'          => array(),
+                    'content_objects' => $this->db->create_push_content_object_baseline( $prod_prefix ),
+                );
+                $content_baseline = $this->db->prepare_pair_baseline( $content_baseline, $staging_prefix, $prod_prefix );
+                $baseline['content_objects'] = $content_baseline['content_objects'];
+            }
+            StageBridge_Progress::log(
+                'Database baseline refreshed only for ' . count( $changed_suffixes ) . ' changed table(s).',
+                'info',
+                'sync'
+            );
+        }
         $stored = $this->db->write_push_baseline( $baseline );
         if ( ! is_wp_error( $stored ) ) {
             update_option( 'stagebridge_push_db_baseline', $stored, false );
@@ -1053,7 +1348,12 @@ class StageBridge_Sync {
         foreach ( $baseline['tables'] as $table ) {
             $count += isset( $table['rows'] ) ? count( $table['rows'] ) : 0;
         }
-        StageBridge_Progress::log( 'Push database row baseline stored for ' . $count . ' content rows.', 'info', 'sync' );
+        StageBridge_Progress::log(
+            'Push database baseline stored for ' . count( (array) ( $baseline['tables'] ?? array() ) ) .
+            ' selected table(s) and ' . $count . ' tracked row(s).',
+            'info',
+            'sync'
+        );
     }
 
     private function store_staging_environment_options( $staging_prefix, $staging_slug, $staging_url, $staging_mode, $staging_subdomain, $created_at = '', $last_sync = '' ) {

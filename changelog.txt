@@ -1,6 +1,57 @@
 StageBridge Changelog
 =======================
 
+1.7.4
+-----
+* Unified remembered file and database exclusions across clone, sync, push, pull, and backup.
+* Kept operation selection, URL replacement, and safety baselines strictly within checked files and tables.
+* Reorganized selection modals with clearer summaries, safety options, exclusion details, and bottom action bars.
+* Captured file baselines during transfer and stored dual-environment metadata in incremental shards.
+* Made sync and clone baseline work resumable, time-budgeted, and incremental.
+* Added primary-key cursor pagination and consolidated checkpoints for faster database baselines.
+* Batched page, post, custom-post, metadata, and taxonomy reads while retaining individual content conflict protection.
+* Exported complete database backups using adaptive query pages and bounded multi-row SQL statements.
+* Refreshed staging-side plans after harmless background writes while retaining production and row-level conflict checks.
+
+1.7.4-beta13
+-----------
+* Refreshes staging-side database plans when background activity changes a source table between preview and application.
+* Retains production baseline checks and row-level Smart Push conflict protection.
+* Identifies the refreshed staging table in the activity log.
+
+1.7.4-beta12
+-----------
+* Exported complete database backups with bounded multi-row INSERT statements.
+* Expanded healthy-server query pages adaptively and reduced future batches when requests approached their time budget.
+* Preserved resumable SQL parts, keyset pagination, and safe fallbacks for tables without a single primary key.
+
+1.7.4-beta11
+-----------
+* Batched content safety baseline reads to remove per-object database-query overhead.
+* Kept exact page, post, and custom-post conflict signatures and bounded request processing.
+
+1.7.4-beta10
+-----------
+* Made clone database baselines process multiple tables and row slices within each server-safe request.
+* Replaced growing SQL offsets with primary-key cursors for faster large-table fingerprinting.
+* Consolidated database baseline checkpoints to reduce request and filesystem overhead.
+* Avoided redundant row maps for content tables already protected at page and post-object level.
+* Made sync refresh baseline data only for database tables that actually changed.
+
+1.7.4-beta9
+-----------
+* Reorganized the operation selector into a clearer selection, summary, safety-options, and action flow.
+* Moved operation buttons into a dedicated bottom action bar.
+* Collapsed large-file and large-table overrides into an on-demand safety section.
+* Reduced duplicated guidance and counts while keeping all exclusions available for inspection.
+
+1.7.4-beta8
+-----------
+* Unified remembered exclusions across clone, sync, push, and backup operations.
+* Added an on-demand view of automatic and remembered exclusions.
+* Added loading feedback to disabled operation buttons.
+* Built file baselines during transfer and stored dual-environment metadata in incremental shards.
+
 1.7.3
 -----
 * Made clone, sync, push, backup, restore, and database export use shorter resumable work steps.

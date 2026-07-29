@@ -72,16 +72,24 @@ class StageBridge_Database {
      */
     public function get_default_backup_tables( $prefix, $include_large_tables = false ) {
         $selected = array();
+        $universal_exclusions = function_exists( 'stagebridge_universal_excluded_table_suffixes' )
+            ? array_fill_keys( stagebridge_universal_excluded_table_suffixes(), true )
+            : array();
         foreach ( $this->get_table_info( $prefix ) as $table ) {
+            $table_name = (string) $table['name'];
+            $suffix = 0 === strpos( $table_name, $prefix )
+                ? substr( $table_name, strlen( $prefix ) )
+                : $table_name;
             if (
                 ! empty( $table['default_selected'] ) &&
+                ! isset( $universal_exclusions[ $suffix ] ) &&
                 (
                     $include_large_tables ||
                     empty( $table['is_large'] ) ||
                     ! empty( $table['is_essential'] )
                 )
             ) {
-                $selected[] = (string) $table['name'];
+                $selected[] = $table_name;
             }
         }
         return $selected;
@@ -525,24 +533,233 @@ class StageBridge_Database {
             'tables'     => array(),
             'content_objects' => array(),
         );
+        $content_suffixes     = $this->content_object_table_suffixes();
+        $use_content_baseline = count( array_intersect( $content_suffixes, $suffixes ) ) === count( $content_suffixes );
 
         foreach ( $suffixes as $suffix ) {
             $table = $prefix . $suffix;
             if ( ! $this->table_exists( $table ) ) continue;
 
             $pk = $this->get_primary_key( $table );
+            $signature = $this->get_table_signature( $table );
+            $uses_object_baseline = $use_content_baseline && in_array( $suffix, $content_suffixes, true );
             $baseline['tables'][ $suffix ] = array(
                 'primary_key' => $pk,
-                'signature'   => $this->get_table_signature( $table ),
-                'source_signature' => $this->get_table_signature( $table ),
-                'dest_signature'   => $this->get_table_signature( $table ),
-                'rows'        => $pk ? $this->create_row_signature_map( $table, $pk ) : array(),
+                'signature'   => $signature,
+                'source_signature' => $signature,
+                'dest_signature'   => $signature,
+                'rows'        => $pk && ! $uses_object_baseline ? $this->create_row_signature_map( $table, $pk ) : array(),
             );
         }
 
-        $baseline['content_objects'] = $this->create_post_object_signature_map( $prefix );
+        if ( $use_content_baseline ) {
+            $baseline['content_objects'] = $this->create_push_content_object_baseline( $prefix );
+        }
 
         return $baseline;
+    }
+
+    /**
+     * Build the non-row portion of one paired table baseline.
+     *
+     * @param string $dest_prefix   Production/destination table prefix.
+     * @param string $source_prefix Staging/source table prefix.
+     * @param string $suffix        Prefix-free table name.
+     * @return array
+     */
+    public function create_push_table_baseline_header( $dest_prefix, $source_prefix, $suffix ) {
+        $suffix     = (string) $suffix;
+        $dest_table = (string) $dest_prefix . $suffix;
+        if ( '' === $suffix || ! $this->table_exists( $dest_table ) ) {
+            return array();
+        }
+
+        $source_table     = (string) $source_prefix . $suffix;
+        $dest_signature   = $this->get_table_signature( $dest_table );
+        $source_signature = $this->table_exists( $source_table )
+            ? $this->get_table_signature( $source_table )
+            : $dest_signature;
+
+        return array(
+            'primary_key'      => $this->get_primary_key( $dest_table ),
+            'signature'        => $dest_signature,
+            'source_signature' => $source_signature,
+            'dest_signature'   => $dest_signature,
+            'rows'             => array(),
+        );
+    }
+
+    /**
+     * Build a bounded row-signature slice for one table.
+     *
+     * @param string $table
+     * @param string $primary_key
+     * @param int    $offset
+     * @param int    $limit
+     * @return array
+     */
+    public function create_push_row_baseline_slice( $table, $primary_key, $offset, $limit ) {
+        global $wpdb;
+
+        $offset    = max( 0, (int) $offset );
+        $limit     = max( 1, min( 1000, (int) $limit ) );
+        $table_sql = stagebridge_sql_identifier( $table );
+        $pk_sql    = stagebridge_sql_identifier( $primary_key );
+        if ( '' === $table_sql || '' === $pk_sql || ! $this->table_exists( $table ) ) {
+            return array(
+                'rows'        => array(),
+                'processed'   => 0,
+                'next_offset' => $offset,
+                'done'        => true,
+            );
+        }
+
+        $rows = $wpdb->get_results(
+            $wpdb->prepare( 'SELECT * FROM %i ORDER BY %i ASC LIMIT %d OFFSET %d', $table_sql, $pk_sql, $limit, $offset ),
+            ARRAY_A
+        );
+        $map = array();
+        foreach ( (array) $rows as $row ) {
+            if ( ! array_key_exists( $primary_key, $row ) ) {
+                continue;
+            }
+            $map[ (string) $row[ $primary_key ] ] = $this->row_signature( $row );
+        }
+
+        $processed = count( (array) $rows );
+        return array(
+            'rows'        => $map,
+            'processed'   => $processed,
+            'next_offset' => $offset + $processed,
+            'done'        => $processed < $limit,
+        );
+    }
+
+    /**
+     * Build a bounded row-signature slice using the primary key as a cursor.
+     *
+     * Keyset pagination avoids rescanning every preceding row as OFFSET grows.
+     * The returned cursor is safe to checkpoint between resumable requests.
+     *
+     * @param string $table
+     * @param string $primary_key
+     * @param mixed  $after_key Null for the first slice.
+     * @param int    $limit
+     * @return array
+     */
+    public function create_push_row_baseline_slice_after_key( $table, $primary_key, $after_key, $limit ) {
+        global $wpdb;
+
+        $limit     = max( 1, min( 2000, (int) $limit ) );
+        $table_sql = stagebridge_sql_identifier( $table );
+        $pk_sql    = stagebridge_sql_identifier( $primary_key );
+        if ( '' === $table_sql || '' === $pk_sql || ! $this->table_exists( $table ) ) {
+            return array(
+                'rows'      => array(),
+                'processed' => 0,
+                'last_key'  => $after_key,
+                'done'      => true,
+            );
+        }
+
+        if ( null === $after_key ) {
+            $query = $wpdb->prepare(
+                'SELECT * FROM %i ORDER BY %i ASC LIMIT %d',
+                $table_sql,
+                $pk_sql,
+                $limit
+            );
+        } else {
+            $query = $wpdb->prepare(
+                'SELECT * FROM %i WHERE %i > %s ORDER BY %i ASC LIMIT %d',
+                $table_sql,
+                $pk_sql,
+                (string) $after_key,
+                $pk_sql,
+                $limit
+            );
+        }
+
+        $rows     = $wpdb->get_results( $query, ARRAY_A );
+        $map      = array();
+        $last_key = $after_key;
+        foreach ( (array) $rows as $row ) {
+            if ( ! array_key_exists( $primary_key, $row ) ) {
+                continue;
+            }
+            $last_key = $row[ $primary_key ];
+            $map[ (string) $last_key ] = $this->row_signature( $row );
+        }
+
+        $processed = count( (array) $rows );
+        return array(
+            'rows'      => $map,
+            'processed' => $processed,
+            'last_key'  => $last_key,
+            'done'      => $processed < $limit,
+        );
+    }
+
+    /**
+     * Return content object IDs used by the object-level smart-push baseline.
+     *
+     * @param string $prefix
+     * @return array
+     */
+    public function get_push_content_object_ids( $prefix ) {
+        return $this->get_post_object_ids( $prefix );
+    }
+
+    /**
+     * Build the complete object-level content baseline in bounded slices.
+     *
+     * @param string $prefix
+     * @param int    $slice_size
+     * @return array
+     */
+    public function create_push_content_object_baseline( $prefix, $slice_size = 100 ) {
+        $ids        = $this->get_push_content_object_ids( $prefix );
+        $slice_size = max( 10, min( 500, (int) $slice_size ) );
+        $map        = array();
+
+        foreach ( array_chunk( $ids, $slice_size ) as $slice ) {
+            $map = array_replace(
+                $map,
+                $this->create_push_content_object_baseline_slice( $prefix, $slice )
+            );
+        }
+
+        return $map;
+    }
+
+    /**
+     * Build a bounded content-object baseline slice.
+     *
+     * A fresh clone has matching object identities on both environments.
+     * Staging values are normalized back to production during later smart-push
+     * comparisons, so the production signature is the shared starting point.
+     *
+     * @param string $prefix
+     * @param array  $post_ids
+     * @return array
+     */
+    public function create_push_content_object_baseline_slice( $prefix, $post_ids ) {
+        $map     = array();
+        $entries = $this->get_post_object_entries( $prefix, $post_ids );
+        foreach ( $entries as $post_id => $entry ) {
+            if ( '' === (string) ( $entry['signature'] ?? '' ) ) {
+                continue;
+            }
+            $map[ (string) $post_id ] = array(
+                'signature'        => (string) $entry['signature'],
+                'source_signature' => (string) $entry['signature'],
+                'dest_signature'   => (string) $entry['signature'],
+                'identity'         => (string) ( $entry['identity'] ?? '' ),
+                'source_id'        => $post_id,
+                'dest_id'          => $post_id,
+            );
+        }
+        return $map;
     }
 
     public function prepare_pair_baseline( $baseline, $source_prefix, $dest_prefix ) {
@@ -553,6 +770,10 @@ class StageBridge_Database {
             $baseline['tables'][ $suffix ]['source_signature'] = $source_signature;
             $baseline['tables'][ $suffix ]['dest_signature']   = $dest_signature;
             $baseline['tables'][ $suffix ]['signature']        = $dest_signature;
+        }
+
+        if ( empty( $baseline['content_objects'] ) ) {
+            return $baseline;
         }
 
         $source_objects = $this->create_post_object_signature_map( $source_prefix );
@@ -1321,59 +1542,23 @@ class StageBridge_Database {
     }
 
     private function create_row_signature_map( $table, $pk ) {
-        global $wpdb;
-        $map    = array();
-        $offset = 0;
-        $chunk  = 500;
-        $table_sql = stagebridge_sql_identifier( $table );
-        $pk_sql    = stagebridge_sql_identifier( $pk );
-        if ( '' === $table_sql || '' === $pk_sql ) {
-            return $map;
-        }
-
+        $map       = array();
+        $after_key = null;
+        $chunk     = 1000;
         do {
-            $rows = $wpdb->get_results(
-                $wpdb->prepare( 'SELECT * FROM %i ORDER BY %i ASC LIMIT %d OFFSET %d', $table_sql, $pk_sql, $chunk, $offset ),
-                ARRAY_A
-            );
-            if ( empty( $rows ) ) break;
-            foreach ( $rows as $row ) {
-                $map[ (string) $row[ $pk ] ] = $this->row_signature( $row );
+            $slice = $this->create_push_row_baseline_slice_after_key( $table, $pk, $after_key, $chunk );
+            $map   = array_replace( $map, (array) $slice['rows'] );
+            if ( ! empty( $slice['done'] ) || 0 === (int) $slice['processed'] ) {
+                break;
             }
-            $offset += $chunk;
-        } while ( count( $rows ) === $chunk );
+            $after_key = $slice['last_key'];
+        } while ( true );
 
         return $map;
     }
 
     private function create_post_object_signature_map( $prefix ) {
-        global $wpdb;
-
-        $posts_table = $prefix . 'posts';
-        $posts_sql   = stagebridge_sql_identifier( $posts_table );
-        if ( '' === $posts_sql || ! $this->table_exists( $posts_table ) ) {
-            return array();
-        }
-
-        $ids = $this->get_post_object_ids( $prefix );
-
-        $map = array();
-        foreach ( $ids as $id ) {
-            $entry = $this->get_post_object_entry( $prefix, $id );
-            if ( '' === $entry['signature'] ) {
-                continue;
-            }
-            $map[ (string) $id ] = array(
-                'signature'        => $entry['signature'],
-                'source_signature' => $entry['signature'],
-                'dest_signature'   => $entry['signature'],
-                'identity'         => $entry['identity'],
-                'source_id'        => (int) $id,
-                'dest_id'          => (int) $id,
-            );
-        }
-
-        return $map;
+        return $this->create_push_content_object_baseline( $prefix );
     }
 
     private function smart_push_post_objects( $source_prefix, $dest_prefix, $baseline, $source_url, $dest_url, $source_path, $dest_path, $options = array() ) {
@@ -2004,6 +2189,263 @@ class StageBridge_Database {
             'signature' => $this->post_object_signature_from_object( $object ),
             'identity'  => $this->post_object_identity_from_object( $object ),
         );
+    }
+
+    /**
+     * Read a bounded set of content objects with a fixed number of queries.
+     *
+     * The returned object shape matches read_post_object(), while avoiding
+     * separate post, metadata, taxonomy, and term-meta queries per object.
+     *
+     * @param string $prefix
+     * @param array  $post_ids
+     * @param string $search_url
+     * @param string $replace_url
+     * @param string $search_path
+     * @param string $replace_path
+     * @return array
+     */
+    private function get_post_object_entries( $prefix, $post_ids, $search_url = '', $replace_url = '', $search_path = '', $replace_path = '' ) {
+        global $wpdb;
+
+        $post_ids = array_values( array_unique( array_filter( array_map( 'intval', (array) $post_ids ) ) ) );
+        if ( empty( $post_ids ) ) {
+            return array();
+        }
+
+        $objects = array();
+        foreach ( $post_ids as $post_id ) {
+            $objects[ (string) $post_id ] = array(
+                'post'  => array(),
+                'meta'  => array(),
+                'terms' => array(),
+            );
+        }
+
+        $placeholders = implode( ', ', array_fill( 0, count( $post_ids ), '%d' ) );
+        $posts_table  = $prefix . 'posts';
+        $posts_sql    = stagebridge_sql_identifier( $posts_table );
+        if ( '' === $posts_sql || ! $this->table_exists( $posts_table ) ) {
+            return array();
+        }
+
+        $post_rows  = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT * FROM %i WHERE ID IN ({$placeholders}) ORDER BY ID ASC",
+                array_merge( array( $posts_sql ), $post_ids )
+            ),
+            ARRAY_A
+        );
+        $parent_rows = array();
+        foreach ( (array) $post_rows as $post ) {
+            $post_id = (int) ( $post['ID'] ?? 0 );
+            if (
+                $post_id <= 0 ||
+                ( isset( $post['post_type'] ) && ( 'revision' === $post['post_type'] || StageBridge_WooCommerce::is_protected_post_type( $post['post_type'] ) ) ) ||
+                ( isset( $post['post_status'] ) && 'auto-draft' === $post['post_status'] )
+            ) {
+                unset( $objects[ (string) $post_id ] );
+                continue;
+            }
+            $objects[ (string) $post_id ]['post'] = $this->normalize_row_values( $post, $search_url, $replace_url, $search_path, $replace_path );
+            $parent_rows[ (string) $post_id ]      = array(
+                'post_parent' => (int) ( $post['post_parent'] ?? 0 ),
+                'post_name'   => (string) ( $post['post_name'] ?? '' ),
+            );
+        }
+        foreach ( $objects as $post_id => $object ) {
+            if ( empty( $object['post'] ) ) {
+                unset( $objects[ $post_id ] );
+            }
+        }
+        if ( empty( $objects ) ) {
+            return array();
+        }
+
+        $parent_rows = $this->load_post_parent_rows( $posts_sql, $parent_rows );
+        foreach ( $objects as $post_id => &$object ) {
+            $object['identity_parent_path'] = $this->get_post_parent_slug_path_from_rows( (int) $post_id, $parent_rows );
+        }
+        unset( $object );
+
+        $active_ids          = array_map( 'intval', array_keys( $objects ) );
+        $active_placeholders = implode( ', ', array_fill( 0, count( $active_ids ), '%d' ) );
+        $postmeta_table      = $prefix . 'postmeta';
+        $postmeta_sql        = stagebridge_sql_identifier( $postmeta_table );
+        if ( '' !== $postmeta_sql && $this->table_exists( $postmeta_table ) ) {
+            $meta_rows = $wpdb->get_results(
+                $wpdb->prepare(
+                    "SELECT post_id, meta_key, meta_value FROM %i WHERE post_id IN ({$active_placeholders})",
+                    array_merge( array( $postmeta_sql ), $active_ids )
+                ),
+                ARRAY_A
+            );
+            foreach ( (array) $meta_rows as $row ) {
+                $post_id = (string) (int) $row['post_id'];
+                if ( ! isset( $objects[ $post_id ] ) ) {
+                    continue;
+                }
+                unset( $row['post_id'] );
+                $objects[ $post_id ]['meta'][] = $this->normalize_row_values( $row, $search_url, $replace_url, $search_path, $replace_path );
+            }
+            foreach ( $objects as &$object ) {
+                usort( $object['meta'], array( $this, 'sort_assoc_rows' ) );
+            }
+            unset( $object );
+        }
+
+        $term_rows            = array();
+        $term_ids             = array();
+        $terms_table          = $prefix . 'term_relationships';
+        $terms_sql            = stagebridge_sql_identifier( $terms_table );
+        $term_taxonomy_table  = $prefix . 'term_taxonomy';
+        $term_taxonomy_sql    = stagebridge_sql_identifier( $term_taxonomy_table );
+        $terms_lookup_table   = $prefix . 'terms';
+        $terms_lookup_sql     = stagebridge_sql_identifier( $terms_lookup_table );
+        $has_taxonomy_lookups = '' !== $term_taxonomy_sql && '' !== $terms_lookup_sql &&
+            $this->table_exists( $term_taxonomy_table ) && $this->table_exists( $terms_lookup_table );
+
+        if ( '' !== $terms_sql && $this->table_exists( $terms_table ) ) {
+            if ( $has_taxonomy_lookups ) {
+                $term_rows = $wpdb->get_results(
+                    $wpdb->prepare(
+                        "SELECT tr.object_id, tr.term_taxonomy_id, tr.term_order, tt.taxonomy, tt.description, t.term_id, t.slug, t.name, t.term_group, pt.slug AS parent_slug FROM %i AS tr LEFT JOIN %i AS tt ON tt.term_taxonomy_id = tr.term_taxonomy_id LEFT JOIN %i AS t ON t.term_id = tt.term_id LEFT JOIN %i AS pt ON pt.term_id = tt.parent WHERE tr.object_id IN ({$active_placeholders})",
+                        array_merge(
+                            array( $terms_sql, $term_taxonomy_sql, $terms_lookup_sql, $terms_lookup_sql ),
+                            $active_ids
+                        )
+                    ),
+                    ARRAY_A
+                );
+            } else {
+                $term_rows = $wpdb->get_results(
+                    $wpdb->prepare(
+                        "SELECT object_id, term_taxonomy_id, term_order FROM %i WHERE object_id IN ({$active_placeholders})",
+                        array_merge( array( $terms_sql ), $active_ids )
+                    ),
+                    ARRAY_A
+                );
+            }
+            foreach ( (array) $term_rows as $row ) {
+                if ( ! empty( $row['term_id'] ) ) {
+                    $term_ids[] = (int) $row['term_id'];
+                }
+            }
+        }
+
+        $term_meta_by_id = array();
+        $term_ids        = array_values( array_unique( array_filter( $term_ids ) ) );
+        $termmeta_table  = $prefix . 'termmeta';
+        $termmeta_sql    = stagebridge_sql_identifier( $termmeta_table );
+        if ( ! empty( $term_ids ) && '' !== $termmeta_sql && $this->table_exists( $termmeta_table ) ) {
+            $term_placeholders = implode( ', ', array_fill( 0, count( $term_ids ), '%d' ) );
+            $term_meta_rows    = $wpdb->get_results(
+                $wpdb->prepare(
+                    "SELECT term_id, meta_key, meta_value FROM %i WHERE term_id IN ({$term_placeholders})",
+                    array_merge( array( $termmeta_sql ), $term_ids )
+                ),
+                ARRAY_A
+            );
+            foreach ( (array) $term_meta_rows as $term_meta ) {
+                $term_id = (string) (int) $term_meta['term_id'];
+                unset( $term_meta['term_id'] );
+                $term_meta_by_id[ $term_id ][] = $term_meta;
+            }
+            foreach ( $term_meta_by_id as &$term_meta ) {
+                usort( $term_meta, array( $this, 'sort_assoc_rows' ) );
+            }
+            unset( $term_meta );
+        }
+
+        foreach ( (array) $term_rows as $row ) {
+            $post_id = (string) (int) $row['object_id'];
+            if ( ! isset( $objects[ $post_id ] ) ) {
+                continue;
+            }
+            $term_id = (string) (int) ( $row['term_id'] ?? 0 );
+            $objects[ $post_id ]['terms'][] = array(
+                'term_taxonomy_id' => (string) $row['term_taxonomy_id'],
+                'term_order'       => (string) $row['term_order'],
+                'taxonomy'         => isset( $row['taxonomy'] ) ? (string) $row['taxonomy'] : '',
+                'slug'             => isset( $row['slug'] ) ? (string) $row['slug'] : '',
+                'name'             => isset( $row['name'] ) ? (string) $row['name'] : '',
+                'description'      => isset( $row['description'] ) ? (string) $row['description'] : '',
+                'term_group'       => isset( $row['term_group'] ) ? (int) $row['term_group'] : 0,
+                'meta'             => $term_meta_by_id[ $term_id ] ?? array(),
+                'parent_slug'      => isset( $row['parent_slug'] ) ? (string) $row['parent_slug'] : '',
+            );
+        }
+
+        $entries = array();
+        foreach ( $objects as $post_id => $object ) {
+            usort( $object['terms'], array( $this, 'sort_assoc_rows' ) );
+            $entries[ (string) $post_id ] = array(
+                'id'        => (int) $post_id,
+                'object'    => $object,
+                'signature' => $this->post_object_signature_from_object( $object ),
+                'identity'  => $this->post_object_identity_from_object( $object ),
+            );
+        }
+
+        return $entries;
+    }
+
+    private function load_post_parent_rows( $posts_sql, $rows ) {
+        global $wpdb;
+
+        $rows = is_array( $rows ) ? $rows : array();
+        for ( $depth = 0; $depth < 100; $depth++ ) {
+            $missing = array();
+            foreach ( $rows as $row ) {
+                $parent_id = (int) ( $row['post_parent'] ?? 0 );
+                if ( $parent_id > 0 && ! isset( $rows[ (string) $parent_id ] ) ) {
+                    $missing[] = $parent_id;
+                }
+            }
+            $missing = array_values( array_unique( $missing ) );
+            if ( empty( $missing ) ) {
+                break;
+            }
+
+            $placeholders = implode( ', ', array_fill( 0, count( $missing ), '%d' ) );
+            $parent_rows  = $wpdb->get_results(
+                $wpdb->prepare(
+                    "SELECT ID, post_parent, post_name FROM %i WHERE ID IN ({$placeholders})",
+                    array_merge( array( $posts_sql ), $missing )
+                ),
+                ARRAY_A
+            );
+            if ( empty( $parent_rows ) ) {
+                break;
+            }
+            foreach ( $parent_rows as $parent_row ) {
+                $rows[ (string) (int) $parent_row['ID'] ] = array(
+                    'post_parent' => (int) $parent_row['post_parent'],
+                    'post_name'   => (string) $parent_row['post_name'],
+                );
+            }
+        }
+
+        return $rows;
+    }
+
+    private function get_post_parent_slug_path_from_rows( $post_id, $rows ) {
+        $post_id = (int) $post_id;
+        $parts   = array();
+        $seen    = array();
+        $parent  = isset( $rows[ (string) $post_id ] ) ? (int) $rows[ (string) $post_id ]['post_parent'] : 0;
+
+        while ( $parent > 0 && count( $parts ) < 100 && empty( $seen[ $parent ] ) ) {
+            $seen[ $parent ] = true;
+            if ( ! isset( $rows[ (string) $parent ] ) ) {
+                break;
+            }
+            $row = $rows[ (string) $parent ];
+            array_unshift( $parts, sanitize_title( (string) $row['post_name'] ) );
+            $parent = (int) $row['post_parent'];
+        }
+
+        return implode( '/', array_filter( $parts, 'strlen' ) );
     }
 
     private function read_post_object( $prefix, $post_id, $search_url = '', $replace_url = '', $search_path = '', $replace_path = '' ) {
@@ -3403,6 +3845,7 @@ class StageBridge_Database {
             'cursor_column'       => '',
             'cursor_value'        => null,
             'page_size'           => 100,
+            'adaptive_batch_size' => 0,
             'table_started'       => false,
             'header_written'      => false,
             'footer_written'      => false,
@@ -3430,14 +3873,19 @@ class StageBridge_Database {
             return new WP_Error( 'export_state_missing', 'SQL export state is missing or invalid.' );
         }
 
-        $tables      = array_values( array_map( 'strval', (array) $state['tables'] ) );
-        $table_count = count( $tables );
-        $batch_size  = $this->normalize_export_batch_size( $batch_size );
-        $max_bytes   = 2 * 1024 * 1024;
-        $buffer      = '';
-        $remaining   = $batch_size;
-        $completed   = array();
-        $budget      = new StageBridge_Request_Budget( 5 );
+        $tables               = array_values( array_map( 'strval', (array) $state['tables'] ) );
+        $table_count          = count( $tables );
+        $requested_batch_size = $this->normalize_export_batch_size( $batch_size );
+        $batch_size           = ! empty( $state['adaptive_batch_size'] )
+            ? $this->normalize_export_batch_size( (int) $state['adaptive_batch_size'] )
+            : max( 1000, $requested_batch_size );
+        $max_bytes            = 2 * 1024 * 1024;
+        $max_statement_bytes  = 512 * 1024;
+        $max_statement_rows   = 500;
+        $buffer               = '';
+        $remaining            = $batch_size;
+        $completed            = array();
+        $budget               = new StageBridge_Request_Budget( 5 );
         $request_rows = 0;
 
         if ( empty( $state['header_written'] ) ) {
@@ -3508,7 +3956,7 @@ class StageBridge_Database {
                 $state['table_started'] = true;
             }
 
-            $page_size   = max( 10, min( 250, (int) ( $state['page_size'] ?? 100 ) ) );
+            $page_size   = max( 10, min( 1000, (int) ( $state['page_size'] ?? 100 ) ) );
             $query_limit = min( $remaining, $page_size );
             $offset      = max( 0, (int) $state['offset'] );
             $select_sql  = implode( ', ', array_fill( 0, count( $select_cols ), '%i' ) );
@@ -3576,31 +4024,53 @@ class StageBridge_Database {
                     $row_payload_bytes += null === $value ? 4 : strlen( (string) $value );
                 }
             }
-            if ( $row_payload_bytes > 768 * 1024 ) {
-                $state['page_size'] = max( 10, (int) floor( $query_limit * ( ( 512 * 1024 ) / $row_payload_bytes ) ) );
-            } elseif ( $row_payload_bytes < 128 * 1024 && count( $rows ) === $query_limit ) {
-                $state['page_size'] = min( 250, max( 10, (int) ceil( $page_size * 1.25 ) ) );
+            if ( $row_payload_bytes > 1536 * 1024 ) {
+                $state['page_size'] = max( 10, (int) floor( $query_limit * ( ( 768 * 1024 ) / $row_payload_bytes ) ) );
+            } elseif ( $row_payload_bytes < 256 * 1024 && count( $rows ) === $query_limit ) {
+                $state['page_size'] = min( 1000, max( 10, (int) ceil( $page_size * 1.5 ) ) );
             }
 
-            $written_rows = 0;
-            $insert_cols  = array_keys( $rows[0] );
-            $insert_sql   = $this->quote_sql_identifier_list( $insert_cols );
+            $written_rows    = 0;
+            $insert_cols     = array_keys( $rows[0] );
+            $insert_sql      = $this->quote_sql_identifier_list( $insert_cols );
+            $insert_prefix   = 'INSERT INTO ' . $table_identifier . ' (' . $insert_sql . ') VALUES ';
+            $statement_rows  = array();
+            $statement_bytes = strlen( $insert_prefix ) + 2;
             if ( '' === $insert_sql ) {
                 return new WP_Error( 'table_export_columns', 'Could not prepare table columns for export: ' . $table );
             }
             foreach ( $rows as $row ) {
-                if ( $budget->should_yield( $request_rows + $written_rows ) ) {
+                if ( $budget->should_yield( $request_rows + $written_rows + count( $statement_rows ) ) ) {
                     break;
                 }
                 $values = array_map( array( $this, 'sql_export_value' ), array_values( $row ) );
-                $line   = 'INSERT INTO ' . $table_identifier . ' (' . $insert_sql . ') VALUES (' . implode( ', ', $values ) . ");\n";
+                $tuple  = '(' . implode( ', ', $values ) . ')';
+                $tuple_bytes = strlen( $tuple ) + ( empty( $statement_rows ) ? 0 : 2 );
 
-                if ( $written_rows > 0 && strlen( $buffer ) + strlen( $line ) > $max_bytes ) {
-                    break;
+                if (
+                    ! empty( $statement_rows ) &&
+                    ( count( $statement_rows ) >= $max_statement_rows || $statement_bytes + $tuple_bytes > $max_statement_bytes )
+                ) {
+                    $line = $insert_prefix . implode( ', ', $statement_rows ) . ";\n";
+                    if ( $written_rows > 0 && strlen( $buffer ) + strlen( $line ) > $max_bytes ) {
+                        break;
+                    }
+                    $buffer       .= $line;
+                    $written_rows += count( $statement_rows );
+                    $statement_rows  = array();
+                    $statement_bytes = strlen( $insert_prefix ) + 2;
                 }
 
-                $buffer .= $line;
-                $written_rows++;
+                $statement_rows[] = $tuple;
+                $statement_bytes += $tuple_bytes;
+            }
+
+            if ( ! empty( $statement_rows ) ) {
+                $line = $insert_prefix . implode( ', ', $statement_rows ) . ";\n";
+                if ( 0 === $written_rows || strlen( $buffer ) + strlen( $line ) <= $max_bytes ) {
+                    $buffer       .= $line;
+                    $written_rows += count( $statement_rows );
+                }
             }
 
             if ( 0 === $written_rows ) {
@@ -3661,6 +4131,17 @@ class StageBridge_Database {
             $state['rows_total_estimate'] = $rows_total;
         }
 
+        $elapsed = $budget->elapsed();
+        if ( $request_rows > 0 ) {
+            if ( $elapsed < 2.0 && $request_rows >= min( $batch_size, 250 ) ) {
+                $state['adaptive_batch_size'] = min( 5000, max( $requested_batch_size, (int) ceil( $batch_size * 1.5 ) ) );
+            } elseif ( $elapsed > 4.25 ) {
+                $state['adaptive_batch_size'] = max( 50, (int) floor( $batch_size * 0.65 ) );
+            } else {
+                $state['adaptive_batch_size'] = $batch_size;
+            }
+        }
+
         $done          = ! empty( $state['footer_written'] );
         $current_index = min( max( 0, (int) $state['table_index'] ), max( 0, $table_count - 1 ) );
         $current_table = ( $done || empty( $tables[ $current_index ] ) ) ? '' : $tables[ $current_index ];
@@ -3680,9 +4161,10 @@ class StageBridge_Database {
             'rows_total_estimate' => $rows_total,
             'progress'            => $overall,
             'batch_size'          => $batch_size,
-            'query_page_size'     => max( 10, min( 250, (int) ( $state['page_size'] ?? 100 ) ) ),
+            'query_page_size'     => max( 10, min( 1000, (int) ( $state['page_size'] ?? 100 ) ) ),
             'rows_exported'       => $request_rows,
-            'request_seconds'     => $budget->elapsed(),
+            'request_seconds'     => $elapsed,
+            'next_batch_size'     => (int) ( $state['adaptive_batch_size'] ?? $batch_size ),
             'bytes_written'       => (int) ( $state['bytes_written'] ?? 0 ),
             'files'               => array_values( array_map( 'strval', (array) ( $state['files'] ?? array() ) ) ),
             'completed_tables'    => $completed,

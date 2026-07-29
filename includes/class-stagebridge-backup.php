@@ -1194,6 +1194,7 @@ class StageBridge_Backup {
             'large_files_omitted' => (array) ( $job['large_files_omitted'] ?? array() ),
             'large_tables_omitted' => (array) ( $job['large_tables_omitted'] ?? array() ),
             'include_large_tables' => ! empty( $job['include_large_tables'] ),
+            'database_table_suffixes' => $this->get_manifest_database_table_suffixes( $job ),
         );
 
         $manifest = $this->finalize_manifest_size( $job['backup_dir'], $manifest );
@@ -2045,7 +2046,7 @@ class StageBridge_Backup {
         $target_url    = $this->get_source_url( $source );
         $backup_path   = isset( $manifest['source_path'] ) ? untrailingslashit( wp_normalize_path( (string) $manifest['source_path'] ) ) : '';
         $target_path   = untrailingslashit( wp_normalize_path( $this->get_source_dir( $source ) ) );
-        $url_tables    = $this->get_restore_url_replace_tables( $target_prefix );
+        $url_tables    = $this->get_restore_url_replace_tables( $target_prefix, $manifest );
 
         if ( '' === $backup_url ) {
             $backup_url = $this->get_restored_site_url( $target_prefix );
@@ -2091,7 +2092,7 @@ class StageBridge_Backup {
             $target_url    = $this->get_source_url( $source );
             $backup_path   = isset( $manifest['source_path'] ) ? untrailingslashit( wp_normalize_path( (string) $manifest['source_path'] ) ) : '';
             $target_path   = untrailingslashit( wp_normalize_path( $this->get_source_dir( $source ) ) );
-            $tables        = $this->get_restore_url_replace_tables( $target_prefix );
+            $tables        = $this->get_restore_url_replace_tables( $target_prefix, $manifest );
             $tasks         = array();
 
             if ( '' === $backup_url ) {
@@ -2175,11 +2176,25 @@ class StageBridge_Backup {
         return array( 'done' => true );
     }
 
-    private function get_restore_url_replace_tables( $prefix ) {
-        $tables   = $this->db->get_tables( $prefix );
+    private function get_restore_url_replace_tables( $prefix, $manifest = array() ) {
+        $table_suffixes = isset( $manifest['database_table_suffixes'] ) && is_array( $manifest['database_table_suffixes'] )
+            ? array_values( array_filter( array_map( 'sanitize_key', $manifest['database_table_suffixes'] ) ) )
+            : null;
+        $existing_tables = $this->db->get_tables( $prefix );
+        $tables = null === $table_suffixes
+            ? $existing_tables
+            : array_map(
+                static function( $suffix ) use ( $prefix ) {
+                    return $prefix . $suffix;
+                },
+                $table_suffixes
+            );
         $filtered = array();
 
         foreach ( (array) $tables as $table ) {
+            if ( ! in_array( $table, $existing_tables, true ) ) {
+                continue;
+            }
             if ( $this->should_skip_restore_url_replace_table( $table, $prefix ) ) {
                 continue;
             }
@@ -2187,6 +2202,32 @@ class StageBridge_Backup {
         }
 
         return array_values( $filtered );
+    }
+
+    private function get_manifest_database_table_suffixes( $job ) {
+        if ( empty( $job['needs_db'] ) ) {
+            return array();
+        }
+
+        $prefix = (string) ( $job['db_prefix'] ?? '' );
+        $tables = $job['selected_tables'] ?? null;
+        if ( null === $tables ) {
+            $tables = $this->db->get_tables( $prefix );
+        }
+
+        $suffixes = array();
+        foreach ( (array) $tables as $table ) {
+            $table = (string) $table;
+            if ( '' === $prefix || 0 !== strpos( $table, $prefix ) ) {
+                continue;
+            }
+            $suffix = sanitize_key( substr( $table, strlen( $prefix ) ) );
+            if ( '' !== $suffix ) {
+                $suffixes[] = $suffix;
+            }
+        }
+
+        return array_values( array_unique( $suffixes ) );
     }
 
     private function should_skip_restore_url_replace_table( $table, $prefix ) {

@@ -118,10 +118,14 @@ class StageBridge_Filesystem {
      * @param array  $excludes
      * @return array
      */
-    public function prepare_excludes( $source, $excludes = array() ) {
+    public function prepare_excludes( $source, $excludes = array(), $include_universal = true ) {
+        $universal_excludes = $include_universal && function_exists( 'stagebridge_universal_excluded_paths' )
+            ? stagebridge_universal_excluded_paths()
+            : array();
         return array_values( array_unique( array_filter( array_map( 'trim', array_merge(
             self::get_default_excludes(),
             stagebridge_runtime_exclude_paths(),
+            $universal_excludes,
             (array) $excludes,
             $this->get_root_non_wordpress_excludes( $source )
         ) ) ) ) );
@@ -461,18 +465,95 @@ class StageBridge_Filesystem {
         return wp_normalize_path( $dir );
     }
 
-    public function write_file_baseline( $manifest, $site_root = '' ) {
+    public function write_file_baseline( $manifest, $site_root = '', $affected_paths = array() ) {
         $manifest = is_array( $manifest ) ? $manifest : array();
-        $path     = trailingslashit( $this->get_baseline_dir( $site_root ) ) . 'push-file-baseline.json';
+        $dir      = trailingslashit( $this->get_baseline_dir( $site_root ) );
+        $index_path = $dir . 'push-file-baseline-index.json';
+        $previous_index = array();
+        if ( is_file( $index_path ) ) {
+            $decoded = wp_json_file_decode( $index_path, array( 'associative' => true ) );
+            if ( is_array( $decoded ) ) {
+                $previous_index = $decoded;
+            }
+        }
 
-        if ( ! stagebridge_write_local_file_atomic( $path, wp_json_encode( $manifest ) ) ) {
-            return new WP_Error( 'baseline_write_failed', 'Could not write file baseline.' );
+        $affected_shards = array();
+        foreach ( array_unique( (array) $affected_paths ) as $relative ) {
+            $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
+            if ( '' === $relative ) {
+                continue;
+            }
+            $affected_shards[ sprintf( '%02x', hexdec( substr( md5( $relative ), 0, 2 ) ) % 64 ) ] = true;
+        }
+        $partial_update = ! empty( $affected_shards ) && ! empty( $previous_index['shards'] );
+
+        $shards = array();
+        foreach ( $manifest as $relative => $signature ) {
+            $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
+            if ( '' === $relative || ! is_array( $signature ) ) {
+                continue;
+            }
+            $shard = sprintf( '%02x', hexdec( substr( md5( $relative ), 0, 2 ) ) % 64 );
+            if ( $partial_update && ! isset( $affected_shards[ $shard ] ) ) {
+                continue;
+            }
+            $shards[ $shard ][ $relative ] = $signature;
+        }
+
+        $index = array(
+            'version'    => 2,
+            'format'     => 'sharded-dual-environment',
+            'created_at' => current_time( 'mysql' ),
+            'count'      => count( $manifest ),
+            'shards'     => $partial_update ? (array) $previous_index['shards'] : array(),
+        );
+        if ( $partial_update ) {
+            foreach ( array_keys( $affected_shards ) as $shard ) {
+                unset( $index['shards'][ $shard ] );
+            }
+        }
+        ksort( $shards );
+        foreach ( $shards as $shard => $entries ) {
+            ksort( $entries );
+            $encoded  = wp_json_encode( $entries );
+            $checksum = md5( $encoded );
+            $filename = 'push-file-baseline-' . $shard . '.json';
+            $path     = $dir . $filename;
+            $previous = $previous_index['shards'][ $shard ] ?? array();
+
+            if ( ! $partial_update || (string) ( $previous['checksum'] ?? '' ) !== $checksum || ! is_file( $path ) ) {
+                if ( ! stagebridge_write_local_file_atomic( $path, $encoded ) ) {
+                    return new WP_Error( 'baseline_write_failed', 'Could not write a file baseline shard.' );
+                }
+            }
+            $index['shards'][ $shard ] = array(
+                'file'     => stagebridge_uploads_relative_path( 'stagebridge/baselines/' . $filename ),
+                'count'    => count( $entries ),
+                'checksum' => $checksum,
+            );
+        }
+
+        if ( ! stagebridge_write_local_file_atomic( $index_path, wp_json_encode( $index ) ) ) {
+            return new WP_Error( 'baseline_index_write_failed', 'Could not write the file baseline index.' );
+        }
+
+        foreach ( array_keys( (array) ( $previous_index['shards'] ?? array() ) ) as $shard ) {
+            if ( isset( $index['shards'][ $shard ] ) || ! preg_match( '/^[0-9a-f]{2}$/', (string) $shard ) ) {
+                continue;
+            }
+            $obsolete_path = $dir . 'push-file-baseline-' . $shard . '.json';
+            if ( is_file( $obsolete_path ) ) {
+                wp_delete_file( $obsolete_path );
+            }
         }
 
         return array(
-            'created_at' => current_time( 'mysql' ),
-            'file'       => stagebridge_uploads_relative_path( 'stagebridge/baselines/push-file-baseline.json' ),
-            'count'      => count( $manifest ),
+            'version'    => 2,
+            'format'     => 'sharded-dual-environment',
+            'created_at' => $index['created_at'],
+            'index'      => stagebridge_uploads_relative_path( 'stagebridge/baselines/push-file-baseline-index.json' ),
+            'count'      => $index['count'],
+            'shards'     => count( $index['shards'] ),
         );
     }
 
@@ -481,11 +562,54 @@ class StageBridge_Filesystem {
             return $baseline['files'];
         }
 
-        if ( ! is_array( $baseline ) || empty( $baseline['file'] ) ) {
+        if ( ! is_array( $baseline ) ) {
             return array();
         }
 
         $base     = $site_root ? trailingslashit( wp_normalize_path( $site_root ) ) : stagebridge_site_root_path();
+        if ( ! empty( $baseline['index'] ) ) {
+            $relative   = ltrim( wp_normalize_path( (string) $baseline['index'] ), '/' );
+            $index_path = $base . $relative;
+            $allowed    = trailingslashit( $base ) . stagebridge_uploads_relative_path( 'stagebridge/baselines' );
+            $allowed_real = realpath( $allowed );
+            $allowed    = false !== $allowed_real ? $allowed_real : $allowed;
+            $real_index = realpath( $index_path );
+            if ( false === $real_index || 0 !== strpos( wp_normalize_path( $real_index ), wp_normalize_path( trailingslashit( $allowed ) ) ) ) {
+                return array();
+            }
+
+            $index = wp_json_file_decode( $real_index, array( 'associative' => true ) );
+            if ( ! is_array( $index ) || empty( $index['shards'] ) ) {
+                return array();
+            }
+
+            $manifest = array();
+            foreach ( $index['shards'] as $shard ) {
+                $shard_relative = ltrim( wp_normalize_path( (string) ( $shard['file'] ?? '' ) ), '/' );
+                if ( '' === $shard_relative ) {
+                    return array();
+                }
+                $shard_real = realpath( $base . $shard_relative );
+                if ( false === $shard_real || 0 !== strpos( wp_normalize_path( $shard_real ), wp_normalize_path( trailingslashit( $allowed ) ) ) ) {
+                    return array();
+                }
+                $entries = wp_json_file_decode( $shard_real, array( 'associative' => true ) );
+                if ( ! is_array( $entries ) ) {
+                    return array();
+                }
+                $expected_checksum = (string) ( $shard['checksum'] ?? '' );
+                if ( '' === $expected_checksum || ! hash_equals( $expected_checksum, md5( wp_json_encode( $entries ) ) ) ) {
+                    return array();
+                }
+                $manifest = array_replace( $manifest, $entries );
+            }
+            return $manifest;
+        }
+
+        if ( empty( $baseline['file'] ) ) {
+            return array();
+        }
+
         $relative = ltrim( str_replace( '\\', '/', (string) $baseline['file'] ), '/' );
         $path     = $base . $relative;
         $allowed  = trailingslashit( $base ) . stagebridge_uploads_relative_path( 'stagebridge/baselines' );
@@ -543,11 +667,14 @@ class StageBridge_Filesystem {
         return is_array( $data ) ? $data : array();
     }
 
-    public function manifest_to_file_inventory( $manifest ) {
+    public function manifest_to_file_inventory( $manifest, $environment = '' ) {
         $inventory = array();
         foreach ( (array) $manifest as $relative => $signature ) {
             if ( ! is_array( $signature ) ) {
                 continue;
+            }
+            if ( $environment && isset( $signature[ $environment ] ) && is_array( $signature[ $environment ] ) ) {
+                $signature = $signature[ $environment ];
             }
             $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
             if ( '' === $relative ) {
@@ -862,6 +989,170 @@ class StageBridge_Filesystem {
     }
 
     /**
+     * Create manifest entries for an already prepared slice of source paths.
+     *
+     * Reusing operation file lists avoids rescanning an entire site during
+     * finalisation and lets callers checkpoint baseline work between requests.
+     *
+     * @param string $source
+     * @param array  $paths
+     * @param array  $excludes
+     * @param StageBridge_Request_Budget|null $request_budget
+     * @param int|null                        $processed_count
+     * @return array|WP_Error
+     */
+    public function create_file_manifest_slice( $source, $paths, $excludes = array(), $request_budget = null, &$processed_count = null ) {
+        $source_real = realpath( rtrim( $source, '/\\' ) );
+        if ( false === $source_real || ! is_dir( $source_real ) ) {
+            return new WP_Error( 'source_missing', 'Source not found: ' . $source );
+        }
+
+        $source_base = trailingslashit( wp_normalize_path( $source_real ) );
+        $manifest    = array();
+        $processed   = 0;
+
+        foreach ( (array) $paths as $path_record ) {
+            if ( $request_budget instanceof StageBridge_Request_Budget && $request_budget->should_yield( $processed ) ) {
+                break;
+            }
+
+            $path = is_array( $path_record ) ? (string) ( $path_record['path'] ?? '' ) : (string) $path_record;
+            $processed++;
+            if ( '' === $path ) {
+                continue;
+            }
+
+            if ( ! is_file( $path ) ) {
+                $path = $source_base . ltrim( wp_normalize_path( $path ), '/' );
+            }
+            if ( ! is_file( $path ) ) {
+                continue;
+            }
+
+            $real_path = realpath( $path );
+            if ( false === $real_path ) {
+                continue;
+            }
+
+            $real_path = wp_normalize_path( $real_path );
+            if ( 0 !== strpos( $real_path, $source_base ) || $this->is_excluded_path( $real_path, $source_base, $excludes ) ) {
+                continue;
+            }
+
+            $relative = ltrim( substr( $real_path, strlen( $source_base ) ), '/' );
+            if ( '' === $relative ) {
+                continue;
+            }
+
+            $manifest[ $relative ] = $this->get_file_signature(
+                $real_path,
+                $this->should_hash_baseline_file( $real_path, $relative )
+            );
+        }
+
+        $processed_count = $processed;
+        return $manifest;
+    }
+
+    /**
+     * Build inexpensive per-environment baseline records for selected paths.
+     *
+     * These records are captured while files are already moving through an
+     * operation. Separate production and staging metadata lets Smart Push
+     * identify which side changed without rereading and hashing every file.
+     */
+    public function create_dual_environment_manifest_slice( $production_root, $staging_root, $paths, $excludes = array(), $request_budget = null, &$processed_count = null ) {
+        $production_real = realpath( rtrim( $production_root, '/\\' ) );
+        $staging_real    = realpath( rtrim( $staging_root, '/\\' ) );
+        if ( false === $production_real || false === $staging_real || ! is_dir( $production_real ) || ! is_dir( $staging_real ) ) {
+            return new WP_Error( 'baseline_environment_missing', 'Cannot capture the file baseline because an environment folder is unavailable.' );
+        }
+
+        $production_base = trailingslashit( wp_normalize_path( $production_real ) );
+        $staging_base    = trailingslashit( wp_normalize_path( $staging_real ) );
+        $manifest        = array();
+        $processed       = 0;
+
+        foreach ( (array) $paths as $path_record ) {
+            if ( $request_budget instanceof StageBridge_Request_Budget && $request_budget->should_yield( $processed ) ) {
+                break;
+            }
+
+            $path = is_array( $path_record ) ? (string) ( $path_record['path'] ?? '' ) : (string) $path_record;
+            $processed++;
+            if ( '' === $path ) {
+                continue;
+            }
+
+            $normalized = wp_normalize_path( $path );
+            if ( 0 === strpos( $normalized, $production_base ) ) {
+                $relative = ltrim( substr( $normalized, strlen( $production_base ) ), '/' );
+            } elseif ( 0 === strpos( $normalized, $staging_base ) ) {
+                $relative = ltrim( substr( $normalized, strlen( $staging_base ) ), '/' );
+            } else {
+                $relative = ltrim( $normalized, '/' );
+            }
+            if ( '' === $relative || $this->is_excluded( $relative, $excludes ) ) {
+                continue;
+            }
+
+            $production_path = $production_base . $relative;
+            $staging_path    = $staging_base . $relative;
+            if ( ! is_file( $production_path ) || ! is_file( $staging_path ) ) {
+                continue;
+            }
+
+            $manifest[ $relative ] = array(
+                'production' => $this->get_file_metadata( $production_path ),
+                'staging'    => $this->get_file_metadata( $staging_path ),
+            );
+        }
+
+        $processed_count = $processed;
+        return $manifest;
+    }
+
+    /**
+     * Store a resumable operation data chunk in the protected job directory.
+     *
+     * @param string $job_id
+     * @param string $chunk_name
+     * @param array  $data
+     * @return string|WP_Error
+     */
+    public function write_job_data_chunk( $job_id, $chunk_name, $data ) {
+        $job_id     = sanitize_key( $job_id );
+        $chunk_name = sanitize_key( $chunk_name );
+        if ( '' === $job_id || '' === $chunk_name ) {
+            return new WP_Error( 'job_chunk_name_missing', 'Cannot store an unnamed StageBridge job checkpoint.' );
+        }
+
+        $path = trailingslashit( $this->get_job_dir() ) . $job_id . '-' . $chunk_name . '.json';
+        if ( ! stagebridge_write_local_file_atomic( $path, wp_json_encode( is_array( $data ) ? $data : array() ) ) ) {
+            return new WP_Error( 'job_chunk_write_failed', 'Could not save a StageBridge job checkpoint.' );
+        }
+
+        return $path;
+    }
+
+    /**
+     * Read a resumable operation data chunk.
+     *
+     * @param string $path
+     * @return array|WP_Error
+     */
+    public function read_job_data_chunk( $path ) {
+        $jobs_dir = trailingslashit( wp_normalize_path( $this->get_job_dir() ) );
+        $real     = $path ? realpath( $path ) : false;
+        if ( false === $real || 0 !== strpos( wp_normalize_path( $real ), $jobs_dir ) ) {
+            return new WP_Error( 'job_chunk_missing', 'A StageBridge job checkpoint is missing. Please restart the operation.' );
+        }
+
+        $data = wp_json_file_decode( $real, array( 'associative' => true ) );
+        return is_array( $data ) ? $data : new WP_Error( 'job_chunk_invalid', 'A StageBridge job checkpoint could not be read.' );
+    }
+
+    /**
      * Build a baseline-aware file copy plan using cheap metadata first.
      *
      * A plan lets push/sync avoid hashing and copying every file. When the
@@ -924,9 +1215,18 @@ class StageBridge_Filesystem {
                     $dest_path   = $dest_base . $relative;
                     $dest_exists = is_file( $dest_path );
                     $base_sig    = isset( $baseline[ $relative ] ) && is_array( $baseline[ $relative ] ) ? $baseline[ $relative ] : array();
+                    $source_base_sig = $this->baseline_signature_for_side(
+                        $base_sig,
+                        'push' === $mode ? 'staging' : 'production'
+                    );
+                    $dest_base_sig = $this->baseline_signature_for_side(
+                        $base_sig,
+                        'push' === $mode ? 'production' : 'staging'
+                    );
                     $source_meta = array(
                         'size'  => (int) $file->getSize(),
                         'mtime' => (int) $file->getMTime(),
+                        'ctime' => (int) $file->getCTime(),
                     );
 
                     $plan['checked']++;
@@ -949,12 +1249,12 @@ class StageBridge_Filesystem {
                         continue;
                     }
 
-                    $has_baseline_metadata = isset( $base_sig['size'], $base_sig['mtime'] );
-                    $source_meta_matches   = $has_baseline_metadata && $this->signatures_match( $source_meta, $base_sig );
+                    $has_baseline_metadata = isset( $source_base_sig['size'], $source_base_sig['mtime'] );
+                    $source_meta_matches   = $has_baseline_metadata && $this->signatures_match( $source_meta, $source_base_sig );
                     if ( $source_meta_matches ) {
                         if ( 'push' === $mode && ! $force_overwrite ) {
                             $dest_meta    = $dest_exists ? $this->get_file_metadata( $dest_path ) : array();
-                            $dest_changed = ! $dest_exists || ! $this->signatures_match( $dest_meta, $base_sig );
+                            $dest_changed = ! $dest_exists || ! $this->signatures_match( $dest_meta, $dest_base_sig );
                             if ( $dest_changed ) {
                                 $plan['dest_changed']++;
                                 $plan['production_only_paths'][] = $relative;
@@ -964,7 +1264,7 @@ class StageBridge_Filesystem {
                         }
 
                         $dest_meta    = $dest_exists ? $this->get_file_metadata( $dest_path ) : array();
-                        $dest_changed = ! $dest_exists || ! $this->signatures_match( $dest_meta, $base_sig );
+                        $dest_changed = ! $dest_exists || ! $this->signatures_match( $dest_meta, $dest_base_sig );
                         if ( $dest_changed ) {
                             $plan['dest_changed']++;
                         }
@@ -979,11 +1279,11 @@ class StageBridge_Filesystem {
                         }
                     }
 
-                    $include_hash = ! empty( $base_sig['hash'] );
+                    $include_hash = ! empty( $source_base_sig['hash'] ) || ! empty( $dest_base_sig['hash'] );
                     $source_sig   = $source_meta_matches ? $source_meta : $this->get_file_signature( $source_path, $include_hash );
                     $dest_sig     = $dest_exists ? $this->get_file_signature( $dest_path, $include_hash ) : array();
-                    $source_changed = ! $this->signatures_match( $source_sig, $base_sig );
-                    $dest_changed   = ! $dest_exists || ! $this->signatures_match( $dest_sig, $base_sig );
+                    $source_changed = ! $this->signatures_match( $source_sig, $source_base_sig );
+                    $dest_changed   = ! $dest_exists || ! $this->signatures_match( $dest_sig, $dest_base_sig );
 
                     if ( $source_changed ) $plan['source_changed']++;
                     if ( $dest_changed )   $plan['dest_changed']++;
@@ -1190,7 +1490,7 @@ class StageBridge_Filesystem {
     /**
      * Advance a shared file baseline only for paths known to be reconciled.
      */
-    public function merge_file_baseline( $baseline, $source, $set_paths = array(), $delete_paths = array(), $site_root = '' ) {
+    public function merge_file_baseline( $baseline, $source, $set_paths = array(), $delete_paths = array(), $site_root = '', $destination = '', $mode = 'push' ) {
         $source_real = realpath( rtrim( $source, '/\\' ) );
         if ( false === $source_real || ! is_dir( $source_real ) ) {
             return new WP_Error( 'source_missing', 'Cannot update file baseline because the source path is unavailable.' );
@@ -1198,6 +1498,10 @@ class StageBridge_Filesystem {
 
         $manifest    = is_array( $baseline ) ? $baseline : array();
         $source_base = trailingslashit( wp_normalize_path( $source_real ) );
+        $destination_real = $destination ? realpath( rtrim( $destination, '/\\' ) ) : false;
+        $destination_base = false !== $destination_real
+            ? trailingslashit( wp_normalize_path( $destination_real ) )
+            : '';
 
         foreach ( array_unique( (array) $set_paths ) as $relative ) {
             $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
@@ -1206,14 +1510,26 @@ class StageBridge_Filesystem {
             if ( '' === $relative || false === $real || 0 !== strpos( wp_normalize_path( $real ), $source_base ) || ! is_file( $real ) ) {
                 continue;
             }
-            $manifest[ $relative ] = $this->get_file_signature( $real, $this->should_hash_baseline_file( $real, $relative ) );
+            $destination_path = $destination_base ? $destination_base . $relative : '';
+            if ( $destination_path && is_file( $destination_path ) ) {
+                $manifest[ $relative ] = array(
+                    'production' => $this->get_file_metadata( 'sync' === $mode ? $real : $destination_path ),
+                    'staging'    => $this->get_file_metadata( 'sync' === $mode ? $destination_path : $real ),
+                );
+            } else {
+                $manifest[ $relative ] = $this->get_file_signature( $real, false );
+            }
         }
 
         foreach ( array_unique( (array) $delete_paths ) as $relative ) {
             unset( $manifest[ ltrim( wp_normalize_path( (string) $relative ), '/' ) ] );
         }
 
-        return $this->write_file_baseline( $manifest, $site_root );
+        return $this->write_file_baseline(
+            $manifest,
+            $site_root,
+            array_merge( (array) $set_paths, (array) $delete_paths )
+        );
     }
 
     public function is_relative_path_excluded( $relative, $excludes = array() ) {
@@ -1282,21 +1598,26 @@ class StageBridge_Filesystem {
                 if ( empty( $baseline_sig ) ) {
                     continue;
                 }
+                $staging_baseline_sig = $this->baseline_signature_for_side( $baseline_sig, 'staging' );
+                $production_baseline_sig = $this->baseline_signature_for_side( $baseline_sig, 'production' );
 
                 $staging_meta = array(
                     'size'  => (int) $file->getSize(),
                     'mtime' => (int) $file->getMTime(),
+                    'ctime' => (int) $file->getCTime(),
                 );
                 $prod_meta = $this->get_file_metadata( $prod_path );
 
-                $has_baseline_metadata = isset( $baseline_sig['size'], $baseline_sig['mtime'] );
-                $staging_changed       = $has_baseline_metadata ? ! $this->signatures_match( $staging_meta, $baseline_sig ) : true;
-                $prod_changed          = $has_baseline_metadata ? ! $this->signatures_match( $prod_meta, $baseline_sig ) : true;
+                $has_staging_metadata = isset( $staging_baseline_sig['size'], $staging_baseline_sig['mtime'] );
+                $has_production_metadata = isset( $production_baseline_sig['size'], $production_baseline_sig['mtime'] );
+                $staging_changed = $has_staging_metadata ? ! $this->signatures_match( $staging_meta, $staging_baseline_sig ) : true;
+                $prod_changed = $has_production_metadata ? ! $this->signatures_match( $prod_meta, $production_baseline_sig ) : true;
 
                 if ( $staging_changed && $prod_changed ) {
-                    $include_hash = ! empty( $baseline_sig['hash'] );
-                    $staging_sig  = $this->get_file_signature( $staging_path, $include_hash );
-                    $prod_sig     = $this->get_file_signature( $prod_path, $include_hash );
+                    // Hash only ambiguous candidates. The baseline itself stays
+                    // metadata-only, avoiding a full-site hashing pass.
+                    $staging_sig  = $this->get_file_signature( $staging_path, true );
+                    $prod_sig     = $this->get_file_signature( $prod_path, true );
                     if ( ! $this->signatures_match( $staging_sig, $prod_sig ) ) {
                         $summary['both_changed']++;
                         $summary['conflict_paths'][] = $relative;
@@ -1317,7 +1638,7 @@ class StageBridge_Filesystem {
         return $summary;
     }
 
-    public function delete_stale_files_from_baseline( $source, $dest, $baseline, $excludes = array(), $force_delete_changed = false, $candidate_paths = array() ) {
+    public function delete_stale_files_from_baseline( $source, $dest, $baseline, $excludes = array(), $force_delete_changed = false, $candidate_paths = array(), $mode = 'push' ) {
         $source_real = realpath( rtrim( $source, '/\\' ) );
         $dest_real   = realpath( rtrim( $dest, '/\\' ) );
         if ( false === $source_real || ! is_dir( $source_real ) ) {
@@ -1354,7 +1675,11 @@ class StageBridge_Filesystem {
             if ( file_exists( $source_path ) || ! is_file( $dest_path ) ) continue;
             if ( ! $this->source_stale_delete_allowed( $source_base, $relative ) ) continue;
 
-            if ( ! $force_delete_changed && ! $this->signatures_match( $this->get_file_signature( $dest_path ), $signature ) ) {
+            $dest_signature = $this->baseline_signature_for_side(
+                $signature,
+                'sync' === $mode ? 'staging' : 'production'
+            );
+            if ( ! $force_delete_changed && ! $this->signatures_match( $this->get_file_signature( $dest_path, ! empty( $dest_signature['hash'] ) ), $dest_signature ) ) {
                 $skipped++;
                 $skipped_paths[] = $relative;
                 continue;
@@ -1938,6 +2263,7 @@ class StageBridge_Filesystem {
         return array(
             'size'  => (int) filesize( $file ),
             'mtime' => (int) filemtime( $file ),
+            'ctime' => (int) filectime( $file ),
         );
     }
 
@@ -1958,8 +2284,11 @@ class StageBridge_Filesystem {
             );
         }
 
+        // A compact hash protects rapid same-size edits on filesystems whose
+        // timestamps have only one-second precision. Keep this limited to
+        // small code/text files; large files remain metadata-only.
         $relative = ltrim( wp_normalize_path( (string) $relative ), '/' );
-        if ( '' !== $relative && ! empty( $path ) && is_file( $path ) && $metadata['size'] <= 2 * 1024 * 1024 && $this->should_hash_baseline_path( $relative ) ) {
+        if ( '' !== $relative && ! empty( $path ) && is_file( $path ) && $metadata['size'] <= 512 * 1024 && $this->should_hash_baseline_path( $relative ) ) {
             $hash = sha1_file( $path );
             if ( false !== $hash ) {
                 $metadata['hash'] = $hash;
@@ -2014,13 +2343,29 @@ class StageBridge_Filesystem {
         return $size > 0 && $size <= 32 * MB_IN_BYTES;
     }
 
+    private function baseline_signature_for_side( $signature, $side ) {
+        if ( ! is_array( $signature ) ) {
+            return array();
+        }
+        if ( isset( $signature[ $side ] ) && is_array( $signature[ $side ] ) ) {
+            return $signature[ $side ];
+        }
+        return $signature;
+    }
+
     private function signatures_match( $a, $b ) {
         if ( ! is_array( $a ) || ! is_array( $b ) ) return false;
         if ( isset( $a['hash'], $b['hash'] ) && '' !== $a['hash'] && '' !== $b['hash'] ) {
             return hash_equals( (string) $a['hash'], (string) $b['hash'] );
         }
         if ( isset( $a['size'], $a['mtime'], $b['size'], $b['mtime'] ) ) {
-            return (int) $a['size'] === (int) $b['size'] && (int) $a['mtime'] === (int) $b['mtime'];
+            if ( (int) $a['size'] !== (int) $b['size'] || (int) $a['mtime'] !== (int) $b['mtime'] ) {
+                return false;
+            }
+            if ( isset( $a['ctime'], $b['ctime'] ) ) {
+                return (int) $a['ctime'] === (int) $b['ctime'];
+            }
+            return true;
         }
         return isset( $a['size'], $b['size'] ) && (int) $a['size'] === (int) $b['size'];
     }

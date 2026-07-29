@@ -345,6 +345,8 @@ class StageBridge_Admin {
         $staging_slug  = get_option( 'stagebridge_staging_slug', 'staging' );
         $large_file_context = in_array( $context, array( 'backup', 'clone', 'sync', 'push' ), true );
         $large_file_threshold = StageBridge_Filesystem::get_large_file_threshold();
+        $fs = new StageBridge_Filesystem();
+        $automatic_excludes = $this->get_automatic_file_excludes( $fs, $abs_base, $context );
 
         $entries = is_readable( $full_path ) ? scandir( $full_path ) : false;
         if ( false === $entries ) {
@@ -364,7 +366,12 @@ class StageBridge_Admin {
             // Determine default checked state.
             // false = unchecked by default, true = checked by default.
             $default_checked = true;
+            $automatic_excluded = $this->is_excluded_rel_path( $item_rel, $automatic_excludes );
+            $remembered_excluded = $this->is_remembered_path_excluded( $item_rel, $selection_preferences['excluded_paths'] );
 
+            if ( $automatic_excluded ) {
+                $default_checked = false;
+            }
             if ( $is_root && ! in_array( $entry, $wp_root_items, true ) ) {
                 // Non-WordPress item at root level.
                 $default_checked = false;
@@ -381,7 +388,7 @@ class StageBridge_Admin {
             if ( ! is_dir( $item_full ) && preg_match( '/\.(zip|tar|tar\.gz|tgz|gz|sql|sql\.gz|wpress|log)$/i', $entry ) ) {
                 $default_checked = false;
             }
-            if ( $this->is_remembered_path_excluded( $item_rel, $selection_preferences['excluded_paths'] ) ) {
+            if ( $remembered_excluded ) {
                 $default_checked = false;
             }
 
@@ -395,6 +402,8 @@ class StageBridge_Admin {
                     'child_count'     => $count,
                     'has_children'    => $count > 0,
                     'default_checked' => $default_checked,
+                    'automatic_excluded' => $automatic_excluded,
+                    'remembered_excluded' => $remembered_excluded,
                 );
             } else {
                 $file_size = is_file( $item_full ) ? (int) filesize( $item_full ) : 0;
@@ -405,6 +414,8 @@ class StageBridge_Admin {
                     'size'            => $file_size,
                     'is_large'        => $large_file_context && $file_size >= $large_file_threshold,
                     'default_checked' => $default_checked,
+                    'automatic_excluded' => $automatic_excluded,
+                    'remembered_excluded' => $remembered_excluded,
                 );
             }
         }
@@ -418,11 +429,10 @@ class StageBridge_Admin {
         );
 
         if ( $is_root ) {
-            $fs = new StageBridge_Filesystem();
-            $summary_excludes = $fs->prepare_excludes( $abs_base, array_merge(
-                (array) get_option( 'stagebridge_excludes', array() ),
-                array_merge( array( $staging_slug, $backups_rel ), stagebridge_runtime_exclude_paths() )
-            ) );
+            $summary_excludes = array_values( array_unique( array_merge(
+                $automatic_excludes,
+                $selection_preferences['excluded_paths']
+            ) ) );
             $summary = $this->get_source_file_summary(
                 $abs_base,
                 $summary_excludes,
@@ -438,7 +448,11 @@ class StageBridge_Admin {
                 'large_file_threshold' => $large_file_threshold,
                 'large_file_threshold_formatted' => $fs->format_size( $large_file_threshold ),
                 'large_file_examples' => $summary['large_file_examples'],
+                'large_files' => $summary['large_files'],
+                'automatic_exclusions' => $automatic_excludes,
+                'remembered_exclusions' => $selection_preferences['excluded_paths'],
             );
+            $response['remembered_excluded_paths'] = $selection_preferences['excluded_paths'];
         }
 
         wp_send_json_success( $response );
@@ -470,14 +484,24 @@ class StageBridge_Admin {
         $tables = $db->get_table_info( $prefix );
         $large_count = 0;
         $large_size  = 0;
+        $automatic_excluded_tables = array();
+        $remembered_excluded_tables = array();
         foreach ( $tables as &$table ) {
             $name   = (string) ( $table['name'] ?? '' );
             $suffix = 0 === strpos( $name, $prefix ) ? substr( $name, strlen( $prefix ) ) : $name;
-            $base_default = ! empty( $table['default_selected'] ) && ! isset( $remembered_excluded[ $suffix ] );
+            $policy_default = ! empty( $table['default_selected'] );
+            $base_default = $policy_default && ! isset( $remembered_excluded[ $suffix ] );
             $size_policy_applies = ! empty( $table['is_large'] ) && empty( $table['is_essential'] );
             $table['base_default_selected'] = $base_default;
             $table['remembered_excluded']   = isset( $remembered_excluded[ $suffix ] );
             $table['default_selected']      = $base_default && ! $size_policy_applies;
+            $table['automatic_excluded']    = ! $policy_default || $size_policy_applies;
+            if ( $table['automatic_excluded'] ) {
+                $automatic_excluded_tables[] = $name;
+            }
+            if ( $table['remembered_excluded'] ) {
+                $remembered_excluded_tables[] = $name;
+            }
             if ( $size_policy_applies ) {
                 $large_count++;
                 $large_size += (int) ( $table['size'] ?? 0 );
@@ -491,6 +515,8 @@ class StageBridge_Admin {
             'large_table_count' => $large_count,
             'large_table_size' => $large_size,
             'large_table_threshold' => StageBridge_Database::get_large_table_threshold(),
+            'automatic_excluded_tables' => $automatic_excluded_tables,
+            'remembered_excluded_tables' => $remembered_excluded_tables,
         ) );
     }
 
@@ -1226,6 +1252,7 @@ class StageBridge_Admin {
             'large_file_count' => 0,
             'large_file_size' => 0,
             'large_file_examples' => array(),
+            'large_files' => array(),
         );
 
         if ( ! $base_path || ! is_dir( $base_path ) ) {
@@ -1250,6 +1277,10 @@ class StageBridge_Admin {
                 if ( $large_file_threshold > 0 && $file_size >= $large_file_threshold ) {
                     $summary['large_file_count']++;
                     $summary['large_file_size'] += $file_size;
+                    $summary['large_files'][] = array(
+                        'path' => $rel,
+                        'size' => $file_size,
+                    );
                     if ( count( $summary['large_file_examples'] ) < 8 ) {
                         $summary['large_file_examples'][] = array(
                             'path' => $rel,
@@ -1263,6 +1294,35 @@ class StageBridge_Admin {
         }
 
         return $summary;
+    }
+
+    private function get_automatic_file_excludes( $fs, $source_path, $context ) {
+        $context = sanitize_key( (string) $context );
+        $extra = array(
+            StageBridge_Backup::get_backup_relative_path(),
+        );
+
+        if ( in_array( $context, array( 'clone', 'sync', 'push' ), true ) ) {
+            $extra = array_merge( $extra, array(
+                get_option( 'stagebridge_staging_slug', 'staging' ),
+                'wp-config.php',
+                '.htaccess',
+                '.htpasswd',
+                'index.php',
+                'robots.txt',
+                '.maintenance',
+            ) );
+        }
+
+        return $fs->prepare_excludes(
+            $source_path,
+            array_merge(
+                (array) get_option( 'stagebridge_excludes', array() ),
+                $extra,
+                stagebridge_runtime_exclude_paths()
+            ),
+            false
+        );
     }
 
     private function is_excluded_rel_path( $rel_path, $excludes ) {
@@ -1500,15 +1560,8 @@ class StageBridge_Admin {
     }
 
     private function get_selection_preferences( $context ) {
-        $all = get_option( 'stagebridge_selection_preferences', array() );
-        $preferences = is_array( $all ) && isset( $all[ $context ] ) && is_array( $all[ $context ] )
-            ? $all[ $context ]
-            : array();
-
-        return array(
-            'excluded_paths' => array_values( array_filter( array_map( 'strval', (array) ( $preferences['excluded_paths'] ?? array() ) ) ) ),
-            'excluded_table_suffixes' => array_values( array_filter( array_map( 'strval', (array) ( $preferences['excluded_table_suffixes'] ?? array() ) ) ) ),
-        );
+        unset( $context );
+        return stagebridge_get_universal_selection_preferences();
     }
 
     private function is_remembered_path_excluded( $path, $excluded_paths ) {
@@ -1524,17 +1577,16 @@ class StageBridge_Admin {
 
     private function save_selection_preferences() {
         $source  = 'staging' === $this->post_text( 'source' ) ? 'staging' : 'production';
-        $context = $this->normalize_selection_context( $this->post_key( 'preference_context' ), $source );
-        $all     = get_option( 'stagebridge_selection_preferences', array() );
-        $all     = is_array( $all ) ? $all : array();
 
         if ( $this->post_bool( 'reset' ) ) {
-            unset( $all[ $context ] );
-            update_option( 'stagebridge_selection_preferences', $all, false );
+            update_option( 'stagebridge_selection_preferences', array(
+                'excluded_paths'          => array(),
+                'excluded_table_suffixes' => array(),
+            ), false );
             return true;
         }
 
-        $current = $this->get_selection_preferences( $context );
+        $current = stagebridge_get_universal_selection_preferences();
         $paths   = array();
         foreach ( $this->post_json_array( 'excluded_paths' ) as $path ) {
             $path = trim( wp_normalize_path( (string) $path ), '/' );
@@ -1556,6 +1608,11 @@ class StageBridge_Admin {
                 if ( '' === $name || isset( $selected[ $name ] ) ) {
                     continue;
                 }
+                // Operational/cache tables already omitted by policy are
+                // displayed separately and are not saved as user choices.
+                if ( empty( $table['default_selected'] ) ) {
+                    continue;
+                }
                 // A policy-omitted large table is not a remembered user choice.
                 if (
                     ! $include_large_tables &&
@@ -1571,8 +1628,7 @@ class StageBridge_Admin {
             $current['excluded_table_suffixes'] = array_values( array_unique( $excluded_suffixes ) );
         }
 
-        $all[ $context ] = $current;
-        update_option( 'stagebridge_selection_preferences', $all, false );
+        update_option( 'stagebridge_selection_preferences', $current, false );
         return true;
     }
 
