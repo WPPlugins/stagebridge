@@ -1,0 +1,2208 @@
+/**
+ * StageBridge admin screens.
+ *
+ * One quiet screen with two sites. Warm off-white, black buttons, system
+ * fonts, and color only for the small site dots. Loaded on StageBridge
+ * screens only. Status is always written in words, so colors and borders
+ * here only repeat what the text already says.
+ *
+ * @package StageBridge
+ */
+
+.stagebridge {
+	--sb-bg: #f7f7f5;
+	--sb-card: #fff;
+	--sb-ink: #111;
+	--sb-page-title: #1d2327;
+	--sb-muted: #5f5f5a;
+	--sb-line: #85857e;
+	--sb-divider: #85857e;
+	--sb-line-soft: #eeeeea;
+	--sb-quiet: #f2f2ef;
+	--sb-live: #218052;
+	--sb-staging: #9b610c;
+	--sb-danger: #b42318;
+	--sb-danger-soft: #fdecea;
+	--sb-warn-soft: #fff7ea;
+	--sb-ok: #1b784a;
+	--sb-radius: 24px;
+	--sb-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+	--sb-focus: #2271b1;
+	--sb-badge-bg: #fbebd0;
+	--sb-badge-ink: #6b4300;
+	--sb-button-hover: #333;
+	--sb-control-line: #85857e;
+	--sb-danger-line: #b42318;
+	--sb-preview-dot: #dadad6;
+	--sb-preview-live-start: #e4ecf5;
+	--sb-preview-live-mid: #c9d8ea;
+	--sb-preview-live-end: #8fa9cb;
+	--sb-preview-live-ink: #1c2b44;
+	--sb-preview-staging-start: #fde7c7;
+	--sb-preview-staging-mid: #f7c59f;
+	--sb-preview-staging-end: #e08e6d;
+	--sb-preview-staging-ink: #4a2410;
+	--sb-success-soft: #e6f4ec;
+	--sb-shimmer: rgba(255, 255, 255, 0.28);
+	--sb-halo: rgba(17, 17, 17, 0.08);
+	--sb-halo-soft: rgba(17, 17, 17, 0.04);
+	--sb-info-soft: #eef5ff;
+	--sb-toast-shadow: rgba(0, 0, 0, 0.2);
+	--sb-backdrop: rgba(17, 17, 17, 0.25);
+	--sb-drawer-shadow: rgba(0, 0, 0, 0.14);
+	--sb-success-ink: #145a37;
+	--sb-removed-ink: #8a1c12;
+	--sb-segment-bg: #f2ecdf;
+	--sb-tabs-bg: #efefec;
+	--sb-switch-off: #70706a;
+	--sb-error-status: #d63638;
+	--sb-warn-status: #9b610c;
+	--sb-pass-status: #218052;
+	--sb-on-strong: #ffffff;
+	--sb-on-danger: #ffffff;
+	--sb-on-info: #ffffff;
+	--sb-info: #2271b1;
+	--sb-preview-surface: #ffffff;
+	--sb-check-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3 7.4l2.6 2.6L11 4.4' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+	margin: 0 0 0 -20px;
+	padding: 0 32px 64px;
+	min-height: calc(100vh - 32px);
+	background: var(--sb-bg);
+	color: var(--sb-ink);
+	font-family: var(--sb-font);
+	font-size: 15px;
+	line-height: 1.5;
+	-webkit-font-smoothing: antialiased;
+	box-sizing: border-box;
+}
+
+html:has(> body.stagebridge-scheme-dark),
+body.stagebridge-scheme-dark,
+.stagebridge.sb-scheme-dark {
+	--sb-bg: #202020;
+	--sb-card: #2b2b2b;
+	--sb-ink: #f2f3f5;
+	--sb-page-title: #f2f3f5;
+	--sb-muted: #b8bec7;
+	--sb-line: #999999;
+	--sb-divider: #333333;
+	--sb-line-soft: #555555;
+	--sb-quiet: #333333;
+	--sb-live: #70d9a0;
+	--sb-staging: #f4ba62;
+	--sb-danger: #ff9b91;
+	--sb-danger-soft: #462623;
+	--sb-warn-soft: #3b3020;
+	--sb-ok: #70d9a0;
+	--sb-radius: 24px;
+	--sb-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+	--sb-focus: #8fc7ff;
+	--sb-badge-bg: #46351b;
+	--sb-badge-ink: #f4c879;
+	--sb-button-hover: #d5d9df;
+	--sb-control-line: #999999;
+	--sb-danger-line: #ff9b91;
+	--sb-preview-dot: #dadad6;
+	--sb-preview-live-start: #e4ecf5;
+	--sb-preview-live-mid: #c9d8ea;
+	--sb-preview-live-end: #8fa9cb;
+	--sb-preview-live-ink: #1c2b44;
+	--sb-preview-staging-start: #fde7c7;
+	--sb-preview-staging-mid: #f7c59f;
+	--sb-preview-staging-end: #e08e6d;
+	--sb-preview-staging-ink: #4a2410;
+	--sb-success-soft: #203d2d;
+	--sb-shimmer: rgba(255, 255, 255, 0.28);
+	--sb-halo: rgba(17, 17, 17, 0.08);
+	--sb-halo-soft: rgba(17, 17, 17, 0.04);
+	--sb-info-soft: #333333;
+	--sb-toast-shadow: rgba(0, 0, 0, 0.2);
+	--sb-backdrop: rgba(17, 17, 17, 0.25);
+	--sb-drawer-shadow: rgba(0, 0, 0, 0.14);
+	--sb-success-ink: #97e5b4;
+	--sb-removed-ink: #ffb2a9;
+	--sb-segment-bg: #383838;
+	--sb-tabs-bg: #383838;
+	--sb-switch-off: #999999;
+	--sb-error-status: #ff9b91;
+	--sb-warn-status: #f4ba62;
+	--sb-pass-status: #70d9a0;
+	--sb-on-strong: #181a1d;
+	--sb-on-danger: #30120e;
+	--sb-on-info: #132439;
+	--sb-info: #8fc7ff;
+	--sb-preview-surface: #ffffff;
+	--sb-check-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3 7.4l2.6 2.6L11 4.4' fill='none' stroke='%23181a1d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+@media (prefers-color-scheme: dark) {
+	html:has(> body.stagebridge-scheme-system),
+	body.stagebridge-scheme-system,
+	.stagebridge.sb-scheme-system {
+		--sb-bg: #202020;
+		--sb-card: #2b2b2b;
+		--sb-ink: #f2f3f5;
+		--sb-page-title: #f2f3f5;
+		--sb-muted: #b8bec7;
+		--sb-line: #999999;
+		--sb-divider: #333333;
+		--sb-line-soft: #555555;
+		--sb-quiet: #333333;
+		--sb-live: #70d9a0;
+		--sb-staging: #f4ba62;
+		--sb-danger: #ff9b91;
+		--sb-danger-soft: #462623;
+		--sb-warn-soft: #3b3020;
+		--sb-ok: #70d9a0;
+		--sb-radius: 24px;
+		--sb-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+		--sb-focus: #8fc7ff;
+		--sb-badge-bg: #46351b;
+		--sb-badge-ink: #f4c879;
+		--sb-button-hover: #d5d9df;
+		--sb-control-line: #999999;
+		--sb-danger-line: #ff9b91;
+		--sb-preview-dot: #dadad6;
+		--sb-preview-live-start: #e4ecf5;
+		--sb-preview-live-mid: #c9d8ea;
+		--sb-preview-live-end: #8fa9cb;
+		--sb-preview-live-ink: #1c2b44;
+		--sb-preview-staging-start: #fde7c7;
+		--sb-preview-staging-mid: #f7c59f;
+		--sb-preview-staging-end: #e08e6d;
+		--sb-preview-staging-ink: #4a2410;
+		--sb-success-soft: #203d2d;
+		--sb-shimmer: rgba(255, 255, 255, 0.28);
+		--sb-halo: rgba(17, 17, 17, 0.08);
+		--sb-halo-soft: rgba(17, 17, 17, 0.04);
+		--sb-info-soft: #333333;
+		--sb-toast-shadow: rgba(0, 0, 0, 0.2);
+		--sb-backdrop: rgba(17, 17, 17, 0.25);
+		--sb-drawer-shadow: rgba(0, 0, 0, 0.14);
+		--sb-success-ink: #97e5b4;
+		--sb-removed-ink: #ffb2a9;
+		--sb-segment-bg: #383838;
+		--sb-tabs-bg: #383838;
+		--sb-switch-off: #999999;
+		--sb-error-status: #ff9b91;
+		--sb-warn-status: #f4ba62;
+		--sb-pass-status: #70d9a0;
+		--sb-on-strong: #181a1d;
+		--sb-on-danger: #30120e;
+		--sb-on-info: #132439;
+		--sb-info: #8fc7ff;
+		--sb-preview-surface: #ffffff;
+		--sb-check-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14'%3E%3Cpath d='M3 7.4l2.6 2.6L11 4.4' fill='none' stroke='%23181a1d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+	}
+}
+
+.stagebridge *,
+.stagebridge *::before,
+.stagebridge *::after {
+	box-sizing: border-box;
+}
+
+.stagebridge a {
+	color: var(--sb-ink);
+}
+
+/* Focus stays visible on every control, also where core removes it. */
+.stagebridge a:focus-visible,
+.stagebridge button:focus-visible,
+.stagebridge input:focus-visible,
+.stagebridge select:focus-visible,
+.stagebridge textarea:focus-visible,
+.stagebridge summary:focus-visible,
+.stagebridge pre:focus-visible,
+.stagebridge [tabindex]:focus-visible {
+	outline: 2px solid var(--sb-focus);
+	outline-offset: 2px;
+}
+
+.stagebridge .notice {
+	margin: 0 0 16px;
+	border-radius: 12px;
+}
+
+.stagebridge .sb-notice-area:empty {
+	display: none;
+}
+
+.stagebridge .sb-notice-area {
+	max-width: 1080px;
+	margin: 0 auto;
+}
+
+/* Header */
+
+.stagebridge .sb-header {
+	display: flex;
+	align-items: center;
+	gap: 24px;
+	max-width: 1080px;
+	height: 76px;
+	margin: 0 auto;
+}
+
+.stagebridge .sb-brand {
+	flex: 1;
+	font-size: 17px;
+	font-weight: 700;
+	letter-spacing: -0.01em;
+	text-decoration: none;
+}
+
+.stagebridge .sb-nav {
+	display: flex;
+	gap: 24px;
+}
+
+.stagebridge .sb-nav a {
+	color: var(--sb-muted);
+	text-decoration: none;
+	font-size: 15px;
+}
+
+.stagebridge .sb-nav a[aria-current="page"] {
+	color: var(--sb-ink);
+	font-weight: 600;
+}
+
+.stagebridge .sb-badge {
+	padding: 2px 12px;
+	border-radius: 999px;
+	background: var(--sb-badge-bg);
+	color: var(--sb-badge-ink);
+	font-size: 13px;
+	font-weight: 600;
+}
+
+/* Type */
+
+.stagebridge .sb-title {
+	max-width: 1080px;
+	margin: 24px auto 40px;
+	padding: 0;
+	font-size: 40px;
+	font-weight: 600;
+	line-height: 1.1;
+	letter-spacing: -0.03em;
+	color: var(--sb-ink);
+}
+
+.stagebridge .sb-title-more {
+	display: block;
+	color: var(--sb-muted);
+}
+
+.stagebridge .sb-muted {
+	color: var(--sb-muted);
+}
+
+.stagebridge .sb-small {
+	font-size: 13px;
+}
+
+.stagebridge .sb-center {
+	text-align: center;
+}
+
+.stagebridge h2 {
+	margin: 0;
+	color: var(--sb-ink);
+}
+
+/* Buttons */
+
+.stagebridge .sb-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	min-height: 44px;
+	padding: 0 20px;
+	border: 1px solid transparent;
+	border-radius: 999px;
+	font: 600 15px/1 var(--sb-font);
+	text-decoration: none;
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+.stagebridge .sb-btn-large {
+	min-height: 52px;
+	padding: 0 26px;
+	font-size: 16px;
+}
+
+.stagebridge .sb-btn-small {
+	min-height: 36px;
+	padding: 0 14px;
+	font-size: 13px;
+}
+
+.stagebridge .sb-btn-block {
+	width: 100%;
+}
+
+.stagebridge .sb-btn-primary {
+	background: var(--sb-ink);
+	color: var(--sb-on-strong);
+}
+
+.stagebridge .sb-btn-primary:hover {
+	background: var(--sb-button-hover);
+	color: var(--sb-on-strong);
+}
+
+.stagebridge .sb-btn-secondary {
+	background: transparent;
+	color: var(--sb-ink);
+	border-color: var(--sb-control-line);
+}
+
+.stagebridge .sb-btn-secondary:hover {
+	background: var(--sb-card);
+	color: var(--sb-ink);
+}
+
+.stagebridge .sb-btn-inverse {
+	min-height: 40px;
+	background: var(--sb-on-strong);
+	color: var(--sb-ink);
+}
+
+.stagebridge .sb-btn-danger {
+	background: var(--sb-danger);
+	color: var(--sb-on-danger);
+}
+
+.stagebridge .sb-btn-danger-quiet {
+	background: transparent;
+	color: var(--sb-danger);
+	border-color: var(--sb-danger-line);
+}
+
+.stagebridge .sb-btn:disabled,
+.stagebridge .sb-btn-link:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+
+.stagebridge .sb-btn-link {
+	padding: 4px 0;
+	border: 0;
+	background: none;
+	color: var(--sb-muted);
+	font: inherit;
+	text-decoration: underline;
+	text-underline-offset: 3px;
+	cursor: pointer;
+}
+
+.stagebridge .sb-btn-link:hover {
+	color: var(--sb-ink);
+}
+
+.stagebridge .sb-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 10px;
+	align-items: center;
+}
+
+.stagebridge .sb-actions-end {
+	justify-content: flex-end;
+	margin-top: 16px;
+}
+
+/* The two sites */
+
+.stagebridge .sb-home {
+	max-width: 1080px;
+	margin: 0 auto;
+}
+
+.stagebridge .sb-sites {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+}
+
+.stagebridge .sb-site {
+	flex: 1 1 340px;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+	padding: 20px;
+	background: var(--sb-card);
+	border: 1px solid var(--sb-line);
+	border-radius: var(--sb-radius);
+}
+
+.stagebridge .sb-site-empty {
+	align-self: stretch;
+	background: transparent;
+	border: 2px dashed var(--sb-control-line);
+}
+
+.stagebridge .sb-site-here {
+	border-color: var(--sb-staging);
+	box-shadow: 0 0 0 3px var(--sb-badge-bg);
+}
+
+.stagebridge .sb-shot {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	height: 230px;
+	overflow: hidden;
+	border: 1px solid var(--sb-line-soft);
+	border-radius: 14px;
+}
+
+.stagebridge .sb-shot-bar {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	height: 26px;
+	padding: 0 12px;
+	background: var(--sb-quiet);
+}
+
+.stagebridge .sb-shot-bar i {
+	display: block;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--sb-preview-dot);
+}
+
+.stagebridge .sb-shot-view {
+	position: relative;
+	flex: 1;
+	display: flex;
+	overflow: hidden;
+}
+
+/* The real homepage, drawn at desktop width and scaled down by admin.js to fit the card. */
+.stagebridge .sb-shot-frame {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 1280px;
+	height: 1000px;
+	border: 0;
+	background: transparent;
+	transform: scale(0.31);
+	transform-origin: 0 0;
+	pointer-events: none;
+	opacity: 0;
+	transition: opacity 0.3s;
+}
+
+.stagebridge .sb-shot-frame.sb-loaded {
+	opacity: 1;
+	background: var(--sb-preview-surface);
+}
+
+.stagebridge .sb-shot-name {
+	flex: 1;
+	display: flex;
+	align-items: flex-end;
+	padding: 24px;
+	font-size: 20px;
+	font-weight: 600;
+	letter-spacing: -0.02em;
+	color: var(--sb-card);
+	overflow-wrap: anywhere;
+}
+
+.stagebridge .sb-shot-live .sb-shot-name {
+	background: linear-gradient(160deg, var(--sb-preview-live-start), var(--sb-preview-live-mid) 55%, var(--sb-preview-live-end));
+	color: var(--sb-preview-live-ink);
+}
+
+.stagebridge .sb-shot-staging .sb-shot-name {
+	background: linear-gradient(160deg, var(--sb-preview-staging-start), var(--sb-preview-staging-mid) 55%, var(--sb-preview-staging-end));
+	color: var(--sb-preview-staging-ink);
+}
+
+.stagebridge .sb-shot-empty {
+	display: grid;
+	place-items: center;
+	padding: 20px;
+	border: 0;
+	background: repeating-linear-gradient(135deg, var(--sb-quiet) 0 12px, var(--sb-bg) 12px 24px);
+}
+
+.stagebridge .sb-shot-filling {
+	background: linear-gradient(90deg, var(--sb-preview-staging-mid) 0 var(--sb-fill, 40%), var(--sb-quiet) var(--sb-fill, 40%));
+}
+
+.stagebridge .sb-site-label {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+}
+
+.stagebridge .sb-site-label h2 {
+	font-size: 17px;
+	font-weight: 600;
+}
+
+.stagebridge .sb-site-label .sb-muted {
+	margin-left: auto;
+	font-size: 14px;
+}
+
+.stagebridge .sb-site p {
+	margin: 0;
+}
+
+.stagebridge .sb-dot {
+	display: inline-block;
+	flex: none;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+}
+
+.stagebridge .sb-dot-live {
+	background: var(--sb-live);
+}
+
+.stagebridge .sb-dot-staging {
+	background: var(--sb-staging);
+}
+
+.stagebridge .sb-dot-none {
+	background: var(--sb-control-line);
+}
+
+/* What waits between the sites */
+
+.stagebridge .sb-bridge {
+	flex: 0 0 180px;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 12px;
+	padding: 20px 8px;
+	text-align: center;
+}
+
+.stagebridge .sb-arrow-line {
+	fill: none;
+	stroke: var(--sb-ink);
+	stroke-width: 2;
+	stroke-dasharray: 4 5;
+}
+
+.stagebridge .sb-arrow-head {
+	fill: none;
+	stroke: var(--sb-ink);
+	stroke-width: 2;
+}
+
+.stagebridge .sb-arrow-left {
+	transform: scaleX(-1);
+}
+
+.stagebridge .sb-arrow-quiet .sb-arrow-line {
+	stroke: var(--sb-control-line);
+}
+
+.stagebridge .sb-match {
+	width: 56px;
+	height: 56px;
+	border-radius: 50%;
+	background: var(--sb-success-soft);
+	position: relative;
+}
+
+.stagebridge .sb-match::after {
+	content: "";
+	position: absolute;
+	left: 20px;
+	top: 14px;
+	width: 12px;
+	height: 22px;
+	border: solid var(--sb-ok);
+	border-width: 0 3px 3px 0;
+	transform: rotate(45deg);
+}
+
+.stagebridge .sb-stale:not([hidden]) {
+	margin: 4px 0 0;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 8px;
+	color: var(--sb-muted);
+	text-align: center;
+}
+
+.stagebridge .sb-drawer-stale,
+.stagebridge .sb-drawer-kept {
+	margin: 0 0 16px;
+	padding: 10px 14px;
+	border-radius: 12px;
+	background: var(--sb-warn-soft);
+	color: var(--sb-ink);
+}
+
+/* Progress: one honest percentage, a line that fills, and the steps on request. */
+
+.stagebridge .sb-progress {
+	width: 100%;
+}
+
+.stagebridge .sb-progress:not([hidden]) {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.stagebridge .sb-progress-track {
+	position: relative;
+	width: 100%;
+	height: 8px;
+	border-radius: 8px;
+	background: var(--sb-line-soft);
+	overflow: hidden;
+}
+
+.stagebridge .sb-progress-fill {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: 0;
+	width: 0;
+	border-radius: 8px;
+	background: var(--sb-ink);
+	overflow: hidden;
+}
+
+.stagebridge .sb-progress-card .sb-progress-fill::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	background: linear-gradient(90deg, transparent, var(--sb-shimmer), transparent);
+	transform: translateX(-100%);
+	animation: sb-sheen 2.4s ease-in-out infinite;
+}
+
+.stagebridge .sb-progress-runner {
+	display: none;
+}
+
+.stagebridge .sb-progress-percent {
+	font-size: 48px;
+	font-weight: 600;
+	letter-spacing: -0.04em;
+	line-height: 1;
+	font-variant-numeric: tabular-nums;
+}
+
+.stagebridge .sb-progress-keep {
+	max-width: 320px;
+}
+
+.stagebridge .sb-progress-percent:empty,
+.stagebridge .sb-progress-keep:empty,
+.stagebridge .sb-progress-eta:empty {
+	display: none;
+}
+
+.stagebridge .sb-progress-now {
+	font-size: 14px;
+}
+
+.stagebridge .sb-progress-card .sb-progress-headline {
+	display: flex;
+	align-items: flex-end;
+	justify-content: space-between;
+	gap: 16px;
+}
+
+.stagebridge .sb-progress-card .sb-progress-headline .sb-progress-now {
+	font-size: 15px;
+	font-weight: 500;
+}
+
+.stagebridge .sb-progress-card .sb-progress-foot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	flex-wrap: wrap;
+}
+
+/* On Home the bridge between the two sites is the progress line. */
+.stagebridge .sb-bridge.sb-working > :not(.sb-progress) {
+	display: none;
+}
+
+.stagebridge .sb-progress-bridge:not([hidden]) {
+	align-items: center;
+	text-align: center;
+	gap: 10px;
+}
+
+.stagebridge .sb-progress-bridge .sb-progress-track {
+	width: 176px;
+	height: 20px;
+	border-radius: 0;
+	background: none;
+	overflow: visible;
+}
+
+.stagebridge .sb-progress-line {
+	position: absolute;
+	inset: 0;
+	fill: none;
+	stroke: var(--sb-control-line);
+	stroke-width: 2;
+}
+
+.stagebridge .sb-progress-line path:first-child {
+	stroke-dasharray: 4 5;
+}
+
+.stagebridge .sb-progress-bridge[data-flow="left"] .sb-progress-head-right,
+.stagebridge .sb-progress-bridge[data-flow="right"] .sb-progress-head-left {
+	display: none;
+}
+
+.stagebridge .sb-progress-bridge .sb-progress-fill {
+	top: 9px;
+	bottom: auto;
+	height: 2px;
+	max-width: 156px;
+	border-radius: 2px;
+}
+
+.stagebridge .sb-progress-bridge[data-flow="left"] .sb-progress-fill {
+	left: auto;
+	right: 10px;
+}
+
+.stagebridge .sb-progress-bridge[data-flow="right"] .sb-progress-fill {
+	left: 10px;
+}
+
+.stagebridge .sb-progress-bridge .sb-progress-runner {
+	display: grid;
+	place-items: center;
+	position: absolute;
+	top: 4px;
+	width: 12px;
+	height: 12px;
+	margin-left: -6px;
+	border-radius: 50%;
+	background: var(--sb-ink);
+	box-shadow: 0 0 0 6px var(--sb-halo);
+	animation: sb-pulse 1.6s ease-in-out infinite;
+}
+
+.stagebridge .sb-progress-bridge .sb-progress-percent {
+	margin-top: 8px;
+}
+
+/* While the share done is not known yet, the dot travels the line. */
+.stagebridge .sb-progress.sb-progress-unknown .sb-progress-fill {
+	display: none;
+}
+
+.stagebridge .sb-progress-card.sb-progress-unknown .sb-progress-runner {
+	display: block;
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	width: 30%;
+	border-radius: 8px;
+	background: var(--sb-ink);
+	animation: sb-travel 1.6s ease-in-out infinite;
+}
+
+.stagebridge .sb-progress-bridge.sb-progress-unknown .sb-progress-runner {
+	animation: sb-travel-dot 1.8s ease-in-out infinite;
+}
+
+/* Finished: the dot becomes a tick. */
+.stagebridge .sb-progress-done .sb-progress-runner {
+	width: 20px;
+	height: 20px;
+	top: 0;
+	margin-left: -10px;
+	box-shadow: none;
+	animation: none;
+	background: var(--sb-ink) var(--sb-check-image) center / 12px no-repeat;
+}
+
+.stagebridge .sb-progress-steps:not([hidden]) {
+	align-self: center;
+	width: 100%;
+	max-width: 560px;
+	margin: 24px auto 0;
+	padding: 6px 24px;
+	list-style: none;
+	background: var(--sb-card);
+	border: 1px solid var(--sb-line);
+	border-radius: 20px;
+	box-sizing: border-box;
+	text-align: left;
+}
+
+.stagebridge .sb-progress-card .sb-progress-steps:not([hidden]) {
+	max-width: none;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	background: none;
+}
+
+.stagebridge .sb-progress-steps li {
+	display: grid;
+	grid-template-columns: 22px 1fr auto;
+	align-items: center;
+	gap: 14px;
+	padding: 12px 0;
+	border-top: 1px solid var(--sb-line-soft);
+	font-size: 14px;
+}
+
+.stagebridge .sb-progress-steps li:first-child {
+	border-top: 0;
+}
+
+.stagebridge .sb-step-mark {
+	width: 20px;
+	height: 20px;
+	border-radius: 50%;
+	box-sizing: border-box;
+	border: 1.5px solid var(--sb-control-line);
+}
+
+.stagebridge .sb-step-done .sb-step-mark {
+	border: 0;
+	background: var(--sb-ink) var(--sb-check-image) center / 12px no-repeat;
+}
+
+.stagebridge .sb-step-now .sb-step-mark {
+	border: 2px solid var(--sb-ink);
+	background: radial-gradient(circle, var(--sb-ink) 3.5px, transparent 4px);
+}
+
+.stagebridge .sb-step-now .sb-step-label {
+	font-weight: 600;
+}
+
+.stagebridge .sb-step-next .sb-step-label,
+.stagebridge .sb-step-detail {
+	color: var(--sb-muted);
+}
+
+/* Inside a site card (making or removing staging) the card is the frame. */
+.stagebridge .sb-site .sb-progress-card {
+	margin-top: 4px;
+}
+
+/* Elsewhere it stands on its own. */
+.stagebridge .sb-page > .sb-progress-card:not([hidden]),
+.stagebridge .sb-on-staging > .sb-progress-card:not([hidden]) {
+	padding: 24px 28px;
+	background: var(--sb-card);
+	border: 1px solid var(--sb-line);
+	border-radius: var(--sb-radius);
+	gap: 14px;
+	margin-bottom: 24px;
+	box-sizing: border-box;
+}
+
+/* A check button that is looking for changes: a small spinner beside the text, not a faded dead button. */
+.stagebridge .sb-btn-busy {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 10px;
+}
+
+.stagebridge .sb-btn-busy:disabled {
+	opacity: 1;
+	cursor: progress;
+}
+
+.stagebridge .sb-btn-busy::before {
+	content: "";
+	flex: none;
+	width: 14px;
+	height: 14px;
+	box-sizing: border-box;
+	border: 2px solid currentColor;
+	border-right-color: transparent;
+	border-radius: 50%;
+	animation: sb-spin 0.8s linear infinite;
+}
+
+@keyframes sb-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+@keyframes sb-fade {
+	50% {
+		opacity: 0.35;
+	}
+}
+
+@keyframes sb-sheen {
+	to {
+		transform: translateX(100%);
+	}
+}
+
+@keyframes sb-pulse {
+	50% {
+		box-shadow: 0 0 0 10px var(--sb-halo-soft);
+	}
+}
+
+@keyframes sb-travel {
+	0% {
+		left: -30%;
+	}
+	100% {
+		left: 100%;
+	}
+}
+
+@keyframes sb-travel-dot {
+	0%,
+	100% {
+		left: 85%;
+	}
+	50% {
+		left: 15%;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.stagebridge .sb-progress-runner,
+	.stagebridge .sb-progress-fill::after {
+		animation: none !important;
+	}
+
+	/* No spinning: the ring stays still and fades slowly, so the button still looks busy. */
+	.stagebridge .sb-btn-busy::before {
+		border-right-color: currentColor;
+		animation: sb-fade 1.6s ease-in-out infinite;
+	}
+}
+
+/* Creating staging: what the server check found */
+
+.stagebridge .sb-preflight:empty {
+	display: none;
+}
+
+.stagebridge .stagebridge-database-chosen {
+	margin: 0 0 8px;
+	padding: 10px 12px 10px 36px;
+	border-radius: 12px;
+	background: var(--sb-info-soft);
+	position: relative;
+	font-size: 13px;
+}
+
+.stagebridge .stagebridge-database-chosen::before {
+	content: "i";
+	position: absolute;
+	left: 12px;
+	top: 10px;
+	width: 16px;
+	height: 16px;
+	border-radius: 50%;
+	background: var(--sb-info);
+	color: var(--sb-on-info);
+	font: 700 11px/16px var(--sb-font);
+	text-align: center;
+}
+
+.stagebridge .sb-checks {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	font-size: 13px;
+}
+
+.stagebridge .sb-checks li {
+	margin: 0 0 6px;
+}
+
+.stagebridge .sb-broken {
+	max-width: 360px;
+	text-align: center;
+}
+
+.stagebridge .sb-broken p {
+	margin: 0 0 8px;
+}
+
+.stagebridge .sb-broken .sb-actions {
+	justify-content: center;
+}
+
+/* Setup options */
+
+.stagebridge .sb-options {
+	margin-top: 24px;
+	max-width: 640px;
+}
+
+.stagebridge .sb-options > summary,
+.stagebridge .stagebridge-advanced > summary {
+	color: var(--sb-muted);
+	cursor: pointer;
+}
+
+.stagebridge .sb-form {
+	display: flex;
+	flex-direction: column;
+	gap: 18px;
+	margin-top: 16px;
+	padding: 24px;
+	background: var(--sb-card);
+	border: 1px solid var(--sb-line);
+	border-radius: 16px;
+}
+
+.stagebridge fieldset {
+	margin: 0;
+	padding: 0;
+	border: 0;
+	min-width: 0;
+}
+
+.stagebridge legend,
+.stagebridge .sb-field-label {
+	display: block;
+	margin-bottom: 6px;
+	padding: 0;
+	font-weight: 600;
+}
+
+.stagebridge .sb-field p {
+	margin: 6px 0 0;
+}
+
+.stagebridge .sb-choice {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-height: 32px;
+}
+
+.stagebridge .sb-choice:has(input[type="checkbox"]) {
+	gap: 14px;
+}
+
+.stagebridge .sb-input {
+	width: 100%;
+	max-width: 420px;
+	min-height: 40px;
+	padding: 0 12px;
+	border: 1px solid var(--sb-control-line);
+	border-radius: 10px;
+	background: var(--sb-card);
+	font: inherit;
+}
+
+.stagebridge .sb-input-number {
+	width: 110px;
+}
+
+.stagebridge .stagebridge-advanced {
+	margin-top: 8px;
+}
+
+.stagebridge .stagebridge-advanced[open] > fieldset,
+.stagebridge .stagebridge-advanced[open] > .sb-field {
+	margin-top: 12px;
+}
+
+/* Recent */
+
+.stagebridge .sb-recent {
+	width: 100%;
+	margin-top: 40px;
+}
+
+.stagebridge .sb-recent h2,
+.stagebridge .sb-section-label {
+	margin: 0 0 6px;
+	color: var(--sb-muted);
+	font-size: 13px;
+	font-weight: 500;
+}
+
+.stagebridge .sb-recent ul,
+.stagebridge .sb-events,
+.stagebridge .sb-items,
+.stagebridge .sb-notes {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.stagebridge .sb-recent li {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+	padding: 14px 0;
+	border-top: 1px solid var(--sb-line-soft);
+}
+
+.stagebridge .sb-recent-what {
+	flex: 1;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.stagebridge .sb-recent a {
+	font-weight: 600;
+	font-size: 14px;
+}
+
+.stagebridge .sb-pairs {
+	margin-top: 24px;
+}
+
+/* Toast after a pull or push */
+
+.stagebridge .sb-toast {
+	position: fixed;
+	left: 50%;
+	bottom: 40px;
+	z-index: 1000;
+	display: flex;
+	align-items: center;
+	gap: 18px;
+	max-width: calc(100% - 32px);
+	padding: 10px 10px 10px 24px;
+	border-radius: 999px;
+	background: var(--sb-ink);
+	color: var(--sb-on-strong);
+	box-shadow: 0 16px 40px var(--sb-toast-shadow);
+	transform: translateX(-50%);
+}
+
+/* The review panel */
+
+.stagebridge .sb-drawer {
+	position: fixed;
+	inset: 0;
+	z-index: 100000;
+}
+
+.stagebridge .sb-drawer[hidden] {
+	display: none;
+}
+
+.stagebridge .sb-drawer-backdrop {
+	position: absolute;
+	inset: 0;
+	background: var(--sb-backdrop);
+}
+
+.stagebridge .sb-drawer-panel {
+	position: absolute;
+	top: 16px;
+	right: 16px;
+	bottom: 16px;
+	display: flex;
+	flex-direction: column;
+	width: 540px;
+	max-width: calc(100% - 32px);
+	background: var(--sb-card);
+	border-radius: var(--sb-radius);
+	box-shadow: 0 24px 60px var(--sb-drawer-shadow);
+}
+
+.stagebridge .sb-drawer-head {
+	display: flex;
+	align-items: flex-start;
+	gap: 12px;
+	padding: 28px 32px 8px;
+}
+
+.stagebridge .sb-drawer-head > div {
+	flex: 1;
+}
+
+.stagebridge .sb-drawer-head h2 {
+	font-size: 26px;
+	font-weight: 600;
+	letter-spacing: -0.02em;
+}
+
+.stagebridge .sb-drawer-head p {
+	margin: 6px 0 0;
+}
+
+.stagebridge .sb-close {
+	width: 40px;
+	height: 40px;
+	border: 0;
+	border-radius: 50%;
+	background: var(--sb-quiet);
+	color: var(--sb-ink);
+	font-size: 22px;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.stagebridge .sb-drawer-body {
+	flex: 1;
+	overflow: auto;
+	padding: 8px 32px 20px;
+}
+
+.stagebridge .sb-drawer-foot {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 20px 32px 24px;
+	border-top: 1px solid var(--sb-line-soft);
+}
+
+.stagebridge .sb-drawer-foot p {
+	margin: 0;
+}
+
+.stagebridge .sb-item {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+	padding: 12px 0;
+	border-top: 1px solid var(--sb-line-soft);
+}
+
+.stagebridge .sb-item-warning {
+	display: block;
+	color: var(--sb-warn-status);
+	font-weight: 600;
+}
+
+.stagebridge .sb-item-name {
+	flex: 1;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.stagebridge .sb-item-kind {
+	flex: none;
+	color: var(--sb-muted);
+	font-size: 13px;
+}
+
+/* A row with a field list: the title keeps a readable width and the fields wrap onto their own line. */
+.stagebridge .sb-item-fields {
+	flex-wrap: wrap;
+	row-gap: 8px;
+}
+
+.stagebridge .sb-item-fields .sb-item-name {
+	flex: 1 1 12em;
+}
+
+.stagebridge .sb-item-fields .sb-item-kind {
+	margin-left: auto;
+}
+
+.stagebridge .sb-item-fields .sb-product-fields {
+	flex: 1 1 100%;
+	margin-left: 36px;
+}
+
+.stagebridge .sb-product-fields legend {
+	margin-bottom: 4px;
+	font-size: 13px;
+}
+
+.stagebridge .sb-setting-fields {
+	margin-top: 0;
+	margin-bottom: 0;
+	list-style: disc inside;
+}
+
+.stagebridge .sb-product-fields label {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 100%;
+	margin: 0 12px 4px 0;
+	overflow-wrap: anywhere;
+}
+
+.stagebridge .sb-item-warning {
+	display: block;
+	margin-top: 4px;
+	font-size: 13px;
+	color: var(--sb-muted);
+}
+
+.stagebridge .sb-tag {
+	flex: none;
+	min-width: 72px;
+	padding: 3px 10px;
+	border-radius: 999px;
+	background: var(--sb-quiet);
+	font-size: 12px;
+	font-weight: 600;
+	text-align: center;
+}
+
+.stagebridge .sb-tag-new {
+	background: var(--sb-success-soft);
+	color: var(--sb-success-ink);
+}
+
+.stagebridge .sb-tag-removed {
+	background: var(--sb-danger-soft);
+	color: var(--sb-removed-ink);
+}
+
+.stagebridge .sb-conflict {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	margin: 12px 0 18px;
+	padding: 16px 18px;
+	border-radius: 16px;
+	background: var(--sb-warn-soft);
+}
+
+.stagebridge .sb-conflict legend {
+	float: left;
+	display: flex;
+	width: 100%;
+	gap: 10px;
+	margin: 0;
+}
+
+.stagebridge .sb-conflict p {
+	margin: 0;
+	clear: both;
+}
+
+.stagebridge .sb-seg {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-self: flex-start;
+	padding: 3px;
+	border-radius: 14px;
+	background: var(--sb-segment-bg);
+}
+
+.stagebridge .sb-seg label {
+	position: relative;
+	cursor: pointer;
+}
+
+.stagebridge .sb-seg input {
+	position: absolute;
+	opacity: 0;
+	width: 1px;
+	height: 1px;
+}
+
+.stagebridge .sb-seg span {
+	display: block;
+	padding: 8px 14px;
+	border-radius: 11px;
+	font-size: 14px;
+	font-weight: 600;
+}
+
+.stagebridge .sb-seg input:checked + span {
+	background: var(--sb-ink);
+	color: var(--sb-on-strong);
+}
+
+.stagebridge .sb-seg input:focus-visible + span {
+	outline: 2px solid var(--sb-focus);
+	outline-offset: 2px;
+}
+
+.stagebridge .sb-versions > summary {
+	color: var(--sb-muted);
+	font-size: 13px;
+	cursor: pointer;
+}
+
+.stagebridge .sb-versions-table {
+	width: 100%;
+	margin-top: 8px;
+	border-collapse: collapse;
+	background: var(--sb-card);
+	font-size: 13px;
+	table-layout: fixed;
+}
+
+.stagebridge .sb-versions-table th,
+.stagebridge .sb-versions-table td {
+	padding: 6px 8px;
+	border: 1px solid var(--sb-line);
+	text-align: left;
+	vertical-align: top;
+}
+
+.stagebridge .stagebridge-value {
+	max-height: 12em;
+	margin: 0;
+	overflow: auto;
+	white-space: pre-wrap;
+	font-size: 12px;
+}
+
+.stagebridge .sb-blocked {
+	margin-top: 12px;
+}
+
+.stagebridge .sb-blocked > summary {
+	cursor: pointer;
+	color: var(--sb-muted);
+}
+
+/* On-page confirmation */
+
+.stagebridge .sb-confirm {
+	flex-basis: 100%;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 12px;
+	margin: 12px 0;
+	padding: 14px 16px;
+	border-radius: 14px;
+	background: var(--sb-quiet);
+}
+
+.stagebridge .sb-confirm-danger {
+	background: var(--sb-danger-soft);
+}
+
+.stagebridge .sb-confirm p {
+	flex: 1 1 260px;
+	margin: 0;
+}
+
+/* History and Settings */
+
+.stagebridge .sb-page {
+	max-width: 1080px;
+	margin: 0 auto;
+}
+
+.stagebridge .sb-page:not(.sb-history) > * {
+	max-width: 720px;
+}
+
+.stagebridge .sb-page-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-end;
+	justify-content: space-between;
+	gap: 16px;
+	margin: 24px 0 28px;
+}
+
+.stagebridge .sb-page-title {
+	color: var(--sb-page-title);
+	margin: 0;
+	padding: 0;
+	font-size: 40px;
+	font-weight: 600;
+	letter-spacing: -0.03em;
+	line-height: 1.1;
+}
+
+.stagebridge .sb-tabs {
+	display: flex;
+	gap: 4px;
+	padding: 4px;
+	border-radius: 999px;
+	background: var(--sb-tabs-bg);
+}
+
+.stagebridge .sb-tabs a {
+	padding: 6px 14px;
+	border-radius: 999px;
+	color: var(--sb-muted);
+	text-decoration: none;
+}
+
+.stagebridge .sb-tabs a[aria-current="page"] {
+	background: var(--sb-card);
+	color: var(--sb-ink);
+	font-weight: 600;
+}
+
+.stagebridge .sb-event {
+	padding: 4px 0;
+	border-top: 1px solid var(--sb-divider);
+}
+
+/* Recently keeps its existing light divider; dark rows share a subtle one. */
+.stagebridge.sb-scheme-dark .sb-recent li {
+	border-top-color: var(--sb-divider);
+}
+
+@media (prefers-color-scheme: dark) {
+	.stagebridge.sb-scheme-system .sb-recent li {
+		border-top-color: var(--sb-divider);
+	}
+}
+
+.stagebridge .sb-event-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 16px;
+	padding: 14px 0;
+}
+
+.stagebridge .sb-event-what {
+	flex: 1;
+	font-size: 16px;
+}
+
+.stagebridge .sb-event-open .sb-event-what {
+	font-weight: 600;
+}
+
+.stagebridge .sb-event-row a,
+.stagebridge .sb-event-row .sb-btn-link {
+	font-weight: 600;
+	font-size: 14px;
+	color: var(--sb-ink);
+}
+
+.stagebridge .sb-event p {
+	margin: 0 0 10px;
+}
+
+.stagebridge .sb-panel > * + * {
+	margin-top: 14px;
+}
+
+.stagebridge .sb-panel {
+	margin: 0 0 18px;
+	padding: 14px 18px 18px;
+	background: var(--sb-card);
+	border: 1px solid var(--sb-line);
+	border-radius: 16px;
+}
+
+.stagebridge .sb-check-row {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+	padding: 8px 0;
+}
+
+.stagebridge .sb-check-row label {
+	flex: 1;
+}
+
+/* A plugin setting's option name under its Undo row, apart from the row's sentence. */
+.stagebridge .sb-option-name {
+	display: block;
+}
+
+/* The files of a plugin or theme in the Undo panel, under the one row that stands for them. */
+.stagebridge .sb-package-files {
+	margin: 0 0 6px 34px;
+}
+
+.stagebridge .sb-package-files summary {
+	cursor: pointer;
+	color: var(--sb-muted);
+	font-size: 13px;
+}
+
+.stagebridge .sb-package-files ul {
+	max-height: 320px;
+	margin: 8px 0 0;
+	padding: 0 0 0 2px;
+	overflow: auto;
+	list-style: none;
+	font-size: 13px;
+}
+
+.stagebridge .sb-package-files li {
+	margin: 0;
+	padding: 2px 0;
+	overflow-wrap: anywhere;
+}
+
+.stagebridge .sb-package-files .sb-package-file {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* Preserve the existing native radio appearance. */
+.stagebridge .sb-choice input[type="radio"] {
+	flex: none;
+	width: 18px;
+	height: 18px;
+	margin: 0;
+	-webkit-appearance: auto;
+	appearance: auto;
+	accent-color: var(--sb-ink);
+}
+
+.stagebridge .sb-point-actions {
+	margin: 0 0 12px;
+}
+
+.stagebridge .sb-point-actions > summary {
+	color: var(--sb-muted);
+	font-size: 13px;
+	cursor: pointer;
+}
+
+.stagebridge .sb-point-actions[open] fieldset {
+	margin: 12px 0;
+}
+
+.stagebridge .sb-section {
+	margin: 0 0 36px;
+}
+
+.stagebridge .sb-section-title {
+	margin: 0 0 10px;
+	font-size: 17px;
+	font-weight: 600;
+}
+
+.stagebridge .sb-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 16px;
+	padding: 18px 0;
+	border-top: 1px solid var(--sb-divider);
+}
+
+.stagebridge .sb-row-text {
+	flex: 1 1 280px;
+}
+
+.stagebridge .sb-row-text p {
+	margin: 2px 0 0;
+}
+
+.stagebridge .sb-ok {
+	color: var(--sb-ok);
+	font-weight: 700;
+}
+
+.stagebridge .sb-empty {
+	padding: 24px 0;
+	color: var(--sb-muted);
+}
+
+/* A checkbox drawn as a switch. It stays a real checkbox for keyboards and screen readers. */
+.stagebridge .sb-switch {
+	position: relative;
+	flex: none;
+	width: 42px;
+	height: 24px;
+	margin: 0;
+	border: 0;
+	border-radius: 999px;
+	background: var(--sb-switch-off);
+	-webkit-appearance: none;
+	appearance: none;
+	cursor: pointer;
+}
+
+.stagebridge .sb-switch::before {
+	content: "";
+	position: absolute;
+	top: 3px;
+	left: 3px;
+	width: 18px;
+	height: 18px;
+	margin: 0;
+	border-radius: 50%;
+	background: var(--sb-on-strong);
+	transition: left 0.15s;
+}
+
+.stagebridge .sb-switch:checked {
+	background: var(--sb-ink);
+}
+
+.stagebridge .sb-switch:checked::before {
+	left: 21px;
+}
+
+/* Status words in lists */
+
+.stagebridge .stagebridge-check-fail,
+.stagebridge .stagebridge-error {
+	border-left: 4px solid var(--sb-error-status);
+	padding-left: 8px;
+}
+
+.stagebridge .stagebridge-check-warn,
+.stagebridge .stagebridge-warning {
+	border-left: 4px solid var(--sb-warn-status);
+	padding-left: 8px;
+}
+
+.stagebridge .stagebridge-check-pass {
+	border-left: 4px solid var(--sb-pass-status);
+	padding-left: 8px;
+}
+
+.stagebridge .sb-notes li {
+	margin: 12px 0;
+	font-size: 13px;
+}
+
+/* Notes about a pull: folded, quiet, there when wanted. */
+.stagebridge .sb-fyi {
+	margin: 20px 0 0;
+	font-size: 13px;
+	color: var(--sb-muted);
+}
+
+.stagebridge .sb-fyi summary {
+	cursor: pointer;
+	width: fit-content;
+	padding: 2px 0;
+}
+
+.stagebridge .sb-fyi summary:hover {
+	color: var(--sb-ink);
+}
+
+.stagebridge .sb-fyi ul {
+	margin: 8px 0 0;
+	padding: 0 0 0 18px;
+	list-style: disc;
+}
+
+.stagebridge .sb-fyi li {
+	margin: 6px 0;
+	line-height: 1.5;
+}
+
+body.sb-drawer-on {
+	overflow: hidden;
+}
+
+/* Narrow screens: the sites stack, the arrow turns. */
+@media (max-width: 900px) {
+	.stagebridge {
+		margin-left: -10px;
+		padding: 0 16px 48px;
+	}
+
+	.stagebridge .sb-title,
+	.stagebridge .sb-page-title {
+		font-size: 30px;
+	}
+
+	.stagebridge .sb-bridge {
+		flex-basis: 100%;
+	}
+
+	.stagebridge .sb-arrow {
+		transform: rotate(90deg);
+		width: 60px;
+	}
+
+	.stagebridge .sb-arrow-left {
+		transform: rotate(-90deg);
+	}
+
+	.stagebridge .sb-shot {
+		height: 160px;
+	}
+
+	.stagebridge .sb-drawer-panel {
+		top: 8px;
+		right: 8px;
+		bottom: 8px;
+		max-width: calc(100% - 16px);
+	}
+
+	.stagebridge .sb-drawer-head,
+	.stagebridge .sb-drawer-body,
+	.stagebridge .sb-drawer-foot {
+		padding-left: 20px;
+		padding-right: 20px;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.stagebridge .sb-switch::before,
+	.stagebridge .sb-shot-frame {
+		transition: none;
+	}
+}
+
+@media (forced-colors: active) {
+	.stagebridge a:focus-visible,
+	.stagebridge button:focus-visible,
+	.stagebridge input:focus-visible,
+	.stagebridge select:focus-visible,
+	.stagebridge summary:focus-visible,
+	.stagebridge pre:focus-visible {
+		outline-color: Highlight;
+	}
+
+	.stagebridge .sb-switch {
+		border: 1px solid ButtonText;
+	}
+
+	.stagebridge .sb-seg input:checked + span {
+		border: 2px solid Highlight;
+	}
+}
+
+.stagebridge .sb-leftover {
+	max-width: 640px;
+	margin-top: 32px;
+}
+
+.stagebridge .sb-leftover p {
+	margin: 0 0 10px;
+}
+
+/*
+ * Reconnect staging after a server move. The form sits under its Settings row and
+ * stays inside the same column. Changed rows carry a heavier weight, not only a color.
+ */
+.stagebridge .sb-unreachable {
+	max-width: 640px;
+}
+
+.stagebridge .sb-reconnect {
+	max-width: 640px;
+	margin: 8px 0 16px;
+}
+
+.stagebridge .sb-reconnect-result {
+	margin: 12px 0;
+}
+
+.stagebridge .sb-reconnect-error {
+	color: var(--sb-danger);
+	font-weight: 600;
+}
+
+.stagebridge .sb-reconnect-table {
+	width: 100%;
+	border-collapse: collapse;
+	margin: 8px 0;
+	font-size: 13px;
+}
+
+.stagebridge .sb-reconnect-table th,
+.stagebridge .sb-reconnect-table td {
+	padding: 6px 8px;
+	text-align: left;
+	border-bottom: 1px solid var(--sb-line-soft);
+	overflow-wrap: anywhere;
+}
+
+.stagebridge .sb-reconnect-table .sb-reconnect-changed td {
+	font-weight: 600;
+}
+
+/*
+ * Notices printed outside the notice hooks, or moved in by WordPress after
+ * the first heading, stay off StageBridge screens too. StageBridge's own
+ * messages are inline and stay visible.
+ */
+.toplevel_page_stagebridge #wpbody-content > .notice,
+.toplevel_page_stagebridge #wpbody-content > .update-nag,
+.toplevel_page_stagebridge #wpbody-content > .error,
+.toplevel_page_stagebridge #wpbody-content > .updated,
+.stagebridge_page_stagebridge-history #wpbody-content > .notice,
+.stagebridge_page_stagebridge-history #wpbody-content > .update-nag,
+.stagebridge_page_stagebridge-history #wpbody-content > .error,
+.stagebridge_page_stagebridge-history #wpbody-content > .updated,
+.stagebridge_page_stagebridge-settings #wpbody-content > .notice,
+.stagebridge_page_stagebridge-settings #wpbody-content > .update-nag,
+.stagebridge_page_stagebridge-settings #wpbody-content > .error,
+.stagebridge_page_stagebridge-settings #wpbody-content > .updated,
+.stagebridge .notice:not(.inline),
+.stagebridge .update-nag,
+.stagebridge > .error,
+.stagebridge > .updated {
+	display: none;
+}
+
+/* The review checklist: everything is ticked, untick what waits for later. */
+.stagebridge .sb-changes {
+	margin: 4px 0 0;
+}
+
+.stagebridge .sb-changes-legend {
+	margin: 8px 0 4px;
+	color: var(--sb-muted);
+	font-size: 13px;
+	font-weight: 400;
+}
+
+/* All checkboxes match the progress step marks; switches keep their own look. */
+.stagebridge input[type="checkbox"]:not(.sb-switch) {
+	position: relative;
+	flex: none;
+	width: 20px;
+	height: 20px;
+	min-width: 20px;
+	box-sizing: border-box;
+	margin: 1px;
+	padding: 0;
+	-webkit-appearance: none;
+	appearance: none;
+	border: 1.5px solid var(--sb-control-line);
+	border-radius: 50%;
+	background: transparent;
+	box-shadow: none;
+	cursor: pointer;
+	transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.stagebridge input[type="checkbox"]:not(.sb-switch)::before {
+	content: none;
+}
+
+/* Preserve the original 22px click target around the 20px mark. */
+.stagebridge input[type="checkbox"]:not(.sb-switch)::after {
+	content: "";
+	position: absolute;
+	inset: -2.5px;
+}
+
+.stagebridge input[type="checkbox"]:not(.sb-switch):hover {
+	border-color: var(--sb-ink);
+}
+
+.stagebridge input[type="checkbox"]:not(.sb-switch):checked {
+	border: 0;
+	background: var(--sb-ink) var(--sb-check-image) center / 12px no-repeat;
+}
+
+.stagebridge input[type="checkbox"]:not(.sb-switch):checked::after {
+	inset: -1px;
+}
+
+.stagebridge input[type="checkbox"]:not(.sb-switch):focus {
+	box-shadow: none;
+}
+
+.stagebridge input[type="checkbox"]:not(.sb-switch):focus-visible {
+	outline: 2px solid var(--sb-ink);
+	outline-offset: 2px;
+}
+
+/* A box that cannot be changed stays as readable as any other, in light and dark: never faded to a ring that
+   looks unticked. Ticked is a muted filled circle with the tick, not ticked is a dashed ring. */
+.stagebridge input[type="checkbox"]:not(.sb-switch):disabled {
+	cursor: default;
+}
+
+.stagebridge input[type="checkbox"]:not(.sb-switch):disabled:not(:checked) {
+	border-style: dashed;
+	border-color: var(--sb-muted);
+}
+
+.stagebridge input[type="checkbox"]:not(.sb-switch):disabled:checked {
+	background-color: var(--sb-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.stagebridge input[type="checkbox"]:not(.sb-switch) {
+		transition: none;
+	}
+}
+
+@media (forced-colors: active) {
+	.stagebridge input[type="checkbox"]:not(.sb-switch),
+	.stagebridge input[type="checkbox"]:not(.sb-switch):checked {
+		-webkit-appearance: auto;
+		appearance: auto;
+		background: none;
+		border: 0;
+	}
+
+	.stagebridge input[type="checkbox"]:not(.sb-switch)::after {
+		content: none;
+	}
+
+	.stagebridge input[type="checkbox"]:not(.sb-switch):focus-visible {
+		outline-color: Highlight;
+	}
+}
+
+.stagebridge .sb-include-none {
+	flex: none;
+	width: 22px;
+}
+
+.stagebridge .sb-item label {
+	cursor: pointer;
+}
+
+.stagebridge .sb-item-later .sb-item-name,
+.stagebridge .sb-item-later .sb-tag {
+	color: var(--sb-muted);
+}
+
+/* A tick still being saved: a click made now waits and is saved next. */
+.stagebridge .sb-item-saving {
+	opacity: 0.7;
+}
+
+.stagebridge .sb-item-saving label {
+	cursor: progress;
+}
+
+/* Core supplies defaults for notices and inputs; scope our surfaces explicitly. */
+.stagebridge .notice {
+	background: var(--sb-card);
+	color: var(--sb-ink);
+	border-color: var(--sb-line);
+}
+/* WordPress paints notice paragraphs a fixed dark grey, unreadable on the dark card. */
+.stagebridge .notice p {
+	color: inherit;
+}
+.stagebridge .notice-error { border-left-color: var(--sb-error-status); }
+.stagebridge .notice-warning { border-left-color: var(--sb-warn-status); }
+.stagebridge .notice-success { border-left-color: var(--sb-pass-status); }
+.stagebridge .notice-info { border-left-color: var(--sb-focus); }
+.stagebridge input:not([type="checkbox"]):not([type="radio"]),
+.stagebridge select,
+.stagebridge textarea {
+	color-scheme: light;
+	color: var(--sb-ink);
+	background-color: var(--sb-card);
+	border-color: var(--sb-control-line);
+}
+.stagebridge.sb-scheme-dark input,
+.stagebridge.sb-scheme-dark select,
+.stagebridge.sb-scheme-dark textarea { color-scheme: dark; }
+@media (prefers-color-scheme: dark) {
+	.stagebridge.sb-scheme-system input,
+	.stagebridge.sb-scheme-system select,
+	.stagebridge.sb-scheme-system textarea { color-scheme: dark; }
+}
+
+.stagebridge input[type="radio"]:checked::before { background-color: var(--sb-ink); }
+.stagebridge input::placeholder,
+.stagebridge textarea::placeholder { color: var(--sb-muted); opacity: 1; }
+
+/* Paint the page behind StageBridge without changing WordPress navigation. */
+html:has(> body.stagebridge-scheme-dark),
+body.stagebridge-scheme-dark,
+body.stagebridge-scheme-dark :is(#wpwrap, #wpcontent, #wpbody, #wpbody-content, #wpfooter) {
+	background: var(--sb-bg);
+}
+body.stagebridge-scheme-dark #wpfooter {
+	color: var(--sb-muted);
+}
+@media (prefers-color-scheme: dark) {
+	html:has(> body.stagebridge-scheme-system),
+	body.stagebridge-scheme-system,
+	body.stagebridge-scheme-system :is(#wpwrap, #wpcontent, #wpbody, #wpbody-content, #wpfooter) {
+		background: var(--sb-bg);
+	}
+	body.stagebridge-scheme-system #wpfooter {
+		color: var(--sb-muted);
+	}
+}
+
+/* StageBridge refresh results stay in the screen column, below its header. */
+.stagebridge .sb-admin-notice {
+	background: var(--sb-card);
+	color: var(--sb-ink);
+	border: 1px solid var(--sb-line);
+	border-left: 4px solid var(--sb-info);
+	box-sizing: border-box;
+	width: 100%;
+	max-width: 1080px;
+	margin: 0 auto 16px;
+	padding: 1px 12px;
+	border-radius: 12px;
+}
+.stagebridge .sb-admin-notice a {
+	color: var(--sb-info);
+}
+.stagebridge .sb-admin-notice-success { border-left-color: var(--sb-pass-status); }
+.stagebridge .sb-admin-notice-error { border-left-color: var(--sb-error-status); }
+
+/* The fields of a new item, folded under its row. */
+.stagebridge .sb-new-fields {
+	flex: 1 1 100%;
+	margin: 4px 0 0 36px;
+}
+.stagebridge .sb-item-fields .sb-new-fields .sb-product-fields {
+	margin: 8px 0 0;
+}
+.stagebridge .sb-new-fields > summary {
+	cursor: pointer;
+	color: var(--sb-muted);
+	font-size: 13px;
+}
+
+/* An item the notes under the review speak of. */
+.stagebridge .sb-item-mark {
+	color: var(--sb-muted);
+	font-size: 13px;
+	font-style: italic;
+}
+
+/* Ignore and Stop ignoring: real buttons with a hit area of their own, never squeezed out of a row, clear of the review's edges. */
+.stagebridge .sb-item [data-stagebridge-ignore-self],
+.stagebridge [data-stagebridge-stop-ignoring] {
+	position: relative;
+	flex: none;
+	min-height: 32px;
+	scroll-margin-block: 96px;
+	white-space: nowrap;
+}
+
+.stagebridge .sb-undo-preview[hidden] {
+	display: none;
+}
+
+/* Text for screen readers only: StageBridge's own copy, so a page never shows it twice if core's rule is missing. */
+.stagebridge .screen-reader-text {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	margin: -1px;
+	padding: 0;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border: 0;
+}
+
+.stagebridge .sb-item-sub {
+	flex-basis: 100%;
+	padding-left: 28px;
+	font-size: 12px;
+}

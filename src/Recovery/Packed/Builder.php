@@ -1,0 +1,1538 @@
+<?php
+/** Restore point construction on the stage-one pack writer.
+ *
+ * @package StageBridge
+ */
+
+namespace StageBridge\Recovery\Packed;
+
+use StageBridge\Files\FileSite;
+use StageBridge\Files\SourceChanged;
+use StageBridge\Files\WorkBudget;
+use StageBridge\Kernel\Jobs\Job;
+use StageBridge\Kernel\Jobs\JobStatus;
+use StageBridge\Recovery\LocalDatabase;
+use StageBridge\Recovery\RestorePoints;
+use StageBridge\Recovery\SiteState;
+use StageBridge\Storage\Packs\BlockDigest;
+use StageBridge\Storage\Packs\Format;
+use StageBridge\Storage\Packs\PackWriter;
+use StageBridge\Storage\Packs\RequestGuard;
+
+defined( 'ABSPATH' ) || exit;
+
+/** Collection rows and receipts, never growing root or cursor inventories. */
+final class Builder {
+	/** Replayable units between cursor saves. */
+	private const SAVE_UNITS = 250;
+	/** Seconds between cursor saves of replayable work. */
+	private const SAVE_SECONDS = 2.0;
+	/** Smallest per-row admission guard for keyed batches. */
+	private const MIN_GUARD = 16384;
+	/** Most staged rows in one batch. */
+	private const BATCH_ROWS = 250;
+	/** Secondary row ceiling of one database chunk. */
+	private const CHUNK_ROWS = 200;
+	/** Fresh captures of one big row after its values changed while they were read, before the build stops. */
+	private const LARGE_RESTARTS = 3;
+	/** Points.
+	 *
+	 * @var RestorePoints
+	 */
+	private $points;
+	/** Files.
+	 *
+	 * @var FileSite
+	 */
+	private $files;
+	/** Database.
+	 *
+	 * @var LocalDatabase
+	 */
+	private $database;
+	/** Guard.
+	 *
+	 * @var RequestGuard
+	 */
+	private $guard;
+	/** Budget.
+	 *
+	 * @var WorkBudget
+	 */
+	private $budget;
+	/** Rows.
+	 *
+	 * @var WorkRows
+	 */
+	private $rows;
+	/** Writer.
+	 *
+	 * @var PackWriter
+	 */
+	private $writer;
+	/** Walk.
+	 *
+	 * @var SourceWalk
+	 */
+	private $walk;
+	/** Memory.
+	 *
+	 * @var int
+	 */
+	private $memory;
+	/** Request-local definition of the current table only.
+	 *
+	 * @var array<string,array<string,mixed>>
+	 */
+	private $definitions = array();
+	/** Request-local staged rows of held batches, by batch row.
+	 *
+	 * @var array<int,list<array<string,mixed>>>
+	 */
+	private $staged = array();
+	/** The last slice of a big value read in this request: source, offset and bytes.
+	 *
+	 * @var array{0:string,1:int,2:string}|null
+	 */
+	private $slice_cache;
+	/** Units since the last cursor save.
+	 *
+	 * @var int
+	 */
+	private $units = 0;
+	/** Time of the last cursor save.
+	 *
+	 * @var float
+	 */
+	private $saved_at;
+	/** Whether the current unit needs its cursor durable before the next one.
+	 *
+	 * @var bool
+	 */
+	private $force = false;
+	/** The building point's row.
+	 *
+	 * @var array<string,mixed>
+	 */
+	private $point;
+	/** Seconds of skew a file's change times must precede a listing by before stat reuse (shared with FullRestore's skip). */
+	public const LISTED_MARGIN = 5;
+	/** Entries read at most from the top of a folder to estimate a first backup's progress. */
+	private const TOP_ENTRIES = 20000;
+	/**
+	 * Bind the registered dependencies.
+	 *
+	 * @param RestorePoints $points Restore point ownership.
+	 * @param FileSite      $files Registered file source.
+	 * @param LocalDatabase $database Registered database source.
+	 * @param Job           $job Owning job.
+	 * @param RequestGuard  $guard Held request.
+	 * @param WorkBudget    $budget Shared request allowance.
+	 * @param int           $memory Memory ceiling.
+	 */
+	public function __construct( RestorePoints $points, FileSite $files, LocalDatabase $database, Job $job, RequestGuard $guard, WorkBudget $budget, int $memory = 0 ) {
+		$this->points   = $points;
+		$this->files    = $files;
+		$this->database = $database;
+		$this->guard    = $guard;
+		$this->budget   = $budget;
+		$this->memory   = $memory;
+		$this->rows     = $points->work( $job );
+		$this->rows->bind( $guard );
+		$this->writer = $points->writer( $job, $guard );
+		$point        = $points->for_job( $job->id );
+		Format::check( null !== $point );
+		$this->point    = $point;
+		$this->walk     = new SourceWalk( $files, $this->rows );
+		$this->saved_at = microtime( true );
+	}
+	/**
+	 * One replayable bounded unit, saving worker and pack fields together.
+	 *
+	 * @param Job $job Current mutable job.
+	 * @throws \RuntimeException When integrity, ownership or the bounded operation fails.
+	 */
+	public function unit( Job $job ): void {
+		// The working cursor may be newer than the last save; pack fields always come from the guard.
+		$cursor      = $this->merged( $job->cursor );
+		$phase       = $job->phase;
+		$this->force = false;
+		$finished    = false;
+		$began       = microtime( true );
+		try {
+			if ( ! isset( $cursor['manifest'] ) ) {
+				$parts              = array_values( array_intersect( RestorePoints::PARTS, (array) ( $job->scope['parts'] ?? array() ) ) );
+				$cursor['manifest'] = array(
+					'format'        => 2,
+					'label'         => (string) ( $job->scope['label'] ?? '' ),
+					'created_at'    => $job->created_at,
+					'parts'         => $parts,
+					'prefix'        => $this->database->prefix(),
+					'versions'      => SiteState::versions( $this->database ),
+					'activation'    => SiteState::activation( $this->database ),
+					'file_count'    => 0,
+					'table_count'   => 0,
+					'database_size' => 0,
+					'size'          => 0,
+				);
+				$expected           = $this->expected( $parts );
+				// How much the last backup held of each chosen folder, so the progress of this one can follow its files and bytes.
+				if ( is_array( $expected ) ) {
+					$cursor['expected_parts'] = $expected;
+				} elseif ( is_int( $expected ) ) {
+					$cursor['expected'] = $expected;
+				}
+				$database = in_array( RestorePoints::DATABASE, $parts, true ) ? $this->expected_database() : 0;
+				if ( $database > 0 ) {
+					// The last backup's exported database, so the database step moves with bytes, not only whole tables.
+					$cursor['expected_database'] = $database;
+				}
+				$cursor    += array(
+					'after_table'       => '',
+					'table'             => 0,
+					'location'          => 0,
+					'file_pages'        => 0,
+					'catalogue_pages'   => 0,
+					'file_entries'      => 0,
+					'catalogue_entries' => 0,
+				);
+				$job->phase = RestorePoints::DATABASE;
+			}
+			switch ( $job->phase ) {
+				case RestorePoints::DATABASE:
+					$this->database( $job, $cursor );
+					break;
+				case 'files':
+					$this->files( $job, $cursor );
+					break;
+				case 'collect_catalogue':
+				case 'collect_files':
+					$this->collect( $job, $cursor, 'collect_files' === $job->phase ? 'file' : 'catalogue' );
+					break;
+				case 'seal_catalogue':
+				case 'seal_files':
+					$this->pages( $job, $cursor, 'seal_files' === $job->phase ? 'file' : 'catalogue' );
+					break;
+				case 'root':
+					$ref = $this->json( 4, $cursor['manifest'] );
+					if ( null !== $ref ) {
+						$cursor['root'] = $ref;
+						$job->phase     = 'seal';
+					}
+					break;
+				case 'cleanup':
+					if ( $this->rows->cleanup() ) {
+						$job->status = JobStatus::COMPLETED;
+						$job->phase  = 'done';
+					}
+					break;
+				default:
+					if ( null !== $this->writer->seal( $this->budget ) ) {
+						// The last unit's own time is part of the report: the finally block below adds it after the metrics are written.
+						$cursor['build_ms'][ $phase ] = (int) ( $cursor['build_ms'][ $phase ] ?? 0 ) + (int) round( ( microtime( true ) - $began ) * 1000 );
+						$row                          = $this->points->for_job( $job->id );
+						Format::check( null !== $row );
+						$this->guard->check();
+						$this->points->complete_packed( $row['id'], $cursor['manifest'], $cursor['root'] );
+						$job->metrics = array(
+							'restore_point'       => $row['id'],
+							'size'                => $cursor['manifest']['size'],
+							'files'               => $cursor['manifest']['file_count'],
+							'files_hashed'        => (int) ( $cursor['files_hashed'] ?? 0 ),
+							'files_reused'        => (int) ( $cursor['files_reused'] ?? 0 ),
+							'previous_page_reads' => (int) ( $cursor['previous']['reads'] ?? 0 ),
+							'build_ms'            => (array) ( $cursor['build_ms'] ?? array() ),
+							'build_units'         => (array) ( $cursor['build_units'] ?? array() ),
+						);
+						foreach ( (array) ( $cursor['duplicates'] ?? array() ) as $name => $count ) {
+							$job->metrics['duplicates'][ (string) $name ] = (int) $count;
+							/* translators: 1: number of rows, 2: table name. */
+							$job->metrics['warnings'][] = sprintf( _n( '%1$d row of %2$s was read twice while the backup was made and was saved once.', '%1$d rows of %2$s were read twice while the backup was made and were saved once.', (int) $count, 'stagebridge' ), (int) $count, (string) $name );
+						}
+						$job->phase = 'cleanup';
+					}
+			}
+			$finished = true;
+		} finally {
+			// Where the time of this build goes, per phase, like finish_ms: milliseconds and units (reported in the job's metrics).
+			$spent                           = (array) ( $cursor['build_ms'] ?? array() );
+			$spent[ $phase ]                 = (int) ( $spent[ $phase ] ?? 0 ) + (int) round( ( microtime( true ) - $began ) * 1000 );
+			$cursor['build_ms']              = $spent;
+			$cursor['build_units']           = (array) ( $cursor['build_units'] ?? array() );
+			$cursor['build_units'][ $phase ] = (int) ( $cursor['build_units'][ $phase ] ?? 0 ) + 1;
+			$job->cursor                     = $this->merged( $cursor );
+			++$this->units;
+			// Replayable work saves on the design cadence; phase boundaries, non-replayable steps and failures at once.
+			if ( ! $finished || $this->force || $phase !== $job->phase || JobStatus::RUNNING !== $job->status || $this->units >= self::SAVE_UNITS || microtime( true ) - $this->saved_at >= self::SAVE_SECONDS ) {
+				$this->save( $job );
+			}
+		}
+	}
+	/**
+	 * Save the working cursor under the guard, keeping the writer's newer pack fields.
+	 *
+	 * @param Job $job Current mutable job.
+	 */
+	public function save( Job $job ): void {
+		// Deferred list entries and done marks are durable before the cursor that counts them.
+		$this->rows->flush();
+		$this->guard->save( $this->merged( $job->cursor ) );
+		$job->cursor    = $this->guard->cursor();
+		$this->units    = 0;
+		$this->saved_at = microtime( true );
+	}
+	/**
+	 * Guard-owned fields replace any stale copy in a working cursor.
+	 *
+	 * @param array<string,mixed> $cursor Working cursor.
+	 * @return array<string,mixed>
+	 */
+	private function merged( array $cursor ): array {
+		$current                            = $this->guard->cursor();
+		$cursor[ RequestGuard::CURSOR_KEY ] = $current[ RequestGuard::CURSOR_KEY ];
+		if ( isset( $current[ PackWriter::CURSOR_KEY ] ) ) {
+			$cursor[ PackWriter::CURSOR_KEY ] = $current[ PackWriter::CURSOR_KEY ];
+		} else {
+			unset( $cursor[ PackWriter::CURSOR_KEY ] );
+		}
+		return $cursor;
+	}
+	/**
+	 * Stage a complete admitted batch before emitting any of its rows.
+	 *
+	 * Staged rows live in job_items only while their batch has rows in the
+	 * pending chunk or is being drained. After a chunk receipt the cursor is
+	 * saved, and only then are the fully emitted batches released, so a request
+	 * dying between those steps repeats an idempotent release, never a row.
+	 *
+	 * @param Job                 $job Job.
+	 * @param array<string,mixed> $cursor Mutable bounded progress.
+	 * @throws \RuntimeException When the bounded operation cannot continue safely.
+	 */
+	private function database( Job $job, array &$cursor ): void {
+		if ( ! in_array( RestorePoints::DATABASE, $cursor['manifest']['parts'], true ) ) {
+			$job->phase = 'files';
+			return;
+		}
+		if ( ! empty( $cursor['release'] ) ) {
+			$this->release( $cursor );
+			return;
+		}
+		if ( ! isset( $cursor['table_total'] ) ) {
+			// Only for the progress line: one SHOW FULL TABLES, once per build.
+			$cursor['table_total'] = count( $this->database->tables() );
+		}
+		if ( 0 === $cursor['table'] ) {
+			$table = $this->database->next_table( $cursor['after_table'] );
+			if ( null === $table ) {
+				$job->phase = 'files';
+				return;
+			}
+			$cursor['after_table'] = $table;
+			if ( ! $this->database->owns( $table ) ) {
+				return;
+			}
+			$data = array(
+				'type'    => 'table',
+				'table'   => $table,
+				'create'  => $this->database->create_statement( $table ),
+				'ordinal' => 0,
+			);
+			Format::check( strlen( Catalogue::encode( $data ) ) < Format::PACK_METADATA_PAGE_BYTES - 1024 );
+			$row        = $this->rows->put( 'catalogue_entry', 'table:' . $table, $data );
+			$definition = $this->definition( $table );
+			unset( $cursor['range'], $cursor['range_end'], $cursor['batch'], $cursor['flush_chunk'], $cursor['table_done'] );
+			$cursor['table']       = $row['id'];
+			$cursor['table_name']  = $table;
+			$cursor['integer_key'] = $definition['integer_key'];
+			$cursor['position']    = $this->start( $definition );
+			$cursor['guard']       = self::MIN_GUARD;
+			$cursor['chunk']       = 0;
+			$cursor['segments']    = array();
+			$cursor['chunk_rows']  = 0;
+			$cursor['chunk_bytes'] = self::envelope( $table );
+			++$cursor['manifest']['table_count'];
+			return;
+		}
+		$table      = $cursor['table_name'];
+		$definition = $this->definition( $table );
+		if ( ! empty( $cursor['flush_chunk'] ) ) {
+			$this->chunk( $table, $cursor );
+			return;
+		}
+		if ( isset( $cursor['large'] ) ) {
+			$this->large( $table, $definition, $cursor );
+			return;
+		}
+		if ( '' !== $cursor['integer_key'] && ! isset( $cursor['range'] ) ) {
+			$cursor['range'] = $this->database->next_range( $table, $cursor['integer_key'], $cursor['range_end'] ?? null );
+			if ( null === $cursor['range'] ) {
+				unset( $cursor['range'], $cursor['range_end'] );
+				$this->end_table( $cursor );
+				return;
+			}
+			$cursor['position'] = $this->start( $definition );
+		}
+		if ( ! isset( $cursor['batch'] ) ) {
+			$this->stage( $table, $definition, $cursor );
+			return;
+		}
+		$batch = $this->rows->get( $cursor['batch'] );
+		$rows  = $this->staged_rows( $batch );
+		$count = count( $rows );
+		// Drain the batch in memory until the pending chunk is full or the batch ends.
+		while ( $cursor['batch_pos'] < $count ) {
+			$bytes = strlen( Catalogue::encode( $rows[ $cursor['batch_pos'] ] ) ) + ( 0 === $cursor['chunk_rows'] ? 0 : 1 );
+			if ( $cursor['chunk_bytes'] + $bytes > Format::PACK_DATABASE_CHUNK_BYTES || $cursor['chunk_rows'] >= self::CHUNK_ROWS ) {
+				Format::check( $cursor['chunk_rows'] > 0 );
+				$cursor['flush_chunk'] = true;
+				return;
+			}
+			$last = count( $cursor['segments'] ) - 1;
+			if ( $last >= 0 && $cursor['segments'][ $last ][0] === $batch['id'] && $cursor['segments'][ $last ][2] === $cursor['batch_pos'] ) {
+				++$cursor['segments'][ $last ][2];
+			} else {
+				$cursor['segments'][] = array( $batch['id'], $cursor['batch_pos'], $cursor['batch_pos'] + 1 );
+			}
+			++$cursor['chunk_rows'];
+			$cursor['chunk_bytes'] += $bytes;
+			++$cursor['batch_pos'];
+		}
+		// Every row of the batch is in the pending chunk: continue after it.
+		$cursor['position'] = $batch['data']['next'];
+		unset( $cursor['batch'], $cursor['batch_pos'] );
+		if ( 0 === $batch['data']['count'] ) {
+			$cursor['release'] = array( $batch['id'] );
+			$this->force       = true;
+		}
+		if ( ! $batch['data']['last'] ) {
+			return;
+		}
+		if ( isset( $cursor['range'] ) ) {
+			$cursor['range_end'] = $cursor['range']['end'];
+			unset( $cursor['range'] );
+			if ( 0 !== $cursor['chunk_rows'] ) {
+				$cursor['flush_chunk'] = true;
+			}
+			return;
+		}
+		$this->end_table( $cursor );
+	}
+	/**
+	 * Finish the table, flushing its last pending chunk first.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 */
+	private function end_table( array &$cursor ): void {
+		if ( 0 !== $cursor['chunk_rows'] ) {
+			$cursor['flush_chunk'] = true;
+			$cursor['table_done']  = true;
+			return;
+		}
+		$this->finish_table( $cursor );
+	}
+	/**
+	 * Forget the finished table's request-local state.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 */
+	private function finish_table( array &$cursor ): void {
+		$cursor['table'] = 0;
+		unset( $cursor['table_name'], $cursor['position'], $cursor['guard'], $cursor['segments'], $cursor['chunk_rows'], $cursor['chunk_bytes'], $cursor['table_done'], $cursor['range_end'] );
+		$this->definitions = array();
+	}
+	/**
+	 * Start position of a table or integer range.
+	 *
+	 * @param array<string,mixed> $definition Table definition.
+	 * @return array<string,mixed>
+	 */
+	private function start( array $definition ): array {
+		return array() !== $definition['keys'] && $definition['keyset'] ? array( 'after' => null ) : array( 'offset' => 0 );
+	}
+	/**
+	 * The current table's definition, read once per request.
+	 *
+	 * @param string $table Table.
+	 * @return array<string,mixed>
+	 */
+	private function definition( string $table ): array {
+		if ( ! isset( $this->definitions[ $table ] ) ) {
+			$this->definitions = array( $table => $this->database->definition( $table ) );
+		}
+		return $this->definitions[ $table ];
+	}
+	/**
+	 * Fetch and durably stage one admitted batch; a partial staging is replaced on retry.
+	 *
+	 * @param string              $table Table.
+	 * @param array<string,mixed> $definition Definition.
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @throws \RuntimeException When the request cannot reserve the bounded batch.
+	 */
+	private function stage( string $table, array $definition, array &$cursor ): void {
+		$keyless = array() === $definition['keys'];
+		$guard   = $keyless ? Format::PACK_DATABASE_CHUNK_BYTES : min( Format::PACK_DATABASE_CHUNK_BYTES, max( self::MIN_GUARD, (int) $cursor['guard'] ) );
+		$limit   = $keyless ? Format::PACK_DATABASE_BATCH_ROWS : max( 1, min( self::BATCH_ROWS, intdiv( Format::PACK_DATABASE_KEYED_BATCH_BYTES, $guard ) ) );
+		// Reserve raw + encoded batch, chunk and query metadata before a buffered query.
+		$reserve = 2 * $limit * $guard + 2 * Format::PACK_DATABASE_CHUNK_BYTES;
+		$used    = memory_get_usage( true );
+		if ( $this->memory > $used && $used + $reserve > $this->memory ) {
+			throw new \RuntimeException( __( 'There is not enough request memory for the bounded database batch.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail.
+		}
+		// An already exhausted soft ceiling still admits the runner's one bounded unit.
+		// The physical PHP limit must accommodate the complete batch, including keyless rows.
+		$hard = (int) wp_convert_hr_to_bytes( (string) ini_get( 'memory_limit' ) );
+		if ( $hard > 0 && $used + $reserve > $hard ) {
+			throw new \RuntimeException( __( 'There is not enough request memory for the bounded database batch.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail, escaped by its consumer.
+		}
+		$key   = $table . ':' . ( $cursor['range']['start'] ?? '' ) . ':' . Catalogue::encode( $cursor['position'] );
+		$batch = $this->rows->put( 'database_batch', hash( 'sha256', $key ), array( 'complete' => false ), $cursor['table'] );
+		if ( empty( $batch['data']['complete'] ) ) {
+			while ( $this->rows->remove( 'database_row', $batch['id'] ) >= Format::PACK_INDEX_BATCH ) {
+				continue;
+			}
+			$found = $this->database->admitted_batch( $table, $definition, $cursor['position'], $limit, $guard, Format::PACK_DATABASE_CHUNK_BYTES, $cursor['range'] ?? null );
+			if ( null !== $found['large'] ) {
+				// The first row is too big to read inline: save its big values in parts first.
+				// Nothing is staged until its row record is complete.
+				$cursor['large'] = array(
+					'batch'    => $batch['id'],
+					'key'      => $found['large'],
+					'restarts' => 0,
+				);
+				$this->force     = true;
+				return;
+			}
+			if ( array() === $found['rows'] && $found['over'] > 0 ) {
+				// The first row needs a larger guard: retry with fewer rows. Nothing was staged.
+				$cursor['guard'] = min( Format::PACK_DATABASE_CHUNK_BYTES, self::power( $found['over'] ) );
+				return;
+			}
+			$staged = array();
+			foreach ( $found['rows'] as $ordinal => $row ) {
+				$staged[ $batch['id'] . ':' . $ordinal ] = array(
+					'o' => $ordinal,
+					'r' => $row,
+				);
+			}
+			$this->rows->put_many( 'database_row', $batch['id'], $staged );
+			$count = count( $found['rows'] );
+			if ( ! array_key_exists( 'after', $cursor['position'] ) ) {
+				$next = array( 'offset' => (int) $cursor['position']['offset'] + $count );
+			} else {
+				// Keyset paging continues after the exact key of the last staged row, also for a
+				// character key that is not UTF-8, so rows added or removed before it never shift it.
+				$next = 0 === $count ? $cursor['position'] : array( 'after' => $found['after'] );
+			}
+			// The receipt comes only after every admitted row is staged.
+			$this->rows->save(
+				$batch['id'],
+				array(
+					'complete' => true,
+					'count'    => $count,
+					'last'     => $found['last'],
+					'next'     => $next,
+				)
+			);
+			$batch = $this->rows->get( $batch['id'] );
+			if ( ! $keyless ) {
+				$cursor['guard'] = max( self::MIN_GUARD, self::power( $found['max'] ) );
+			}
+		}
+		$cursor['batch']     = $batch['id'];
+		$cursor['batch_pos'] = 0;
+	}
+	/**
+	 * Staged rows of one complete batch, read once per request and verified by ordinal.
+	 *
+	 * @param array<string,mixed> $batch Batch receipt.
+	 * @return list<array<string,mixed>>
+	 */
+	private function staged_rows( array $batch ): array {
+		if ( ! isset( $this->staged[ $batch['id'] ] ) ) {
+			Format::check( ! empty( $batch['data']['complete'] ) );
+			$rows  = array();
+			$after = 0;
+			$read  = 0;
+			do {
+				$found = $this->rows->batch( 'database_row', $after, self::BATCH_ROWS, false, $batch['id'] );
+				foreach ( $found as $row ) {
+					Format::check( $read === $row['data']['o'] );
+					$rows[] = $row['data']['r'];
+					$after  = $row['id'];
+					++$read;
+				}
+			} while ( array() !== $found && $read < $batch['data']['count'] );
+			Format::check( $read === $batch['data']['count'] );
+			$this->staged[ $batch['id'] ] = $rows;
+		}
+		return $this->staged[ $batch['id'] ];
+	}
+	/**
+	 * Remove batches whose rows are all in published chunks; the cursor saying so is already durable.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 */
+	private function release( array &$cursor ): void {
+		foreach ( $cursor['release'] as $id ) {
+			while ( $this->rows->remove( 'database_row', $id ) >= Format::PACK_INDEX_BATCH ) {
+				continue;
+			}
+			$this->rows->delete( $id );
+			unset( $this->staged[ $id ] );
+		}
+		unset( $cursor['release'] );
+	}
+	/**
+	 * Publish the source position only with its complete chunk receipt.
+	 *
+	 * @param string              $table Table.
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @throws \RuntimeException When integrity, ownership or the bounded operation fails.
+	 */
+	private function chunk( string $table, array &$cursor ): void {
+		$definition = $this->definition( $table );
+		$keyed      = array() !== $definition['keys'];
+		// A keyset-paged table can never read a key twice: a repeat is a bug, and the backup stops
+		// (Chunk). A table paged by offset (keys that cannot be compared exactly, such as datetime or
+		// decimal) can, when rows are inserted while it is read: the later row is kept and counted.
+		$chunk = new Chunk( $table, Format::PACK_DATABASE_CHUNK_BYTES, $keyed && $definition['keyset'] ? $definition['keys'] : array() );
+		$held  = array();
+		$read  = array();
+		foreach ( $cursor['segments'] as $segment ) {
+			list( $id, $from, $to ) = $segment;
+			$rows                   = $this->staged_rows( $this->rows->get( $id ) );
+			for ( $i = $from; $i < $to; ++$i ) {
+				$read[] = $rows[ $i ];
+			}
+			$held[ $id ] = true;
+		}
+		Format::check( count( $read ) === $cursor['chunk_rows'] );
+		$dropped = 0;
+		if ( $keyed && ! $definition['keyset'] ) {
+			$kept    = LocalDatabase::without_repeated_keys( $read, $definition['keys'] );
+			$dropped = count( $read ) - count( $kept );
+			$read    = $kept;
+		}
+		foreach ( $read as $row ) {
+			Format::check( $chunk->admit( $row ) );
+		}
+		if ( $keyed && $definition['keyset'] && LocalDatabase::folds_keys( $definition ) && count( $this->database->distinct_rows( $definition, $read ) ) !== count( $read ) ) {
+			// Two keys the server calls equal in one chunk: never write a copy that cannot be restored as it was.
+			throw new \RuntimeException( __( 'The same table row was read twice while the backup was made, so the backup was stopped instead of saving a damaged copy. Try again.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
+		}
+		Format::check( $chunk->count() === count( $read ) );
+		$ref = $this->bytes( 2, $chunk->bytes() );
+		if ( null === $ref ) {
+			return;
+		}
+		$data = $ref + array(
+			'type'    => 'chunk',
+			'table'   => $table,
+			'ordinal' => $cursor['chunk'],
+			'rows'    => $chunk->count(),
+		);
+		if ( $chunk->large() > 0 ) {
+			// Restore and download read only the chunks that hold value references for their parts.
+			$data['large'] = $chunk->large();
+		}
+		if ( $dropped > 0 ) {
+			$cursor['duplicates'][ $table ] = (int) ( $cursor['duplicates'][ $table ] ?? 0 ) + $dropped;
+		}
+		$this->rows->put( 'catalogue_entry', 'chunk:' . $table . ':' . $cursor['chunk'], $data );
+		$cursor['manifest']['database_size'] += $ref['size'];
+		$cursor['manifest']['size']          += $ref['size'];
+		++$cursor['chunk'];
+		$cursor['segments']    = array();
+		$cursor['chunk_rows']  = 0;
+		$cursor['chunk_bytes'] = self::envelope( $table );
+		unset( $cursor['flush_chunk'], $held[ $cursor['batch'] ?? 0 ] );
+		// Release only after this receipt is durable.
+		$cursor['release'] = array_keys( $held );
+		$this->force       = true;
+		if ( ! empty( $cursor['table_done'] ) ) {
+			$this->finish_table( $cursor );
+		}
+	}
+	/**
+	 * Save the big values of a row too big to read inline, then stage its row record.
+	 *
+	 * Each big value becomes its own pack entry, read in slices by its exact
+	 * key and written in content blocks like a large file: one hash pass over
+	 * the slices, resumable at block boundaries, then the writer's own
+	 * resumable payload copy and readback verify. The hashed bytes are proven
+	 * to be one real version of the value by the block fold (one MD5 per
+	 * block, folded), computed by the server over the stored value in one
+	 * statement and compared once the hash pass ends. Every slice must also
+	 * keep the value's length, and the writer rechecks length and CRC32
+	 * before and after its copy, which only stops a capture earlier. When the
+	 * value changed, any unfinished entry is abandoned and the row is captured
+	 * again from the start, so slices of two versions are never put together.
+	 * After LARGE_RESTARTS the build stops. The row record is staged last,
+	 * from one statement that reads the small columns inline and proves the
+	 * fold of every big value again. It holds a reference per big value,
+	 * never the value, so no staged work row is ever larger than an ordinary row.
+	 *
+	 * @param string              $table Table.
+	 * @param array<string,mixed> $definition Definition.
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @throws \RuntimeException When integrity, ownership or the bounded operation fails.
+	 */
+	private function large( string $table, array $definition, array &$cursor ): void {
+		$large = $cursor['large'];
+		if ( ! isset( $large['values'] ) ) {
+			$plan = $this->database->large_plan( $table, $definition, $large['key'] );
+			if ( null === $plan ) {
+				// The row was deleted since it was found: it is not in the point, like any deleted row.
+				$this->large_done( $cursor, array() );
+				return;
+			}
+			$large['values'] = $plan;
+			$large['index']  = 0;
+			$large['refs']   = array();
+			$cursor['large'] = $large;
+			$this->force     = true;
+			return;
+		}
+		if ( $large['index'] < count( $large['values'] ) ) {
+			$value    = $large['values'][ $large['index'] ];
+			$key      = $large['key'];
+			$identity = Catalogue::encode( array( 'database', $table, $key, $value['column'], $value['length'], $value['crc'] ) );
+			try {
+				if ( ! isset( $value['sha256'] ) ) {
+					// The one capture hash: whole native blocks, resumable at block boundaries, with
+					// one native MD5 per block for the fold that proves the bytes against the value.
+					$hash   = new BlockDigest( $value['length'], $value['hash'] ?? null );
+					$md5s   = (string) ( $value['md5s'] ?? '' );
+					$worked = false;
+					while ( ! $hash->done() ) {
+						if ( $worked && $this->budget->exhausted() ) {
+							$cursor['large']['values'][ $large['index'] ]['hash'] = $hash->state();
+							$cursor['large']['values'][ $large['index'] ]['md5s'] = $md5s;
+							return;
+						}
+						$take  = $hash->take();
+						$bytes = $this->slice( $table, $definition, $key, $value, $hash->offset(), $take );
+						$hash->update( $bytes );
+						$md5s .= md5( $bytes );
+						$this->budget->charge( $take );
+						$worked = true;
+					}
+					// Slices are read across requests: prove the bytes hashed are the value as stored now.
+					if ( ! $this->folds( $table, $definition, $key, $value, $md5s ) ) {
+						$this->large_restart( $table, $cursor, '' );
+						return;
+					}
+					$value['sha256'] = $hash->digest();
+					$value['md5s']   = $md5s;
+					unset( $value['hash'] );
+					$cursor['large']['values'][ $large['index'] ] = $value;
+				}
+				$entry = $this->writer->append(
+					1,
+					Format::restore_id( 1, $value['sha256'] ),
+					$value['length'],
+					$identity,
+					function ( int $offset, int $length ) use ( $table, $definition, $key, $value ): string {
+						return $this->slice( $table, $definition, $key, $value, $offset, $length );
+					},
+					function () use ( $table, $definition, $key, $value ): bool {
+						$now = $this->database->large_signature( $table, $definition, $key, $value['column'] );
+						return null !== $now && $now['length'] === $value['length'] && $now['crc'] === $value['crc'];
+					},
+					$this->budget,
+					$value['sha256']
+				);
+			} catch ( SourceChanged $changed ) {
+				$this->large_restart( $table, $cursor, $identity );
+				return;
+			} catch ( \RuntimeException $error ) {
+				// The writer's readback differs from the hashed bytes when the value changed between
+				// the two reads while keeping its length and CRC32. Only then is it captured again.
+				if ( isset( $value['md5s'] ) && ! $this->folds( $table, $definition, $key, $value, $value['md5s'] ) ) {
+					$this->large_restart( $table, $cursor, $identity );
+					return;
+				}
+				throw $error;
+			}
+			if ( null === $entry ) {
+				return;
+			}
+			$cursor['large']['refs'][ $value['column'] ] = Store::locator( $entry );
+			++$cursor['large']['index'];
+			// The entry is published in the pack; keep its reference with the cursor at once.
+			$this->force = true;
+			return;
+		}
+		$lengths = array_column( $large['values'], 'length', 'column' );
+		$sealed  = $this->database->large_seal( $table, $definition, $large['key'], $lengths );
+		if ( null === $sealed ) {
+			$this->large_done( $cursor, array() );
+			return;
+		}
+		$row = $sealed['row'];
+		foreach ( $large['values'] as $value ) {
+			$now = $sealed['values'][ $value['column'] ];
+			// The fold of the stored value, from this statement, must be the fold of the bytes in the entry.
+			if ( null === $row || $now['length'] !== $value['length'] || ! is_string( $now['fold'] ) || ! hash_equals( LocalDatabase::fold( $value['md5s'] ), $now['fold'] ) || ! is_string( $now['md5'] ) ) {
+				// The row changed after its big values were read: capture it again as it is now.
+				$this->large_restart( $table, $cursor, '' );
+				return;
+			}
+			$row[ $value['column'] ] = array( 'l' => $cursor['large']['refs'][ $value['column'] ] + array( 'md5' => $now['md5'] ) );
+		}
+		$ordered = array();
+		foreach ( $definition['columns'] as $column ) {
+			Format::check( array_key_exists( $column, (array) $row ) );
+			$ordered[ $column ] = $row[ $column ];
+		}
+		// The point's export size counts the big values once, with the row that holds them.
+		$bytes                                = array_sum( array_column( $large['values'], 'length' ) );
+		$cursor['manifest']['database_size'] += $bytes;
+		$cursor['manifest']['size']          += $bytes;
+		$this->large_done( $cursor, array( $ordered ) );
+	}
+	/**
+	 * Whether bytes captured with these block MD5s are the value as stored now.
+	 *
+	 * @param string              $table Table.
+	 * @param array<string,mixed> $definition Definition.
+	 * @param array<int,mixed>    $key Row key.
+	 * @param array<string,mixed> $value Planned value.
+	 * @param string              $md5s Hex MD5 of each captured block, in order.
+	 */
+	private function folds( string $table, array $definition, array $key, array $value, string $md5s ): bool {
+		$now = $this->database->large_fold( $table, $definition, $key, $value['column'], $value['length'] );
+		return null !== $now && $now['length'] === $value['length'] && is_string( $now['fold'] ) && hash_equals( LocalDatabase::fold( $md5s ), $now['fold'] );
+	}
+	/**
+	 * Exact bytes of one range of a big value, read in slices sized from max_allowed_packet.
+	 *
+	 * The last slice is kept for the request, so the pack writer's smaller
+	 * reads of the same block cost no more statements. Every slice must keep
+	 * the value's length; the bytes themselves are proven by the block fold.
+	 *
+	 * @param string              $table Table.
+	 * @param array<string,mixed> $definition Definition.
+	 * @param array<int,mixed>    $key Row key.
+	 * @param array<string,mixed> $value Planned value with its signature.
+	 * @param int                 $offset Byte offset.
+	 * @param int                 $length Bytes.
+	 * @throws SourceChanged When the value's length changed or the row disappeared since its capture started.
+	 */
+	private function slice( string $table, array $definition, array $key, array $value, int $offset, int $length ): string {
+		$source = Catalogue::encode( array( $table, $key, $value['column'], $value['length'] ) );
+		$bytes  = '';
+		$read   = 0;
+		while ( $read < $length ) {
+			$at = $offset + $read;
+			if ( null === $this->slice_cache || $this->slice_cache[0] !== $source || $at < $this->slice_cache[1] || $at >= $this->slice_cache[1] + strlen( $this->slice_cache[2] ) ) {
+				$this->slice_cache = null;
+				$take              = min( $this->database->slice_bytes(), $value['length'] - $at );
+				$found             = $take > 0 ? $this->database->large_slice( $table, $definition, $key, $value['column'], $at, $take ) : null;
+				if ( null === $found || $found['length'] !== $value['length'] || strlen( $found['bytes'] ) !== $take ) {
+					throw new SourceChanged( 'A large database value changed while it was read.' );
+				}
+				$this->slice_cache = array( $source, $at, $found['bytes'] );
+			}
+			$part   = substr( $this->slice_cache[2], $at - $this->slice_cache[1], $length - $read );
+			$bytes .= $part;
+			$read  += strlen( $part );
+		}
+		return $bytes;
+	}
+	/**
+	 * Capture a changed big row again from the start, or stop after too many changes.
+	 *
+	 * @param string              $table Table.
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @param string              $identity Source identity of an unfinished entry, or empty.
+	 * @throws \StageBridge\Recovery\DatabaseFailure When the row keeps changing.
+	 */
+	private function large_restart( string $table, array &$cursor, string $identity ): void {
+		if ( '' !== $identity ) {
+			// The writer truncates an unpublished tail of this value; published entries stay unused.
+			$this->writer->abandon( $identity );
+		}
+		$this->slice_cache = null;
+		$restarts          = (int) $cursor['large']['restarts'] + 1;
+		if ( $restarts > self::LARGE_RESTARTS ) {
+			/* translators: %s: table name. */
+			throw new \StageBridge\Recovery\DatabaseFailure( sprintf( __( 'A large value in the table %s kept changing while it was saved, so the backup stopped. Nothing was skipped. Try again when the site is less busy.', 'stagebridge' ), $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+		}
+		$cursor['large'] = array(
+			'batch'    => $cursor['large']['batch'],
+			'key'      => $cursor['large']['key'],
+			'restarts' => $restarts,
+		);
+		$this->force     = true;
+	}
+	/**
+	 * Stage the big row's record, or nothing when it is gone, and complete its batch receipt.
+	 *
+	 * The batch then drains like any other: its one row joins the pending chunk.
+	 *
+	 * @param array<string,mixed>       $cursor Cursor.
+	 * @param list<array<string,mixed>> $rows The row record, or none.
+	 */
+	private function large_done( array &$cursor, array $rows ): void {
+		$id  = (int) $cursor['large']['batch'];
+		$key = $cursor['large']['key'];
+		while ( $this->rows->remove( 'database_row', $id ) >= Format::PACK_INDEX_BATCH ) {
+			continue;
+		}
+		$staged = array();
+		foreach ( $rows as $ordinal => $row ) {
+			$staged[ $id . ':' . $ordinal ] = array(
+				'o' => $ordinal,
+				'r' => $row,
+			);
+		}
+		$this->rows->put_many( 'database_row', $id, $staged );
+		// The next batch continues after this row's exact key, whether or not it was staged.
+		$this->rows->save(
+			$id,
+			array(
+				'complete' => true,
+				'count'    => count( $rows ),
+				'last'     => false,
+				'next'     => array( 'after' => $key ),
+			)
+		);
+		unset( $cursor['large'], $this->staged[ $id ] );
+		$cursor['batch']     = $id;
+		$cursor['batch_pos'] = 0;
+		$this->force         = true;
+	}
+	/**
+	 * Encoded bytes of an empty chunk.
+	 *
+	 * @param string $table Table.
+	 */
+	private static function envelope( string $table ): int {
+		return strlen(
+			Catalogue::encode(
+				array(
+					'table' => $table,
+					'rows'  => array(),
+				)
+			)
+		);
+	}
+	/**
+	 * Smallest power of two at least the bound.
+	 *
+	 * @param int $bytes Bound.
+	 */
+	private static function power( int $bytes ): int {
+		$power = self::MIN_GUARD;
+		while ( $power < $bytes && $power < Format::PACK_DATABASE_CHUNK_BYTES ) {
+			$power *= 2;
+		}
+		return $power;
+	}
+	/**
+	 * Files.
+	 *
+	 * @param Job                 $job Job.
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @throws SourceChanged When the bounded operation cannot continue safely.
+	 * @throws \RuntimeException When a capture fails for a file that still exists.
+	 */
+	private function files( Job $job, array &$cursor ): void {
+		$locations = array_values( array_diff( $cursor['manifest']['parts'], array( RestorePoints::DATABASE ) ) );
+		if ( $cursor['location'] >= count( $locations ) ) {
+			$job->phase = 'collect_catalogue';
+			return;
+		}
+		$location = $locations[ $cursor['location'] ];
+		if ( isset( $cursor['file'] ) && in_array( $this->rows->get( $cursor['file']['id'] )['status'], array( 'done', 'ignored' ), true ) ) {
+			unset( $cursor['file'] );
+		}
+		if ( null === $this->files->locations()->get( $location ) ) {
+			++$cursor['location'];
+			return;
+		}
+		if ( ! $this->previous( $cursor ) ) {
+			return;
+		}
+		if ( ! isset( $cursor['walk'] ) ) {
+			// Stat reuse by a later point compares change times with when this listing began.
+			$cursor['manifest']['listed_at'][ $location ] = time();
+			if ( ! isset( $cursor['expected_parts'][ $location ] ) && ! isset( $cursor['expected'] ) ) {
+				// No earlier backup says how big this folder is: the progress counts its top level entries instead.
+				$cursor['top'] = array(
+					'location' => $location,
+					'total'    => $this->top_entries( $location ),
+					'done'     => 0,
+					'name'     => '',
+				);
+			}
+		}
+		$cursor['walk'] = $cursor['walk'] ?? array();
+		$row            = $this->walk->next( $location, $cursor['walk'], $this->budget );
+		if ( null === $row ) {
+			if ( ! empty( $cursor['walk']['done'] ) ) {
+				++$cursor['location'];
+				unset( $cursor['walk'] );
+			}
+			return;
+		}
+		$path      = $row['data']['path'];
+		$fs        = $this->files->fs();
+		$source    = $this->files->locations()->absolute( $path, $fs );
+		$signature = $row['data']['signature'];
+		$identity  = Catalogue::encode( array( $path, $signature ) );
+		$stat      = $fs->stat( $source );
+		if ( self::vanished_source( $stat ) ) {
+			$this->vanished( $cursor, $row, $identity );
+			return;
+		}
+		if ( $stat->signature() !== $signature ) {
+			throw new SourceChanged( 'A file changed after source inventory.' );
+		}
+		if ( ! isset( $cursor['file'] ) ) {
+			$reused = $this->stat_reuse( $cursor, $location, $path, $stat );
+			if ( null !== $reused ) {
+				$this->listed( $cursor, $row, $reused, $path, $signature, $stat->size() );
+				$cursor['files_reused'] = (int) ( $cursor['files_reused'] ?? 0 ) + 1;
+				return;
+			}
+			$cursor['file'] = array(
+				'id'   => $row['id'],
+				'hash' => ( new BlockDigest( $stat->size() ) )->state(),
+			);
+		}
+		Format::check( $cursor['file']['id'] === $row['id'] );
+		try {
+			if ( ! isset( $cursor['file']['sha256'] ) ) {
+				// The one capture hash: whole native blocks, resumable at block boundaries.
+				$hash   = new BlockDigest( $stat->size(), $cursor['file']['hash'] );
+				$worked = false;
+				while ( ! $hash->done() ) {
+					if ( $worked && $this->budget->exhausted() ) {
+						return;
+					}
+					$take  = $hash->take();
+					$bytes = $fs->read( $source, $hash->offset(), $take );
+					Format::check( strlen( $bytes ) === $take );
+					$hash->update( $bytes );
+					$cursor['file']['hash'] = $hash->state();
+					$this->budget->charge( $take );
+					$worked = true;
+				}
+				$cursor['file']['sha256'] = $hash->digest();
+			}
+			$sha    = $cursor['file']['sha256'];
+			$verify = $cursor['file']['verify'] ?? array();
+			$shared = $this->shared( 1, Format::restore_id( 1, $sha ), $stat->size(), null, $verify );
+			if ( false === $shared ) {
+				$cursor['file']['verify'] = $verify;
+				return;
+			}
+			if ( null === $shared && $this->writer->would_rotate( $stat->size() ) ) {
+				// Deferred entries name the active pack. Make them durable before it is sealed,
+				// so a replay of any of them finds its entry in the pack still being written.
+				$this->rows->flush();
+			}
+			$entry = $shared ?? $this->writer->append(
+				1,
+				Format::restore_id( 1, $sha ),
+				$stat->size(),
+				$identity,
+				static function ( int $offset, int $length ) use ( $fs, $source ): string {
+					return $fs->read( $source, $offset, $length );
+				},
+				static function () use ( $fs, $source, $signature ): bool {
+					$now = $fs->stat( $source );
+					return null !== $now && $now->signature() === $signature;
+				},
+				$this->budget,
+				$sha
+			);
+		} catch ( \RuntimeException $error ) {
+			// A file deleted or no longer a regular file mid capture is skipped, by the same rule as above.
+			// Any other failure, including a changed file, stops the build.
+			if ( ! self::vanished_source( $fs->stat( $source ) ) ) {
+				throw $error;
+			}
+			$this->vanished( $cursor, $row, $identity );
+			return;
+		}
+		if ( null === $entry ) {
+			return;
+		}
+		$this->listed( $cursor, $row, Store::locator( $entry ), $path, $signature, $stat->size() );
+		$cursor['files_hashed'] = (int) ( $cursor['files_hashed'] ?? 0 ) + 1;
+	}
+	/**
+	 * Publish one file's list descriptor and mark its inventory row done.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @param array<string,mixed> $row Inventory row.
+	 * @param array<string,mixed> $locator Chosen entry.
+	 * @param string              $path Portable path.
+	 * @param array<int,int>      $signature Size, mtime, ctime and inode.
+	 * @param int                 $size Bytes.
+	 */
+	private function listed( array &$cursor, array $row, array $locator, string $path, array $signature, int $size ): void {
+		$descriptor = $locator + array(
+			'path'  => $path,
+			'mtime' => $signature[1],
+			'ctime' => $signature[2],
+			'inode' => $signature[3],
+		);
+		// Deferred and written in batches. A replay from the saved cursor lists the file again
+		// and finds the same entry: in the active pack's index, or the same shared entry.
+		$this->rows->defer_put( 'file_entry', $path, $descriptor );
+		$this->rows->defer_save( $row, 'done' );
+		++$cursor['manifest']['file_count'];
+		$cursor['manifest']['size'] += $size;
+		unset( $cursor['file'] );
+		// Progress of the folder: files and bytes so far, and which of its top level entries the walk is in.
+		$segments                         = explode( '/', $path, 3 );
+		$walked                           = (array) ( $cursor['walked'][ $segments[0] ] ?? array() );
+		$cursor['walked'][ $segments[0] ] = array(
+			'files' => (int) ( $walked['files'] ?? 0 ) + 1,
+			'bytes' => (int) ( $walked['bytes'] ?? 0 ) + $size,
+		);
+		if ( isset( $cursor['top'] ) && $cursor['top']['location'] === $segments[0] ) {
+			if ( 2 === count( $segments ) ) {
+				// A file directly in the folder is one of its entries, done.
+				++$cursor['top']['done'];
+			} elseif ( $segments[1] !== $cursor['top']['name'] ) {
+				// The walk finishes one folder before it starts the next, so the one before is done.
+				$cursor['top']['done'] += '' === $cursor['top']['name'] ? 0 : 1;
+				$cursor['top']['name']  = $segments[1];
+			}
+		}
+	}
+
+	/**
+	 * Entries directly in a folder, up to a bound, leaving out the excluded ones: what its first backup's progress counts.
+	 *
+	 * @param string $location Location.
+	 * @return int Entries, or 0 when the folder cannot be read or holds more than the bound.
+	 */
+	private function top_entries( string $location ): int {
+		$registered = $this->files->locations()->get( $location );
+		if ( null === $registered ) {
+			return 0;
+		}
+		$stream = @opendir( $registered->root() ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- An unreadable folder only leaves the estimate out; the walk reports it.
+		if ( ! is_resource( $stream ) ) {
+			return 0;
+		}
+		$count = 0;
+		$seen  = 0;
+		try {
+			while ( false !== ( $name = readdir( $stream ) ) ) { // phpcs:ignore WordPress.CodeAnalysis.AssignmentInCondition.FoundInWhileCondition,Generic.CodeAnalysis.AssignmentInCondition.FoundInWhileCondition -- Native directory stream.
+				if ( ++$seen > self::TOP_ENTRIES ) {
+					return 0;
+				}
+				if ( '.' === $name || '..' === $name ) {
+					continue;
+				}
+				$portable = $location . '/' . $name;
+				if ( null === $this->files->exclusions()->match( $portable, true ) && null === $this->files->exclusions()->match( $portable, false ) ) {
+					++$count;
+				}
+			}
+		} finally {
+			closedir( $stream );
+		}
+		return $count;
+	}
+
+	/**
+	 * Bytes of the database the newest complete backup with a database exported, or 0 when unknown.
+	 */
+	private function expected_database(): int {
+		try {
+			$points = $this->points->all();
+		} catch ( \RuntimeException $e ) {
+			return 0;
+		}
+		foreach ( $points as $point ) {
+			$summary = (array) $point['summary'];
+			if ( empty( $summary['damage'] ) && in_array( RestorePoints::DATABASE, (array) ( $summary['parts'] ?? array() ), true ) && (int) ( $summary['database'] ?? 0 ) > 0 ) {
+				return (int) $summary['database'];
+			}
+		}
+		return 0;
+	}
+
+	/**
+	 * What the newest complete backup held of each chosen folder: its files and bytes.
+	 *
+	 * Backups made before the folders were counted give the file count of all folders, when they chose the same folders.
+	 *
+	 * @param string[] $parts Chosen parts.
+	 * @return array<string,array{files:int,bytes:int}>|int|null Per folder, a total file count, or null when nothing is known.
+	 */
+	private function expected( array $parts ) {
+		$folders = array_values( array_diff( $parts, array( RestorePoints::DATABASE ) ) );
+		if ( array() === $folders ) {
+			return null;
+		}
+		try {
+			$points = $this->points->all();
+		} catch ( \RuntimeException $e ) {
+			return null;
+		}
+		foreach ( $points as $point ) {
+			$summary = (array) $point['summary'];
+			if ( ! empty( $summary['damage'] ) ) {
+				continue;
+			}
+			if ( isset( $summary['part_sizes'] ) && is_array( $summary['part_sizes'] ) ) {
+				$known = array();
+				foreach ( $folders as $folder ) {
+					if ( in_array( $folder, (array) ( $summary['parts'] ?? array() ), true ) ) {
+						$counted          = (array) ( $summary['part_sizes'][ $folder ] ?? array() );
+						$known[ $folder ] = array(
+							'files' => (int) ( $counted['files'] ?? 0 ),
+							'bytes' => (int) ( $counted['bytes'] ?? 0 ),
+						);
+					}
+				}
+				if ( array() !== $known ) {
+					return $known;
+				}
+				continue;
+			}
+			$theirs = array_values( array_diff( (array) ( $summary['parts'] ?? array() ), array( RestorePoints::DATABASE ) ) );
+			sort( $theirs );
+			$ours = $folders;
+			sort( $ours );
+			if ( $theirs === $ours && (int) ( $summary['files'] ?? 0 ) > 0 ) {
+				return (int) $summary['files'];
+			}
+		}
+		return null;
+	}
+	/**
+	 * Choose an existing instance of some content instead of writing it again.
+	 *
+	 * Only a sealed, undamaged entry is chosen. One in another point's pack is
+	 * used in place only while that pack is densely used; otherwise the new
+	 * point writes its own copy, which is how sparse old packs are copied
+	 * forward. The reference is recorded before any descriptor names the entry.
+	 * A newly hashed source that selects an entry also authenticates its stored
+	 * bytes, and a damaged entry is never chosen again.
+	 *
+	 * @param int                 $kind Kind.
+	 * @param string              $id Full content ID.
+	 * @param int                 $length Payload length.
+	 * @param string|null         $pack Pack a previous list names, for stat reuse.
+	 * @param array<string,mixed> $verify Resumable verification state; null skips verification.
+	 * @return array<string,mixed>|false|null Chosen verified entry, false for a budget yield, null to write a copy.
+	 */
+	private function shared( int $kind, string $id, int $length, ?string $pack, ?array &$verify ) {
+		$references = $this->points->references();
+		$found      = $references->candidate( $id, $kind, $length, $pack );
+		if ( null === $found ) {
+			return null;
+		}
+		if ( $found['creator'] !== $this->point['id'] && ! $references->dense( $found ) ) {
+			return null;
+		}
+		$this->guard->hold();
+		if ( ! $references->register( $this->point['id'], $this->point['uuid'], $found ) ) {
+			return null;
+		}
+		if ( null !== $verify ) {
+			$checked = $references->verify( $found, $verify, $this->budget );
+			if ( null === $checked ) {
+				return false;
+			}
+			if ( false === $checked ) {
+				return null;
+			}
+		}
+		return $found['entry'];
+	}
+	/**
+	 * Stage the newest complete point's file list once, one authenticated page per unit.
+	 *
+	 * Its entries are staged in job_items by path, so each file needs one indexed
+	 * lookup and each previous page is read once per build. A page that fails to
+	 * authenticate disables stat reuse for the whole build.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @return bool Whether staging is finished.
+	 * @throws DatabaseUnavailable When the index cannot be read; the build retries.
+	 */
+	private function previous( array &$cursor ): bool {
+		if ( ! isset( $cursor['previous'] ) ) {
+			$cursor['previous'] = array(
+				'usable' => false,
+				'done'   => true,
+				'reads'  => 0,
+			);
+			// The newest point that holds every folder of this build, so a backup made after a partial one,
+			// such as the safety backup of a themes only restore, still reuses the full backup before it
+			// (a real site, rc.10: 485 of 43,902 files reused). Without one, the newest point, as before.
+			$folders = array_values( array_diff( (array) $cursor['manifest']['parts'], array( RestorePoints::DATABASE ) ) );
+			$chosen  = null;
+			foreach ( $this->points->all() as $point ) {
+				if ( $point['id'] === $this->point['id'] || 2 !== ( $point['summary']['format'] ?? null ) || ! empty( $point['summary']['damage'] ) ) {
+					continue;
+				}
+				$holds = array() === array_diff( $folders, (array) ( $point['summary']['parts'] ?? array() ) );
+				if ( null !== $chosen && ! $holds ) {
+					continue;
+				}
+				try {
+					$root = $this->points->manifest( $point['id'] );
+				} catch ( DatabaseUnavailable $e ) {
+					throw $e;
+				} catch ( \RuntimeException $e ) {
+					if ( null === $chosen ) {
+						break;
+					}
+					continue;
+				}
+				$usable = is_array( $root['listed_at'] ?? null ) && $root['files']['pages'] > 0;
+				if ( null === $chosen ) {
+					$chosen = $usable ? array( $point['id'], $root ) : false;
+				} elseif ( $usable ) {
+					$chosen = array( $point['id'], $root );
+				}
+				if ( $holds ) {
+					break;
+				}
+			}
+			if ( is_array( $chosen ) ) {
+				list( $id, $root )  = $chosen;
+				$cursor['previous'] = array(
+					'point'     => $id,
+					'listed_at' => $root['listed_at'],
+					'ref'       => $root['files']['first'],
+					'page'      => 0,
+					'pages'     => $root['files']['pages'],
+					'usable'    => true,
+					'done'      => false,
+					'reads'     => 0,
+				);
+			}
+			$this->force = true;
+		}
+		$previous = &$cursor['previous'];
+		if ( $previous['done'] ) {
+			return true;
+		}
+		try {
+			Format::check( is_array( $previous['ref'] ) && $previous['page'] < $previous['pages'] );
+			$this->points->packed()->bind_point( $previous['point'] );
+			++$previous['reads'];
+			$page = $this->points->packed()->json( $previous['ref'], 3 );
+			Format::check( ( $page['ordinal'] ?? null ) === $previous['page'] && is_array( $page['entries'] ?? null ) );
+			$staged = array();
+			foreach ( $page['entries'] as $entry ) {
+				Format::check( is_array( $entry ) && is_string( $entry['path'] ?? null ) );
+				$staged[ $entry['path'] ] = $entry;
+			}
+			$this->rows->put_many( 'previous_file', 0, $staged );
+			++$previous['page'];
+			$previous['ref'] = $page['next'] ?? null;
+			if ( $previous['page'] >= $previous['pages'] ) {
+				Format::check( null === $previous['ref'] );
+				$previous['done'] = true;
+			}
+		} catch ( DatabaseUnavailable $e ) {
+			throw $e;
+		} catch ( \RuntimeException $e ) {
+			// A damaged previous list: hash every file of this build instead.
+			$previous['usable'] = false;
+			$previous['done']   = true;
+		}
+		unset( $previous );
+		$this->force = true;
+		return $cursor['previous']['done'];
+	}
+	/**
+	 * The previous point's entry for an unchanged file, without hashing it.
+	 *
+	 * The size and all three change fields must equal the previous list, both
+	 * change times must precede that listing by the skew margin and be nonzero,
+	 * and the indexed entry must exist with that size. Payload bytes are not
+	 * hashed: restore verifies them.
+	 *
+	 * @param array<string,mixed>         $cursor Cursor.
+	 * @param string                      $location Location.
+	 * @param string                      $path Portable path.
+	 * @param \StageBridge\Files\FileStat $stat Current metadata.
+	 * @return array<string,mixed>|null
+	 */
+	private function stat_reuse( array &$cursor, string $location, string $path, \StageBridge\Files\FileStat $stat ): ?array {
+		$previous  = $cursor['previous'] ?? array();
+		$listed_at = (int) ( $previous['listed_at'][ $location ] ?? 0 );
+		if ( empty( $previous['usable'] ) || $listed_at <= 0 ) {
+			return null;
+		}
+		list( $size, $mtime, $ctime, $inode ) = $stat->signature();
+		if ( 0 === $mtime || 0 === $ctime || 0 === $inode || $mtime >= $listed_at - self::LISTED_MARGIN || $ctime >= $listed_at - self::LISTED_MARGIN ) {
+			return null;
+		}
+		$row = $this->rows->find( 'previous_file', $path );
+		if ( null === $row ) {
+			return null;
+		}
+		$old = $row['data'];
+		if ( array( $old['size'] ?? null, $old['mtime'] ?? null, $old['ctime'] ?? null, $old['inode'] ?? null ) !== $stat->signature() || ! is_string( $old['sha256'] ?? null ) || 1 !== preg_match( '/^[a-f0-9]{64}$/D', $old['sha256'] ) || ! is_string( $old['pack'] ?? null ) ) {
+			return null;
+		}
+		$none = null;
+		$hit  = $this->shared( 1, Format::restore_id( 1, $old['sha256'] ), $size, $old['pack'], $none );
+		return is_array( $hit ) ? Store::locator( $hit ) : null;
+	}
+	/**
+	 * The one vanished rule: the path is gone or is no longer a regular file.
+	 *
+	 * @param \StageBridge\Files\FileStat|null $stat Current metadata, without following symlinks.
+	 */
+	private static function vanished_source( ?\StageBridge\Files\FileStat $stat ): bool {
+		return null === $stat || ! $stat->is_file();
+	}
+	/**
+	 * Skip a file that disappeared or is no longer a regular file, abandoning any unpublished partial entry it started.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @param array<string,mixed> $row Inventory row.
+	 * @param string              $identity Capture source identity.
+	 */
+	private function vanished( array &$cursor, array $row, string $identity ): void {
+		$this->writer->abandon( $identity );
+		unset( $cursor['file'] );
+		$this->rows->save( $row['id'], $row['data'], 'ignored' );
+		// The writer truncated its unpublished tail; make the skip durable with it.
+		$this->force = true;
+	}
+	/**
+	 * Stage bounded page batches in forward order, then seal in reverse.
+	 *
+	 * @param Job                 $job Job.
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @param string              $domain File or catalogue.
+	 */
+	private function collect( Job $job, array &$cursor, string $domain ): void {
+		$after = $cursor['collect_after'] ?? 0;
+		$rows  = $this->rows->batch( $domain . '_entry', $after );
+		if ( array() === $rows ) {
+			if ( 'file' === $domain ) {
+				$cursor['manifest']['file_count'] = $cursor['file_entries'];
+				$cursor['manifest']['size']       = $cursor['manifest']['database_size'] + (int) ( $cursor['collected_file_size'] ?? 0 );
+				// What each part holds, so the backup's size says where it comes from and the next backup can estimate its progress.
+				$cursor['manifest']['part_sizes'] = (array) ( $cursor['collected_parts'] ?? array() );
+			}
+			unset( $cursor['collect_after'] );
+			$job->phase = 'seal_' . ( 'file' === $domain ? 'files' : 'catalogue' );
+			return;
+		}
+		$entries = array();
+		$bytes   = 0;
+		foreach ( $rows as $row ) {
+			$length = strlen( Catalogue::encode( $row['data'] ) ) + 1;
+			Format::check( $length < Format::PACK_METADATA_PAGE_BYTES - 1024 );
+			if ( $bytes + $length > Format::PACK_METADATA_PAGE_BYTES - 1024 ) {
+				break;
+			}
+			$entries[] = $row['data'];
+			if ( 'file' === $domain ) {
+				$cursor['collected_file_size']      = (int) ( $cursor['collected_file_size'] ?? 0 ) + $row['data']['size'];
+				$part                               = explode( '/', (string) $row['data']['path'] )[0];
+				$counted                            = (array) ( $cursor['collected_parts'][ $part ] ?? array() );
+				$cursor['collected_parts'][ $part ] = array(
+					'files' => (int) ( $counted['files'] ?? 0 ) + 1,
+					'bytes' => (int) ( $counted['bytes'] ?? 0 ) + (int) $row['data']['size'],
+				);
+			}
+			$bytes += $length;
+			$after  = $row['id'];
+		}
+		$ordinal = $cursor[ $domain . '_pages' ];
+		$this->rows->put(
+			$domain . '_page',
+			(string) $ordinal,
+			array(
+				'ordinal' => $ordinal,
+				'entries' => $entries,
+			)
+		);
+		$cursor['collect_after'] = $after;
+		++$cursor[ $domain . '_pages' ];
+		$cursor[ $domain . '_entries' ] += count( $entries );
+	}
+	/**
+	 * Pages.
+	 *
+	 * @param Job                 $job Job.
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @param string              $domain File or catalogue.
+	 */
+	private function pages( Job $job, array &$cursor, string $domain ): void {
+		$rows = $this->rows->batch( $domain . '_page', $cursor['seal_before'] ?? 0, 1, true );
+		if ( array() === $rows ) {
+			$cursor['manifest'][ 'file' === $domain ? 'files' : 'catalogue' ] = array(
+				'first' => $cursor['next_page'] ?? null,
+				'pages' => $cursor[ $domain . '_pages' ],
+				'count' => $cursor[ $domain . '_entries' ],
+			);
+			unset( $cursor['seal_before'], $cursor['next_page'] );
+			$job->phase = 'file' === $domain ? 'root' : 'collect_files';
+			return;
+		}
+		$page = $rows[0];
+		$ref  = $this->json( 'file' === $domain ? 3 : 7, $page['data'] + array( 'next' => $cursor['next_page'] ?? null ) );
+		if ( null !== $ref ) {
+			$cursor['next_page']   = $ref;
+			$cursor['seal_before'] = $page['id'];
+		}
+	}
+	/**
+	 * Json.
+	 *
+	 * @param int                 $kind JSON kind.
+	 * @param array<string,mixed> $data Bounded payload.
+	 * @return array<string,mixed>|null
+	 */
+	private function json( int $kind, array $data ): ?array {
+		return $this->bytes( $kind, Catalogue::encode( $data ) );
+	}
+	/**
+	 * Bytes.
+	 *
+	 * @param int    $kind Entry kind.
+	 * @param string $bytes Admitted bounded bytes.
+	 * @return array<string,mixed>|null
+	 */
+	private function bytes( int $kind, string $bytes ): ?array {
+		$sha    = hash( 'sha256', $bytes );
+		$verify = array();
+		$shared = $this->shared( $kind, Format::restore_id( $kind, $sha ), strlen( $bytes ), null, $verify );
+		if ( is_array( $shared ) ) {
+			return Store::locator( $shared );
+		}
+		if ( false === $shared ) {
+			// A bounded JSON entry is verified within one unit, so a yield only defers it.
+			return null;
+		}
+		$entry = $this->writer->append(
+			$kind,
+			Format::restore_id( $kind, $sha ),
+			strlen( $bytes ),
+			$sha,
+			static function ( int $offset, int $length ) use ( $bytes ): string {
+				return substr( $bytes, $offset, $length );
+			},
+			static function (): bool {
+				return true;
+			},
+			$this->budget,
+			$sha
+		);
+		return null === $entry ? null : Store::locator( $entry );
+	}
+}

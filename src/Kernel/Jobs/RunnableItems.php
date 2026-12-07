@@ -1,0 +1,103 @@
+<?php
+/**
+ * The runnable items of one job, in run order, for one request.
+ *
+ * @package StageBridge
+ */
+
+namespace StageBridge\Kernel\Jobs;
+
+use StageBridge\Kernel\Contracts\JobStore;
+use StageBridge\Kernel\Contracts\PagesRunnableItems;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Hands the runner the next applying or pending item, the one with the
+ * lowest run order, as one query per item did before.
+ *
+ * A store that pages (PagesRunnableItems) is read PAGE items at a time from
+ * the position of the last item handed out, and every item is read again
+ * just before it is handed out, so an item another request finished, or
+ * whose status changed, is skipped and never run twice. Before reporting
+ * that nothing is left, it looks once more from the start of the job, so a
+ * job is only ever finished when no item before the position is runnable either.
+ */
+final class RunnableItems {
+
+	/**
+	 * Items read per query.
+	 */
+	public const PAGE = 50;
+
+	/**
+	 * Job store.
+	 *
+	 * @var JobStore
+	 */
+	private $jobs;
+
+	/**
+	 * Job ID.
+	 *
+	 * @var int
+	 */
+	private $job_id;
+
+	/**
+	 * Items read and not handed out yet.
+	 *
+	 * @var list<JobItem>
+	 */
+	private $page = array();
+
+	/**
+	 * Run order position of the last item read.
+	 *
+	 * @var array{0: int, 1: int}
+	 */
+	private $after = array( 0, 0 );
+
+	/**
+	 * Constructor.
+	 *
+	 * @param JobStore $jobs   Job store.
+	 * @param int      $job_id Job ID.
+	 */
+	public function __construct( JobStore $jobs, int $job_id ) {
+		$this->jobs   = $jobs;
+		$this->job_id = $job_id;
+	}
+
+	/**
+	 * The next runnable item, or null when the job has none left.
+	 */
+	public function next(): ?JobItem {
+		$jobs = $this->jobs;
+		if ( ! $jobs instanceof PagesRunnableItems ) {
+			$next = $jobs->items( $this->job_id, ItemStatus::RUNNABLE, 1 );
+			return $next[0] ?? null;
+		}
+		$restarted = false;
+		while ( true ) {
+			if ( array() === $this->page ) {
+				$this->page = $jobs->runnable_after( $this->job_id, $this->after[0], $this->after[1], self::PAGE );
+				if ( array() === $this->page ) {
+					if ( $restarted || array( 0, 0 ) === $this->after ) {
+						return null;
+					}
+					// Nothing after the position: look once from the start before saying the job is done.
+					$restarted   = true;
+					$this->after = array( 0, 0 );
+					continue;
+				}
+			}
+			$read        = array_shift( $this->page );
+			$this->after = array( $read->seq, $read->id );
+			$item        = $jobs->reload_item( $read );
+			if ( null !== $item && in_array( $item->status, ItemStatus::RUNNABLE, true ) ) {
+				return $item;
+			}
+		}
+	}
+}

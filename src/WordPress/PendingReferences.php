@@ -1,0 +1,302 @@
+<?php
+/**
+ * References waiting for their target.
+ *
+ * @package StageBridge
+ */
+
+namespace StageBridge\WordPress;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Remembers references that pointed at resources not yet on this site.
+ *
+ * A post can arrive before its parent page, an attachment before the post it
+ * belongs to, or a reference can point at a resource whose item was skipped
+ * as a conflict. The adapter then writes an empty local value and records the
+ * UUID here. Its export reports the recorded UUID for the empty value, so the
+ * fingerprint still matches the source and verification passes.
+ *
+ * When the target is applied later, resolve() finds every resource waiting
+ * for it and asks its adapter to write it again with the real local ID.
+ *
+ * Posts and terms keep the record in their own meta. Options share one
+ * option, keyed by option name. An adapter that keeps a second resource on
+ * a post, such as an Elementor design, registers a kind of its own with its
+ * own post meta key, so the post's record and its record never overwrite
+ * each other.
+ */
+final class PendingReferences {
+
+	public const KIND_POST   = 'post';
+	public const KIND_TERM   = 'term';
+	public const KIND_OPTION = 'option';
+
+	public const META_KEY = '_stagebridge_pending_refs';
+	public const OPTION   = 'stagebridge_pending_option_refs';
+
+	/**
+	 * Adapters per kind.
+	 *
+	 * @var array<string, list<RewritesPending>>
+	 */
+	private $handlers = array();
+
+	/**
+	 * Extra kinds kept in post meta, and their meta keys.
+	 *
+	 * @var array<string, string>
+	 */
+	private $post_meta_kinds = array();
+
+	/**
+	 * Optional activity checks of extra kinds: a kind whose plugin is inactive
+	 * on this site is not looked up.
+	 *
+	 * @var array<string, callable():bool>
+	 */
+	private $post_meta_active = array();
+
+	/**
+	 * Whether resolve() is running, so rewrites do not cascade.
+	 *
+	 * @var bool
+	 */
+	private $resolving = false;
+
+	/**
+	 * Register an adapter that rewrites waiting resources of a kind.
+	 *
+	 * @param string          $kind    One of the KIND_* constants.
+	 * @param RewritesPending $handler Adapter.
+	 */
+	public function register( string $kind, RewritesPending $handler ): void {
+		$this->handlers[ $kind ][] = $handler;
+	}
+
+	/**
+	 * Add a kind whose records live in their own post meta key.
+	 *
+	 * @param string               $kind     Kind name.
+	 * @param string               $meta_key Post meta key, starting with _stagebridge so it is never synchronized.
+	 * @param callable():bool|null $active   Optional cheap check, asked only when a resource arrives,
+	 *                                       of whether the kind's plugin is active on this site.
+	 * @throws \InvalidArgumentException When the meta key is not a StageBridge key.
+	 */
+	public function register_post_meta_kind( string $kind, string $meta_key, ?callable $active = null ): void {
+		if ( 0 !== strpos( $meta_key, '_stagebridge_' ) ) {
+			throw new \InvalidArgumentException( 'Waiting references are kept in _stagebridge_ meta keys.' );
+		}
+		$this->post_meta_kinds[ $kind ] = $meta_key;
+		unset( $this->post_meta_active[ $kind ] );
+		if ( null !== $active ) {
+			$this->post_meta_active[ $kind ] = $active;
+		}
+	}
+
+	/**
+	 * Waiting references of one resource.
+	 *
+	 * @param string $kind One of the KIND_* constants or a registered post meta kind.
+	 * @param string $key  Post ID, term ID or option name.
+	 * @return array<string, list<string>> UUIDs per payload field.
+	 */
+	public function get( string $kind, string $key ): array {
+		$meta_key = $this->post_meta_key( $kind );
+		switch ( null === $meta_key ? $kind : self::KIND_POST ) {
+			case self::KIND_POST:
+				$refs = get_post_meta( (int) $key, $meta_key ?? self::META_KEY, true );
+				break;
+			case self::KIND_TERM:
+				$refs = get_term_meta( (int) $key, self::META_KEY, true );
+				break;
+			default:
+				$all  = get_option( self::OPTION, array() );
+				$refs = is_array( $all ) ? ( $all[ $key ] ?? array() ) : array();
+		}
+
+		$clean = array();
+		foreach ( is_array( $refs ) ? $refs : array() as $field => $uuids ) {
+			if ( is_array( $uuids ) ) {
+				$clean[ (string) $field ] = array_values( array_filter( $uuids, 'is_string' ) );
+			}
+		}
+		return $clean;
+	}
+
+	/**
+	 * Replace the waiting references of one resource. An empty list removes the record.
+	 *
+	 * @param string                      $kind One of the KIND_* constants or a registered post meta kind.
+	 * @param string                      $key  Post ID, term ID or option name.
+	 * @param array<string, list<string>> $refs UUIDs per payload field.
+	 */
+	public function set( string $kind, string $key, array $refs ): void {
+		$meta_key = $this->post_meta_key( $kind );
+		switch ( null === $meta_key ? $kind : self::KIND_POST ) {
+			case self::KIND_POST:
+				if ( array() === $refs ) {
+					delete_post_meta( (int) $key, $meta_key ?? self::META_KEY );
+				} else {
+					update_post_meta( (int) $key, $meta_key ?? self::META_KEY, $refs );
+				}
+				return;
+			case self::KIND_TERM:
+				if ( array() === $refs ) {
+					delete_term_meta( (int) $key, self::META_KEY );
+				} else {
+					update_term_meta( (int) $key, self::META_KEY, $refs );
+				}
+				return;
+			default:
+				$all = get_option( self::OPTION, array() );
+				$all = is_array( $all ) ? $all : array();
+				if ( array() === $refs ) {
+					if ( ! isset( $all[ $key ] ) ) {
+						return;
+					}
+					unset( $all[ $key ] );
+				} else {
+					$all[ $key ] = $refs;
+				}
+				update_option( self::OPTION, $all, false );
+		}
+	}
+
+	/**
+	 * A resource just arrived: write everything that waited for it again.
+	 *
+	 * Every waiting resource is tried, also after one of them failed; the failures
+	 * are then thrown once, combined (see CombinesPendingFailures).
+	 *
+	 * @param string $uuid UUID of the resource that arrived.
+	 * @throws \Exception When a waiting resource could not be written again.
+	 */
+	public function resolve( string $uuid ): void {
+		if ( $this->resolving ) {
+			return;
+		}
+		$this->resolving = true;
+
+		$failures = array();
+		try {
+			foreach ( $this->waiting( $uuid ) as $kind => $keys ) {
+				foreach ( $keys as $key ) {
+					foreach ( $this->handlers[ $kind ] ?? array() as $handler ) {
+						try {
+							if ( $handler->rewrite_pending( $key ) ) {
+								break;
+							}
+						} catch ( \Exception $failure ) {
+							// Every other waiting resource still gets its rewrite; the arrival fails once at the end.
+							$failures[] = $failure;
+							break;
+						}
+					}
+				}
+			}
+		} finally {
+			$this->resolving = false;
+		}
+		if ( array() !== $failures ) {
+			throw self::combined( $failures ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The handlers' own failures, escaped where shown.
+		}
+	}
+
+	/**
+	 * One failure for every rewrite that failed: failures of a class that combines
+	 * (CombinesPendingFailures) become one; a single failure is thrown as it is.
+	 *
+	 * @param \Exception[] $failures Failures, in order.
+	 * @return \Exception
+	 */
+	private static function combined( array $failures ): \Exception {
+		if ( 1 === count( $failures ) ) {
+			return $failures[0];
+		}
+		foreach ( $failures as $failure ) {
+			if ( $failure instanceof \StageBridge\Kernel\DestinationChanged ) {
+				// The executor turns this into a late conflict; it must reach it as it is.
+				return $failure;
+			}
+		}
+		$groups = array();
+		foreach ( $failures as $failure ) {
+			$groups[ get_class( $failure ) ][] = $failure;
+		}
+		$parts = array();
+		foreach ( $groups as $class => $group ) {
+			if ( is_subclass_of( $class, CombinesPendingFailures::class ) ) {
+				$parts[] = $class::combine( $group );
+			} else {
+				foreach ( $group as $failure ) {
+					$parts[] = $failure;
+				}
+			}
+		}
+		if ( 1 === count( $parts ) ) {
+			return $parts[0];
+		}
+		$messages = array();
+		foreach ( $parts as $part ) {
+			$messages[] = $part->getMessage();
+		}
+		return new \RuntimeException( implode( ' ', array_values( array_unique( $messages ) ) ), 0, $failures[0] ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Messages of the failures themselves, escaped where shown.
+	}
+
+	/**
+	 * Resources waiting for a UUID.
+	 *
+	 * @param string $uuid Resource UUID.
+	 * @return array<string, list<string>> Local keys per kind.
+	 */
+	private function waiting( string $uuid ): array {
+		global $wpdb;
+
+		$like = '%' . $wpdb->esc_like( $uuid ) . '%';
+
+		$posts = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live sync state, never cached.
+			$wpdb->prepare( 'SELECT post_id FROM %i WHERE meta_key = %s AND meta_value LIKE %s', $wpdb->postmeta, self::META_KEY, $like )
+		);
+		$terms = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live sync state, never cached.
+			$wpdb->prepare( 'SELECT term_id FROM %i WHERE meta_key = %s AND meta_value LIKE %s', $wpdb->termmeta, self::META_KEY, $like )
+		);
+
+		$extra = array();
+		foreach ( $this->post_meta_kinds as $kind => $meta_key ) {
+			if ( isset( $this->post_meta_active[ $kind ] ) && ! ( $this->post_meta_active[ $kind ] )() ) {
+				continue;
+			}
+			$extra[ $kind ] = array_map(
+				'strval',
+				$wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live sync state, never cached.
+					$wpdb->prepare( 'SELECT post_id FROM %i WHERE meta_key = %s AND meta_value LIKE %s', $wpdb->postmeta, $meta_key, $like )
+				)
+			);
+		}
+
+		$options = array();
+		$all     = get_option( self::OPTION, array() );
+		foreach ( is_array( $all ) ? $all : array() as $name => $refs ) {
+			if ( false !== strpos( (string) wp_json_encode( $refs ), $uuid ) ) {
+				$options[] = (string) $name;
+			}
+		}
+
+		return array(
+			self::KIND_POST   => array_map( 'strval', $posts ),
+			self::KIND_TERM   => array_map( 'strval', $terms ),
+			self::KIND_OPTION => $options,
+		) + $extra;
+	}
+
+	/**
+	 * Post meta key of a registered extra kind, or null for the built in kinds.
+	 *
+	 * @param string $kind Kind.
+	 */
+	private function post_meta_key( string $kind ): ?string {
+		return $this->post_meta_kinds[ $kind ] ?? null;
+	}
+}

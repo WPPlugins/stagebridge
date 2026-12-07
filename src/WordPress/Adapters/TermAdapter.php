@@ -1,0 +1,283 @@
+<?php
+/**
+ * Terms of portable taxonomies.
+ *
+ * @package StageBridge
+ */
+
+namespace StageBridge\WordPress\Adapters;
+
+use StageBridge\Kernel\Contracts\LinksGroupMembers;
+use StageBridge\Kernel\Contracts\UserFacingFailure;
+use StageBridge\WordPress\ContentLanguages;
+use StageBridge\WordPress\References;
+use StageBridge\WordPress\Unresolved;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Categories, tags, post formats, block theme terms and terms of public
+ * custom taxonomies. Menus are handled by the menu adapter.
+ *
+ * Payload fields: taxonomy, name, slug, description, parent and meta, and with a
+ * multilingual module (ContentLanguages) the term's language and translations when it
+ * has them. The term count is derived data and is left out.
+ */
+final class TermAdapter extends TermRecords implements LinksGroupMembers {
+
+	/**
+	 * Resource type.
+	 */
+	public function get_type(): string {
+		return References::TYPE_TERM;
+	}
+
+	/**
+	 * Fields merge independently.
+	 */
+	public function get_merge_strategy(): string {
+		return self::MERGE_FIELDS;
+	}
+
+	/**
+	 * Whether the term belongs to a portable taxonomy.
+	 *
+	 * @param \WP_Term $term Term.
+	 */
+	protected function owns( \WP_Term $term ): bool {
+		return References::TYPE_TERM === $this->site->references()->term_resource_type( $term );
+	}
+
+	/**
+	 * Term IDs by taxonomy, parents first.
+	 *
+	 * @return list<int>
+	 */
+	protected function discovery_ids(): array {
+		$taxonomies = $this->site->policy()->taxonomies();
+		sort( $taxonomies, SORT_STRING );
+		return $this->ids_parents_first( $taxonomies );
+	}
+
+	/**
+	 * Portable payload.
+	 *
+	 * @param \WP_Term                    $term    Term.
+	 * @param array<string, list<string>> $pending Waiting references.
+	 * @return array<string, mixed>
+	 */
+	protected function read( \WP_Term $term, array $pending ): array {
+		$meta = array();
+		foreach ( $this->site->policy()->term_meta_keys( $term->taxonomy ) as $key ) {
+			$values = get_term_meta( $term->term_id, $key, false );
+			if ( is_array( $values ) && array() !== $values ) {
+				$meta[ $key ] = array_values( $values );
+			}
+		}
+
+		$payload   = array(
+			'taxonomy'    => $term->taxonomy,
+			'name'        => $term->name,
+			'slug'        => $term->slug,
+			'description' => $term->description,
+			'parent'      => $this->site->term_ref( (int) $term->parent, $pending, 'parent' ),
+			'meta'        => $meta,
+		);
+		$languages = $this->site->languages();
+		return null === $languages ? $payload : array_merge( $payload, $languages->read_term( $term, $pending ) );
+	}
+
+	/**
+	 * With a multilingual module, the language and group of a page of terms load in one query.
+	 *
+	 * @param int[] $ids Term IDs of the page.
+	 */
+	protected function prime_page( array $ids ): void {
+		$languages = $this->site->languages();
+		if ( null !== $languages ) {
+			$languages->prime_terms( $ids );
+		}
+	}
+
+	/**
+	 * Write the term and its owned meta.
+	 *
+	 * @param \WP_Term|null        $existing   Term to replace.
+	 * @param array<string, mixed> $payload    Payload.
+	 * @param Unresolved           $unresolved Collects references not here yet.
+	 * @throws \InvalidArgumentException When the taxonomy is not portable here or differs from the existing term.
+	 */
+	protected function write( ?\WP_Term $existing, array $payload, Unresolved $unresolved ): int {
+		$taxonomy = (string) ( $payload['taxonomy'] ?? '' );
+		if ( ! $this->site->policy()->is_portable_taxonomy( $taxonomy ) ) {
+			throw new \InvalidArgumentException( sprintf( 'Taxonomy "%s" is not portable on this site.', $taxonomy ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+		}
+		if ( null !== $existing && $existing->taxonomy !== $taxonomy ) {
+			throw new \InvalidArgumentException( 'A term cannot move to another taxonomy.' );
+		}
+
+		$args      = array(
+			'slug'        => (string) ( $payload['slug'] ?? '' ),
+			'description' => (string) ( $payload['description'] ?? '' ),
+			'parent'      => $this->site->import_term( $payload['parent'] ?? null, 'parent', $unresolved ),
+		);
+		$name      = (string) ( $payload['name'] ?? '' );
+		$languages = $this->site->languages();
+		if ( null === $languages ) {
+			return $this->write_term( $existing, $payload, $unresolved, $taxonomy, $args, $name, null );
+		}
+		$languages->check( $payload, true, null === $existing ? 0 : (int) $existing->term_id );
+		return $languages->exactly(
+			function () use ( $existing, $payload, $unresolved, $taxonomy, $args, $name, $languages ): int {
+				return $this->write_term( $existing, $payload, $unresolved, $taxonomy, $args, $name, $languages );
+			}
+		);
+	}
+
+	/**
+	 * Write a term: its language as it is created or before it is updated, its translation group last.
+	 *
+	 * @param \WP_Term|null                                         $existing   Term to replace.
+	 * @param array<string, mixed>                                  $payload    Payload.
+	 * @param Unresolved                                            $unresolved Collects references not here yet.
+	 * @param string                                                $taxonomy   Taxonomy.
+	 * @param array{slug: string, description: string, parent: int} $args    Term arguments.
+	 * @param string                                                $name       Name.
+	 * @param ContentLanguages|null                                 $languages  Languages, null without a multilingual module.
+	 */
+	private function write_term( ?\WP_Term $existing, array $payload, Unresolved $unresolved, string $taxonomy, array $args, string $name, ?ContentLanguages $languages ): int {
+		if ( null !== $existing && null !== $languages ) {
+			$languages->write_term_language( $existing->term_id, $payload );
+		}
+
+		if ( null === $existing && null !== $languages ) {
+			// The language is set as WordPress creates the term, before Polylang would give it the default one.
+			$result = $languages->create_term(
+				$taxonomy,
+				$payload,
+				(int) $args['parent'],
+				static function () use ( $name, $taxonomy, $args ) {
+					return wp_insert_term( wp_slash( $name ), $taxonomy, wp_slash( $args ) );
+				}
+			);
+		} elseif ( null === $existing ) {
+			$result = wp_insert_term( wp_slash( $name ), $taxonomy, wp_slash( $args ) );
+		} else {
+			$result = wp_update_term( $existing->term_id, $taxonomy, wp_slash( array_merge( $args, array( 'name' => $name ) ) ) );
+		}
+		self::check( $result );
+		$id = is_array( $result ) ? (int) $result['term_id'] : 0;
+
+		$meta = isset( $payload['meta'] ) && is_array( $payload['meta'] ) ? $payload['meta'] : array();
+		foreach ( $this->site->policy()->term_meta_keys( $taxonomy ) as $key ) {
+			$values = isset( $meta[ $key ] ) && is_array( $meta[ $key ] ) ? array_values( $meta[ $key ] ) : array();
+			delete_term_meta( $id, $key );
+			foreach ( $values as $value ) {
+				add_term_meta( $id, $key, wp_slash( $value ) );
+			}
+		}
+		if ( null !== $languages ) {
+			$languages->write_term_language( $id, $payload );
+			$languages->write_term_translations( $id, $payload, $unresolved );
+		}
+
+		return $id;
+	}
+
+	/**
+	 * Delete the term.
+	 *
+	 * @param \WP_Term $term Term.
+	 * @throws \RuntimeException When WordPress refuses, for example for the default category.
+	 */
+	protected function delete( \WP_Term $term ): void {
+		$result = wp_delete_term( $term->term_id, $term->taxonomy );
+		self::check( $result );
+		if ( true !== $result ) {
+			throw new \RuntimeException( 'WordPress did not delete the term.' );
+		}
+	}
+
+	/**
+	 * Translations are linked through their original (ContentLanguages::TRANSLATIONS).
+	 */
+	public function group_field(): string {
+		return null === $this->site->languages() ? '' : ContentLanguages::TRANSLATIONS;
+	}
+
+	/**
+	 * UUIDs of the other managed members of its translation group here.
+	 *
+	 * @param string $local_key Local key.
+	 * @return list<string>
+	 */
+	public function group_members( string $local_key ): array {
+		$languages = $this->site->languages();
+		$found     = $this->load( $local_key );
+		return null === $languages || null === $found ? array() : $languages->group_members( (int) $found->term_id, true );
+	}
+
+	/**
+	 * Local keys of the other members of its translation group here, those in the trash included.
+	 *
+	 * @param string $local_key Local key.
+	 * @return list<string>
+	 */
+	public function group_member_keys( string $local_key ): array {
+		$languages = $this->site->languages();
+		$found     = $this->load( $local_key );
+		return null === $languages || null === $found ? array() : array_map( 'strval', $languages->group_member_ids( (int) $found->term_id, true ) );
+	}
+
+	/**
+	 * Its payload linked as its translation group would be here without some members.
+	 *
+	 * @param string               $local_key Local key.
+	 * @param array<string, mixed> $payload   Payload.
+	 * @param string[]             $without   UUIDs of the members left out.
+	 * @return array<string, mixed>
+	 */
+	public function link_without( string $local_key, array $payload, array $without ): array {
+		$languages = $this->site->languages();
+		$found     = $this->load( $local_key );
+		return null === $languages || null === $found ? $payload : $languages->link_without( (int) $found->term_id, true, $payload, $without );
+	}
+
+	/**
+	 * Its payload linked through the translation group this site keeps, when writing it as it is would unlink the others.
+	 *
+	 * @param string               $local_key Local key.
+	 * @param array<string, mixed> $payload   Payload.
+	 * @return array{payload: array<string, mixed>, others: array<string, string>}|null
+	 */
+	public function link_kept( string $local_key, array $payload ): ?array {
+		$languages = $this->site->languages();
+		$found     = $this->load( $local_key );
+		return null === $languages || null === $found ? null : $languages->link_kept( (int) $found->term_id, true, $payload );
+	}
+
+	/**
+	 * Why its languages would refuse a write here (TranslationRefused, LanguageMissing), or null.
+	 *
+	 * @param string|null          $local_key Local key, null when it is new here.
+	 * @param array<string, mixed> $payload   Payload.
+	 * @throws \RuntimeException When the check fails for another reason.
+	 */
+	public function write_refusal( ?string $local_key, array $payload ): ?string {
+		$languages = $this->site->languages();
+		if ( null === $languages ) {
+			return null;
+		}
+		$found = null === $local_key ? null : $this->load( $local_key );
+		try {
+			$languages->check( $payload, true, null === $found ? 0 : (int) $found->term_id );
+		} catch ( \RuntimeException $e ) {
+			if ( ! $e instanceof UserFacingFailure ) {
+				throw $e;
+			}
+			// Its message is escaped for HTML; the review escapes what it shows.
+			return wp_specialchars_decode( $e->getMessage(), ENT_QUOTES );
+		}
+		return null;
+	}
+}

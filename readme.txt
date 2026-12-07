@@ -1,564 +1,210 @@
 === StageBridge ===
-Contributors:      emunot
-Author:            Daniel Emunot
-Tags:              staging, clone, backup, deployment, development
-Requires at least: 6.2
-Tested up to:      7.0
-Requires PHP:      7.4
-Stable tag:        1.7.4
-License:           GPL-2.0+
-License URI:       https://www.gnu.org/licenses/gpl-2.0.html
+Contributors: emunot
+Tags: staging, deployment, sync, rollback, backup
+Requires at least: 6.5
+Tested up to: 7.1
+Requires PHP: 7.4
+Stable tag: 2.0.0
+License: GPLv2 or later
+License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Push tested staging changes without losing unrelated live-site work. Includes backups and WooCommerce protection.
+Private staging on your own server. Review every change before it goes live, undo a pull, and keep full backups. Nothing leaves your server.
 
 == Description ==
 
-**Push tested changes. Keep live work.**
+StageBridge creates a private staging copy of your site on your own server. It never sends your data to an outside service, and it works on ordinary shared hosting with no SSH. Make your changes on staging, then pull them into live. Before anything is written, you see every addition, change, deletion and conflict, and you choose what goes. Every pull can be undone, plugin and theme updates included, and full backups of the whole site can be made, restored or downloaded. On staging, payments, email and outside connections are switched off, so it can never act as your live site. Elementor and Polylang are supported.
 
-StageBridge is a WordPress staging plugin built around Smart Push. It checks what changed in staging and on your live site, moves the staging work it can safely apply, and keeps unrelated production work in place.
+Read the full user guide at [emunot.com/stagebridge](https://emunot.com/stagebridge/).
 
-That means a new production page does not need to block an unrelated staging page from going live. The same protection works at the individual post, page, and custom-post level, while changed production files are protected from conflicting staging copies.
+= Staging on your own server =
 
-For WooCommerce stores, Smart Push also keeps live orders, customers, stock, carts, sessions, webhooks, scheduled actions, and payment settings on production.
+* Create a staging site in a subfolder or on a subdomain that points at the same server.
+* StageBridge chooses the staging database for you: a separate database when your hosting allows it, otherwise the same database with its own table prefix. No database details to type in the usual case.
+* A preflight checks the server, the folder, the database and the free disk space before anything is created.
+* Staging is kept private and quiet: search engines are asked not to index it, email is suppressed or sent to one address, requests to payment services, Google account services and analytics services that go through WordPress are blocked, WooCommerce checkout offers no payment method, cron is off and optional password protection keeps visitors out. The question "What does the staging site block, and what can still get through?" below lists exactly what is covered.
+* Staging gets its own salts, keys and protected storage. Your live wp-config.php is never copied.
 
-Documentation:
-[https://emunot.com/stagebridge/](https://emunot.com/stagebridge/)
+= Push and pull with a review =
 
-**Why Smart Push Matters**
+* Pull copies changes from staging into live. Push copies changes from live to staging.
+* Choose what moves: content (posts, pages, custom post types, terms and menus), media library records, selected settings and files (uploads, plugins and themes).
+* The review lists additions, modifications, merges, deletions, items that only exist on the destination and conflicts, with compatibility notes.
+* Changes made on both sites are never overwritten silently. You choose to keep the source, keep the destination or skip.
+* Something is only deleted on the destination when it existed at the last sync, is gone on the source and was not changed on the destination. Items that only exist on the destination are always kept.
+* Numeric IDs are translated, so links, featured images, menus and block references keep pointing at the right items.
 
-A staging site can become outdated while customers, editors, or clients continue working on production. A full overwrite can replace that newer live work. Smart Push compares both environments and applies non-conflicting staging changes while preserving unrelated production changes.
+= Recovery =
 
-You stay in control:
+* Every deployment opens a checkpoint holding what it changed or deleted.
+* Roll back a whole deployment or chosen items, including deleted items. Newer work is never overwritten without asking.
+* A full backup is a private copy of the whole site on your server: database, uploads, plugins, themes and must use plugins. Make, restore, download or delete one under History, Full backups.
+* A full restore first makes a backup of the parts being restored as they are now, so the restore itself can be undone. StageBridge's own settings, which plugins and theme are active and the site address are never rolled back, and nothing is switched on or off. Your own account stays as it is now, while other users, with their passwords and roles, come back as they were in the backup. They keep their logins unless the backup brings back a different password for them or does not hold their account, for example when their password changed or their account was created after the backup. Uploads and plugins added since the backup are kept. Full backups are not available on multisite networks.
+* Retention settings decide how long checkpoints and restore points are kept.
 
-* Preview file and database changes before starting.
-* Push files, database data, or both.
-* Keep the automatic safety backup enabled or skip it for a small follow-up operation.
-* Use Force Overwrite only when staging should intentionally replace matching production data.
+= Elementor =
 
-**WooCommerce Protection**
+Pages, templates and the global kit of the free Elementor plugin move with their designs, and Elementor's generated CSS is cleared after a deployment so it is rebuilt. Elementor Pro data is listed in the review and left as it is.
 
-When WooCommerce is detected, StageBridge protects active store data during Smart Push:
+= Built for shared hosting =
 
-* Live orders, including HPOS order data.
-* Customers, stock, carts, and sessions.
-* Payment settings, webhooks, and scheduled actions.
-* Staging email delivery, WooCommerce webhooks, and Action Scheduler processing are paused by default.
+StageBridge works in short browser requests. Each request stays inside a time and memory budget below the limits of the server (for example 20 seconds on a host with a 30 second limit) and stores where it stopped. No shell access, no SSH and no command line tools are needed. Keep the StageBridge screen open while a job runs. Closing it pauses the job and opening the screen again resumes it.
 
-Product content, prices, categories, tags, plugin updates, and theme changes can still move to production when they do not conflict with protected live data.
+= Looking for changes in the background =
 
-**Complete Staging Workflow**
+* While someone has opened StageBridge Home in the last 7 days, a WP-Cron job named `stagebridge_background_check` runs on your live site every 5 minutes. It asks the staging site on the same server when it last changed and, only if that moved, prepares the pull check, so Home shows it straight away.
+* It only looks. It never approves, resolves or applies anything, and it never runs while a pull, push, update or rollback is open.
+* It runs as the system, with no one logged in.
+* It only talks to the staging site on the same server and contacts no outside service. Turn it off under StageBridge, Settings, "Check for changes in the background". It is removed from the schedule when you turn it off, deactivate or delete the plugin, or when no staging site is left.
 
-* **Clone** - Create a staging copy of your production site in a configurable subfolder, such as /staging/, or on a staging subdomain such as staging.example.com.
-* **Sync** - Pull current production files and database changes into staging.
-* **Smart Push** - Push staging changes without losing unrelated work added to your live site.
-* **WooCommerce protection** - Keep live orders and active store data on production during Smart Push.
-* **Force overwrite** - Optional push mode for cases where staging should intentionally replace production changes.
-* **Backups** - Create full, database-only, or files-only backups manually or on a schedule.
-* **Restore** - Restore from saved backups when you need to roll back.
+= What StageBridge never does =
 
-**Additional Features**
-
-* Incremental file copying for clone, sync, and push operations.
-* Conflict-aware push protection for production files and common WordPress content tables.
-* Compressed file backups to reduce inode usage.
-* Disposable security, traffic, scan, and cache tables are excluded from backups by default while remaining manually selectable.
-* Automatic full safety backups before sync and push, with a per-operation checkbox to skip them when appropriate.
-* Subfolder or subdomain staging URL modes.
-* Staging admin bar indicator and frontend staging banner.
-* Same-tab switch buttons to reduce accidental editing in the wrong environment.
-* Search/replace for URLs and paths with serialized data support.
-* Password-protect staging with .htaccess / .htpasswd when supported by the server.
-* robots.txt handling for staging environments.
-* Email notifications for clone, sync, push, and backup events.
-* Live activity logs and persistent completion modals for long-running operations.
-* Configurable file exclusions for cache, backup, archive, and log files.
-* Automatic retries for temporary server errors.
-* Clean uninstall that removes plugin options and custom plugin tables.
-
-StageBridge is intended for site owners, maintainers, and developers who need a practical staging workflow from inside WordPress.
-
-== Requirements ==
-
-* WordPress 6.2 or higher
-* PHP 7.4 or higher
-* ZipArchive PHP extension for file and full backups
-* mod_rewrite for optional staging password protection on Apache-compatible servers
-* Sufficient disk space for staging copies and backups
-* A conventional writable WordPress installation where staging can use its own `wp-config.php`
-
-**Hosting compatibility:** StageBridge does not support managed platforms that lock or regenerate `wp-config.php`, share the production configuration with subfolder installations, or expose WordPress through split read-only core mounts. Flywheel is currently unsupported.
+* It never copies wp-config.php (with its salts, keys and database credentials) or the secrets in StageBridge's own storage. Plugin settings that look like secrets are left unticked unless you explicitly select them in the review.
+* It never overwrites WordPress core files.
+* It never writes to tables of other plugins unless it understands them.
+* A plugin or theme moves with its settings and whether it is switched on, so setup done on staging is not repeated on live. Tables that hold live data, such as orders and form entries, are never overwritten.
+* It never sends your data to an outside service. The only requests StageBridge makes go between your live site and your staging site, on the same server.
 
 == Installation ==
 
-1. Upload the `stagebridge` folder to the `/wp-content/plugins/` directory, or install the ZIP through **Plugins > Add New > Upload Plugin**.
-2. Activate StageBridge through the **Plugins** menu in WordPress.
-3. Go to **StageBridge** in the admin sidebar.
-4. Review the settings and exclusions.
-5. Click **Clone to Staging** to create your first staging environment.
+1. Install StageBridge from the Plugins screen, or upload the stagebridge folder to wp-content/plugins.
+2. Activate it.
+3. Open StageBridge in the admin menu and create a staging site.
+
+The [StageBridge user guide](https://emunot.com/stagebridge/) walks through every screen, setting and message.
+
+Only administrators who have both the manage_options and the unfiltered_html capabilities can use StageBridge. On a multisite network that means super administrators.
 
 == Frequently Asked Questions ==
 
-= What is Smart Push? =
+= Does StageBridge send any data to an outside service? =
 
-Smart Push compares staging with production and pushes non-conflicting staging changes while preserving unrelated live-site work. Posts, pages, and custom post types are evaluated individually instead of treating the entire content table as one change.
+No. Staging sites live on the same server and every copy happens there. The only requests StageBridge makes go between your live site and your staging site, for example to hand a write to staging's WordPress or to check after a pull that changed pages still load their styles and scripts. If your site sits behind a service such as Cloudflare, those requests to your own address may pass through it.
 
-= Does StageBridge push every production table and file by default? =
+= Which plugins does StageBridge disconnect on staging? =
 
-No. Sync and push operations compare files and database data so unchanged items can be skipped. Smart Push is the default and tries to preserve production changes made since the last clone, sync, or push.
+When staging is created, and again before each pull, push or update, StageBridge disconnects plugins that link your site to an outside service, on the staging copy only. For most of them it deletes the stored connection on staging. For a few that keep the connection inside their ordinary settings, staging keeps its own copy instead. The plugins stay installed and switched on, live is never touched, and these settings never move between staging and live. This covers Site Kit by Google, WildApricot Press, WooPayments, Stripe, PayPal Payments, Square, WP Mail SMTP, FluentSMTP, Post SMTP, Jetpack, MonsterInsights, ExactMetrics, the Rank Math account connection, Akismet, Mailchimp for WooCommerce, MC4WP, HubSpot, Klaviyo, Facebook for WooCommerce, Google for WooCommerce and UpdraftPlus remote storage. To use one of them on staging, connect it again there with test credentials.
 
-= How does StageBridge protect WooCommerce stores? =
+= Does StageBridge change anything on staging by itself? =
 
-During Smart Push, StageBridge keeps live orders, customers, stock, carts, sessions, payment settings, webhooks, and scheduled actions on production. Force Overwrite requires separate confirmation before it can replace protected live store data.
+Yes, StageBridge keeps its own parts of the staging site up to date. After you update StageBridge on live, the first admin page you open refreshes StageBridge's own folder on staging, its small safety plugin there and its rules in staging's .htaccess, so both sites run the same version. Extension plugins that register themselves for staging are copied there at the same time. Nothing else on staging changes.
 
-= Can I force staging to overwrite production? =
+= What does the staging site block, and what can still get through? =
 
-Yes. Push includes an explicit force overwrite option with a warning. Use it only when you are sure staging should replace matching production files and database data.
+A small must use plugin on the staging site does this. It only works through WordPress, so it covers requests made with the WordPress HTTP API and the hooks WordPress and WooCommerce provide. It saves no setting, so nothing it does is carried to live by a pull.
 
-= Are backups compressed? =
+Blocked, for every request method including plain reads:
 
-Yes. File and full backups store site files in a ZIP archive when the PHP ZipArchive extension is available.
+* Payment services: Stripe (api.stripe.com, connect.stripe.com, files.stripe.com), PayPal (api.paypal.com, api-m.paypal.com, api-3t.paypal.com, ipnpb.paypal.com, svcs.paypal.com, payflowpro.paypal.com and the notification check at www.paypal.com/cgi-bin/webscr), Square, Mollie, Braintree, Authorize.net, Checkout.com, Adyen, Klarna, Razorpay, Paystack, Flutterwave, Amazon Pay, Apple Pay merchant validation, Paddle, Lemon Squeezy, GoCardless, Recurly and Chargebee. WooPayments is blocked by its routes on public-api.wordpress.com, not by the whole host, so Jetpack keeps working. Sandbox hosts are not blocked, so you can test a gateway in its sandbox.
+* Hosts that act as your site's Google account: sitekit.withgoogle.com, the Search Console, Analytics, Tag Manager, AdSense, PageSpeed, Web Content Publisher and People APIs on googleapis.com, oauth2.googleapis.com and accounts.google.com. Fonts, maps and the other Google hosts are not blocked. StageBridge also disconnects Site Kit on staging, so it cannot act as your live site. Because accounts.google.com and oauth2.googleapis.com are blocked, "Sign in with Google" plugins and other Google account features will not work on staging.
+* Analytics services, such as Google Analytics, Google Tag Manager, Meta Pixel, Hotjar, Plausible, Segment, Mixpanel, LinkedIn, X, TikTok, Bing, Clarity and WordPress.com stats.
+* Every other request that sends data to a different site, such as a webhook, unless it goes to staging itself, to a host you allowed, to the live routes StageBridge needs, or is a WordPress update check.
+* Script tags that WordPress prints for analytics and for payment services, such as Stripe.js, the PayPal SDK, Square, Mollie, Braintree, Klarna, Razorpay, Paystack, Amazon Pay and Checkout.com.
+* WooCommerce checkout and the pay for order page show no payment method, with the note "Payments are switched off on this staging site." The WooCommerce screens in the dashboard still list your gateways and their settings. WooCommerce webhooks are not delivered.
+* Email is held, or sent to the one address you chose, with "[Staging]" and the original recipients in the subject.
+* Scheduled tasks never run.
 
-= Does the plugin protect staging from search engines? =
+Not blocked:
 
-StageBridge writes staging support files, including robots handling, so staging copies are discouraged from being indexed.
+* Code that does not use the WordPress HTTP API. A payment, analytics, Google or mail library that opens its own connection, for example with curl or a bundled HTTP client, is out of reach of WordPress. Site Kit's Google API calls are made this way, which is why StageBridge disconnects Site Kit instead of relying on the block.
+* A script or tag written straight into a page, a theme file or a text widget, and scripts that load other scripts in the browser. Only the scripts WordPress prints itself are dropped.
+* Email sent by a plugin that does not use wp_mail, such as one with its own mail library.
+* Reading from other sites, such as updates, fonts, maps and embeds.
+* A payment service not listed above.
 
-= Can I change the staging folder after staging has been created? =
+If a plugin on staging connects to a service that is not covered, switch that plugin off on staging or set its test mode before you test.
 
-The staging folder and URL type settings are locked while a staging environment exists. Delete staging first if you need to recreate it in a different folder or switch between subfolder and subdomain staging.
+= What does my host need? =
 
-= Can StageBridge create DNS records or hosting subdomains? =
+PHP 7.4 or newer, WordPress 6.5 or newer, enough disk space for a copy of the site, and permission for WordPress to write files directly. StageBridge is built to work with a 30 second time limit and a 128 MB memory limit. It needs no shell commands and no SSH.
 
-No. If you choose subdomain staging, create the subdomain in your hosting panel first and point its document root to the staging folder configured in StageBridge.
+= What happens if I close the browser while a job runs? =
 
-= Will this work on every host? =
+The job pauses. Open the StageBridge screen again and the job continues where it stopped. Every step is safe to repeat, so nothing is applied twice. The only thing that runs on its own is the background check. Every 5 minutes, and only if someone opened StageBridge Home in the last 7 days, WP-Cron asks whether staging changed and prepares the pull check. It only plans. It never approves, resolves or applies anything. You can switch it off in Settings.
 
-StageBridge is designed for standard WordPress hosting, but very large sites can still be limited by hosting CPU, disk, memory, request timeout, or firewall rules. The plugin includes retry and pacing safeguards, but reliable backups are still recommended before major operations.
+= Can a pull delete things on live? =
 
-= Where can I find the full documentation? =
+Only confirmed deletions: an item that existed at the last sync, was deleted on staging and was not changed on live since. Each one is listed in the review before you approve, a recovery copy is kept first, and the checkpoint can restore it. If the item was changed on live, it is shown as a conflict instead and nothing is deleted.
 
-You can read the full StageBridge documentation here:
-[https://emunot.com/stagebridge/](https://emunot.com/stagebridge/)
+= Does StageBridge activate or deactivate plugins? =
+
+Yes, as part of a pull or push you approve. A plugin switched on at the source is switched on at the destination, one switched off there is switched off, and the active theme follows. Each change is shown on the plugin's or theme's row in the review and can be unticked. Undo switches it back. StageBridge itself is never switched on or off.
+
+= Are plugin settings and tables copied? =
+
+Staging notes which settings and tables each plugin creates. A plugin new to the destination arrives with its settings and its tables. A plugin the destination already has gets the settings that changed only at the source, settings changed on both sites are shown as a choice, and its tables are left alone because they may hold orders, form entries and other live records. Settings that look like keys, passwords or licences are listed unticked. A theme's header image stays as each site has it, so a header image changed on staging is not carried over. Menu locations travel with their menus, for each theme.
+
+= Which user accounts are copied? =
+
+User accounts are not synchronized by push or pull. A new staging site starts as a copy of the live database, so it has the same accounts at that moment.
+
+= Does it work with page builders? =
+
+The free Elementor plugin is supported for page designs, templates and the global kit. Data of Elementor Pro and other builders is left untouched and listed in the review.
+
+= Does it work with multilingual sites? =
+
+Sites with Polylang work. Posts, pages, categories, tags, menus and the front page settings are compared in every language, whatever language is chosen in the admin. A post, page, category or tag that a pull or push creates or changes keeps its language and its translation links, and Undo puts them back as they were, apart from the cases under known limits. Polylang's synchronization is paused while StageBridge writes, so a pull or push does not change the date or other fields of a translation it did not choose. Polylang Pro's synchronized posts are the exception. Translated media (images and other attachments) still arrive in Polylang's default language without their translation links, so set those on the destination after the pull. WPML is not supported yet.
+
+= What are the known limits? =
+
+* StageBridge works one direction at a time on the same server. It does not pair sites on different servers, merge changes made on both sites, or copy user accounts.
+* Multisite networks are not supported, apart from safety checks.
+* Translated media arrive in Polylang's default language without their translation links. Polylang Pro's synchronized posts feature is not paused while StageBridge writes.
+* Undo of a pull or push that removed the first category of a translation group, or that brought back translated posts from the trash, can leave those translations unlinked. Nothing is lost, and the next pull links them again or you relink them in Polylang.
+* Undo puts a post back in the trash with its original trash date. WordPress empties posts from the trash once they have been there for its set period, so a post that was already in the trash for a long time can be emptied soon after, as it would have been without the pull.
+* Data of Elementor Pro and other page builders is left untouched and listed in the review.
+* Reconnect staging needs a Unix-style folder path. Windows drive paths are not supported.
+
+= Can I go back to a full backup of the whole site? =
+
+Yes. Open History, Full backups and choose Restore next to a backup. StageBridge first makes a backup of the parts being restored as they are now, then puts back the database, uploads, plugins, themes and must use plugins from the chosen one. Its own settings, the active plugins and theme and the site address stay as they are. Your own account stays as it is now, while other users, with their passwords and roles, come back as they were in the backup. They keep their logins unless the backup brings back a different password for them or does not hold their account, for example when their password changed or their account was created after the backup. Uploads and plugins added since the backup are kept, and files added inside a plugin or theme that the backup holds are removed so it matches the backup. If a restore stops part way, the backup made just before it is listed under Full backups. A restore needs the same table prefix and a WordPress version no older than the one that made the backup. Full backups are not available on multisite networks.
+
+= How long can I undo a pull or push? =
+
+For as long as the Keep undo for (days) setting says. It is in Settings under Undo and backups, 30 days by default, from 1 to 365. After that the kept copies are removed and Undo is no longer offered. History and the review before each pull or push state the period you chose, and the Undo view of each pull or push shows the date until which it can be undone.
+
+= What is removed when I delete the plugin? =
+
+Deleting StageBridge from the Plugins screen removes its six database tables, its options, its daily clean up schedule and its protected storage folder in wp-content/uploads/stagebridge-private, which holds recovery copies and restore points. Download any restore point you want to keep first. Your content is not touched, and staging sites with their files and databases stay in place. If you no longer need a staging site, remove it before deleting the plugin: open StageBridge, Settings, Staging site and choose Remove next to Remove staging.
+
+= My site moved to a new server and StageBridge cannot reach staging. =
+
+Open Settings, Staging site, Reconnect staging. StageBridge finds the staging folder (you enter the new path if it moved), reads the staging site's wp-config.php as plain text without running it, and proves that the database holds this staging site before it saves anything: the tables, the StageBridge records of this pair and the same staging address. You see the old and the new details side by side, and the database password is never shown. Reconnect changes only where StageBridge looks for staging. The baseline, the history and Undo stay as they are. It does not change the address of staging. Reconnect waits until a running pull, push, update, undo, backup or restore has finished, and History lists each reconnect with its date. Reconnect needs a Unix-style absolute folder path that starts with a slash, such as /var/www/example.com/staging. Windows drive paths are not supported.
+
+= I used StageBridge 1.x. What happens when I update? =
+
+StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active when you update and StageBridge 2.0 creates its own tables on the first request.
+
+1.x settings, tables, jobs, backups in wp-content/uploads/stagebridge and 1.x staging sites are not carried over. StageBridge 2.0 does not read, change or delete them, and deleting StageBridge 2.0 leaves them in place too. They stay until you remove them by hand.
 
 == Screenshots ==
 
-1. Manage production and staging from one clear dashboard.
-2. Follow every long-running operation with phase progress and live logs.
-3. Smart Push is recommended by default and protects WooCommerce store activity.
-4. Create compressed backups and restore or delete them in bulk.
-5. Configure staging, exclusions, retries, backups, and notifications.
-6. Preview staging changes, production conflicts, and protected live store data before pushing.
-
-== Privacy ==
-
-StageBridge runs locally inside your WordPress installation. It does not send site data to an external service.
-
-The plugin stores settings, logs, backup metadata, operation progress, and staging metadata in the WordPress database. Backup archives and temporary job files are stored on your server under wp-content/uploads/stagebridge/. Email notifications are sent through your WordPress site's configured mail system.
-
-== Upgrade Notice ==
-
-= 1.7.4 =
-Faster safety baselines and database backups, unified operation exclusions, clearer selectors, and resilient Smart Push planning without weakening production conflict protection.
-
-= 1.7.3 =
-Speeds up backups and long operations while adding configurable safeguards for oversized files and database tables.
-
-= 1.7.2 =
-Speeds up Smart Push, sync, and generated-file checks, improves progress modals, adds a Stop Operation control, and makes restores safer with enabled-by-default pre-restore backups.
-
-= 1.7.1 =
-Hardens Smart Push safety, protects StageBridge runtime tables, and improves long-operation reliability.
-
-= 1.7.0 =
-Adds WooCommerce-aware Smart Push protection and strengthens database restore reliability.
-
-= 1.6.32 =
-Speeds up backups by excluding disposable operational tables by default and restores databases safely when column names match SQL keywords.
-
-= 1.6.31 =
-Preserves database values exactly in backups and restores, repairs affected older archives, and improves restore reliability and progress reporting.
-
-= 1.6.30 =
-Fixes staging-side subdomain actions, adds a final generated-file pass after push, and makes sync/push progress stay aligned from backup through completion.
-
-= 1.6.29 =
-Makes safety backups more resilient on larger sites and improves safe push for posts, pages, and similar content.
-
-= 1.6.28 =
-Tightens review-readiness for output escaping and runtime warning handling.
-
-= 1.6.27 =
-Uses WordPress safe HTTP requests for generated-asset warmups.
-
-= 1.6.26 =
-Tightens WordPress.org review hardening for root detection, uninstall SQL, and custom table creation.
-
-= 1.6.25 =
-Routes StageBridge local reads, writes, and directory removals through the WordPress filesystem API.
-
-= 1.6.24 =
-Avoids uploads-derived root guessing when detecting the site root for review compatibility.
-
-= 1.6.23 =
-Addresses WordPress.org review feedback for path detection, filesystem writes, and prepared SQL identifiers.
-
-= 1.6.22 =
-Fixes the main Backups page so saved backups are listed correctly.
-
-= 1.6.21 =
-Ensures completed operation modals always show the main progress bar at 100%.
-
-= 1.6.20 =
-Makes progress pills smaller and uses green filled progress within each pill.
-
-= 1.6.19 =
-Softens progress modal typography and removes the visible focus rectangle from the log toggle.
-
-= 1.6.18 =
-Tightens progress modal layout and makes the main progress bar reflect overall operation progress.
-
-= 1.6.17 =
-Refines operation modals with compact phase progress pills and collapsed live logs.
-
-= 1.6.16 =
-Adds the final generated-file safety pass to sync as well as clone.
-
-= 1.6.15 =
-Adds a final generated-file check after staging config is written, catching frontend assets created during clone finalization.
-
-= 1.6.14 =
-Corrects the clone progress checklist count after adding the reconciliation step.
-
-= 1.6.13 =
-Adds final clone file reconciliation so late-generated included files are copied before staging is finalized.
-
-= 1.6.12 =
-Adds authenticated file diagnostics to trace why included files may be missing from staging.
-
-= 1.6.11 =
-Reverted before release in favor of diagnostic tracing.
-
-= 1.6.10 =
-Initial missing generated asset repair attempt, superseded by diagnostic tracing.
-
-= 1.6.9 =
-Adds default-on safety backup checkboxes for sync and push.
-
-= 1.6.8 =
-Review hardening for large-site file baseline storage.
-
-= 1.6.7 =
-Review hardening for WordPress.org compatibility checks.
+1. Home shows what changed on staging and pulls it into live with one button.
+2. The review lists every change before anything is copied. Untick anything you want to leave for later.
+3. A pull shows its progress and carries on where it left off if the tab closes.
+4. When both sites match, Home says so and lists what was pulled or pushed recently.
+5. Every pull and push can be undone for as long as the Keep undo for setting says. Tick what should go back.
+6. Full backups of the whole site, kept privately on your server.
+7. Settings choose what pulls and pushes copy, and whether StageBridge checks for changes in the background.
+8. StageBridge follows your system's dark or light mode.
 
 == Changelog ==
 
-= 1.7.4-beta5 =
-* Keeps clone file-safety baseline requests within the shared server time budget.
-* Checkpoints partial baseline batches so large clones resume without repeating completed files.
-* Retries unexplained HTTP 400 responses during clone finalization with a smaller adaptive batch while preserving genuine WordPress error messages.
+= 2.0.0 =
+* StageBridge 2.0 is a new engine, a complete rewrite of StageBridge for staging on your own server. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
+* Same host staging in a subfolder or on a subdomain, with a separate database or a table prefix, a preflight and a staging safety profile. Plugins that connect to outside services, such as payment gateways, email services and Site Kit by Google, are disconnected on staging.
+* Pull and push one direction at a time, with a review of every addition, change, deletion and conflict before anything is written. Only changes a person made count. Changes a plugin makes by itself are never copied.
+* Deletions are confirmed. Removals from live start unticked and are made only when you tick them. Items deleted on live can be brought back from staging. A post that is only in the trash keeps its identity. A pull never leaves live without a working theme.
+* Plugins and themes move with their activation, settings and tables. Settings that look like keys, passwords, tokens or licences are listed unticked, and tables holding live data such as orders and form entries are never overwritten on live.
+* Every pull and push keeps a checkpoint. Undo puts back what it changed, including posts it took out of the trash, and the next pull brings back the same posts instead of copies.
+* Full backups of the whole site, with restore and download.
+* Live prepares the pull check in the background with WP-Cron, so Home is ready when opened. This can be switched off in Settings.
+* Supports Elementor (page designs, templates and the global kit, with its CSS rebuilt after a pull or push), Polylang (languages and translation links on posts, pages, categories and tags), WooCommerce (products and attributes), Yoast SEO and Rank Math (post SEO fields) and Astra (layouts).
+* Menu locations are carried for each theme, so a pull that switches the theme brings the new theme's menu locations and the old theme keeps its own. Parts of a theme's settings that hold this site's own numbers (menu locations, logo, Additional CSS, header image) stay as each site has them.
+* Built for shared hosting: every job runs in short steps, resumes after an interruption and works without SSH.
+* Reconnect staging finds staging again after your site moves to another server.
 
-= 1.7.4-beta4 =
-* Records the exact database table scope inside new backup manifests.
-* Restricts restore URL and path normalization to tables that were included in the restored backup.
-* Keeps compatibility with older backup manifests while preventing partial backups from expanding into unrelated target tables.
+== Upgrade Notice ==
 
-= 1.7.4-beta3 =
-* Saves staging identity before expensive final metadata work.
-* Builds clone file conflict baselines from the existing clone file lists in resumable slices.
-* Builds database row and content-object conflict baselines in checkpointed batches.
-* Resumes final metadata work after temporary server errors instead of restarting it.
-* Disables clone, sync, push, and backup actions until file sizes, large-file warnings, table sizes, and saved exclusions finish loading.
-* Prevents operations from bypassing the safety selector if its interface is unavailable.
-* Restricts clone URL replacement and safety baselines to tables successfully cloned from the user's checked selection.
-* Restricts sync database baselines to the tables checked for that sync.
-* Keeps excluded files outside clone file baselines by reusing the filtered transfer and reconciliation lists.
-
-= 1.7.3 =
-* Makes clone, sync, push, backup, restore, and database export work in shorter resumable steps.
-* Adapts retries and batch sizes when a server slows down or returns a temporary error.
-* Adds configurable large-file and large-table thresholds with clear warned opt-ins.
-* Keeps essential WordPress content, configuration, taxonomy, comment, and user tables selected regardless of size.
-* Remembers unchecked files, folders, and database tables separately for each operation.
-* Adds database-table selection to clone and records omitted files and tables in backup manifests.
-* Makes file backups adapt to elapsed time, source bytes, and observed server throughput.
-* Avoids recompressing media and archive formats that are already compressed.
-* Splits file backups into bounded multipart ZIP archives and restores them in resumable steps.
-* Retains restore support for backups created with the earlier single `files.zip` format.
-
-= 1.7.2 =
-* Speeds up Smart Push and sync by using persistent file inventory caches, baseline-aware database planning, and cheaper file-change checks.
-* Improves generated-file catch-up after clone, sync, and push without relying on plugin-specific folders.
-* Speeds up URL and path replacement by skipping tables that do not contain staging references.
-* Makes Smart Push content detection more reliable when the lightweight change journal is incomplete.
-* Adds a Stop Operation control for clearing stale StageBridge locks from long-running operation modals.
-* Improves progress modal behavior with smoother phase pills and persistent gradient fills.
-* Fixes pre-push safety backup handoff for subdomain staging environments.
-* Adds a restore confirmation modal with an enabled-by-default safety backup option.
-* Shows the exact restore target environment and names pre-restore safety backups by environment.
-* Keeps restore progress visually continuous from safety backup through final restore.
-
-= 1.7.1 =
-* Hardened Smart Push three-way conflict tracking so preserved production changes remain protected on later pushes.
-* Preserves independent production pages while pushing unrelated staging pages, including same-ID content collisions by inserting staging content with a new production ID.
-* Protects StageBridge runtime state/log tables from push, sync, backup export, and restore import so backup records and operation locks are not overwritten as site content.
-* Increased long-operation request tolerance and shortened abandoned-operation recovery so large sync/push jobs do not retry into their own active locks.
-* Makes restore resumable and validates backup integrity before changing the target site.
-* Enforces strict files-only/database-only push scope and aborts when staging changes after planning.
-* Hardens Smart Push content identity, persistent ID mapping, table activation, and file-copy failure handling.
-* Made file preview and execution share the same plan, including safe handling for files independently created at the same path.
-* Added owned push locks, per-step mutexes, heartbeats, stale-lock recovery, idempotent tokens, and interrupted-job resumption.
-* Split changed-file copies and smart database work into resumable batches and moved large database baselines out of WordPress options.
-* Added per-content change journaling so posts, pages, products, metadata, and terms can be checked individually without repeatedly scanning every content item.
-* Added strict transactional content writes, destination-safe post and taxonomy ID mapping, deletion propagation, cache clearing, and post-push health checks.
-* Added schema-aware table planning, last-second production rechecks, failed-swap rollback, and successful snapshot cleanup.
-* Expanded live-data protection to users, comments, sessions, cron, transients, security runtime data, WooCommerce coupon usage, and product lookup data.
-* Reconciled changed existing generated assets as well as missing files, and made failed planned copies stop the operation.
-* Refreshed the database portion of full safety backups after production is locked for a consistent pre-push restore point.
-* Keeps environment bootstrap files isolated, cleans up failed backup/clone jobs, and improves push confirmation accessibility.
-
-= 1.7.0 =
-* Detects WooCommerce stores and HPOS order storage.
-* Protects live orders, customers, stock, sessions, payment credentials, webhooks, and scheduled-action data during Smart Push.
-* Preserves production stock and review visibility independently while allowing non-conflicting staging product content, prices, categories, and tags to move live.
-* Adds separate explicit consent before Force Overwrite can include live WooCommerce data.
-* Marks clones with WordPress's staging environment type and preserves Woo Subscriptions production identity.
-* Blocks staging email and WooCommerce webhook delivery by default.
-* Pauses Action Scheduler queue processing on staging by default, with settings to control each staging safeguard.
-* Shows WooCommerce and HPOS protection in push preview, confirmation, activity logs, and reports.
-* Refreshes WooCommerce product caches and lookup data after merged product updates without relying on private WooCommerce cache classes.
-* Keeps restore state across split SQL parts and prepares target tables safely before their first restored row.
-* Locks the target environment during restore and refreshes that lock during long database imports.
-* Uses restore-safe row replacement so backup values win over concurrently recreated unique-key rows.
-* Prevents progress writes from changing a partially restored options table and refreshes WordPress caches after restoration.
-
-= 1.6.32 =
-* Excludes known disposable Wordfence, Action Scheduler, Rank Math, and Redirection log/cache tables from backups by default.
-* Keeps configuration, security settings, and Wordfence 2FA tables selected for backup.
-* Shows default table exclusions in the database selector and allows users to include them manually with Select All or individual checkboxes.
-* Applies the same default table selection to manual, scheduled, and pre-operation safety backups.
-* Quotes every exported database column identifier so reserved names such as `key` restore correctly on MySQL and MariaDB.
-* Repairs the short-lived unquoted StageBridge export format during import, keeping already-created backups restorable.
-* Shortens database export activity messages so long backups do not flood the live log with large table lists.
-
-= 1.6.31 =
-* Preserves literal percent signs and URL-encoded data exactly during database backup export.
-* Recovers WordPress database placeholder tokens from affected backups when they are restored.
-* Uses deterministic row ordering and explicit column lists for more reliable database exports.
-* Stops restore immediately on a database import error instead of continuing with partially restored data.
-* Safely normalizes site URLs and filesystem paths when a backup is restored into its environment.
-* Updates the restore modal with compact phases for files, database, site-data normalization, and completion.
-* Improves SQL statement parsing for quoted values and SQL comments.
-
-= 1.6.30 =
-* Fixes staging-side operations on subdomain staging environments by using the correct admin request URLs and persisting normalized staging environment settings after clone and sync.
-* Adds a final generated-file pass during push so late-created frontend assets such as generated CSS files are copied to production before the push completes.
-* Keeps sync and push inside one continuous progress modal when a safety backup runs first, and makes the main progress bar reflect the full multi-step operation instead of jumping to 100% too early.
-
-= 1.6.29 =
-* Reworked backup finalization into resumable phases for database export, manifest writing, and cleanup.
-* Added adaptive backup finish batching so healthy servers move quickly and overloaded servers automatically back off.
-* Replaced repeated whole-file SQL append behavior with WordPress-filesystem-friendly SQL part files and restore support for multi-part database backups.
-* Improves smart push for posts, pages, and custom post types so new staging content can still be pushed when production has unrelated new content with the same numeric ID.
-* Matches existing content objects by stable identity as well as baseline ID, reducing false conflicts after prior safe pushes.
-* Inserts colliding new staging content as new production posts instead of skipping the change entirely.
-
-= 1.6.28 =
-* Escaped remaining dashboard output values that were safe but not scanner-friendly.
-* Replaced direct unserialize warning suppression with a small guarded unserialize helper.
-
-= 1.6.27 =
-* Replaced generated-asset warmup requests with wp_safe_remote_get(), safe URL sanitization, and default SSL verification.
-
-= 1.6.26 =
-* Removed the custom server-root fallback and kept site-root detection on WordPress-native get_home_path().
-* Converted uninstall cleanup and custom table creation to validated/prepared SQL identifiers.
-* Fixed a staging diagnostic query to use a prepared table identifier.
-
-= 1.6.25 =
-* Removed remaining raw local file read fallback from StageBridge helpers.
-* Replaced the remaining raw directory removal path with WordPress filesystem API removal.
-* Centralized local file writes through the WordPress filesystem API.
-
-= 1.6.24 =
-* Removed uploads-derived site-root guessing and routed root detection through WordPress-native helpers.
-* Loaded the WordPress filesystem API from the detected site root.
-
-= 1.6.23 =
-* Replaced uploads-path root inference with WordPress-native root detection.
-* Routed file copy/timestamp preservation through the WordPress filesystem API with destination-root guards.
-* Converted dynamic SQL identifiers to wpdb::prepare() %i placeholders and raised the minimum WordPress version to 6.2.
-
-= 1.6.22 =
-* Fixed the Backups page variable mismatch that could make existing backups appear as empty.
-
-= 1.6.21 =
-* Fixed completed operation modals sometimes showing a partially-filled main progress bar despite reporting 100%.
-
-= 1.6.20 =
-* Reduced phase pill text to 9px.
-* Changed phase pill progress fills to green.
-
-= 1.6.19 =
-* Reduced progress modal text sizes for a cleaner, denser layout.
-* Removed the visible focus rectangle from the live log toggle.
-
-= 1.6.18 =
-* Moved the main operation progress bar above the phase pills.
-* Added the current step subtitle to the progress modal header.
-* Tightened phase pill sizing and made the main percentage reflect overall phase completion.
-
-= 1.6.17 =
-* Refined operation progress modals with compact filled phase pills.
-* Collapsed live activity logs by default while keeping log lines available on demand.
-
-= 1.6.16 =
-* Added a final generated-file safety pass to sync, warming production/staging once and copying only missing included files after staging config is written.
-* Updated the sync progress checklist to show the generated-file check and metadata steps clearly.
-
-= 1.6.15 =
-* Added a final generated-file check after staging config is written, copying only missing files so staging config/runtime files are not overwritten.
-* Warmed production and staging front pages once during clone finalization so generated frontend assets can be created before the final missing-file copy.
-
-= 1.6.14 =
-* Corrected the clone progress checklist count after adding the file reconciliation step.
-
-= 1.6.13 =
-* Added a final clone file reconciliation pass to copy included files that appear or change after the initial clone scan, preventing late-generated frontend assets from being missed.
-
-= 1.6.12 =
-* Added authenticated staging file diagnostics for tracing source/staging file existence, exclusion status, baseline presence, and missing-file examples.
-* Removed the broad missing-file repair attempt so diagnostics can reveal the actual cause instead of hiding the symptom.
-
-= 1.6.11 =
-* Reverted before release in favor of diagnostic tracing.
-
-= 1.6.10 =
-* Added an initial generated frontend asset repair pass for sync. Superseded by diagnostic tracing.
-
-= 1.6.9 =
-* Added default-enabled safety backup checkboxes to sync and push flows so users can skip pre-operation backups for small repeat operations.
-* Clarified sync and push logs when a pre-operation safety backup is skipped by user choice.
-
-= 1.6.8 =
-* Moved push file-baseline manifests out of the database option row and into protected files under wp-content/uploads/stagebridge/baselines.
-* Kept only compact baseline metadata in the WordPress option to avoid large database payloads on sites with many files.
-
-= 1.6.7 =
-* Removed PHP timeout adjustments and aligned the minimum WordPress version with the WordPress APIs used by StageBridge.
-* Tightened autologin request sanitization for Plugin Check compatibility.
-
-= 1.6.6 =
-* Made URL/path replacement idempotent when the replacement contains the search value, preventing staging paths from being repeatedly expanded during clone.
-
-= 1.6.5 =
-* Fixed staging diagnostic setup so the endpoint uses the configured staging path before reading debug information.
-
-= 1.6.4 =
-* Fixed remaining StageBridge bootstrap references after renaming the main plugin instance function.
-* Removed the old autologin token compatibility alias so public hooks and request parameters consistently use the StageBridge prefix.
-* Re-verified unique StageBridge-prefixed functions, classes, constants, options, hooks, and AJAX actions.
-
-= 1.6.3 =
-* Reworked runtime path handling to use StageBridge helpers built on WordPress path and uploads directory APIs.
-* Replaced legacy .htpasswd SHA-1 staging password hashes with bcrypt hashes.
-* Removed dynamic WordPress role option writes during staging auto-login repair.
-* Replaced remaining direct local file reads with StageBridge local file helpers or wp_json_file_decode().
-* Removed fopen/fwrite/fclose from SQL backup export.
-* Centralized local file writes through StageBridge helper functions.
-* Added strict SQL identifier validation and quoting for dynamic WordPress table and column queries used by clone, sync, push, backup, and restore.
-* Removed private-build migration and data-repair compatibility routines that are not needed before public release.
-
-= 1.6.2 =
-* Moved backup archives and manifests to wp-content/uploads/stagebridge/backups instead of storing runtime backup data in the plugin directory.
-* Removed the automatic admin_init plugin-code sync routine that copied StageBridge code into the staging plugin folder.
-* Confirmed remaining STAGEBRIDGE_PLUGIN_DIR usage is limited to loading static plugin files and admin views.
-
-= 1.6.1 =
-* Clone URL replacement now shows the current table name in the progress modal instead of only the table number.
-* Clone URL replacement now skips known high-volume operational log, traffic, and security scan tables that do not need staging URL conversion.
-* Existing in-progress clone jobs remap their URL replacement table index safely when operational tables are filtered out.
-
-= 1.6.0 =
-* Optimized URL and path replacement to select only rows that contain the old URL or path before loading and updating data.
-* Sync now limits URL and path replacement to database tables that were actually cloned from production.
-* Push now limits URL and path replacement to non-content tables that were safely swapped into production.
-
-= 1.5.0 =
-* Added baseline-first smart file planning for push and sync. When a file baseline exists, StageBridge uses size and modified time to find changed files before copying.
-* Changed new file baselines to store cheap size/mtime signatures instead of hashing every file during baseline refresh.
-* Push now copies only planned changed files when a reliable baseline exists, while still detecting and skipping production file conflicts.
-* Sync now copies only planned changed files when a reliable baseline exists and removes stale staging files from the same baseline.
-* Smart push now narrows WordPress content-object checks to posts/pages/custom post types changed since the baseline, plus deleted content IDs.
-* Custom database tables with a primary key and timestamp column now use candidate row detection before falling back to exact row-signature comparison.
-
-= 1.4.4 =
-* Added individual mini progress bars for each checklist step in clone, backup, sync, and push modals.
-* Kept the main operation progress bar as the overall progress indicator while each active step now has its own local progress.
-* Unified pre-sync and pre-push safety backups with the main StageBridge backup directory so they appear in the backup list.
-* Hardened backup-store exclusions so file compare/copy operations skip both current and legacy backup paths.
-
-= 1.4.3 =
-* Renamed push and sync file phases to clarify that StageBridge compares files first and only copies changed files.
-* Renamed push database phases to reflect smart row/content application rather than whole-table-only pushing.
-* Improved push activity reports with checked-file counts, changed-file counts, preserved content, conflicts, and untracked-table skips.
-
-= 1.4.2 =
-* Removed optional author website metadata because the previous URL returned a 404 during review.
-* Changed author display name to Daniel Emunot.
-* Moved clone and backup file-list job payloads out of transients and into protected temporary files under uploads/stagebridge/jobs.
-
-= 1.4.1 =
-* Added object-level smart push for WordPress content so pages, posts, and custom post types are compared independently instead of only at table level.
-* Content-object push now evaluates each post together with its post meta and term relationships, preserving unrelated production edits while allowing non-conflicting staging edits through.
-* Revision and auto-draft rows are ignored during object-level push to avoid noisy conflicts from WordPress autosaves and edit history.
-* New row/object conflict baselines are created during clone, sync, and push baseline refreshes. Run a fresh sync after updating to create the new object-level baseline before relying on this protection.
-
-= 1.3.88 =
-* Replaced the generated autologin bridge file with a WordPress admin-post endpoint.
-* Moved StageBridge backup and autologin storage under the uploads directory.
-* Removed filesystem memory-limit overrides and normalized root path handling in flagged file-operation paths.
-
-= 1.3.87 =
-* Reset temporary server error retry counters after successful recovered requests across clone, sync, push, backup, restore, and delete operations.
-
-= 1.3.86 =
-* Added dynamic root-level exclusions so backups, clone, sync, push, previews, and baselines skip unrelated folders inside the WordPress root.
-* Excluded common archive/export files such as ZIP, TAR, GZ, SQL, and WPress files by default.
-* Updated file selection summaries to use the same automatic exclusions as operations.
-
-= 1.3.85 =
-* Hid the staging folder field when creating a subdomain staging environment.
-* Reused the subdomain prefix as the staging document-root folder name internally.
-
-= 1.3.84 =
-* Fixed the Create Staging dashboard button so it opens the modal reliably.
-
-= 1.3.83 =
-* Replaced the inline first-time staging form with a centered create-staging modal.
-* Added a segmented Subfolder/Subdomain toggle for staging creation.
-
-= 1.3.82 =
-* Added support for creating staging environments as either a subfolder or a subdomain.
-* Added staging URL type and subdomain settings, locked after staging is created.
-* Updated clone, sync, push, backups, autologin, and staging metadata handling for subdomain staging URLs.
-
-= 1.3.81 =
-* Completed StageBridge slug, function, action, option, class, and asset-prefix refactor.
-* Removed optional wp-config repair and debug-writing routines.
-* Improved plugin and autologin path resolution.
-
-= 1.3.80 =
-* Renamed the public plugin identity to StageBridge.
-* Moved staging toolbar CSS to WordPress enqueue APIs.
-* Removed inline settings-page JavaScript.
-* Sanitized decoded JSON request arrays recursively.
-
-= 1.3.79 =
-* Fixed boolean request parsing so unchecked force overwrite stays disabled during push.
-
-= 1.3.78 =
-* Removed optional plugin website metadata to satisfy WordPress.org submission requirements.
-
-= 1.3.77 =
-* Updated public plugin naming and WordPress.org compatibility metadata.
-
-For older release notes, see changelog.txt in the plugin package.
+= 2.0.0 =
+StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over. They stay in place until you remove them by hand. Download any 1.x backups you want to keep before updating.

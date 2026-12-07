@@ -1,0 +1,356 @@
+<?php
+/**
+ * Turns the copied files and tables into a working staging site.
+ *
+ * @package StageBridge
+ */
+
+namespace StageBridge\Staging\Configure;
+
+use StageBridge\Database\Schema;
+use StageBridge\Staging\Cloning\CopyPlan;
+use StageBridge\Files\Filesystem;
+use StageBridge\Files\NativeFilesystem;
+use StageBridge\Files\UnsafePath;
+use StageBridge\Staging\Database\SchemaGuard;
+use StageBridge\Staging\LiveEnvironment;
+use StageBridge\Staging\StagingFailure;
+use StageBridge\Staging\StagingFolder;
+use StageBridge\Staging\StagingTarget;
+use StageBridge\Storage\ProtectedStorage;
+use StageBridge\WordPress\PersonChanges;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Environment transformation and the staging safety profile.
+ *
+ * Files: a fresh wp-config.php, an .htaccess with the staging rewrite base,
+ * the safety profile must use plugin, and live's wp-settings.php, which
+ * replaces the staging guard's placeholder last (StagingGuard). Database: the staging URLs, no
+ * indexing, the default uploads folder inside the staging site, the safety
+ * profile settings, a new protected storage secret and StageBridge's own
+ * tables. Everything here only writes the staging site and can run again.
+ */
+final class StagingConfigurator {
+
+	/**
+	 * First line of the StageBridge block of the staging .htaccess.
+	 */
+	public const BLOCK_BEGIN = '# BEGIN StageBridge staging';
+
+	/**
+	 * Last line of the StageBridge block of the staging .htaccess.
+	 */
+	public const BLOCK_END = '# END StageBridge staging';
+
+	/**
+	 * Live site.
+	 *
+	 * @var LiveEnvironment
+	 */
+	private $live;
+
+	/**
+	 * Staging site.
+	 *
+	 * @var StagingTarget
+	 */
+	private $target;
+
+	/**
+	 * Staging database.
+	 *
+	 * @var \wpdb
+	 */
+	private $db;
+
+	/**
+	 * Filesystem for the staging folder.
+	 *
+	 * @var Filesystem
+	 */
+	private $fs;
+
+	/**
+	 * Live database, compared with the staging connection before every change.
+	 *
+	 * @var \wpdb
+	 */
+	private $live_db;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param LiveEnvironment $live   Live site.
+	 * @param StagingTarget   $target Staging site.
+	 * @param \wpdb           $db     Staging database with the staging prefix.
+	 * @param Filesystem      $fs      Filesystem for the staging folder.
+	 * @param \wpdb           $live_db Live database.
+	 */
+	public function __construct( LiveEnvironment $live, StagingTarget $target, \wpdb $db, Filesystem $fs, \wpdb $live_db ) {
+		$this->live    = $live;
+		$this->target  = $target;
+		$this->db      = $db;
+		$this->fs      = $fs;
+		$this->live_db = $live_db;
+	}
+
+	/**
+	 * Write the safety profile, wp-config.php and .htaccess, then lift the staging guard.
+	 *
+	 * Runs after configure_database(), so staging's settings are in place too.
+	 * Each file replaces what is there in one rename, so the placeholder
+	 * wp-config.php is never missing before the real one is in place. The
+	 * real wp-settings.php goes last: until then the placeholder that holds
+	 * its name stops every request, and from then on staging runs.
+	 *
+	 * @throws StagingFailure When the safety profile template or live's wp-settings.php cannot be read.
+	 */
+	public function write_files(): void {
+		$root = $this->target->root();
+
+		$template = SafetyProfile::contents();
+		if ( '' === $template ) {
+			throw new StagingFailure( __( 'The staging safety plugin is missing from StageBridge.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+		$this->write( $root . '/wp-content/mu-plugins/' . SafetyProfile::FILE, $template );
+
+		$this->write(
+			$root . '/wp-config.php',
+			WpConfig::render(
+				array(
+					'db_name'      => $this->target->db_name(),
+					'db_user'      => $this->target->db_user(),
+					'db_password'  => $this->target->db_password(),
+					'db_host'      => $this->target->db_host(),
+					'db_charset'   => $this->live->db_charset(),
+					'db_collate'   => $this->live->db_collate(),
+					'table_prefix' => $this->target->prefix(),
+					'home'         => $this->target->url(),
+					'pair_uuid'    => $this->target->pair_uuid(),
+					'constants'    => $this->live->constants(),
+				)
+			)
+		);
+
+		$this->write( $root . '/.htaccess', $this->htaccess() );
+		$guard = new StagingGuard( $root, $this->fs );
+		$guard->release_deny();
+
+		$this->place_settings();
+	}
+
+	/**
+	 * Put live's wp-settings.php in place of the guard's placeholder. The copy held it back (CopyPlan).
+	 *
+	 * @throws StagingFailure When live's wp-settings.php cannot be read.
+	 */
+	private function place_settings(): void {
+		$file   = $this->target->root() . '/' . CopyPlan::HELD_ROOT_FILE;
+		$source = $this->live->root() . '/' . CopyPlan::HELD_ROOT_FILE;
+		$reader = new NativeFilesystem();
+		$stat   = $reader->stat( $source );
+		if ( null === $stat ) {
+			// Live has none, so staging has none either.
+			( new StagingWriter( $this->target->root(), $this->fs ) )->delete( $file, $this->target->root() );
+			return;
+		}
+		if ( $stat->is_link() || ! $stat->is_file() || $stat->size() > StagingWriter::MAX_READ ) {
+			throw new StagingFailure( __( 'StageBridge could not read the live wp-settings.php file.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+		$contents = $reader->read( $source, 0, max( 1, $stat->size() ) );
+		if ( strlen( $contents ) !== $stat->size() ) {
+			throw new StagingFailure( __( 'StageBridge could not read the live wp-settings.php file.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+		$this->write( $file, $contents );
+	}
+
+	/**
+	 * Point the staging options at staging and install StageBridge's tables there.
+	 *
+	 * @param array<string, mixed> $profile Safety profile settings.
+	 * @throws StagingFailure When a setting or table cannot be written, or staging may be the live database.
+	 */
+	public function configure_database( array $profile ): void {
+		SchemaGuard::check_connection( $this->target, $this->db, $this->live_db );
+
+		$this->set_option( 'siteurl', $this->target->url() );
+		$this->set_option( 'home', $this->target->url() );
+		$this->set_option( 'blog_public', '0' );
+		$this->set_option( 'upload_path', '' );
+		$this->set_option( 'upload_url_path', '' );
+		$this->set_option( SafetyProfile::OPTION, serialize( $profile ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Stored the way update_option() stores arrays.
+		// Staging records who changes what from its creation on, so its record covers every change there. Live's record is not staging's.
+		$this->set_option( PersonChanges::OPTION, serialize( PersonChanges::fresh( 0 ) ), 'no' ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Stored the way update_option() stores arrays.
+		if ( null === $this->get_option( ProtectedStorage::SECRET_OPTION ) || $this->get_option( ProtectedStorage::SECRET_OPTION ) === $this->live_secret() ) {
+			// Staging names its private files with its own secret, never live's.
+			$this->set_option( ProtectedStorage::SECRET_OPTION, bin2hex( random_bytes( 32 ) ), 'no' );
+		}
+
+		// Plugins bound to an outside account, such as Site Kit, must not act as live from here.
+		$disconnector = new StagingDisconnector( $this->target, $this->db, $this->live_db, $this->live->table_prefix() );
+		$disconnector->run();
+		if ( '' !== $disconnector->warning() ) {
+			// A new staging site must never be left connected.
+			throw new StagingFailure( $disconnector->warning() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+
+		$schema = new Schema( $this->target->prefix(), $this->db->get_charset_collate() );
+		foreach ( $schema->create_statements() as $key => $sql ) {
+			SchemaGuard::check( $this->target, $this->db, $this->live_db, $this->live->table_prefix(), $schema->table( $key ) );
+			$sql = (string) preg_replace( '/^CREATE TABLE /', 'CREATE TABLE IF NOT EXISTS ', $sql );
+			if ( false === $this->db->query( $sql ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange,WordPress.DB.PreparedSQL.NotPrepared -- Schema statements with checked staging table names.
+				throw new StagingFailure( __( 'StageBridge could not create its tables on the staging site.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+			}
+		}
+	}
+
+	/**
+	 * The staging .htaccess for this staging site.
+	 */
+	public function htaccess(): string {
+		return self::render_htaccess( $this->target->url_path() );
+	}
+
+	/**
+	 * The staging .htaccess: no server page cache, the noindex header on
+	 * every response, the marker denied, and WordPress rewrites for the
+	 * staging path.
+	 *
+	 * The headers are set by the server with "always", so they also reach
+	 * static files, 304 responses and any response a server cache sends.
+	 *
+	 * @param string $base URL path of the staging site, with slashes on both ends.
+	 */
+	public static function render_htaccess( string $base ): string {
+		return self::render_block() . "\n\n" . implode(
+			"\n",
+			array(
+				'# BEGIN WordPress',
+				'<IfModule mod_rewrite.c>',
+				'RewriteEngine On',
+				'RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]',
+				'RewriteBase ' . $base,
+				'RewriteRule ^index\.php$ - [L]',
+				'RewriteCond %{REQUEST_FILENAME} !-f',
+				'RewriteCond %{REQUEST_FILENAME} !-d',
+				'RewriteRule . ' . $base . 'index.php [L]',
+				'</IfModule>',
+				'# END WordPress',
+				'',
+			)
+		);
+	}
+
+	/**
+	 * Replace the StageBridge block of an .htaccess, or put it first when there is none. Nothing else changes.
+	 *
+	 * @param string $htaccess Current .htaccess.
+	 */
+	public static function with_block( string $htaccess ): string {
+		$start = strpos( $htaccess, self::BLOCK_BEGIN );
+		$end   = false === $start ? false : strpos( $htaccess, self::BLOCK_END, $start );
+		if ( false === $start || false === $end ) {
+			return self::render_block() . "\n" . $htaccess;
+		}
+		return substr( $htaccess, 0, $start ) . self::render_block() . substr( $htaccess, $end + strlen( self::BLOCK_END ) );
+	}
+
+	/**
+	 * The StageBridge block of the staging .htaccess, from its BEGIN line to its END line.
+	 */
+	public static function render_block(): string {
+		return implode(
+			"\n",
+			array(
+				self::BLOCK_BEGIN,
+				'<Files "' . StagingFolder::MARKER . '">',
+				'<IfModule mod_authz_core.c>',
+				"\tRequire all denied",
+				'</IfModule>',
+				'<IfModule !mod_authz_core.c>',
+				"\tOrder deny,allow",
+				"\tDeny from all",
+				'</IfModule>',
+				'</Files>',
+				'<IfModule LiteSpeed>',
+				'CacheLookup off',
+				'</IfModule>',
+				'<IfModule mod_headers.c>',
+				'Header always set X-Robots-Tag "noindex, nofollow"',
+				'Header always set X-LiteSpeed-Cache-Control "no-cache"',
+				'</IfModule>',
+				self::BLOCK_END,
+			)
+		);
+	}
+
+	/**
+	 * Live's protected storage secret, read from the live options table.
+	 */
+	private function live_secret(): ?string {
+		$value = get_option( ProtectedStorage::SECRET_OPTION );
+		return is_string( $value ) ? $value : null;
+	}
+
+	/**
+	 * A staging option value, or null when it is missing.
+	 *
+	 * @param string $name Option name.
+	 */
+	private function get_option( string $name ): ?string {
+		$db    = $this->db;
+		$value = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $this->options_table(), $name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
+		return is_string( $value ) ? $value : null;
+	}
+
+	/**
+	 * Create or replace a staging option.
+	 *
+	 * @param string $name     Option name.
+	 * @param string $value    Stored value.
+	 * @param string $autoload Autoload flag.
+	 * @throws StagingFailure When it cannot be written.
+	 */
+	private function set_option( string $name, string $value, string $autoload = 'yes' ): void {
+		$db    = $this->db;
+		$table = $this->options_table();
+		$done  = $db->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
+			$db->prepare(
+				'INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE option_value = VALUES(option_value), autoload = VALUES(autoload)',
+				$table,
+				$name,
+				$value,
+				$autoload
+			)
+		);
+		if ( false === $done ) {
+			throw new StagingFailure( __( 'A staging setting could not be saved.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+	}
+
+	/**
+	 * Staging options table, checked to carry the staging prefix.
+	 *
+	 * @throws StagingFailure When it does not.
+	 */
+	private function options_table(): string {
+		$table = $this->target->prefix() . 'options';
+		if ( ! $this->target->owns_table( $table, $this->live->table_prefix() ) ) {
+			throw new StagingFailure( __( 'StageBridge refused to write a table without the staging prefix.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+		return $table;
+	}
+
+	/**
+	 * Write a file atomically inside the staging folder.
+	 *
+	 * @param string $file     Absolute file.
+	 * @param string $contents Contents.
+	 * @throws UnsafePath When the file is outside the staging folder or reached through a symlink.
+	 */
+	private function write( string $file, string $contents ): void {
+		( new StagingWriter( $this->target->root(), $this->fs ) )->write( $file, $contents );
+	}
+}

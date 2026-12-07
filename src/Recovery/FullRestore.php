@@ -1,0 +1,1394 @@
+<?php
+/**
+ * Restores a local restore point request by request.
+ *
+ * @package StageBridge
+ */
+
+namespace StageBridge\Recovery;
+
+use StageBridge\Files\FileSite;
+use StageBridge\Files\Packages;
+use StageBridge\Files\UnsafePath;
+use StageBridge\Kernel\Jobs\Job;
+use StageBridge\Kernel\Jobs\FailureDetails;
+use StageBridge\Kernel\Jobs\JobStatus;
+use StageBridge\Kernel\Recovery\CorruptRecoveryCopy;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Puts the database and files of a restore point back (section 19.2).
+ *
+ * Phases, one unit of work at a time:
+ *
+ * 1. verify: every chunk and file list is checked against the manifest and
+ *    every kept file must exist with its size. A damaged restore point is
+ *    refused here, before anything changes.
+ * 2. safety: a restore point of the current state is made first, so the
+ *    restore itself can be undone.
+ * 3. files: changed files are copied back from their blobs through a
+ *    verified partial file and moved into place. Inside a plugin, theme or
+ *    the must use plugins that the restore point holds, files added later
+ *    are removed so the package matches its old version exactly. Uploads
+ *    added later and packages installed later are kept and reported.
+ * 4. database: each table is rebuilt in a working table next to it. The
+ *    live tables are not touched yet, so an interrupted restore leaves the
+ *    site as it was.
+ * 5. swap: StageBridge's own settings, the activation state, the site
+ *    address and login sessions are copied from the live tables into the
+ *    working tables, then one atomic RENAME TABLE swaps them all in.
+ * 6. finish: caches are flushed and differences in activation are
+ *    reported. Nothing is ever activated or deactivated.
+ */
+final class FullRestore {
+
+	/**
+	 * Rows inserted per statement.
+	 */
+	private const INSERT_ROWS = 50;
+
+	/**
+	 * The StageBridge version whose capture orders keyed tables the way it pages them.
+	 */
+	public const FIXED_IN = '2.0.0-beta.5';
+
+	/**
+	 * Bytes read at a time.
+	 */
+
+	/**
+	 * Options always kept from the live site.
+	 */
+	public const KEPT_OPTIONS = array( 'active_plugins', 'template', 'stylesheet', 'siteurl', 'home', 'recently_activated' );
+
+	/**
+	 * Requests that try to give foreign keys back their names before the restore fails.
+	 */
+	public const KEY_ATTEMPTS = 3;
+
+	/**
+	 * Most unchanged files one unit hashes before it saves its cursor.
+	 */
+	public const FILE_BATCH = 100;
+
+	/**
+	 * Entries of the backup's lists checked per unit, within the request budget.
+	 */
+	public const VERIFY_BATCH = 200;
+
+	/**
+	 * Seconds to wait after a failed try before the next.
+	 */
+	public const KEY_RETRY_SECONDS = 10;
+
+	/**
+	 * Restore points.
+	 *
+	 * @var RestorePoints
+	 */
+	private $points;
+
+	/**
+	 * Local files.
+	 *
+	 * @var FileSite
+	 */
+	private $files;
+
+	/**
+	 * Local tables.
+	 *
+	 * @var LocalDatabase
+	 */
+	private $database;
+
+	/**
+	 * Makes and runs the safety restore point: returns true once it is complete.
+	 *
+	 * @var callable(Job): bool
+	 */
+	private $safety;
+
+	/**
+	 * Safety backup rows of the paths of the next batch, by path, for the unit that read them.
+	 *
+	 * @var array<string, array<string,mixed>>
+	 */
+	private $safety_rows = array();
+
+	/**
+	 * Constructor.
+	 *
+	 * @param RestorePoints $points   Restore points.
+	 * @param FileSite      $files    Local files.
+	 * @param LocalDatabase $database Local tables.
+	 * @param callable      $safety   Does one unit of the safety restore point of a job, true once complete.
+	 * @phpstan-param callable(Job): bool $safety
+	 */
+	public function __construct( RestorePoints $points, FileSite $files, LocalDatabase $database, callable $safety ) {
+		$this->points   = $points;
+		$this->files    = $files;
+		$this->database = $database;
+		$this->safety   = $safety;
+	}
+
+	/** Guard.
+	 *
+	 * @var \StageBridge\Storage\Packs\RequestGuard|null
+	 */
+	private $guard;
+	/** Budget.
+	 *
+	 * @var \StageBridge\Files\WorkBudget
+	 */
+	private $budget;
+	/** Work.
+	 *
+	 * @var Packed\WorkRows
+	 */
+	private $work;
+	/** Job.
+	 *
+	 * @var Job
+	 */
+	private $job;
+	/** One walker per inventory purpose per request, so a directory replays at most once.
+	 *
+	 * @var array<string,Packed\SourceWalk>
+	 */
+	private $walkers = array();
+	/** Request-local bounded table names after preflight completes.
+	 *
+	 * @var list<string>|null
+	 */
+	private $names_cache;
+	/**
+	 * Bind.
+	 *
+	 * @param Job                                     $job Owning restore.
+	 * @param \StageBridge\Storage\Packs\RequestGuard $guard Current request.
+	 * @param \StageBridge\Files\WorkBudget           $budget Shared request allowance.
+	 */
+	public function bind( Job $job, \StageBridge\Storage\Packs\RequestGuard $guard, \StageBridge\Files\WorkBudget $budget ): void {
+		$this->job    = $job;
+		$this->guard  = $guard;
+		$this->budget = $budget;
+		$this->work   = $this->points->work( $job );
+		$this->work->bind( $guard );
+		$this->names_cache = null;
+		$this->walkers     = array();
+		$this->points->packed()->bind_reads( $budget );
+	}
+	/**
+	 * Save persistent file progress even when a helper yields before returning.
+	 *
+	 * @param array<string,mixed> $cursor Worker state.
+	 */
+	private function save_cursor( array $cursor ): void {
+		\StageBridge\Storage\Packs\Format::check( null !== $this->guard );
+		$current = $this->guard->cursor();
+		$cursor[ \StageBridge\Storage\Packs\RequestGuard::CURSOR_KEY ] = $current[ \StageBridge\Storage\Packs\RequestGuard::CURSOR_KEY ];
+		$this->guard->save( $cursor );
+		$this->job->cursor = $this->guard->cursor();
+	}
+	/** Table names are request-local for the existing atomic rename statement.
+	 *
+	 * @return list<string>
+	 */
+	private function table_names(): array {
+		if ( null !== $this->names_cache ) {
+			return $this->names_cache;
+		}
+		$names = array();
+		$after = 0;
+		$bytes = 0;
+		do {
+			$batch = $this->work->batch( 'table', $after );
+			foreach ( $batch as $row ) {
+				$names[] = $row['data']['table'];
+				$bytes  += strlen( $row['data']['table'] ) + 1;
+				\StageBridge\Storage\Packs\Format::check( $bytes <= \StageBridge\Storage\Packs\Format::PACK_METADATA_PAGE_BYTES );
+				$after = $row['id'];
+			}
+			$count = count( $batch );
+		} while ( $count > 0 );
+		$this->names_cache = $names;
+		return $names;
+	}
+
+	/**
+	 * Do one unit of work and move the job on.
+	 *
+	 * @param Job $job Full restore job.
+	 * @throws CorruptRecoveryCopy When the restore point is damaged.
+	 * @throws UnsafePath When a path is unsafe, for example a symlink.
+	 * @throws \RuntimeException When the restore cannot continue.
+	 */
+	public function unit( Job $job ): void {
+		if ( null !== $this->guard ) {
+			$this->guard->check();
+		}
+		$this->job = $job;
+		$id        = (int) ( $job->scope['restore_point'] ?? 0 );
+		$cursor    = $job->cursor;
+
+		switch ( $job->phase ) {
+			case 'cleanup':
+				if ( $this->work->cleanup() ) {
+					$job->status = $cursor['completion_status'];
+					$job->phase  = 'done';
+				}
+				break;
+			case 'verify':
+				$cursor = $this->verify_unit( $job, $id, $cursor );
+				break;
+			case 'safety':
+				if ( ( $this->safety )( $job ) ) {
+					// The site changes from here on: every pair of it sets aside the older baselines of the restored parts, even if this restore fails.
+					RestoreMarker::record( $job );
+					$job->phase = 'files';
+				}
+				$cursor = $job->cursor;
+				break;
+			case 'files':
+				$cursor = $this->files_unit( $id, $cursor );
+				if ( ! empty( $cursor['files_done'] ) ) {
+					$job->phase = RestorePoints::DATABASE;
+				}
+				break;
+			case RestorePoints::DATABASE:
+				$operation = $job->operation_id;
+				$this->database->without_foreign_key_checks(
+					function () use ( $id, $operation, &$cursor ): void {
+						$cursor = $this->database_unit( $id, $cursor, $operation );
+					}
+				);
+				if ( ! empty( $cursor['tables_done'] ) ) {
+					$job->phase = 'swap';
+				}
+				break;
+			case 'swap':
+				$kept = null;
+				$this->database->without_foreign_key_checks(
+					function () use ( $id, $cursor, $job, &$kept ): void {
+						$kept = $this->swap( $id, $cursor, (int) ( $job->scope['user'] ?? 0 ) );
+					}
+				);
+				if ( null !== $kept ) {
+					$cursor['kept_user'] = $kept;
+				}
+				$cursor['swapped'] = true;
+				// StageBridge's own tables kept what the restored tables no longer hold. Settled here, in the request
+				// that swapped them, so no request in between can hand out one of those ids first.
+				try {
+					$cursor['settled'] = RestoredIdentities::settle( $this->database, $this->table_names() );
+				} catch ( \Exception $e ) {
+					// The restore itself is sound: it goes on, says so in its warnings, and creates retire any stale mapping they meet (Executor::map_written()).
+					$cursor['settled']       = 0;
+					$cursor['settle_failed'] = true;
+				}
+				$job->phase = 'keys';
+				break;
+			case 'keys':
+				$cursor = $this->constraints_unit( $id, $cursor, $job->operation_id );
+				if ( ! empty( $cursor['keys_done'] ) ) {
+					$job->phase = 'finish';
+				}
+				break;
+			default:
+				wp_cache_flush();
+				$manifest     = $this->points->manifest( $id );
+				$restored     = (array) ( $manifest['activation'] ?? array() );
+				$current      = SiteState::activation( $this->database );
+				$job->metrics = array(
+					'restore_point' => $id,
+					'report'        => array(
+						'restored_files' => (int) ( $cursor['restored'] ?? 0 ),
+						'trusted_files'  => (int) ( $cursor['files_trusted'] ?? 0 ),
+						'checked_files'  => (int) ( $cursor['files_checked'] ?? 0 ),
+						'removed_files'  => (int) ( $cursor['removed'] ?? 0 ),
+						'kept_packages'  => $this->kept_packages(),
+						'tables'         => count( $this->table_names() ),
+						'kept_user'      => $cursor['kept_user'] ?? null,
+						'duplicates'     => (array) ( $cursor['duplicates'] ?? array() ),
+						'settled'        => (int) ( $cursor['settled'] ?? 0 ),
+						'parts'          => array_values( (array) ( $cursor['parts'] ?? array() ) ),
+						'message'        => self::finished_message( $job, (array) ( $cursor['parts'] ?? array() ), $this->points->get( $id ) ),
+						'activation'     => array(
+							'restore_point' => $restored,
+							'current'       => $current,
+							'differs'       => $restored !== $current,
+						),
+					),
+				);
+				$job->status  = JobStatus::COMPLETED;
+				foreach ( (array) ( $cursor['duplicates'] ?? array() ) as $name => $count ) {
+					/* translators: 1: number of rows, 2: table name. */
+					$job->metrics['warnings'][] = sprintf( _n( '%1$d duplicated row in the backup was resolved (%2$s).', '%1$d duplicated rows in the backup were resolved (%2$s).', (int) $count, 'stagebridge' ), (int) $count, (string) $name );
+				}
+				if ( ! empty( $cursor['settle_failed'] ) ) {
+					$job->metrics['warnings'][] = __( 'The restore is complete, but StageBridge could not tidy its own list of pages and categories afterwards. Pages and categories created in the next pull or push are recorded as they are made.', 'stagebridge' );
+				}
+				if ( isset( $cursor['ci_table'] ) && self::made_before_fix( $manifest ) ) {
+					$job->metrics['warnings'][] = sprintf(
+						/* translators: 1: version, 2: table name. */
+						__( 'This backup was made before %1$s and may be missing rows in tables like %2$s. Make a fresh backup.', 'stagebridge' ),
+						self::FIXED_IN,
+						(string) $cursor['ci_table']
+					);
+				}
+				if ( ! empty( $cursor['keys_warning'] ) ) {
+					// Done with a problem: the person sees the sentence, administrators the server's error.
+					$job->metrics['warnings']     = array_merge( (array) ( $job->metrics['warnings'] ?? array() ), array( __( 'The restore is complete, but StageBridge could not give some database keys back their names, so they keep temporary names. The restored site works.', 'stagebridge' ) ) );
+					$job->metrics['detail_admin'] = FailureDetails::clean( (string) ( $cursor['key_detail'] ?? '' ) );
+					$job->status                  = JobStatus::PARTIAL;
+				}
+				if ( ! empty( $cursor['restored'] ) || ! empty( $cursor['removed'] ) || array() !== $this->table_names() ) {
+					\StageBridge\Elementor\AfterChanges::run( $job );
+				}
+				$cursor['completion_status'] = $job->status;
+				$job->status                 = JobStatus::RUNNING;
+				$job->phase                  = 'cleanup';
+		}
+		$this->save_cursor( $cursor );
+	}
+
+
+	/**
+	 * What the person reads when the restore has finished: what was put back, from which backup.
+	 *
+	 * @param Job                       $job   Full restore job.
+	 * @param string[]                  $parts Parts restored.
+	 * @param array<string, mixed>|null $point Restore point row.
+	 */
+	private static function finished_message( Job $job, array $parts, ?array $point ): string {
+		$name = SafetyName::display( (string) ( $job->scope['label'] ?? '' ) );
+		if ( '' === $name && null !== $point ) {
+			$name = (string) wp_date( (string) get_option( 'date_format' ) . ' ' . (string) get_option( 'time_format' ), (int) $point['created_at'] );
+		}
+		/* translators: 1: name or date of the backup, 2: the parts put back, such as "Themes only" or "Database, plugins and uploads". */
+		return sprintf( __( 'Restore finished. Put back from the backup %1$s: %2$s.', 'stagebridge' ), $name, PartNames::phrase( $parts ) );
+	}
+
+	/**
+	 * Check one part of the restore point before anything changes.
+	 *
+	 * @param Job                  $job    Job.
+	 * @param int                  $id     Restore point.
+	 * @param array<string, mixed> $cursor Cursor.
+	 * @return array<string, mixed>
+	 * @throws DatabaseFailure When the bounded operation cannot continue safely.
+	 */
+	private function verify_unit( Job $job, int $id, array $cursor ): array {
+		$manifest = $this->points->manifest( $id );
+		$parts    = array_values( array_intersect( $manifest['parts'], (array) ( $job->scope['parts'] ?? array() ) ) );
+		if ( ! isset( $cursor['verify_phase'] ) ) {
+			$cursor['parts']         = $parts;
+			$cursor['verify_phase']  = 'catalogue';
+			$cursor['catalogue']     = array();
+			$cursor['verify_table']  = '';
+			$cursor['verify_chunk']  = 0;
+			$cursor['verify_tables'] = 0;
+			// What the check has to go through, so the progress shows how far it is. A restore that started before
+			// this was recorded has no totals: its bar shows the start of the stage it is in, never a wrong share.
+			$database               = in_array( RestorePoints::DATABASE, $parts, true );
+			$cursor['verify_total'] = array(
+				'catalogue' => $database ? (int) ( $manifest['catalogue']['count'] ?? 0 ) : 0,
+				'files'     => (int) ( $manifest['file_count'] ?? 0 ),
+			);
+			if ( ! $database ) {
+				// Nothing of the database is restored, so its list is not read (a real site, rc.10: a 6 MB
+				// themes restore first checked the whole 10 GB backup). Every file list page is still read
+				// and checked, and every file that will be restored is located, before anything changes.
+				$cursor['verify_phase'] = 'files';
+				$cursor['verify_files'] = array();
+			}
+			if ( in_array( RestorePoints::DATABASE, $parts, true ) ) {
+				if ( $manifest['prefix'] !== $this->database->prefix() ) {
+					throw new DatabaseFailure( __( 'This restore point was made with another table prefix, so StageBridge cannot restore its database here.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+				}
+				if ( (int) ( $manifest['versions']['db_version'] ?? 0 ) > (int) $this->database->option( 'db_version' ) ) {
+					throw new DatabaseFailure( __( 'This restore point comes from a newer version of WordPress than the one installed. Update WordPress first.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+				}
+			}
+		}
+		// Entries are checked in batches within the request budget, saving the cursor once per batch:
+		// every check is repeatable, so a request that dies repeats at most one batch.
+		$batch = 0;
+		do {
+			$more   = false;
+			$cursor = $this->verify_entry( $job, $manifest, $parts, $cursor, $more );
+			++$batch;
+		} while ( $more && $batch < self::VERIFY_BATCH && ! $this->budget->exhausted() );
+		return $cursor;
+	}
+
+	/**
+	 * Check one entry of the backup's lists.
+	 *
+	 * @param Job                  $job      Job.
+	 * @param array<string, mixed> $manifest Restore point root.
+	 * @param string[]             $parts    Parts restored.
+	 * @param array<string, mixed> $cursor   Cursor.
+	 * @param bool                 $more     Set when another entry of the same list may follow in this request.
+	 * @return array<string, mixed>
+	 * @throws CorruptRecoveryCopy When the bounded operation cannot continue safely.
+	 */
+	private function verify_entry( Job $job, array $manifest, array $parts, array $cursor, bool &$more ): array {
+		if ( 'catalogue' === $cursor['verify_phase'] ) {
+			$iterator = $this->points->iterator( $manifest, 'catalogue' );
+			$entry    = $iterator->next( $manifest['catalogue'], $cursor['catalogue'] );
+			if ( null === $entry ) {
+				if ( $cursor['verify_tables'] !== $manifest['table_count'] ) {
+					throw new CorruptRecoveryCopy( 'The restore catalogue table count is inconsistent.' );
+				}
+				$this->refuse_outside_references( $this->table_names() );
+				$cursor['verify_phase'] = 'files';
+				$cursor['verify_files'] = array();
+				return $cursor;
+			}
+			if ( 'table' === ( $entry['type'] ?? '' ) ) {
+				if ( ! $this->database->owns( $entry['table'] ) || strcmp( $entry['table'], $cursor['verify_table'] ) <= 0 ) {
+					throw new CorruptRecoveryCopy( 'The restore catalogue table order or ownership is invalid.' );
+				}
+				$cursor['verify_table'] = $entry['table'];
+				$cursor['verify_chunk'] = 0;
+				++$cursor['verify_tables'];
+				if ( in_array( RestorePoints::DATABASE, $parts, true ) ) {
+					$this->work->put( 'table', $entry['table'], $entry );
+				}
+			} else {
+				if ( 'chunk' !== ( $entry['type'] ?? '' ) || $entry['table'] !== $cursor['verify_table'] || $entry['ordinal'] !== $cursor['verify_chunk'] ) {
+					throw new CorruptRecoveryCopy( 'The restore catalogue chunk order is invalid.' );
+				}
+				++$cursor['verify_chunk'];
+				if ( in_array( RestorePoints::DATABASE, $parts, true ) ) {
+					$this->verify_large( $entry, $this->points->database_chunk( $entry, $manifest['prefix'] ) );
+				}
+			}
+			$more = true;
+			return $cursor;
+		}
+		$entry = $this->points->iterator( $manifest, 'files' )->next( $manifest['files'], $cursor['verify_files'] );
+		if ( null === $entry ) {
+			if ( $cursor['verify_files']['count'] !== $manifest['file_count'] ) {
+				throw new CorruptRecoveryCopy( 'The restore file count is inconsistent.' );
+			}
+			$cursor['verified'] = true;
+			$job->phase         = 'safety';
+			return $cursor;
+		}
+		$location = explode( '/', $entry['path'] )[0];
+		if ( in_array( $location, $parts, true ) ) {
+			$this->files->locations()->absolute( $entry['path'], $this->files->fs() );
+			$this->points->packed()->resolve( $entry, 1 );
+			$this->work->put( 'member', $entry['path'], array( 'path' => $entry['path'] ) );
+			$package = Packages::of( $entry['path'] );
+			if ( '' !== $package ) {
+				$this->work->put( 'package', $package, array( 'path' => $package ) );
+			}
+		}
+		$more = true;
+		return $cursor;
+	}
+
+	/**
+	 * Restore one file, or remove the extra files of one package.
+	 *
+	 * @param int                  $id     Restore point.
+	 * @param array<string, mixed> $cursor Cursor.
+	 * @return array<string, mixed>
+	 * @throws CorruptRecoveryCopy When the selected source entry fails its checksum.
+	 */
+	private function files_unit( int $id, array $cursor ): array {
+		// One manifest read and one guard check for a whole batch of files. A file found unchanged is only hashed
+		// and skipped, which is idempotent, so the cursor is saved once per batch and not per file: a request that
+		// dies loses at most one batch of hashing, never a write. A file that is written, or a request that runs out
+		// of budget, ends the batch (FileCopy saves its own checkpoint before it writes).
+		$manifest = $this->points->manifest( $id );
+		$settled  = ! empty( $cursor['safety_stage']['done'] );
+		$staged   = $this->safety_staged( $cursor );
+		if ( ! $settled ) {
+			// Staging bound the safety backup for its reads: bind the restore point again for its own.
+			$this->points->manifest( $id );
+		}
+		if ( ! $staged ) {
+			// One page of the safety backup's list is staged per unit.
+			return $cursor;
+		}
+		$this->peek_safety( $manifest, $cursor );
+		$batch = 0;
+		do {
+			$more   = false;
+			$cursor = $this->file_step( $manifest, $cursor, $more );
+			++$batch;
+		} while ( $more && $batch < self::FILE_BATCH && ! $this->budget->exhausted() );
+		return $cursor;
+	}
+
+	/**
+	 * Stage the safety backup made in this restore job, one page of its file list per call.
+	 *
+	 * The safety backup has just recorded each file's hash with the size and times it trusted it at. The files phase
+	 * skips reading a file that still has them and whose recorded hash is the restore point's. That trust is the
+	 * backup's own lazy hashing rule (Packed\Builder::stat_reuse(): size, mtime, ctime and inode equal, and both
+	 * times older than the listing by a margin), so it is no stronger than what the safety backup itself trusts:
+	 * the content of a file whose times were reused from the previous point was not read again there either.
+	 *
+	 * @param array<string,mixed> $cursor Worker state, updated.
+	 * @return bool Whether staging is finished (or not possible, which means every file is read as before).
+	 * @throws Packed\DatabaseUnavailable When the safety backup's list cannot be read now; the request is retried.
+	 */
+	private function safety_staged( array &$cursor ): bool {
+		if ( ! isset( $cursor['safety_stage'] ) ) {
+			$stage = array(
+				'usable' => false,
+				'done'   => true,
+			);
+			$child = (int) ( $cursor['safety_job'] ?? 0 );
+			$row   = $child > 0 ? $this->points->for_job( $child ) : null;
+			if ( null !== $row && RestorePoints::STATUS_COMPLETE === $row['status'] && 2 === ( $row['summary']['format'] ?? null ) && empty( $row['summary']['damage'] ) ) {
+				try {
+					$root = $this->points->manifest( (int) $row['id'] );
+					if ( is_array( $root['listed_at'] ?? null ) && ( $root['files']['pages'] ?? 0 ) > 0 ) {
+						$stage = array(
+							'point'     => (int) $row['id'],
+							'listed_at' => array_map( 'intval', $root['listed_at'] ),
+							'ref'       => $root['files']['first'],
+							'page'      => 0,
+							'pages'     => (int) $root['files']['pages'],
+							'usable'    => true,
+							'done'      => false,
+						);
+					}
+				} catch ( Packed\DatabaseUnavailable $e ) {
+					throw $e;
+				} catch ( \RuntimeException $e ) {
+					unset( $e ); // Not usable: every file is read as before.
+				}
+			}
+			$cursor['safety_stage'] = $stage;
+			return $stage['done'];
+		}
+		$stage = $cursor['safety_stage'];
+		if ( $stage['done'] ) {
+			return true;
+		}
+		try {
+			$this->points->manifest( (int) $stage['point'] );
+			\StageBridge\Storage\Packs\Format::check( is_array( $stage['ref'] ) && $stage['page'] < $stage['pages'] );
+			$page = $this->points->packed()->json( $stage['ref'], 3 );
+			\StageBridge\Storage\Packs\Format::check( ( $page['ordinal'] ?? null ) === $stage['page'] && is_array( $page['entries'] ?? null ) );
+			$rows = array();
+			foreach ( $page['entries'] as $entry ) {
+				\StageBridge\Storage\Packs\Format::check( is_array( $entry ) && is_string( $entry['path'] ?? null ) );
+				$rows[ $entry['path'] ] = array(
+					'sha256' => (string) ( $entry['sha256'] ?? '' ),
+					'size'   => (int) ( $entry['size'] ?? -1 ),
+					'mtime'  => (int) ( $entry['mtime'] ?? 0 ),
+					'ctime'  => (int) ( $entry['ctime'] ?? 0 ),
+					'inode'  => (int) ( $entry['inode'] ?? 0 ),
+				);
+			}
+			$this->work->put_many( 'safety_file', 0, $rows );
+			++$stage['page'];
+			$stage['ref'] = $page['next'] ?? null;
+			if ( $stage['page'] >= $stage['pages'] ) {
+				$stage['done'] = true;
+			}
+		} catch ( Packed\DatabaseUnavailable $e ) {
+			throw $e;
+		} catch ( \RuntimeException $e ) {
+			// A list that cannot be read is no evidence: read every file instead.
+			$stage['usable'] = false;
+			$stage['done']   = true;
+		}
+		$cursor['safety_stage'] = $stage;
+		return $stage['done'];
+	}
+
+	/**
+	 * Read the safety backup's rows of the next batch of paths with one statement per hundred, never one per file.
+	 *
+	 * @param array<string,mixed> $manifest Restore point manifest.
+	 * @param array<string,mixed> $cursor   Worker state.
+	 */
+	private function peek_safety( array $manifest, array $cursor ): void {
+		$this->safety_rows = array();
+		if ( empty( $cursor['safety_stage']['usable'] ) || isset( $cursor['pending_file'] ) ) {
+			return;
+		}
+		// A copy of the position: nothing is consumed here.
+		$position = (array) ( $cursor['file_iterator'] ?? array() );
+		$iterator = $this->points->iterator( $manifest, 'files' );
+		$paths    = array();
+		for ( $i = 0; $i < self::FILE_BATCH; ++$i ) {
+			$entry = $iterator->next( $manifest['files'], $position );
+			if ( null === $entry ) {
+				break;
+			}
+			if ( in_array( explode( '/', $entry['path'] )[0], $cursor['parts'], true ) ) {
+				$paths[] = $entry['path'];
+			}
+		}
+		foreach ( $this->work->find_many( 'safety_file', $paths ) as $path => $row ) {
+			$this->safety_rows[ (string) $path ] = (array) $row['data'];
+		}
+	}
+
+	/**
+	 * Whether the safety backup of this restore listed the file with the restore point's hash and the file still has
+	 * the size, times, inode and type it was trusted at. The path is contained exactly as when it is copied.
+	 *
+	 * @param array<string,mixed> $entry  Restore point entry.
+	 * @param array<string,mixed> $cursor Worker state.
+	 * @throws \StageBridge\Files\UnsafePath When the path is not contained.
+	 */
+	private function trusted_unchanged( array $entry, array $cursor ): bool {
+		$safety = $this->safety_rows[ $entry['path'] ] ?? null;
+		if ( null === $safety || '' === $safety['sha256'] || (string) ( $entry['sha256'] ?? '' ) !== $safety['sha256'] || (int) ( $entry['size'] ?? -2 ) !== $safety['size'] ) {
+			return false;
+		}
+		$listed_at = (int) ( $cursor['safety_stage']['listed_at'][ explode( '/', $entry['path'] )[0] ] ?? 0 );
+		if ( $listed_at <= 0 || 0 === $safety['mtime'] || 0 === $safety['ctime'] || 0 === $safety['inode'] || $safety['mtime'] >= $listed_at - Packed\Builder::LISTED_MARGIN || $safety['ctime'] >= $listed_at - Packed\Builder::LISTED_MARGIN ) {
+			return false;
+		}
+		$fs     = $this->files->fs();
+		$target = $this->files->locations()->absolute( $entry['path'], $fs );
+		if ( null !== $this->files->exclusions()->reason( $entry['path'], false ) ) {
+			return false;
+		}
+		$stat = $fs->stat( $target );
+		if ( null === $stat || ! $stat->is_file() || $stat->signature() !== array( $safety['size'], $safety['mtime'], $safety['ctime'], $safety['inode'] ) ) {
+			return false;
+		}
+		// As for a file found matching after it was read: permissions and opcache behave the same.
+		$fs->settle( $target );
+		return true;
+	}
+
+	/**
+	 * Check, and when needed write, the next file of the backup.
+	 *
+	 * @param array<string,mixed> $manifest Restore point manifest.
+	 * @param array<string,mixed> $cursor   Worker state.
+	 * @param bool                $more     Set to true when the file needed no write and the next one can follow at once.
+	 * @return array<string,mixed>
+	 * @throws CorruptRecoveryCopy When the backup's copy of the file is damaged.
+	 */
+	private function file_step( array $manifest, array $cursor, bool &$more ): array {
+		$cursor['file_iterator'] = $cursor['file_iterator'] ?? array();
+		if ( ! isset( $cursor['pending_file'] ) ) {
+			$entry = $this->points->iterator( $manifest, 'files' )->next( $manifest['files'], $cursor['file_iterator'] );
+			if ( null === $entry ) {
+				if ( empty( $cursor['packages_listed'] ) ) {
+					return $this->present_unit( $cursor ); }
+				return $this->prune_unit( $cursor );
+			}
+			if ( ! in_array( explode( '/', $entry['path'] )[0], $cursor['parts'], true ) ) {
+				$more = true;
+				return $cursor;
+			}
+			if ( $this->trusted_unchanged( $entry, $cursor ) ) {
+				// Not read: the safety backup just recorded this very content for it (see safety_staged()).
+				$cursor['files_trusted'] = (int) ( $cursor['files_trusted'] ?? 0 ) + 1;
+				$more                    = true;
+				return $cursor;
+			}
+			$cursor['pending_file'] = $entry;
+			$cursor['copy']         = array();
+		}
+		$entry    = $cursor['pending_file'];
+		$resolved = $this->points->packed()->resolve( $entry, 1 );
+		$copy     = new Packed\FileCopy( $this->files, $this->guard, $this->job->operation_id );
+		try {
+			$result = $copy->unit(
+				$entry,
+				$cursor['copy'],
+				$this->budget,
+				function ( int $offset, int $length ) use ( $resolved ): string {
+					return $this->points->packed()->range( $resolved, $offset, $length );
+				},
+				function () use ( &$cursor ): void {
+					$this->save_cursor( $cursor );
+				}
+			);
+		} catch ( CorruptRecoveryCopy $error ) {
+			$this->points->packed()->report_damage( $entry );
+			throw $error;
+		}
+		if ( null === $result ) {
+			return $cursor;
+		}
+		$cursor['files_checked'] = (int) ( $cursor['files_checked'] ?? 0 ) + 1;
+		if ( $result ) {
+			$cursor['restored'] = (int) ( $cursor['restored'] ?? 0 ) + 1;
+		}
+		$more = ! $result;
+		unset( $cursor['pending_file'], $cursor['copy'] );
+		return $cursor;
+	}
+
+	/**
+	 * Inventory package names without loading or descending into unheld packages.
+	 *
+	 * @param array<string,mixed> $cursor Bounded inventory position.
+	 * @return array<string,mixed>
+	 */
+	private function present_unit( array $cursor ): array {
+		$locations = array_values( array_intersect( $cursor['parts'], array( 'plugins', 'themes', 'mu-plugins' ) ) );
+		$position  = $cursor['present_location'] ?? 0;
+		if ( $position >= count( $locations ) ) {
+			$cursor['packages_listed'] = true;
+			return $cursor; }
+		$location   = $locations[ $position ];
+		$registered = $this->files->locations()->get( $location );
+		if ( null === $registered || null === $this->files->fs()->stat( $registered->root() ) ) {
+			$cursor['present_location'] = $position + 1;
+			return $cursor; }
+		$cursor['present_walk'] = $cursor['present_walk'] ?? array();
+		$row                    = $this->walker( 'present:' )->next( $location, $cursor['present_walk'], $this->budget, false );
+		if ( null !== $row ) {
+			$package = Packages::of( $row['data']['path'] );
+			if ( 'index.php' !== basename( $row['data']['path'] ) && null === $this->work->lookup( 'package', $package ) ) {
+				$this->work->put( 'kept_package', $package, array( 'path' => $package ) ); }
+			$this->work->save( $row['id'], $row['data'], 'done' );
+		}
+		if ( ! empty( $cursor['present_walk']['done'] ) ) {
+			$cursor['present_location'] = $position + 1;
+			unset( $cursor['present_walk'] ); }
+		return $cursor;
+	}
+
+	/**
+	 * The request's walker for one inventory purpose.
+	 *
+	 * @param string $purpose Inventory domain.
+	 */
+	private function walker( string $purpose ): Packed\SourceWalk {
+		if ( ! isset( $this->walkers[ $purpose ] ) ) {
+			$this->walkers[ $purpose ] = new Packed\SourceWalk( $this->files, $this->work, $purpose );
+		}
+		return $this->walkers[ $purpose ];
+	}
+
+	/**
+	 * Bounded report names; the durable index holds the complete package inventory.
+	 *
+	 * @return list<string>
+	 */
+	private function kept_packages(): array {
+		$names = array();
+		foreach ( $this->work->batch( 'kept_package', 0, 250 ) as $row ) {
+			$names[] = $row['data']['path']; }
+		return $names;
+	}
+
+	/**
+	 * Fully inventory each held package before its first unlink.
+	 *
+	 * @param array<string,mixed> $cursor Durable phase and candidate key.
+	 * @return array<string,mixed>
+	 * @throws UnsafePath When the bounded operation cannot continue safely.
+	 * @throws \StageBridge\Files\SourceChanged When the bounded operation cannot continue safely.
+	 */
+	private function prune_unit( array $cursor ): array {
+		$packages = $this->work->batch( 'package', $cursor['package_after'] ?? 0, 1 );
+		if ( array() === $packages ) {
+			$cursor['files_done'] = true;
+			return $cursor;
+		}
+		$package  = $packages[0];
+		$path     = $package['data']['path'];
+		$absolute = false === strpos( $path, '/' ) ? $this->files->locations()->get( $path )->root() : $this->files->locations()->absolute( $path, $this->files->fs() );
+		$stat     = $this->files->fs()->stat( $absolute );
+		if ( null === $stat || ! $stat->is_dir() ) {
+			$cursor['package_after'] = $package['id'];
+			return $cursor;
+		}
+		if ( empty( $cursor['prune_inventory_done'] ) ) {
+			$cursor['prune_walk'] = $cursor['prune_walk'] ?? array();
+			$row                  = $this->walker( '' )->next( $path, $cursor['prune_walk'], $this->budget );
+			if ( null !== $row ) {
+				$this->work->put( 'prune_file', $row['data']['path'], $row['data'], $package['id'] );
+				$this->work->save( $row['id'], $row['data'], 'done' );
+			}
+			if ( ! empty( $cursor['prune_walk']['done'] ) ) {
+				$cursor['prune_inventory_done'] = true;
+				// Every directory row of this package's walk was inserted after its root row.
+				$cursor['prune_root'] = $cursor['prune_walk']['directory'];
+			}
+			return $cursor;
+		}
+		$rows = $this->work->batch( 'prune_file', $cursor['prune_after'] ?? 0, 1, false, $package['id'] );
+		if ( array() === $rows ) {
+			$directories = $this->work->batch( 'child', $cursor['prune_dir_before'] ?? 0, 1, true );
+			if ( array() !== $directories && $directories[0]['id'] <= (int) ( $cursor['prune_root'] ?? 0 ) ) {
+				// Earlier rows belong to other packages and inventories: this package's scan is complete.
+				$directories = array();
+			}
+			if ( array() !== $directories ) {
+				$directory = $directories[0];
+				$portable  = $directory['data']['path'];
+				if ( 'directory' === ( $directory['data']['kind'] ?? '' ) && Packages::of( $portable ) === $package['data']['path'] && null === $this->files->exclusions()->reason( $portable, true ) ) {
+					$absolute = $this->files->locations()->absolute( $portable, $this->files->fs() );
+					$stat     = $this->files->fs()->stat( $absolute );
+					if ( null !== $stat && $stat->is_dir() ) {
+						if ( $stat->signature()[3] !== $directory['data']['signature'][3] ) {
+							throw new \StageBridge\Files\SourceChanged( 'A package directory changed identity after inventory.' );
+						}
+						$this->guard->check();
+						$this->work->save( $directory['id'], $directory['data'], 'removing_dir' );
+						$this->files->fs()->remove_empty_dir( $absolute );
+						$this->work->save( $directory['id'], $directory['data'], 'done' );
+					}
+				}
+				$cursor['prune_dir_before'] = $directory['id'];
+				return $cursor;
+			}
+			if ( false !== strpos( $package['data']['path'], '/' ) ) {
+				$this->guard->check();
+				$this->files->fs()->remove_empty_dir( $this->files->locations()->absolute( $package['data']['path'], $this->files->fs() ) );
+			}
+			$cursor['package_after'] = $package['id'];
+			unset( $cursor['prune_after'], $cursor['prune_walk'], $cursor['prune_inventory_done'], $cursor['prune_dir_before'], $cursor['prune_root'] );
+			return $cursor;
+		}
+		$row    = $rows[0];
+		$data   = $row['data'];
+		$path   = $data['path'];
+		$member = $this->work->lookup( 'member', $path );
+		if ( null === $member && 'done' !== $row['status'] ) {
+			if ( Packages::of( $path ) !== $package['data']['path'] || null !== $this->files->exclusions()->reason( $path, false ) ) {
+				throw new UnsafePath( 'A prune candidate changed package or exclusion.' );
+			}
+			$file = $this->files->locations()->absolute( $path, $this->files->fs() );
+			$now  = $this->files->fs()->stat( $file );
+			if ( null === $now ) {
+				\StageBridge\Storage\Packs\Format::check( 'deleting' === $row['status'] ); } else {
+				if ( ! $now->is_file() || $now->signature() !== $data['signature'] ) {
+					throw new \StageBridge\Files\SourceChanged( 'A package file changed after inventory.' );
+				}
+				$this->guard->check();
+				$this->work->save( $row['id'], $data, 'deleting' );
+				$this->guard->check();
+				$this->files->fs()->delete( $file );
+				\StageBridge\Storage\Packs\Format::check( null === $this->files->fs()->stat( $file ) );
+				}
+				$this->work->save( $row['id'], $data, 'done' );
+				$cursor['removed'] = (int) ( $cursor['removed'] ?? 0 ) + 1;
+		}
+		$cursor['prune_after'] = $row['id'];
+		return $cursor;
+	}
+
+
+
+
+	/**
+	 * Rebuild one chunk of one table in its working table.
+	 *
+	 * @param int                  $id        Restore point.
+	 * @param array<string, mixed> $cursor    Cursor.
+	 * @param string               $operation Operation ID of the restore.
+	 * @return array<string, mixed>
+	 * @throws CorruptRecoveryCopy When the bounded operation cannot continue safely.
+	 * @throws DatabaseFailure When the rows cannot be written.
+	 */
+	private function database_unit( int $id, array $cursor, string $operation ): array {
+		if ( ! in_array( RestorePoints::DATABASE, $cursor['parts'], true ) ) {
+			$cursor['tables_done'] = true;
+			return $cursor;
+		}
+		$manifest = $this->points->manifest( $id );
+		if ( isset( $cursor['large_value'] ) ) {
+			return $this->large_unit( $cursor, $manifest['prefix'] );
+		}
+		$cursor['database_iterator'] = $cursor['database_iterator'] ?? array();
+		$before                      = $cursor['database_iterator'];
+		$entry                       = $this->points->iterator( $manifest, 'catalogue' )->next( $manifest['catalogue'], $cursor['database_iterator'] );
+		if ( null === $entry ) {
+			$cursor['tables_done'] = true;
+			return $cursor;
+		}
+		$table = $entry['table'];
+		if ( ! $this->database->owns( $table ) ) {
+			throw new CorruptRecoveryCopy( 'The catalogue contains another site table.' );
+		}
+		list( $shadow ) = $this->database->working_names( $table );
+		if ( 'table' === $entry['type'] ) {
+			$this->guard->check();
+			$this->work->put( 'shadow', $table, array( 'table' => $table ) );
+			$this->database->create_from( $entry['create'], $table, $shadow, $this->table_names(), $operation );
+			$cursor['database_table_start'] = $before;
+			$cursor['database_table']       = $table;
+			$cursor['database_chunk']       = 0;
+			$cursor['loaded']               = 0;
+			// A table that starts again (a resume restarts it) counts its repeated rows afresh.
+			unset( $cursor['duplicates'][ $table ] );
+			if ( ! isset( $cursor['ci_table'] ) && LocalDatabase::folds_keys( $this->database->definition( $shadow ) ) ) {
+				// A table whose text key an old capture could have paged wrongly: named in the note on an old backup.
+				$cursor['ci_table'] = $table;
+			}
+		} else {
+			if ( $table !== $cursor['database_table'] || $entry['ordinal'] !== $cursor['database_chunk'] ) {
+				throw new CorruptRecoveryCopy( 'The catalogue changed table or chunk order.' );
+			}
+			if ( ! $this->database->exists( $shadow ) || $this->database->count( $shadow ) !== $cursor['loaded'] ) {
+				$cursor['database_iterator'] = $cursor['database_table_start'];
+				return $cursor;
+			}
+			$data  = $this->points->database_chunk( $entry, $manifest['prefix'] );
+			$large = 0;
+			$rows  = array();
+			foreach ( $data['rows'] as $row ) {
+				// A value saved as its own entry is inserted empty, then appended in parts.
+				foreach ( array_keys( Packed\Chunk::references( (array) $row ) ) as $column ) {
+					$row[ $column ] = '';
+					++$large;
+				}
+				$rows[] = $row;
+			}
+			if ( (int) ( $entry['large'] ?? 0 ) !== $large ) {
+				throw new CorruptRecoveryCopy( 'A database chunk does not hold the value references its catalogue entry counts.' );
+			}
+			// A backup made by an older version can hold one primary key twice in a chunk (the
+			// capture paged in another order than it compared). The later copy was read later, so
+			// it wins: earlier rows with the same key are dropped here, and a repeat across chunks
+			// or on another unique key is merged by the INSERT itself.
+			$definition = $this->database->definition( $shadow );
+			$distinct   = $this->database->distinct_rows( $definition, $rows );
+			$guard      = $this->guard;
+			try {
+				$merged = $this->database->insert_batches(
+					$shadow,
+					$distinct,
+					self::INSERT_ROWS,
+					(int) $cursor['loaded'],
+					static function () use ( $guard ): void {
+						$guard->check();
+					}
+				);
+			} catch ( DatabaseFailure $failure ) {
+				// Name the real table beside its working copy for administrators.
+				throw $failure->with_detail( str_replace( 'Table ' . $shadow . ' ', 'Table ' . $table . ' (shadow ' . $shadow . ') ', $failure->detail() ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Technical detail, cleaned of values and escaped by its consumer.
+			}
+			$resolved = count( $rows ) - count( $distinct ) + $merged;
+			if ( $resolved > 0 ) {
+				$cursor['duplicates']           = (array) ( $cursor['duplicates'] ?? array() );
+				$cursor['duplicates'][ $table ] = (int) ( $cursor['duplicates'][ $table ] ?? 0 ) + $resolved;
+			}
+			// Rows the working table really holds: the resume check compares it with the table's count.
+			$cursor['loaded'] += count( $distinct ) - $merged;
+			++$cursor['database_chunk'];
+			if ( $large > 0 ) {
+				$cursor['large_value'] = array(
+					'entry' => $entry,
+					'index' => 0,
+					'state' => array(),
+					'carry' => '',
+				);
+			}
+		}
+		return $cursor;
+	}
+
+	/**
+	 * Whether a restore point was made by a StageBridge older than the capture fix.
+	 *
+	 * The manifest records the plugin list with versions, and from this version a stagebridge entry.
+	 * A point that names no StageBridge version counts as old.
+	 *
+	 * @param array<string,mixed> $manifest Restore point root.
+	 */
+	public static function made_before_fix( array $manifest ): bool {
+		$versions = (array) ( $manifest['versions'] ?? array() );
+		$version  = (string) ( $versions['stagebridge'] ?? '' );
+		if ( '' === $version ) {
+			foreach ( (array) ( $versions['plugins'] ?? array() ) as $file => $number ) {
+				if ( 'stagebridge.php' === basename( (string) $file ) ) {
+					$version = (string) $number;
+				}
+			}
+		}
+		return '' === $version || version_compare( $version, self::FIXED_IN, '<' );
+	}
+
+	/**
+	 * The value references of a chunk, in row and column order, with each row's key.
+	 *
+	 * @param array<string,mixed> $data Authenticated chunk.
+	 * @return list<array{row:array<string,mixed>,column:string,ref:array<string,mixed>}>
+	 * @throws CorruptRecoveryCopy When a reference is malformed.
+	 */
+	private static function references( array $data ): array {
+		$out = array();
+		foreach ( $data['rows'] as $row ) {
+			foreach ( Packed\Chunk::references( (array) $row ) as $column => $ref ) {
+				$valid = is_string( $ref['pack'] ?? null ) && is_string( $ref['id'] ?? null ) && is_string( $ref['sha256'] ?? null ) && is_int( $ref['size'] ?? null ) && $ref['size'] > 0 && is_string( $ref['md5'] ?? null ) && 1 === preg_match( '/^[0-9a-f]{32}$/D', $ref['md5'] );
+				if ( ! $valid ) {
+					throw new CorruptRecoveryCopy( 'A database value reference is malformed.' );
+				}
+				$out[] = array(
+					'row'    => (array) $row,
+					'column' => $column,
+					'ref'    => $ref,
+				);
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Check the big values of a chunk before anything changes: each entry exists and the server can hold it.
+	 *
+	 * Like a kept file, a value's bytes are verified while they are restored,
+	 * before the tables are swapped.
+	 *
+	 * @param array<string,mixed> $entry Catalogue chunk.
+	 * @param array<string,mixed> $data  Authenticated chunk.
+	 * @throws CorruptRecoveryCopy When a value is missing or its reference is malformed. A value the server cannot hold (max_allowed_packet) is refused with a DatabaseFailure.
+	 */
+	private function verify_large( array $entry, array $data ): void {
+		$refs = self::references( $data );
+		if ( count( $refs ) !== (int) ( $entry['large'] ?? 0 ) ) {
+			throw new CorruptRecoveryCopy( 'A database chunk does not hold the value references its catalogue entry counts.' );
+		}
+		foreach ( $refs as $found ) {
+			$this->refuse_over_packet( $entry['table'], $found['ref']['size'] );
+			$this->points->packed()->resolve( $found['ref'], 1 );
+		}
+	}
+
+	/**
+	 * Refuse a value the server cannot build: CONCAT results are limited by max_allowed_packet.
+	 *
+	 * @param string $table Table.
+	 * @param int    $size  Value length.
+	 * @throws DatabaseFailure When the value is larger than the server accepts.
+	 */
+	private function refuse_over_packet( string $table, int $size ): void {
+		$packet = $this->database->packet();
+		if ( $size > $packet ) {
+			// phpcs:disable WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+			throw new DatabaseFailure(
+				sprintf(
+					/* translators: 1: table name, 2: size such as "5 MB", 3: size such as "4 MB". */
+					__( 'A row of the table %1$s holds a value of %2$s, but the database server accepts at most %3$s in one value (max_allowed_packet). Ask your host to raise max_allowed_packet, then restore again.', 'stagebridge' ),
+					$table,
+					size_format( $size ),
+					size_format( $packet )
+				)
+			);
+			// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
+		}
+	}
+
+	/**
+	 * Append one block or more of the current big value to its row in the working table.
+	 *
+	 * The row was inserted with the value empty. Each verified block of the
+	 * value's entry is appended in statements of at most append_bytes(), sized
+	 * from max_allowed_packet, cut only between characters, and the few bytes
+	 * of a character split by a block boundary are carried to the next block.
+	 * The value's stored length, read once per request, says how much is
+	 * already there: a request that died after appending one block or several
+	 * before its cursor was saved resumes by skipping what is stored, without
+	 * repeating or losing a byte. Once the entry's digest verified, the stored
+	 * length and MD5 must match the reference, before the tables are ever
+	 * swapped.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @param string              $prefix Source prefix of the point.
+	 * @return array<string,mixed>
+	 * @throws DatabaseFailure When the value cannot be written or does not read back. A damaged entry stops it with a CorruptRecoveryCopy.
+	 */
+	private function large_unit( array $cursor, string $prefix ): array {
+		$large          = $cursor['large_value'];
+		$entry          = $large['entry'];
+		list( $shadow ) = $this->database->working_names( $entry['table'] );
+		$definition     = $this->database->definition( $shadow );
+		// The rows the chunk really inserted: an earlier copy of a repeated key was dropped with its references.
+		$data         = $this->points->database_chunk( $entry, $prefix );
+		$data['rows'] = $this->database->distinct_rows( $definition, $data['rows'] );
+		$refs         = self::references( $data );
+		if ( $large['index'] >= count( $refs ) ) {
+			unset( $cursor['large_value'] );
+			return $cursor;
+		}
+		$found  = $refs[ $large['index'] ];
+		$ref    = $found['ref'];
+		$key    = LocalDatabase::row_key( $definition, $found['row'] );
+		$column = $found['column'];
+		$cut    = $this->database->cut( $entry['table'], $definition, $column );
+		$this->refuse_over_packet( $entry['table'], $ref['size'] );
+		$resolved = $this->points->packed()->resolve( $ref, 1 );
+		$state    = $large['state'];
+		$offset   = (int) ( $state['hash']['offset'] ?? 0 );
+		$carry    = (string) hex2bin( $large['carry'] );
+		$size     = $ref['size'];
+		$step     = $this->database->append_bytes();
+		// One length read per request. The cursor is saved only when this unit returns, so blocks a
+		// dead request already appended are found here and skipped, never appended twice.
+		$stored = $this->database->value_length( $shadow, $definition, $key, $column );
+		if ( null === $stored || $stored < $offset - strlen( $carry ) ) {
+			throw new DatabaseFailure( __( 'A large value in a working table does not match the restore progress, so the restore stopped before the tables were swapped.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+		}
+		$done                           = $this->points->packed()->consume(
+			$resolved,
+			$state,
+			$this->budget,
+			function ( string $bytes ) use ( $shadow, $definition, $key, $column, $cut, $size, $step, &$offset, &$carry, &$stored ): void {
+				$data   = $carry . $bytes;
+				$start  = $offset - strlen( $carry );
+				$final  = $offset + strlen( $bytes ) === $size;
+				$limit  = $final ? strlen( $data ) : self::complete( $data, $cut );
+				$at     = max( 0, $stored - $start );
+				$carry  = substr( $data, $limit );
+				$offset = $offset + strlen( $bytes );
+				// Already stored up to or past this block's end: append nothing. The entry's digest
+				// and the final length and MD5 still prove the whole value.
+				while ( $at < $limit ) {
+					$end = self::boundary( $data, min( $limit, $at + $step ), $cut );
+					\StageBridge\Storage\Packs\Format::check( $end > $at );
+					$this->guard->check();
+					$this->database->append_value( $shadow, $definition, $key, $column, substr( $data, $at, $end - $at ) );
+					$at     = $end;
+					$stored = $start + $at;
+				}
+			}
+		);
+		$cursor['large_value']['state'] = $state;
+		$cursor['large_value']['carry'] = bin2hex( $carry );
+		if ( ! $done ) {
+			return $cursor;
+		}
+		$now = $this->database->value_state( $shadow, $definition, $key, $column );
+		if ( '' !== $carry || null === $now || $now['length'] !== $size || $now['md5'] !== $ref['md5'] ) {
+			throw new DatabaseFailure( __( 'A restored large value does not match its saved copy, so the restore stopped before the tables were swapped.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+		}
+		$cursor['large_value'] = array(
+			'entry' => $entry,
+			'index' => $large['index'] + 1,
+			'state' => array(),
+			'carry' => '',
+		);
+		return $cursor;
+	}
+
+	/**
+	 * Length of the bytes without a last character the next block completes.
+	 *
+	 * @param string $bytes Bytes of a block, with the carry before it.
+	 * @param string $cut   "bytes" or "utf8" (see LocalDatabase::cut()).
+	 */
+	private static function complete( string $bytes, string $cut ): int {
+		$length = strlen( $bytes );
+		if ( 'utf8' !== $cut || 0 === $length ) {
+			return $length;
+		}
+		$start = $length - 1;
+		while ( $start > 0 && $length - $start < 4 && 0x80 === ( ord( $bytes[ $start ] ) & 0xC0 ) ) {
+			--$start;
+		}
+		$lead  = ord( $bytes[ $start ] );
+		$width = $lead >= 0xF0 ? 4 : ( $lead >= 0xE0 ? 3 : ( $lead >= 0xC0 ? 2 : 1 ) );
+		return $start + $width <= $length ? $length : $start;
+	}
+
+	/**
+	 * The last position at or before a limit where the bytes may be cut.
+	 *
+	 * @param string $bytes Bytes.
+	 * @param int    $limit Highest position.
+	 * @param string $cut   "bytes" or "utf8" (see LocalDatabase::cut()).
+	 */
+	private static function boundary( string $bytes, int $limit, string $cut ): int {
+		if ( 'utf8' !== $cut ) {
+			return $limit;
+		}
+		$at     = $limit;
+		$length = strlen( $bytes );
+		// Never before a UTF-8 continuation byte; a character is at most four bytes.
+		while ( $at > 0 && $at < $length && $limit - $at < 4 && 0x80 === ( ord( $bytes[ $at ] ) & 0xC0 ) ) {
+			--$at;
+		}
+		return $at;
+	}
+
+	/**
+	 * Keep the rows that must never go back in time, then swap every table at once.
+	 *
+	 * Before anything is renamed, a table outside the restore that points
+	 * at a restored table stops it (see refuse_outside_references()).
+	 *
+	 * @param int                  $id     Restore point.
+	 * @param array<string, mixed> $cursor Cursor.
+	 * @param int                  $user   User who started the restore, or 0.
+	 * @return array{user_id: int, status: string}|null What happened to that user's account, when it was kept.
+	 */
+	private function swap( int $id, array $cursor, int $user ): ?array {
+		$tables  = $this->table_names();
+		$db      = $this->database;
+		$prefix  = $db->prefix();
+		$renames = array();
+		$retired = array();
+		$pending = false;
+		$kept    = null;
+		foreach ( $tables as $table ) {
+			list( $shadow, $old ) = $db->working_names( $table );
+			$retired[]            = $old;
+			if ( $db->exists( $shadow ) ) {
+				$pending = true;
+			}
+		}
+
+		if ( $pending && empty( $cursor['swapped'] ) ) {
+			// A plugin may have added such a table while the database was rebuilt.
+			$this->guard->check();
+			$db->drop_leftover_copies( $tables );
+			$this->refuse_outside_references( $tables );
+			if ( in_array( $prefix . 'options', $tables, true ) && $db->exists( $prefix . 'options' ) ) {
+				list( $shadow ) = $db->working_names( $prefix . 'options' );
+				$this->guard->check();
+				$db->keep_rows( $prefix . 'options', $shadow, 'option_name', self::KEPT_OPTIONS, 'stagebridge_', array( 'option_name', 'option_value', 'autoload' ) );
+			}
+			if ( in_array( $prefix . 'usermeta', $tables, true ) && $db->exists( $prefix . 'usermeta' ) ) {
+				list( $shadow ) = $db->working_names( $prefix . 'usermeta' );
+				$this->guard->check();
+				$db->keep_rows( $prefix . 'usermeta', $shadow, 'meta_key', array( 'session_tokens' ), '', array( 'user_id', 'meta_key', 'meta_value' ) );
+			}
+			$kept = $this->keep_user( $tables, $user );
+
+			foreach ( $tables as $table ) {
+				list( $shadow, $old ) = $db->working_names( $table );
+				if ( $db->exists( $table ) ) {
+					$renames[ $table ] = $old;
+				}
+				$renames[ $shadow ] = $table;
+			}
+			$this->guard->check();
+			$db->rename( $renames );
+		}
+
+		foreach ( $retired as $old ) {
+			$this->guard->check();
+			$db->drop_working( $old );
+		}
+		return $kept;
+	}
+
+	/**
+	 * Give the restored tables back the foreign key names of the restore
+	 * point, which the retired tables held until they were dropped.
+	 *
+	 * The data is in place by now, so a rename that fails, for example on a
+	 * lock, is tried again in later requests (RecoveryService ends the
+	 * request after a failed try and waits KEY_RETRY_SECONDS). After
+	 * KEY_ATTEMPTS tries the restore finishes with a warning.
+	 *
+	 * @param int                  $id        Restore point.
+	 * @param array<string, mixed> $cursor    Cursor.
+	 * @param string               $operation Operation ID of the restore.
+	 * @return array<string, mixed>
+	 */
+	private function constraints_unit( int $id, array $cursor, string $operation ): array {
+		$db = $this->database;
+		try {
+			$this->points->manifest( $id );
+			$definitions = $this->work->batch( 'table', $cursor['constraint_after'] ?? 0, 1 );
+			if ( array() === $definitions ) {
+				$cursor['keys_done'] = true;
+				return $cursor; }
+			foreach ( $definitions as $definition ) {
+				$table  = $definition['data']['table'];
+				$create = $definition['data']['create'];
+				if ( false !== strpos( $create, ' FOREIGN KEY ' ) && $db->exists( $table ) ) {
+					$this->guard->check();
+					$db->restore_constraints( $create, $table, $operation );
+				}
+			}
+		} catch ( \RuntimeException $e ) {
+			$cursor['key_attempts'] = (int) ( $cursor['key_attempts'] ?? 0 ) + 1;
+			$cursor['key_failed']   = true;
+			$cursor['key_detail']   = FailureDetails::clean( $e->getMessage() . ( $e instanceof DatabaseFailure && '' !== $e->detail() ? ' ' . $e->detail() : '' ) );
+			if ( $cursor['key_attempts'] >= self::KEY_ATTEMPTS ) {
+				// The restored data is in place and the keys work under their working names: finish, with a warning.
+				$cursor['keys_done']    = true;
+				$cursor['keys_warning'] = true;
+			}
+			return $cursor;
+		}
+		$cursor['constraint_after'] = $definition['id'];
+		unset( $cursor['key_attempts'] );
+		return $cursor;
+	}
+
+	/**
+	 * Stop before the swap when a table the restore does not replace points
+	 * at one it does: the server would move that key to the retired table,
+	 * which is then dropped, so every new row of that table would fail.
+	 *
+	 * @param string[] $tables Tables the restore replaces.
+	 * @throws DatabaseFailure When the bounded operation cannot continue safely.
+	 */
+	private function refuse_outside_references( array $tables ): void {
+		$outside = $this->database->outside_references( $tables );
+		if ( array() !== $outside ) {
+			/* translators: %s: comma separated table names. */
+			throw new DatabaseFailure( sprintf( __( 'The database was not restored because these tables point at tables the restore would replace: %s. A plugin installed after this restore point probably added them. Remove that plugin and its tables, or use a newer restore point.', 'stagebridge' ), implode( ', ', $outside ) ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+	}
+
+	/**
+	 * Keep the account of the person running the restore exactly as it is
+	 * live: their users row and every one of their usermeta rows, so they
+	 * come out of the restore still logged in with the same password, role
+	 * and capabilities. The live row wins even when the same ID belongs to
+	 * someone else in the restore point. That is reported.
+	 *
+	 * @param string[] $tables Tables being restored.
+	 * @param int      $user   User ID, or 0 for none.
+	 * @return array{user_id: int, status: string}|null
+	 * @throws \RuntimeException When the rows cannot be kept.
+	 */
+	private function keep_user( array $tables, int $user ): ?array {
+		$db     = $this->database;
+		$prefix = $db->prefix();
+		$users  = $prefix . 'users';
+		$meta   = $prefix . 'usermeta';
+		if ( $user <= 0 ) {
+			return null;
+		}
+		$restore_users = in_array( $users, $tables, true ) && $db->exists( $users );
+		$restore_meta  = in_array( $meta, $tables, true ) && $db->exists( $meta );
+		if ( ! $restore_users && ! $restore_meta ) {
+			return null;
+		}
+
+		$status = 'same';
+		if ( $restore_users ) {
+			list( $shadow ) = $db->working_names( $users );
+			$live_login     = $db->cell( $users, 'user_login', 'ID', (string) $user );
+			$point_login    = $db->cell( $shadow, 'user_login', 'ID', (string) $user );
+			if ( null === $point_login ) {
+				$status = 'not_in_restore_point';
+			} elseif ( $point_login !== $live_login ) {
+				$status = 'different_person';
+			}
+			$columns = array_values( array_intersect( $db->columns( $users ), $db->columns( $shadow ) ) );
+			$this->guard->check();
+			$db->keep_rows( $users, $shadow, 'ID', array( (string) $user ), '', $columns );
+		}
+		if ( $restore_meta ) {
+			list( $shadow ) = $db->working_names( $meta );
+			$this->guard->check();
+			$db->keep_rows( $meta, $shadow, 'user_id', array( (string) $user ), '', array( 'user_id', 'meta_key', 'meta_value' ) );
+		}
+		return array(
+			'user_id' => $user,
+			'status'  => $status,
+		);
+	}
+}

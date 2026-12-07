@@ -1,0 +1,1051 @@
+<?php
+/**
+ * Resumable preparation of complete plugin and theme packages.
+ *
+ * @package StageBridge
+ */
+
+namespace StageBridge\Files;
+
+use StageBridge\Kernel\Compare\Action;
+use StageBridge\Kernel\Jobs\FailureDetails;
+use StageBridge\Kernel\Contracts\JobStore;
+use StageBridge\Kernel\Contracts\RecoveryStore;
+use StageBridge\Kernel\Executor;
+use StageBridge\Kernel\Fingerprint;
+use StageBridge\Kernel\IncompleteWork;
+use StageBridge\Kernel\Jobs\ItemStatus;
+use StageBridge\Kernel\Jobs\Job;
+use StageBridge\Kernel\Recovery\Rollback;
+use StageBridge\Kernel\SyncContext;
+use StageBridge\Storage\ProtectedStorage;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * Before the ordinary executor runs, build and verify every changed package.
+ * Only selected file writes/deletions enter this transaction. Destination
+ * only files are copied unchanged; deletions are omissions from the build.
+ *
+ * @phpstan-import-type Rename from PackageJournal
+ * @phpstan-type Entry array{payload:array<string,mixed>,local:bool}
+ * @phpstan-type State array{phase:string,late_files?:bool,map?:string,job_id?:int,journal?:string,expires_at?:int,chunk_bytes?:int,hash_path?:string,renames:list<Rename>,files:array<string,Entry>,built:array<string,mixed>,verified:array<string,mixed>,hashes:list<string>,offset:int,before:array<string,array<string,mixed>>,captured:array<string,mixed>,error:string,pending:list<string>,deleted:list<string>,directories:list<string>,made:array<string,mixed>}
+ */
+final class PackageChanges {
+
+	/**
+	 * Job metric set once planning found no plugin or theme change. Items never gain package changes after
+	 * approval, so the answer holds for every later step and retry.
+	 */
+	private const NO_PACKAGES = 'packages_none';
+
+	/**
+	 * Builds the REST response before switching.
+	 *
+	 * @var (callable():array<string,mixed>)|null
+	 */
+	private static $response_factory = null;
+
+	/**
+	 * REST response prepared before the first rename.
+	 *
+	 * @var array<string,mixed>|null
+	 */
+	private static $response = null;
+
+	/**
+	 * REST prepares its complete response before the switch, including all queries.
+	 *
+	 * @param callable|null $factory Builds the response before renames, or clears the request.
+	 * @phpstan-param (callable():array<string,mixed>)|null $factory
+	 */
+	public static function response_factory( ?callable $factory ): void {
+		self::$response_factory = $factory;
+		self::$response         = null;
+	}
+
+	/**
+	 * Prepared response, or null when no switch ran.
+	 *
+	 * @return array<string,mixed>|null
+	 */
+	public static function response(): ?array {
+		return self::$response;
+	}
+
+
+	/**
+	 * Destination file configuration.
+	 *
+	 * @var FileSite
+	 */
+	private $site;
+	/**
+	 * Destination file adapter.
+	 *
+	 * @var FileAdapter
+	 */
+	private $adapter;
+	/**
+	 * Bounded byte copier.
+	 *
+	 * @var ChunkCopier
+	 */
+	private $copier;
+	/**
+	 * Work remaining in this request.
+	 *
+	 * @var WorkBudget
+	 */
+	private $budget;
+	/**
+	 * Transfer chunk policy.
+	 *
+	 * @var TransferPolicy
+	 */
+	private $policy;
+	/**
+	 * Protected preparation state path.
+	 *
+	 * @var string
+	 */
+	private $file = '';
+
+	/**
+	 * Protected switch journal path.
+	 *
+	 * @var string
+	 */
+	private $journal = '';
+
+	/** Final validation under the journal lock.
+	 *
+	 * @var (callable():void)|null
+	 */
+	private $recheck = null;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param FileSite       $site Site.
+	 * @param FileAdapter    $adapter Destination adapter.
+	 * @param ChunkCopier    $copier Copier.
+	 * @param WorkBudget     $budget Request budget.
+	 * @param TransferPolicy $policy Chunk policy.
+	 */
+	public function __construct( FileSite $site, FileAdapter $adapter, ChunkCopier $copier, WorkBudget $budget, TransferPolicy $policy ) {
+		$this->site    = $site;
+		$this->adapter = $adapter;
+		$this->copier  = $copier;
+		$this->budget  = $budget;
+		$this->policy  = $policy;
+	}
+
+	/**
+	 * Prepare one request. Returns ready, waiting, or done.
+	 *
+	 * @param Job           $job Job.
+	 * @param JobStore      $jobs Items.
+	 * @param RecoveryStore $recovery Recovery payloads.
+	 * @param SyncContext   $context Source and destination.
+	 * @throws \RuntimeException When storage or cleanup fails.
+	 * @throws SourceChanged When verification fails.
+	 */
+	public function prepare( Job $job, JobStore $jobs, RecoveryStore $recovery, SyncContext $context ): string {
+		if ( ! empty( $job->metrics[ self::NO_PACKAGES ] ) ) {
+			return 'done';
+		}
+		$this->file    = $this->site->storage()->path( ProtectedStorage::AREA_JOBS, $this->site->storage()->name( ProtectedStorage::AREA_JOBS, 'packages:' . $job->operation_id, 'json' ) );
+		$this->journal = $this->site->storage()->path( ProtectedStorage::AREA_JOBS, $this->site->storage()->name( ProtectedStorage::AREA_JOBS, 'switch:' . $job->operation_id, 'json' ) );
+		$receipt       = $this->site->storage()->read_json( $this->journal );
+		if ( ( null === $receipt && null !== $this->site->fs()->stat( $this->journal ) ) || ( null !== $receipt && ! PackageJournal::valid_state( $receipt ) ) ) {
+			throw new \RuntimeException( 'The package switch journal is unreadable and needs attention.' );
+		}
+
+		/**
+		 * State read from protected storage.
+		 *
+		 * @var State|null $state
+		 */
+		$state = $this->site->storage()->read_json( $this->file );
+		if ( null !== $state && isset( $state['map'] ) ) {
+			/**
+			 * Expanded immutable inventory.
+			 *
+			 * @var State $state
+			 */
+			$state = PackageCleanup::expand( $this->site, $state );
+		}
+		if ( null !== $state ) {
+			// Done paths are kept as keys, so a check costs nothing however many files a package has.
+			foreach ( array( 'built', 'verified', 'captured', 'made' ) as $set ) {
+				$state[ $set ] = self::as_set( (array) $state[ $set ] );
+			}
+		}
+		try {
+			if ( null === $state ) {
+				try {
+					$state = $this->plan( $job, $jobs, $recovery, $context );
+				} catch ( IncompleteWork $pause ) {
+					// Planning hashes resume independently before an inventory exists.
+					return 'waiting';
+				}
+				$state['job_id'] = $job->id;
+				if ( array() === $state['renames'] ) {
+					// Remembered on the job: later steps skip the plan and its two reads of every item.
+					$job->metrics[ self::NO_PACKAGES ] = true;
+					$jobs->save( $job );
+					return 'done';
+				}
+				$this->save( $state );
+			}
+
+			if ( 'inventory' === $state['phase'] ) {
+				$this->inventory( $state );
+				$this->preflight( $state );
+				$state['phase'] = 'capturing';
+				$this->save( $state );
+			}
+			if ( 'capturing' === $state['phase'] ) {
+				$this->capture( $state, $job, $jobs, $recovery );
+				$state['phase'] = 'building';
+				$this->save( $state );
+			}
+
+			/**
+			 * State read from protected storage.
+			 *
+			 * @var array{phase:string,renames:list<Rename>}|null $receipt
+			 */
+			$receipt = $this->site->storage()->read_json( $this->journal );
+			if ( null !== $receipt ) {
+				if ( in_array( $receipt['phase'], array( 'switching', 'rollback' ), true ) ) {
+					$this->site->announce_switch( $this->journal );
+					( new PackageJournal( $this->site, $this->journal ) )->recover( $receipt );
+					return 'waiting';
+				}
+				if ( 'rolled_back' === $receipt['phase'] ) {
+					throw new \RuntimeException( 'The package switch failed and was rolled back.' );
+				}
+				if ( 'switched' === $receipt['phase'] && 'done' !== $state['phase'] ) {
+					$state['phase'] = 'switched';
+				}
+			}
+			if ( 'aborted' === $state['phase'] ) {
+				throw new \RuntimeException( $state['error'] ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Protected diagnostic, never shown to people.
+			}
+			if ( 'rolled_back' === $state['phase'] ) {
+				throw new \RuntimeException( 'The package switch failed and was rolled back.' );
+			}
+			if ( 'done' === $state['phase'] ) {
+				return 'done';
+			}
+			if ( 'switched' === $state['phase'] ) {
+				foreach ( $state['renames'] as $rename ) {
+					$this->remove_old_tree( $rename['old'], $rename['target'], $state );
+					$storage = $this->site->storage();
+					$storage->delete( $storage->path( ProtectedStorage::AREA_JOBS, $storage->name( ProtectedStorage::AREA_JOBS, 'sibling:' . $rename['build'], 'json' ) ) );
+					if ( ! empty( $state['late_files'] ) ) {
+						$job->metrics['package_late_files'] = 'Late package files were preserved in protected storage.';
+					}
+					$jobs->save( $job );
+				}
+				// Remembered for the job: an undo counts the files of these folders as put back.
+				$job->metrics['switched_packages'] = array_column( $state['renames'], 'target' );
+				$jobs->save( $job );
+				$state['phase'] = 'done';
+				$this->save( $state );
+				return 'done';
+			}
+			if ( 'verified' === $state['phase'] ) {
+				$this->recheck = function () use ( $state, $job, $jobs, $context ): void {
+					try {
+						$this->recheck( $state, $job, $jobs, $context );
+					} catch ( SourceChanged $error ) {
+						$state['phase'] = 'aborted';
+						$state['error'] = FailureDetails::clean( $error->getMessage() );
+						$this->save( $state );
+						throw $error;
+					}
+				};
+				return 'ready';
+			}
+			foreach ( $state['renames'] as $rename ) {
+				if ( $rename['install'] && null === $this->site->fs()->stat( $this->absolute( $rename['build'] ) ) ) {
+					$storage = $this->site->storage();
+					$marker  = $storage->path( ProtectedStorage::AREA_JOBS, $storage->name( ProtectedStorage::AREA_JOBS, 'sibling:' . $rename['build'], 'json' ) );
+					$storage->write_json( $marker, array( 'created_at' => (int) $this->site->fs_clock()->now() ) );
+				}
+			}
+			foreach ( $state['directories'] as $path ) {
+				if ( isset( $state['made'][ $path ] ) ) {
+					continue;
+				}
+				foreach ( $state['renames'] as $rename ) {
+					if ( Packages::of( $path ) !== $rename['target'] || ! $rename['install'] ) {
+						continue;
+					}
+					$this->pause();
+					$this->site->fs()->mkdir_p( $this->build_path( $path, $state ) );
+					$state['made'][ $path ] = true;
+					$this->budget->charge( 1 );
+				}
+			}
+			foreach ( $state['files'] as $path => $entry ) {
+				if ( isset( $state['built'][ $path ] ) ) {
+					continue;
+				}
+				$this->pause();
+				$target = $this->build_path( $path, $state );
+				$fs     = $this->site->fs();
+				$fs->mkdir_p( dirname( $target ) );
+				$payload = $entry['payload'];
+				$size    = (int) $payload['size'];
+				$source  = $entry['local'] ? $this->absolute( $path ) : '';
+				$adapter = $this->adapter;
+				if ( $entry['local'] && '' === $payload['hash'] ) {
+					while ( $state['offset'] < $size ) {
+						$this->pause();
+						$bytes = $fs->read( $source, $state['offset'], min( $this->policy->chunk_bytes(), $size - $state['offset'] ) );
+						$fs->write_at( $target, $state['offset'], $bytes );
+						$state['offset'] += strlen( $bytes );
+						$this->budget->charge( max( 1, strlen( $bytes ) ) );
+					}
+					$fs->truncate( $target, $size );
+					$state['offset'] = 0;
+				} elseif ( $size <= $this->policy->chunk_bytes() ) {
+					// One chunk or less: copied whole with no state file, a retry simply starts the file again.
+					$hash = $this->copier->copy_single_chunk(
+						static function ( int $offset, int $length ) use ( $entry, $source, $fs, $adapter, $payload ): string {
+							return $entry['local'] ? $fs->read( $source, $offset, $length ) : $adapter->package_bytes( $payload, $offset, $length );
+						},
+						$size,
+						$target
+					);
+					if ( $hash !== $payload['hash'] ) {
+						throw new SourceChanged( 'A package file changed during preparation.' );
+					}
+				} else {
+					$hash = $this->copier->copy_bounded(
+						static function ( int $offset, int $length ) use ( $entry, $source, $fs, $adapter, $payload ): string {
+							return $entry['local'] ? $fs->read( $source, $offset, $length ) : $adapter->package_bytes( $payload, $offset, $length );
+						},
+						$size,
+						$target,
+						'package:' . $job->operation_id . ':' . $path
+					);
+					if ( $hash !== $payload['hash'] ) {
+						throw new SourceChanged( 'A package file changed during preparation.' );
+					}
+				}
+				$fs->settle( $target );
+				if ( $entry['local'] ) {
+					$mode = fileperms( $source ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fileperms -- Preserve contained destination file permissions.
+					if ( false === $mode || ! chmod( $target, $mode & 0777 ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Local build must retain destination permissions.
+						throw new \RuntimeException( 'Cannot preserve destination file permissions.' );
+					}
+				}
+				$state['built'][ $path ] = true;
+				$this->budget->charge( 1 );
+			}
+			// An independent, resumable read of every completed file before any rename.
+			foreach ( $state['files'] as $path => $entry ) {
+				if ( isset( $state['verified'][ $path ] ) ) {
+					continue;
+				}
+				$target = $this->build_path( $path, $state );
+				$size   = (int) $entry['payload']['size'];
+				$stat   = $this->site->fs()->stat( $target );
+				if ( null === $stat || ! $stat->is_file() || $stat->size() !== $size ) {
+					throw new SourceChanged( 'A completed package file is missing or has changed size.' );
+				}
+				if ( $entry['local'] && '' === $entry['payload']['hash'] ) {
+					$state['verified'][ $path ] = true;
+					continue;
+				}
+				while ( array() === $state['hashes'] || $state['offset'] < $size ) {
+					$this->pause();
+					$length            = min( $this->policy->chunk_bytes(), $size - $state['offset'] );
+					$bytes             = $this->site->fs()->read( $target, $state['offset'], $length );
+					$state['hashes'][] = ContentHash::chunk( $bytes );
+					$state['offset']  += $length;
+					$this->budget->charge( max( 1, $length ) );
+				}
+				if ( ContentHash::of_chunks( $state['hashes'] ) !== $entry['payload']['hash'] ) {
+					throw new SourceChanged( 'A completed package file failed verification.' );
+				}
+				$state['hashes']            = array();
+				$state['offset']            = 0;
+				$state['verified'][ $path ] = true;
+			}
+			$state['phase'] = 'verified';
+			$this->save( $state );
+			// Never switch in a request that also built or verified bytes.
+			return 'waiting';
+		} catch ( IncompleteWork $e ) {
+			$this->save( $state );
+			return 'waiting';
+		} catch ( \Exception $e ) {
+			if ( null !== $state && 'switched' === $state['phase'] ) {
+				$job->metrics['package_cleanup_retry_admin'] = FailureDetails::clean( $e->getMessage() );
+				$jobs->save( $job );
+				return 'done';
+			}
+			$resumed = false;
+			try {
+				( new PackageJournal( $this->site, $this->journal ) )->locked(
+					function () use ( &$state, &$resumed, $e ): void {
+						$pending = $this->site->storage()->read_json( $this->journal );
+						if ( null !== $pending && in_array( $pending['phase'] ?? '', array( 'switching', 'rollback' ), true ) ) {
+							throw $e;
+						}
+						if ( null !== $pending && 'switched' === ( $pending['phase'] ?? '' ) && null !== $state && 'switched' !== $state['phase'] ) {
+							$resumed        = true;
+							$state['phase'] = 'switched';
+							$this->save( $state );
+							return;
+						}
+						if ( null !== $state && 'switched' !== $state['phase'] ) {
+							$state['phase'] = 'aborted';
+							$state['error'] = FailureDetails::clean( $e->getMessage() );
+							$this->save( $state );
+							foreach ( $state['renames'] as $rename ) {
+								$this->remove_tree( $rename['build'] );
+							}
+						}
+					}
+				);
+			} catch ( IncompleteWork $pause ) {
+				return 'waiting';
+			}
+			if ( $resumed ) {
+				return 'waiting';
+			}
+			$job->error = 'package_preparation_failed';
+			FailureDetails::record( $job, $e, ( function_exists( '__' ) ? __( 'The plugin or theme changes could not be prepared. Please try again.', 'stagebridge' ) : 'The plugin or theme changes could not be prepared. Please try again.' ), $e instanceof \StageBridge\Recovery\DatabaseFailure ? $e->detail() : '' );
+			foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+				if ( ! in_array( $item->type, array( FileAdapter::TYPE, 'plugin_state', 'theme_state' ), true ) ) {
+					continue;
+				}
+				if ( FileAdapter::TYPE === $item->type ) {
+					$key  = $item->plan_string( 'destination_key' ) ?? $item->plan_string( 'source_key' );
+					$path = null === $key ? null : $this->adapter->path_of( $key );
+					if ( null === $path || ! in_array( Packages::kind( Packages::of( $path ) ), array( Packages::PLUGIN, Packages::THEME ), true ) || ( null !== $state && ! in_array( Packages::of( $path ), array_column( $state['renames'], 'target' ), true ) ) ) {
+						continue;
+					}
+				}
+				// Hold activation too: no package is activated after a failed build/switch.
+				$item->status                  = ItemStatus::FAILED;
+				$item->error                   = 'package_preparation_failed';
+				$item->result['error_message'] = FailureDetails::for_person( $job );
+				$item->result['user_facing']   = true;
+				$jobs->save_item( $item );
+			}
+			return 'done';
+		}
+	}
+
+	/**
+	 * Done paths as a keyed set. A list saved by an earlier version is accepted so a resume across an upgrade works.
+	 *
+	 * @param array<int|string,mixed> $paths Keyed set or old list.
+	 * @return array<string,mixed>
+	 */
+	private static function as_set( array $paths ): array {
+		if ( array() === $paths || array_keys( $paths ) !== range( 0, count( $paths ) - 1 ) ) {
+			return $paths;
+		}
+		return array_fill_keys( array_map( 'strval', $paths ), true );
+	}
+
+	/**
+	 * Last operation in a step request. Its caller must return immediately.
+	 *
+	 * @throws \RuntimeException When a switch cannot complete or roll back.
+	 */
+	public function switch_packages(): void {
+		/**
+		 * State read from protected storage.
+		 *
+		 * @var State $state
+		 */
+		$state = $this->site->storage()->read_json( $this->file );
+		/** Expanded immutable inventory.
+		 *
+		 * @var State $state
+		 */
+		$state = PackageCleanup::expand( $this->site, $state );
+		if ( null !== self::$response_factory ) {
+			self::$response = ( self::$response_factory )();
+		}
+		try {
+			( new PackageJournal( $this->site, $this->journal ) )->start( $state['renames'], $this->recheck );
+		} catch ( IncompleteWork $e ) {
+			// Final destination carries are resumable before the first rename.
+			return;
+		} catch ( \RuntimeException $e ) {
+			$receipt = $this->site->storage()->read_json( $this->journal );
+			if ( null === $receipt && $e instanceof SourceChanged ) {
+				return;
+			}
+			if ( null === $receipt ) {
+				throw $e;
+			}
+			if ( 'rolled_back' !== ( $receipt['phase'] ?? '' ) ) {
+				throw $e;
+			}
+			// Return immediately. The next step records the failed job from this receipt.
+		}
+	}
+
+	// phpcs:disable Squiz.Commenting.FunctionCommentThrowTag.WrongNumber -- Adapter hashing can also pause planning with IncompleteWork.
+	/**
+	 * Snapshot desired files and capture replaced bytes before building.
+	 *
+	 * @param Job           $job Job.
+	 * @param JobStore      $jobs Items.
+	 * @param RecoveryStore $recovery Recovery payloads.
+	 * @param SyncContext   $context Sites.
+	 * @return State
+	 * @throws UnsafePath When a package path is unsafe.
+	 * @throws SourceChanged When reviewed bytes changed.
+	 * @throws IncompleteWork When a planned file hash needs another request.
+	 */
+	private function plan( Job $job, JobStore $jobs, RecoveryStore $recovery, SyncContext $context ): array {
+		// phpcs:enable Squiz.Commenting.FunctionCommentThrowTag.WrongNumber
+		$state   = array(
+			'phase'       => 'inventory',
+			'renames'     => array(),
+			'files'       => array(),
+			'built'       => array(),
+			'verified'    => array(),
+			'hashes'      => array(),
+			'offset'      => 0,
+			'before'      => array(),
+			'captured'    => array(),
+			'error'       => '',
+			'pending'     => array(),
+			'deleted'     => array(),
+			'directories' => array(),
+			'made'        => array(),
+		);
+		$changes = array();
+		$undo    = Rollback::JOB_TYPE === $job->job_type;
+		foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+			if ( FileAdapter::TYPE !== $item->type || ! in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::DELETE ), true ) ) {
+				continue;
+			}
+			$key  = $item->plan_string( 'destination_key' ) ?? $item->plan_string( 'source_key' );
+			$path = null === $key ? null : $this->adapter->path_of( $key );
+			if ( null === $path ) {
+				continue;
+			}
+			$package = Packages::of( $path );
+			if ( ! in_array( Packages::kind( $package ), array( Packages::PLUGIN, Packages::THEME ), true ) ) {
+				continue;
+			}
+			if ( null !== $this->site->exclusions()->reason( $path, false ) ) {
+				throw new UnsafePath( 'An excluded package cannot be switched.' );
+			}
+			$current  = $this->adapter->fingerprint( FileAdapter::key_for( $path ) );
+			$expected = $item->plan_string( $undo ? 'current_fingerprint' : 'destination_fingerprint' );
+			if ( $current !== $expected ) {
+				throw new SourceChanged( 'The destination package changed after review.' );
+			}
+			$payload = null;
+			$target  = $item->plan_string( $undo ? 'checkpoint_fingerprint' : 'source_fingerprint' );
+			if ( null !== $target ) {
+				if ( $undo ) {
+					$copy    = $recovery->load( (string) $item->plan_string( 'checkpoint_ref' ) );
+					$payload = $copy['payload'];
+					$plain   = $payload;
+					unset( $plain[ Executor::RECOVERY_MATERIAL ] );
+					if ( $copy['uuid'] !== $item->uuid || Fingerprint::of( $plain ) !== $target ) {
+						throw new SourceChanged( 'The package checkpoint failed verification.' );
+					}
+				} else {
+					$source  = $context->source()->adapter( FileAdapter::TYPE );
+					$payload = $source->export( (string) $item->plan_string( 'source_key' ) );
+					if ( Fingerprint::of( $payload ) !== $target ) {
+						throw new SourceChanged( 'The source package changed after review.' );
+					}
+				}
+			}
+			$changes[ $package ][ $path ] = array(
+				'item'    => $item,
+				'payload' => $payload,
+			);
+		}
+		foreach ( $jobs->items( $job->id ) as $item ) {
+			if ( FileAdapter::TYPE !== $item->type || ! in_array( $item->status, array( ItemStatus::CONFLICT, ItemStatus::FAILED, ItemStatus::SKIPPED ), true ) ) {
+				continue;
+			}
+			$key  = $item->plan_string( 'destination_key' ) ?? $item->plan_string( 'source_key' );
+			$path = null === $key ? null : $this->adapter->path_of( $key );
+			if ( null !== $path && isset( $changes[ Packages::of( $path ) ] ) && ( ItemStatus::SKIPPED !== $item->status || Rollback::SKIP === $item->plan_string( 'resolution' ) ) ) {
+				throw new SourceChanged( 'A package has unresolved or skipped changes and cannot be switched partially.' );
+			}
+		}
+		foreach ( $changes as $package => $files ) {
+			$state['pending'][] = $package;
+			foreach ( $files as $path => $change ) {
+				if ( null === $change['payload'] ) {
+					$state['deleted'][] = $path;
+				} else {
+					$state['files'][ $path ] = array(
+						'payload' => $change['payload'],
+						'local'   => false,
+					);
+				}
+			}
+			$id                 = substr( hash( 'sha256', $job->operation_id . ':' . $package ), 0, 32 );
+			$state['renames'][] = array(
+				'target'  => $package,
+				'build'   => dirname( $package ) . '/.sb-build-' . $id,
+				'old'     => dirname( $package ) . '/.sb-old-' . $id,
+				'existed' => null !== $this->site->fs()->stat( $this->absolute( $package ) ),
+				'install' => count(
+					array_filter(
+						array_keys( $state['files'] ),
+						static function ( string $path ) use ( $package ): bool {
+							return Packages::of( $path ) === $package; }
+					)
+				) > 0,
+			);
+		}
+		return $state;
+	}
+
+	/**
+	 * Enumerate and fingerprint the old package one entry at a time. The queue
+	 * survives a request ending while a large file is still being hashed.
+	 *
+	 * @param array<string,mixed> $state Transaction.
+	 * @phpstan-param State $state
+	 * @throws UnsafePath When a package contains excluded or special files.
+	 */
+	private function inventory( array &$state ): void {
+		$fs = $this->site->fs();
+		while ( array() !== $state['pending'] ) {
+			$this->pause();
+			$path     = $state['pending'][ count( $state['pending'] ) - 1 ];
+			$absolute = $this->absolute( $path );
+			$stat     = $fs->stat( $absolute );
+			if ( null !== $stat && $stat->is_file() ) {
+				$payload                  = null !== $this->site->exclusions()->reason( $path, false ) ? $this->local_payload( $path, $state ) : $this->adapter->export( FileAdapter::key_for( $path ) );
+				$state['before'][ $path ] = $payload + array( 'retire_signature' => $stat->signature() );
+				if ( ! isset( $state['files'][ $path ] ) && ! in_array( $path, $state['deleted'], true ) ) {
+					$state['files'][ $path ] = array(
+						'payload' => $payload,
+						'local'   => true,
+					);
+				}
+			} elseif ( null !== $stat && ! $stat->is_dir() ) {
+				throw new UnsafePath( 'A package contains a non-regular file.' );
+			}
+			array_pop( $state['pending'] );
+			if ( null !== $stat && $stat->is_dir() ) {
+				$state['directories'][] = $path;
+				foreach ( $fs->list_dir( $absolute ) as $name ) {
+					$state['pending'][] = PathGuard::normalize( $path . '/' . $name );
+				}
+			}
+			$this->budget->charge( 1 );
+		}
+		foreach ( $state['renames'] as &$rename ) {
+			$rename['install'] = false;
+			foreach ( array_keys( $state['files'] ) as $path ) {
+				if ( Packages::of( $path ) === $rename['target'] ) {
+					$rename['install'] = true;
+					break;
+				}
+			}
+		}
+		unset( $rename );
+	}
+
+	/**
+	 * Hash excluded destination data locally without exposing it to sync adapters.
+	 *
+	 * @param string              $path Destination path.
+	 * @param array<string,mixed> $state Resumable hash cursor.
+	 * @return array<string,mixed>
+	 * @phpstan-param State $state
+	 * @throws SourceChanged When destination data disappears.
+	 */
+	private function local_payload( string $path, array &$state ): array {
+		$stat = $this->site->fs()->stat( $this->absolute( $path ) );
+		if ( null === $stat || ! $stat->is_file() ) {
+			throw new SourceChanged( 'Destination data disappeared during preparation.' );
+		}
+		$payload         = array(
+			'path'      => $path,
+			'size'      => $stat->size(),
+			'hash'      => '',
+			'package'   => Packages::of( $path ),
+			'signature' => $stat->signature(),
+		);
+		$state['hashes'] = array();
+		$state['offset'] = 0;
+		unset( $state['hash_path'] );
+		return $payload;
+	}
+
+	/**
+	 * Refuse before any build or recovery bytes are written.
+	 *
+	 * @param array<string,mixed> $state Complete inventory.
+	 * @phpstan-param State $state
+	 * @throws PackageFailure When there is insufficient disk space.
+	 */
+	private function preflight( array $state ): void {
+		$needed = 0;
+		foreach ( $state['files'] as $entry ) {
+			$needed += (int) $entry['payload']['size'];
+		}
+		$recovery_bytes = 0;
+		foreach ( $state['before'] as $path => $payload ) {
+			if ( isset( $state['files'][ $path ] ) && $state['files'][ $path ]['local'] ) {
+				continue;
+			}
+			$needed         += (int) $payload['size'];
+			$recovery_bytes += (int) $payload['size'];
+		}
+		foreach ( $state['renames'] as $rename ) {
+			$free = $this->site->fs()->free_space( dirname( $this->absolute( $rename['target'] ) ) );
+			if ( null !== $free && $free < $needed + ProtectedStorage::DISK_MARGIN ) {
+				throw new PackageFailure( function_exists( '__' ) ? __( 'Not enough free disk space to build the complete packages and keep their recovery copies.', 'stagebridge' ) : 'Not enough free disk space to build the complete packages and keep their recovery copies.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped by the caller.
+			}
+		}
+		$free  = $this->site->fs()->free_space( $this->site->storage()->base() );
+		$quota = $this->site->storage()->quota();
+		if ( ( null !== $free && $free < $needed + ProtectedStorage::DISK_MARGIN ) || ( $quota > 0 && $this->site->storage()->used() + $recovery_bytes > $quota ) ) {
+			throw new PackageFailure( function_exists( '__' ) ? __( 'Not enough free disk space to build the complete packages and keep their recovery copies.', 'stagebridge' ) : 'Not enough free disk space to build the complete packages and keep their recovery copies.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the caller.
+		}
+	}
+
+	/**
+	 * Capture all old bytes within the same resumable request budget as builds.
+	 *
+	 * @param array<string,mixed> $state Saved state.
+	 * @phpstan-param State $state
+	 * @param Job                 $job Job.
+	 * @param JobStore            $jobs Items.
+	 * @param RecoveryStore       $recovery Recovery payloads.
+	 */
+	private function capture( array &$state, Job $job, JobStore $jobs, RecoveryStore $recovery ): void {
+		$items = array();
+		foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+			if ( FileAdapter::TYPE === $item->type ) {
+				$key  = $item->plan_string( 'destination_key' ) ?? $item->plan_string( 'source_key' );
+				$path = null === $key ? null : $this->adapter->path_of( $key );
+				if ( null !== $path ) {
+					$items[ $path ] = $item;
+				}
+			}
+		}
+		foreach ( $state['before'] as $path => $payload ) {
+			unset( $payload['retire_signature'] );
+			if ( ( isset( $state['files'][ $path ] ) && $state['files'][ $path ]['local'] ) || isset( $state['captured'][ $path ] ) ) {
+				continue;
+			}
+			$this->pause();
+			$item                                   = $items[ $path ] ?? null;
+			$operation                              = null === $item ? $job->operation_id : $item->operation_id;
+			$payload[ Executor::RECOVERY_MATERIAL ] = $this->adapter->preserve( FileAdapter::key_for( $path ), $operation, true );
+			if ( null !== $item && ! isset( $item->result['recovery_ref'] ) ) {
+				$item->result['recovery_ref'] = $recovery->capture( $operation, $item->type, $item->uuid, $payload );
+				$jobs->save_item( $item );
+			}
+			$state['captured'][ $path ] = true;
+			$this->budget->charge( 1 );
+		}
+	}
+
+	/**
+	 * Recheck reviewed sources and the full destination snapshot before switching.
+	 *
+	 * @param array<string,mixed> $state Transaction.
+	 * @phpstan-param State $state
+	 * @param Job                 $job Job.
+	 * @param JobStore            $jobs Items.
+	 * @param SyncContext         $context Sites.
+	 * @throws SourceChanged When reviewed material changed during preparation.
+	 * @throws \RuntimeException When credential permissions cannot be preserved.
+	 */
+	private function recheck( array $state, Job $job, JobStore $jobs, SyncContext $context ): void {
+		foreach ( $state['renames'] as $rename ) {
+			$actual   = $this->check_tree( $rename['target'] );
+			$expected = array_values(
+				array_filter(
+					array_keys( $state['before'] ),
+					static function ( string $path ) use ( $rename ): bool {
+						return Packages::of( $path ) === $rename['target'];
+					}
+				)
+			);
+			foreach ( $expected as $path ) {
+				if ( Exclusions::SECRET === Exclusions::defaults()->reason( $path, false ) && null === $this->site->fs()->stat( $this->absolute( $path ) ) ) {
+					$build = $this->build_path( $path, $state );
+					if ( null !== $this->site->fs()->stat( $build ) ) {
+						$this->site->fs()->delete( $build );
+					}
+				}
+			}
+			foreach ( $actual as $path ) {
+				if ( Exclusions::SECRET !== Exclusions::defaults()->reason( $path, false ) ) {
+					continue;
+				}
+				$fs     = $this->site->fs();
+				$source = $this->absolute( $path );
+				$stat   = $fs->stat( $source );
+				if ( null === $stat ) {
+					throw new SourceChanged( 'Destination secret disappeared during preparation.' );
+				}
+				$build   = $this->build_path( $path, $state );
+				$storage = $this->site->storage();
+				$marker  = $storage->path( ProtectedStorage::AREA_JOBS, $storage->name( ProtectedStorage::AREA_JOBS, 'carried:' . basename( $this->journal ) . ':' . $path, 'json' ) );
+				$carried = $storage->read_json( $marker );
+				$built   = $fs->stat( $build );
+				if ( null !== $built && ( $carried['source_signature'] ?? null ) === $stat->signature() && ( $carried['signature'] ?? null ) === $built->signature() ) {
+					continue;
+				}
+				$fs->mkdir_p( dirname( $build ) );
+				$this->copier->copy_bounded(
+					static function ( int $offset, int $length ) use ( $fs, $source ): string {
+						return $fs->read( $source, $offset, $length );
+					},
+					$stat->size(),
+					$build,
+					'secret:' . $job->operation_id . ':' . $path . ':' . hash( 'sha256', implode( ':', $stat->signature() ) )
+				);
+				if ( null === $fs->stat( $source ) || $fs->stat( $source )->signature() !== $stat->signature() ) {
+					throw new SourceChanged( 'Destination secret changed while being carried.' );
+				}
+				$mode = fileperms( $source ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fileperms -- Retain destination credential permissions.
+				if ( false === $mode || ! chmod( $build, $mode & 0777 ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Retain destination credential permissions.
+					throw new \RuntimeException( 'Cannot preserve destination credential permissions.' );
+				}
+				$storage->write_json(
+					$marker,
+					array(
+						'signature'        => $fs->stat( $build )->signature(),
+						'source_signature' => $stat->signature(),
+					)
+				);
+				$storage->expire_after( $marker, $this->site->retention() );
+			}
+			$nonsecret = static function ( string $path ): bool {
+				return Exclusions::SECRET !== Exclusions::defaults()->reason( $path, false );
+			};
+			$actual    = array_values( array_filter( $actual, $nonsecret ) );
+			$expected  = array_values( array_filter( $expected, $nonsecret ) );
+			sort( $actual );
+			sort( $expected );
+			if ( $actual !== $expected ) {
+				throw new SourceChanged( 'Files were added or removed from the destination package during preparation.' );
+			}
+		}
+		foreach ( $state['before'] as $path => $payload ) {
+			unset( $payload['retire_signature'] );
+			if ( null !== $this->site->exclusions()->reason( $path, false ) ) {
+				continue;
+			}
+			$stat    = $this->site->fs()->stat( $this->absolute( $path ) );
+			$changed = isset( $payload['signature'] ) ? null === $stat || $stat->signature() !== $payload['signature'] : $this->adapter->fingerprint( FileAdapter::key_for( $path ) ) !== Fingerprint::of( $payload );
+			if ( $changed ) {
+				throw new SourceChanged( 'The destination package changed during preparation.' );
+			}
+		}
+		$undo = Rollback::JOB_TYPE === $job->job_type;
+		foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+			if ( FileAdapter::TYPE !== $item->type ) {
+				continue;
+			}
+			$key  = $item->plan_string( 'destination_key' ) ?? $item->plan_string( 'source_key' );
+			$path = null === $key ? null : $this->adapter->path_of( $key );
+			if ( null === $path || ! in_array( Packages::of( $path ), array_column( $state['renames'], 'target' ), true ) ) {
+				continue;
+			}
+			if ( $this->adapter->fingerprint( FileAdapter::key_for( $path ) ) !== $item->plan_string( $undo ? 'current_fingerprint' : 'destination_fingerprint' ) ) {
+				throw new SourceChanged( 'The destination package changed after review.' );
+			}
+		}
+		if ( $undo ) {
+			return;
+		}
+		$source = $context->source()->adapter( FileAdapter::TYPE );
+		foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+			if ( FileAdapter::TYPE !== $item->type ) {
+				continue;
+			}
+			$key = $item->plan_string( 'source_key' ) ?? $context->source()->identities()->local_key_for( $item->uuid );
+			$now = null === $key ? null : $source->fingerprint( $key );
+			if ( $now !== $item->plan_string( 'source_fingerprint' ) ) {
+				throw new SourceChanged( 'The source package changed during preparation.' );
+			}
+		}
+	}
+
+	/**
+	 * Refuse a replacement that would implicitly remove excluded local material.
+	 *
+	 * @param string $path Package path.
+	 * @return list<string> Files actually present, including destination only arrivals.
+	 * @throws UnsafePath When a package contains excluded or unsafe material.
+	 */
+	private function check_tree( string $path ): array {
+		$absolute = $this->absolute( $path );
+		$stat     = $this->site->fs()->stat( $absolute );
+		if ( null === $stat ) {
+			return array();
+		}
+		$files = array();
+		if ( $stat->is_dir() ) {
+			foreach ( $this->site->fs()->list_dir( $absolute ) as $name ) {
+				$files = array_merge( $files, $this->check_tree( $path . '/' . $name ) );
+			}
+		} elseif ( $stat->is_file() ) {
+			$files[] = $path;
+		} else {
+			throw new UnsafePath( 'A package contains a non-regular file.' );
+		}
+		return $files;
+	}
+
+	/**
+	 * Resolve a file in its hidden build.
+	 *
+	 * @param string              $path Portable path.
+	 * @param array<string,mixed> $state Transaction.
+	 * @phpstan-param State $state
+	 * @throws UnsafePath When a file has no package build.
+	 */
+	private function build_path( string $path, array $state ): string {
+		foreach ( $state['renames'] as $rename ) {
+			if ( Packages::of( $path ) === $rename['target'] ) {
+				return $this->absolute( $rename['build'] . substr( $path, strlen( $rename['target'] ) ) );
+			}
+		}
+		throw new UnsafePath( 'A file has no package build.' );
+	}
+
+	/**
+	 * Containment on every read, write, rename and deletion.
+	 *
+	 * @param string $path Portable path.
+	 */
+	private function absolute( string $path ): string {
+		return $this->site->locations()->absolute( PathGuard::normalize( $path ), $this->site->fs() );
+	}
+
+	/**
+	 * Refuse to delete data that arrived or changed after the final recheck.
+	 *
+	 * @param string              $path Old path.
+	 * @param string              $target Original destination path.
+	 * @param array<string,mixed> $state Preparation inventory and hash cursor.
+	 * @phpstan-param State $state
+	 * @throws UnsafePath When retired material is not regular.
+	 * @throws SourceChanged When a directory receives another late arrival.
+	 */
+	private function remove_old_tree( string $path, string $target, array &$state ): void {
+		$this->pause();
+		$fs       = $this->site->fs();
+		$absolute = $this->absolute( $path );
+		$stat     = $fs->stat( $absolute );
+		if ( null === $stat ) {
+			return;
+		}
+		if ( $stat->is_dir() ) {
+			foreach ( $fs->list_dir( $absolute ) as $name ) {
+				$this->remove_old_tree( $path . '/' . $name, $target . '/' . $name, $state );
+			}
+			if ( ! $fs->remove_empty_dir( $absolute ) ) {
+				throw new SourceChanged( 'New destination data remains in the old package folder; keep it for recovery.' );
+			}
+		} elseif ( $stat->is_file() ) {
+
+			$kept = PackageCleanup::retire(
+				$this->site,
+				$path,
+				$target,
+				$this->journal,
+				$state['before'],
+				function ( int $bytes ): void {
+					$this->pause();
+					$this->budget->charge( $bytes );
+				},
+				$this->policy->chunk_bytes()
+			);
+			if ( $kept ) {
+				$state['late_files'] = true;
+				$this->save( $state );
+			}
+		} else {
+			throw new UnsafePath( 'A retired package contains a non-regular file.' );
+		}
+		$this->budget->charge( 1 );
+	}
+
+	/**
+	 * Budgeted old folder removal; no symlinks are traversed.
+	 *
+	 * @param string $path Portable path.
+	 * @throws \RuntimeException When the old directory cannot be removed.
+	 */
+	private function remove_tree( string $path ): void {
+		$this->pause();
+		$absolute = $this->absolute( $path );
+		$fs       = $this->site->fs();
+		$stat     = $fs->stat( $absolute );
+		if ( null === $stat ) {
+			return;
+		}
+		if ( $stat->is_dir() ) {
+			foreach ( $fs->list_dir( $absolute ) as $name ) {
+				$this->remove_tree( $path . '/' . $name );
+			}
+			if ( ! $fs->remove_empty_dir( $absolute ) ) {
+				throw new \RuntimeException( 'Cannot remove the old package directory.' );
+			}
+		} else {
+			$fs->delete( $absolute );
+		}
+		$this->budget->charge( 1 );
+	}
+
+	/**
+	 * Stop before the next unit of work, allowing progress on every request.
+	 *
+	 * @throws IncompleteWork When the budget is spent.
+	 */
+	private function pause(): void {
+		if ( $this->budget->charged() > 0 && $this->budget->exhausted() ) {
+			throw new IncompleteWork( 'package', array() );
+		}
+	}
+
+	/**
+	 * Persist progress before returning or doing another unit of work.
+	 *
+	 * @param array<string,mixed> $state Transaction.
+	 * @phpstan-param State $state
+	 */
+	private function save( array $state ): void {
+		$storage              = $this->site->storage();
+		$state['journal']     = basename( $this->journal );
+		$state['chunk_bytes'] = $this->policy->chunk_bytes();
+		$state['expires_at']  = (int) $this->site->fs_clock()->now() + 86400;
+		if ( 'inventory' !== $state['phase'] ) {
+			$map  = $storage->path( ProtectedStorage::AREA_JOBS, $storage->name( ProtectedStorage::AREA_JOBS, 'package-map:' . basename( $this->file ), 'json' ) );
+			$keys = array( 'files', 'before', 'directories', 'renames', 'deleted' );
+			if ( null === $storage->size( $map ) ) {
+				$storage->write_json( $map, array_intersect_key( $state, array_flip( $keys ) ) );
+			}
+			$state        = array_diff_key( $state, array_flip( $keys ) );
+			$state['map'] = basename( $map );
+		}
+		$storage->write_json( $this->file, $state );
+	}
+}
