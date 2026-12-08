@@ -62,13 +62,6 @@ final class SafetyProfile {
 	 * @return array<string, mixed>
 	 */
 	public static function settings( StagingTarget $target, string $live_url ): array {
-		/**
-		 * Filters hosts the staging site may still send POST requests to, such as a licence server.
-		 *
-		 * @param string[] $hosts Host names. Subdomains of a listed host are allowed too.
-		 */
-		$allowed = (array) apply_filters( 'stagebridge_staging_allowed_hosts', array() );
-
 		return array(
 			'pair_uuid'           => $target->pair_uuid(),
 			'live_url'            => $live_url,
@@ -77,9 +70,26 @@ final class SafetyProfile {
 			'email_redirect'      => $target->email_redirect(),
 			'http_auth_user'      => $target->http_auth_user(),
 			'http_auth_hash'      => '' === $target->http_auth_password() ? '' : password_hash( $target->http_auth_password(), PASSWORD_DEFAULT ),
-			'allowed_hosts'       => array_values( array_filter( array_map( 'strval', $allowed ) ) ),
+			'allowed_hosts'       => self::allowed_hosts(),
 			'allowed_live_routes' => self::allowed_live_routes(),
 		);
+	}
+
+	/**
+	 * Hosts the staging site may still send POST requests to, as live's filter lists them now.
+	 *
+	 * Read when staging is made and again by StagingCompanions, so a staging site follows live.
+	 *
+	 * @return string[]
+	 */
+	public static function allowed_hosts(): array {
+		/**
+		 * Filters hosts the staging site may still send POST requests to, such as a licence server.
+		 *
+		 * @param string[] $hosts Host names. Subdomains of a listed host are allowed too.
+		 */
+		$allowed = (array) apply_filters( 'stagebridge_staging_allowed_hosts', array() );
+		return array_values( array_unique( array_filter( array_map( 'strval', $allowed ) ) ) );
 	}
 
 	/**

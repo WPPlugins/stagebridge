@@ -295,7 +295,7 @@ final class DatabaseDetector {
 			}
 		}
 		if ( ! $ok ) {
-			throw new StagingFailure( __( 'Your hosting refused to create the staging database. Open Advanced and choose this database with a table prefix, or create the database in your hosting panel and enter it there.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+			throw new StagingFailure( __( 'Your hosting refused to create the staging database. Open “Change where and how staging is made”, then “Choose the database yourself”, and pick “This database with its own tables”. Or create the database in your hosting panel and enter it there.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
 		}
 	}
 

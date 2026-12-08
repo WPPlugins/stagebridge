@@ -7,6 +7,8 @@
 
 namespace StageBridge\WordPress;
 
+use StageBridge\Elementor\Elementor;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -432,6 +434,7 @@ final class ContentPolicy {
 		'rank_math_sitemap_cache_files', // Rank Math: index of its generated sitemap cache files, Helper::option( 'sitemap_cache_files' ) (decided for Daniel on 2026-11-26).
 		'elementor_controls_usage', // Elementor: its usage counter (decided for Daniel on 2026-11-26).
 		'elementor_pro_setup_panel_promotion_assets_data', // Elementor Pro: cached promotion data (decided for Daniel on 2026-11-26).
+		Elementor::PRO_CONDITIONS_OPTION, // Elementor Pro: its display conditions cache, rebuilt on each site from that site's own templates (decided for Daniel on 2026-12-08). The Elementor module also keeps it per site.
 	);
 
 	/**

@@ -367,7 +367,7 @@ final class Store {
 				return;
 			}
 		}
-		throw new \RuntimeException( function_exists( '__' ) ? __( 'The restore point damage could not be recorded.', 'stagebridge' ) : 'The restore point damage could not be recorded.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail, escaped by its consumer.
+		throw new \RuntimeException( function_exists( '__' ) ? __( 'The damage to the full backup could not be recorded.', 'stagebridge' ) : 'The damage to the full backup could not be recorded.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail, escaped by its consumer.
 	}
 	/**
 	 * Reader.

@@ -608,7 +608,7 @@ final class RecoveryService {
 				}
 			}
 			if ( null === $listed ) {
-				throw new Refusal( __( 'This checkpoint does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+				throw new Refusal( __( 'This safety copy does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 			}
 			return array(
 				'checkpoints'       => array( $listed ),
@@ -853,7 +853,7 @@ final class RecoveryService {
 	private function folder_checkpoint( Job $update ): array {
 		$state = $this->deployments->staging_undo_state( $update );
 		if ( 'none' === $state ) {
-			throw new Refusal( __( 'This checkpoint does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This safety copy does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		return array(
 			'checkpoint' => self::checkpoint_row( $update, self::folder_row( $update, $this->folder_expiry( $update ) ) ),
@@ -949,7 +949,7 @@ final class RecoveryService {
 		if ( 'expired' === $state ) {
 			return __( 'The backup of this update is no longer kept, so it cannot be undone.', 'stagebridge' );
 		}
-		return __( 'This checkpoint does not exist or has expired.', 'stagebridge' );
+		return __( 'This safety copy does not exist or has expired.', 'stagebridge' );
 	}
 
 	/**
@@ -998,7 +998,7 @@ final class RecoveryService {
 		} catch ( CorruptRecoveryCopy $e ) {
 			throw new Refusal( __( 'This undo cannot be approved because its kept copy is missing or has expired.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		} catch ( \InvalidArgumentException $e ) {
-			throw new Refusal( __( 'Choose resources from this checkpoint.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'Choose items from this safety copy.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 	}
 
@@ -1020,7 +1020,7 @@ final class RecoveryService {
 		}
 		$uuid = self::folder_uuid( $update );
 		if ( array( $uuid ) !== $uuids ) {
-			throw new Refusal( __( 'Choose resources from this checkpoint.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'Choose items from this safety copy.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		$job           = new Job( $operation_id, $update->pair_id, $update->direction, (int) $this->clock->now() );
 		$job->job_type = Rollback::JOB_TYPE;
@@ -1141,7 +1141,7 @@ final class RecoveryService {
 		} catch ( \InvalidArgumentException $e ) {
 			throw new Refusal( __( 'This conflict does not exist.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		} catch ( \LogicException $e ) {
-			throw new Refusal( __( 'Conflicts can only be resolved while the rollback waits for review.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'Conflicts can only be resolved while the undo waits for review.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 	}
 
@@ -1169,7 +1169,7 @@ final class RecoveryService {
 		}
 		if ( in_array( $job->status, array( JobStatus::PLANNING, JobStatus::REVIEW ), true )
 			&& ! $this->checkpoints->review_holds( $job->scope, $job->created_at, RecoverySettings::retention() ) ) {
-			throw new Refusal( __( 'This checkpoint does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This safety copy does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		if ( JobStatus::REVIEW !== $job->status ) {
 			throw new Refusal( __( 'Only a job waiting for review can be approved.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
@@ -1200,7 +1200,7 @@ final class RecoveryService {
 				// Rechecked under catalog admission, which cleanup takes before it marks an owner deleting.
 				$source = $checkpoints->owner_by_uuid( Checkpoints::uuid( $deployment ) );
 				if ( null === $source || ! $source->public_undo() || ! $checkpoints->review_holds( $job->scope, $job->created_at, RecoverySettings::retention() ) ) {
-					throw new Refusal( __( 'This checkpoint does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+					throw new Refusal( __( 'This safety copy does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 				}
 				return $rollback->approve( $job->id );
 			}
@@ -1256,12 +1256,12 @@ final class RecoveryService {
 		$this->refuse_on_multisite();
 		$this->refuse_during_reset();
 		if ( array() !== $this->jobs->latest( array( RestorePoints::JOB_CREATE, RestorePoints::JOB_RESTORE ), DeploymentService::OPEN, 0, 1 ) ) {
-			throw new Refusal( __( 'Another restore point is being made or restored. Wait until it has finished.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'Another full backup is being made or restored. Wait until it has finished.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 
 		if ( '' === trim( $label ) ) {
 			/* translators: %s: date and time. */
-			$label = sprintf( __( 'Restore point of %s', 'stagebridge' ), wp_date( (string) get_option( 'date_format' ) . ' ' . (string) get_option( 'time_format' ), (int) $this->clock->now() ) );
+			$label = sprintf( __( 'Full backup of %s', 'stagebridge' ), wp_date( (string) get_option( 'date_format' ) . ' ' . (string) get_option( 'time_format' ), (int) $this->clock->now() ) );
 		}
 		return $this->create_point_job( $parts, $label, $operation_id, 0 );
 	}
@@ -1414,7 +1414,7 @@ final class RecoveryService {
 		}
 		$point = $this->points->get( $id );
 		if ( null === $point || RestorePoints::STATUS_COMPLETE !== $point['status'] || StorageReset::FORMAT !== ( $point['summary']['format'] ?? null ) ) {
-			throw new Refusal( __( 'This restore point does not exist.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This full backup does not exist.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		$this->refuse_on_multisite();
 		$this->refuse_during_reset();
@@ -1424,7 +1424,7 @@ final class RecoveryService {
 		}
 		if ( $this->recovery_busy()
 			|| array() !== $this->jobs->latest( array( StagingService::JOB_PROVISION, StagingService::JOB_REMOVE ), DeploymentService::OPEN, 0, 1 ) ) {
-			throw new Refusal( __( 'Another job is in progress. Finish or cancel every push, pull, rollback and restore point first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'Another job is in progress. Finish or cancel every push, pull, undo and full backup first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		foreach ( $this->jobs->latest( DeploymentService::JOB_TYPES, array( JobStatus::PLANNING, JobStatus::REVIEW ), 0, PHP_INT_MAX ) as $check ) {
 			try {
@@ -1435,7 +1435,7 @@ final class RecoveryService {
 			}
 		}
 		if ( $this->recovery_busy() || array() !== $this->jobs->latest( DeploymentService::JOB_TYPES, array( JobStatus::PLANNING, JobStatus::REVIEW ), 0, 1 ) ) {
-			throw new Refusal( __( 'Another job is in progress. Finish or cancel every push, pull, rollback and restore point first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'Another job is in progress. Finish or cancel every push, pull, undo and full backup first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 
 		$job           = new Job( $operation_id, 0, '', (int) $this->clock->now() );
@@ -1463,11 +1463,11 @@ final class RecoveryService {
 		$point = $this->points->get( $id );
 		// A complete point with a damaged summary that owns packs is a packed point and may be deleted.
 		if ( null === $point || in_array( $point['status'], array( RestorePoints::STATUS_CREATING, RestorePoints::STATUS_UNAVAILABLE ), true ) || ( RestorePoints::STATUS_COMPLETE === $point['status'] && StorageReset::FORMAT !== ( $point['summary']['format'] ?? null ) && ! $this->points->owns_pack( $id ) ) ) {
-			throw new Refusal( __( 'This restore point does not exist.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This full backup does not exist.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		$this->refuse_during_reset();
 		if ( in_array( $id, $this->restores_using(), true ) ) {
-			throw new Refusal( __( 'A restore is using this restore point. Wait until it has finished.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'A restore is using this full backup. Wait until it has finished.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		// The download pin check is made again under catalogue admission, where pins are registered.
 		$this->points->delete( $id );
@@ -1487,7 +1487,7 @@ final class RecoveryService {
 	private function refuse_legacy( Job $job ): void {
 		if ( in_array( $job->job_type, array( RestorePoints::JOB_CREATE, RestorePoints::JOB_RESTORE ), true ) && ! StorageReset::is_current( $job ) ) {
 			$this->restore_reset->ensure();
-			throw new Refusal( __( 'This restore point job was started by an earlier version of StageBridge and cannot continue. Make a new backup or start the restore again.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This full backup job was started by an earlier version of StageBridge and cannot continue. Make a new backup or start the restore again.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 	}
 
@@ -1544,9 +1544,9 @@ final class RecoveryService {
 			throw new Refusal( self::retry_message(), Refusal::RETRY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		} catch ( CorruptRecoveryCopy $e ) {
 			// Includes a point deleted after its root was read but before its pin was admitted.
-			throw new Refusal( __( 'This restore point does not exist or is damaged.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This full backup does not exist or is damaged.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		} catch ( \StageBridge\Storage\Packs\WriterBusy $e ) {
-			throw new Refusal( __( 'This restore point is busy, for example because it is being deleted. Try again in a minute.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This full backup is busy, for example because it is being deleted. Try again in a minute.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 	}
 
@@ -1583,7 +1583,7 @@ final class RecoveryService {
 				}
 			);
 			if ( true !== $shortened ) {
-				throw new Refusal( __( 'Recovery settings could not be saved. Please try again.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+				throw new Refusal( __( 'Undo and backups settings could not be saved. Please try again.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 			}
 		}
 		$settings->save();
@@ -1751,7 +1751,7 @@ final class RecoveryService {
 		return ( isset( $summary['new_bytes'] ) ? array( 'new_bytes' => (int) $summary['new_bytes'] ) : array() ) + array(
 			'part_bytes'         => $parts,
 			'available'          => 2 === ( $summary['format'] ?? null ) && empty( $summary['damage'] ),
-			'unavailable_reason' => 2 !== ( $summary['format'] ?? null ) ? __( 'This restore point uses the old storage format. Make a new backup.', 'stagebridge' ) : ( ! empty( $summary['damage'] ) ? __( 'Restore data is missing or damaged. Make a new backup.', 'stagebridge' ) : '' ),
+			'unavailable_reason' => 2 !== ( $summary['format'] ?? null ) ? __( 'This full backup uses the old storage format. Make a new backup.', 'stagebridge' ) : ( ! empty( $summary['damage'] ) ? __( 'Restore data is missing or damaged. Make a new backup.', 'stagebridge' ) : '' ),
 			'id'                 => (int) $point['id'],
 			'job_id'             => (int) $point['job_id'],
 			'label'              => SafetyName::display( (string) ( $summary['label'] ?? '' ) ),
@@ -1791,7 +1791,7 @@ final class RecoveryService {
 
 		$deployment = $this->deployments->job( (int) ( $job->scope['deployment'] ?? 0 ) );
 		if ( null === $deployment ) {
-			return $this->stop( $job, __( 'The push or pull this rollback belongs to no longer exists.', 'stagebridge' ) );
+			return $this->stop( $job, __( 'The push or pull this undo belongs to no longer exists.', 'stagebridge' ) );
 		}
 		if ( DeploymentService::STAGING_UPDATE === $deployment->job_type ) {
 			return $this->folder_undo_step( $job, $deployment, $owner );
@@ -2500,12 +2500,12 @@ final class RecoveryService {
 	 */
 	private function directory_limit( Job $job ): string {
 		if ( RestorePoints::JOB_CREATE === $job->job_type ) {
-			return __( 'This directory cannot be resumed within the host request budget. The restore point remains incomplete; no restore has started.', 'stagebridge' );
+			return __( 'This directory cannot be resumed within the host request budget. The full backup is still incomplete, so no restore has started.', 'stagebridge' );
 		}
 		if ( in_array( $job->phase, array( 'verify', 'safety' ), true ) ) {
-			return __( 'This directory cannot be resumed within the host request budget. The safety restore point remains incomplete, so nothing was restored.', 'stagebridge' );
+			return __( 'This directory cannot be resumed within the host request budget. The backup made just before the restore is still incomplete, so nothing was restored.', 'stagebridge' );
 		}
-		return __( 'This directory cannot be resumed within the host request budget, so the restore stopped part way and some files may already be restored. Use the restore point made just before it to go back.', 'stagebridge' );
+		return __( 'This directory cannot be resumed within the host request budget, so the restore stopped part way and some files may already be restored. Use the backup made just before the restore to go back.', 'stagebridge' );
 	}
 
 	/**
@@ -2542,13 +2542,13 @@ final class RecoveryService {
 			$this->pack_yield = true;
 			return;
 		} catch ( StorageFull $e ) {
-			$this->fail_point( $job, __( 'There is not enough space for this restore point. Free some disk space or raise the storage limit in the retention settings, then try again.', 'stagebridge' ), $e );
+			$this->fail_point( $job, __( 'There is not enough space for this full backup. Free some disk space or raise the storage limit under Undo and backups in Settings, then try again.', 'stagebridge' ), $e );
 			return;
 		} catch ( FilesystemUnavailable $e ) {
 			$this->fail_point( $job, __( 'WordPress needs FTP or SSH credentials to read these files, so StageBridge stopped.', 'stagebridge' ), $e );
 			return;
 		} catch ( \RuntimeException $e ) {
-			$this->fail_point( $job, __( 'The restore point could not be made.', 'stagebridge' ), $e );
+			$this->fail_point( $job, __( 'The full backup could not be made.', 'stagebridge' ), $e );
 			return;
 		}
 
@@ -2664,7 +2664,7 @@ final class RecoveryService {
 			$this->fail_restore(
 				$job,
 				$changed
-					? __( 'The restore stopped part way because of a temporary database problem. Try the restore again, or use the restore point made just before it to go back.', 'stagebridge' )
+					? __( 'The restore stopped part way because of a temporary database problem. Try the restore again, or use the backup made just before the restore to go back.', 'stagebridge' )
 					: __( 'The restore could not continue because of a temporary database problem. Nothing was changed. Try the restore again.', 'stagebridge' ),
 				$e
 			);
@@ -2675,13 +2675,13 @@ final class RecoveryService {
 			$this->fail_restore(
 				$job,
 				$changed
-					? __( 'The restore point is damaged, so the restore stopped part way. Use the restore point made just before it to go back.', 'stagebridge' )
-					: __( 'The restore point is damaged, so it was not restored. Nothing was changed.', 'stagebridge' ),
+					? __( 'The full backup is damaged, so the restore stopped part way. Use the backup made just before the restore to go back.', 'stagebridge' )
+					: __( 'The full backup is damaged, so it was not restored. Nothing was changed.', 'stagebridge' ),
 				$e
 			);
 			return;
 		} catch ( StorageFull $e ) {
-			$this->fail_restore( $job, __( 'There is not enough space to make the safety restore point, so nothing was restored. Free some disk space or raise the storage limit.', 'stagebridge' ), $e );
+			$this->fail_restore( $job, __( 'There is not enough space for the backup made just before the restore, so nothing was restored. Free some disk space or raise the storage limit.', 'stagebridge' ), $e );
 			return;
 		} catch ( UnsafePath $e ) {
 			$this->fail_restore( $job, __( 'StageBridge stopped because a path was unsafe, for example a symlink.', 'stagebridge' ), $e );
@@ -2690,7 +2690,7 @@ final class RecoveryService {
 			$this->fail_restore( $job, __( 'WordPress needs FTP or SSH credentials to write these files, so StageBridge stopped.', 'stagebridge' ), $e );
 			return;
 		} catch ( \RuntimeException $e ) {
-			$this->fail_restore( $job, $changed ? __( 'The restore stopped part way. Use the restore point made just before it to go back.', 'stagebridge' ) : __( 'The restore could not be completed. Nothing was changed.', 'stagebridge' ), $e );
+			$this->fail_restore( $job, $changed ? __( 'The restore stopped part way. Use the backup made just before the restore to go back.', 'stagebridge' ) : __( 'The restore could not be completed. Nothing was changed.', 'stagebridge' ), $e );
 			return;
 		}
 
@@ -2813,7 +2813,7 @@ final class RecoveryService {
 			if ( false !== stripos( $detail, 'space' ) || false !== stripos( $detail, 'quota' ) ) {
 				throw new StorageFull( $detail ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer detail, never rendered as HTML.
 			}
-			throw new DatabaseFailure( __( 'The safety restore point could not be made, so nothing was restored.', 'stagebridge' ), FailureDetails::clean( $child->error . ' ' . $detail ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new DatabaseFailure( __( 'The backup made just before the restore could not be saved, so nothing was restored.', 'stagebridge' ), FailureDetails::clean( $child->error . ' ' . $detail ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		if ( JobStatus::COMPLETED === $child->status ) {
 			$restore->cursor['safety_job'] = $child->id;
@@ -3325,7 +3325,7 @@ final class RecoveryService {
 		$deployment = $this->deployments->job( $deployment_id );
 		$row        = $this->checkpoints->get( $deployment_id, $reviewed );
 		if ( null === $deployment || null === $row || ! self::undoable( $deployment ) ) {
-			throw new Refusal( __( 'This checkpoint does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This safety copy does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		return array( $deployment, $row );
 	}
@@ -3356,7 +3356,7 @@ final class RecoveryService {
 		}
 		if ( array() !== $this->jobs->latest( array_merge( DeploymentService::JOB_TYPES, array( Rollback::JOB_TYPE ) ), DeploymentService::OPEN, $pair_id, 1 )
 			|| array() !== $this->jobs->latest( array( RestorePoints::JOB_RESTORE ), DeploymentService::OPEN, 0, 1 ) ) {
-			throw new Refusal( __( 'Another push, pull, rollback or restore is in progress. Finish or cancel it first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'Another push, pull, undo or restore is in progress. Finish or cancel it first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 	}
 
@@ -3422,7 +3422,8 @@ final class RecoveryService {
 			case DeploymentService::STAGING_UPDATE:
 				return __( 'An update made on staging', 'stagebridge' );
 			case DeploymentService::JOB_TYPE:
-				return 'push' === $job->direction ? __( 'A push to staging', 'stagebridge' ) : __( 'A pull from staging', 'stagebridge' );
+				// The kernel's push carries staging into live: the "Pull from staging" button on live (Admin::direction_name()).
+				return SyncKernel::DIRECTION_PUSH === $job->direction ? __( 'A pull from staging', 'stagebridge' ) : __( 'A push to staging', 'stagebridge' );
 		}
 		return __( 'Another job', 'stagebridge' );
 	}
@@ -3455,7 +3456,7 @@ final class RecoveryService {
 	public function retry_checkpoint_reset(): array {
 		$job = $this->checkpoint_reset()->retry();
 		if ( null === $job ) {
-			throw new Refusal( __( 'There is no checkpoint storage reset to retry.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'There is no undo storage reset to retry.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		return array(
 			'job_id' => $job->id,
@@ -3510,7 +3511,7 @@ final class RecoveryService {
 	 */
 	private function refuse_on_multisite(): void {
 		if ( is_multisite() ) {
-			throw new Refusal( __( 'Restore points are not available on multisite networks.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'Full backups are not available on multisite networks.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 	}
 

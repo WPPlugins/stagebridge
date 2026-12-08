@@ -42,7 +42,7 @@ defined( 'ABSPATH' ) || exit;
  * way Elementor does, keeping Elementor's data on the post, so a page that
  * is trashed and restored afterwards still has its design.
  */
-final class DocumentAdapter implements PluginAdapter, RewritesPending, PagesDiscovery, WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
+final class DocumentAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, PluginAdapter, RewritesPending, PagesDiscovery, WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
 
 	use \StageBridge\WordPress\KeepsManagedPosts;
 
@@ -132,6 +132,20 @@ final class DocumentAdapter implements PluginAdapter, RewritesPending, PagesDisc
 	 */
 	public function get_type(): string {
 		return self::TYPE;
+	}
+
+	/**
+	 * The local key is the ID of the post this belongs to.
+	 */
+	public function id_space(): string {
+		return \StageBridge\Kernel\IdSpaces::POSTS;
+	}
+
+	/**
+	 * It belongs to a post, which is a resource of another type.
+	 */
+	public function owns_rows(): bool {
+		return false;
 	}
 
 	/**
@@ -436,7 +450,7 @@ final class DocumentAdapter implements PluginAdapter, RewritesPending, PagesDisc
 	}
 
 	/**
-	 * Elementor Pro widgets of the design whose numeric IDs are copied as stored.
+	 * Elementor widgets of the design whose numeric IDs are copied as stored.
 	 *
 	 * @param string $local_key Post ID.
 	 * @return list<string>

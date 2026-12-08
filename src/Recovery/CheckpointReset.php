@@ -324,7 +324,7 @@ final class CheckpointReset {
 
 	/** Message for a refused legacy request. */
 	public static function waiting_message(): string {
-		return __( 'This push, pull or undo was approved before the undo storage changed. It waits for the one time storage reset in Recovery, which ends it safely; it is never replayed.', 'stagebridge' );
+		return __( 'This push, pull or undo was approved before the undo storage changed. It waits for the one time storage reset in History, which ends it safely. It is never replayed.', 'stagebridge' );
 	}
 
 	/**
@@ -975,7 +975,7 @@ final class CheckpointReset {
 		} catch ( \OutOfBoundsException $e ) {
 			return $this->restart( $job, $key );
 		} catch ( \UnexpectedValueException $e ) {
-			$job->metrics['waiting'] = __( 'The protected undo folder cannot be read. Check its permissions, then open Recovery again.', 'stagebridge' );
+			$job->metrics['waiting'] = __( 'The protected undo folder cannot be read. Check its permissions, then open History again.', 'stagebridge' );
 			return true;
 		}
 		$job->cursor['signature'] = $signature;
@@ -1292,7 +1292,7 @@ final class CheckpointReset {
 	private function finish( Job $job ): bool {
 		$failed = $this->jobs->items( $job->id, array( ItemStatus::FAILED ), self::BATCH, array( self::ITEM_DELETE ) );
 		if ( array() !== $failed ) {
-			$job->metrics['waiting'] = __( 'Some older undo files could not be removed. Check the protected storage folder permissions, then open Recovery again.', 'stagebridge' );
+			$job->metrics['waiting'] = __( 'Some older undo files could not be removed. Check the protected storage folder permissions, then open History again.', 'stagebridge' );
 			$tries                   = (int) ( $job->metrics['unlink_retries'] ?? 0 ) + 1;
 
 			$job->metrics['unlink_retries']  = $tries;

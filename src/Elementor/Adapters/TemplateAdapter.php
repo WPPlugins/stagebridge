@@ -28,7 +28,8 @@ defined( 'ABSPATH' ) || exit;
  * Templates of every other type belong to Elementor Pro (theme builder
  * parts such as headers and footers, popups, loop items) and are never
  * discovered, exported or written. Neither are their display conditions.
- * unsupported() lists them for the review.
+ * unsupported() lists them for the review, unless an extension's registered
+ * adapters carry them (the stagebridge_elementor_handled filter).
  */
 final class TemplateAdapter extends PostRecords implements PluginAdapter {
 
@@ -215,8 +216,19 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 	public function unsupported(): array {
 		global $wpdb;
 
-		$notes = array();
-		$pro   = get_posts(
+		/**
+		 * Elementor data an extension's registered adapters carry, so the review does not call it left alone.
+		 *
+		 * Recognised values: "theme_templates" (library templates of every type that is
+		 * not a free type or a kit, with their display conditions) and "widget_ids" (IDs
+		 * inside widgets of other Elementor plugins, added through the
+		 * stagebridge_elementor_references filter). Module contract 1.3.
+		 *
+		 * @param list<string> $handled Handled parts, none by default.
+		 */
+		$handled = (array) apply_filters( 'stagebridge_elementor_handled', array() );
+		$notes   = array();
+		$pro     = in_array( 'theme_templates', $handled, true ) ? array() : get_posts(
 			array(
 				'post_type'      => Elementor::LIBRARY,
 				'post_status'    => $this->site->policy()->post_statuses(),
@@ -232,11 +244,11 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 				),
 			)
 		);
-		$count = count( $pro );
+		$count   = count( $pro );
 		if ( $count > 0 ) {
 			/* translators: %d: number of templates. */
 			$notes[] = sprintf( _n( '%d Elementor Pro template (theme builder parts, popups or loop items) and its display conditions stay as they are on each site.', '%d Elementor Pro templates (theme builder parts, popups or loop items) and their display conditions stay as they are on each site.', $count, 'stagebridge' ), $count );
-		} elseif ( array() !== (array) get_option( Elementor::PRO_CONDITIONS_OPTION, array() ) ) {
+		} elseif ( ! in_array( 'theme_templates', $handled, true ) && array() !== (array) get_option( Elementor::PRO_CONDITIONS_OPTION, array() ) ) {
 			$notes[] = __( 'Elementor Pro display conditions stay as they are on each site.', 'stagebridge' );
 		}
 
@@ -245,7 +257,7 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 			$notes[] = __( 'Elementor Pro form submissions are never copied.', 'stagebridge' );
 		}
 
-		if ( '' !== Elementor::pro_version() ) {
+		if ( '' !== Elementor::pro_version() && ! in_array( 'widget_ids', $handled, true ) ) {
 			$notes[] = __( 'Elementor Pro widgets inside pages are copied as they are stored. IDs inside them are not translated, so check them after the deployment.', 'stagebridge' );
 		}
 
@@ -253,7 +265,7 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 	}
 
 	/**
-	 * Elementor Pro widgets of the template whose numeric IDs are copied as stored.
+	 * Elementor widgets of the template whose numeric IDs are copied as stored.
 	 *
 	 * @param string $local_key Post ID.
 	 * @return list<string>

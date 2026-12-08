@@ -226,6 +226,17 @@
 				completedArea.focus();
 			}
 		}
+		// A finished job that left the person something to do, such as a staging removal (removalFinished).
+		var completedWarning = window.sessionStorage.getItem( 'stagebridge-completed-warning' );
+		if ( completedWarning ) {
+			window.sessionStorage.removeItem( 'stagebridge-completed-warning' );
+			notice( completedWarning, 'warning' );
+			var warningArea = document.getElementById( 'stagebridge-notice' );
+			if ( warningArea ) {
+				warningArea.tabIndex = -1;
+				warningArea.focus();
+			}
+		}
 	}
 
 
@@ -893,6 +904,21 @@
 	}
 
 	/**
+	 * What a finished staging removal says on the next page: that staging is gone, then what the removal
+	 * left for the person to do elsewhere (the job's warnings), as a warning when there is something.
+	 *
+	 * @param {Object} job Last progress of a completed removal.
+	 * @return {{text: string, type: string}} Message and notice type.
+	 */
+	function removalFinished( job ) {
+		var notes = job.metrics && Array.isArray( job.metrics.warnings ) ? job.metrics.warnings.map( String ).filter( Boolean ) : [];
+		return {
+			text: [ strings.stagingRemoved ].concat( notes ).join( ' ' ),
+			type: notes.length ? 'warning' : 'success'
+		};
+	}
+
+	/**
 	 * Where to go when a job ends or needs a person.
 	 *
 	 * @param {Object} job  Last progress.
@@ -904,7 +930,12 @@
 			return;
 		}
 		if ( 'staging_remove' === job.kind && 'completed' === job.status && window.sessionStorage ) {
-			window.sessionStorage.setItem( 'stagebridge-completed-notice', 'stagingRemoved' );
+			var removal = removalFinished( job );
+			if ( 'warning' === removal.type ) {
+				window.sessionStorage.setItem( 'stagebridge-completed-warning', removal.text );
+			} else {
+				window.sessionStorage.setItem( 'stagebridge-completed-notice', 'stagingRemoved' );
+			}
 		}
 		// A finished restore says so after the page reloads, with what it put back (the progress line goes with the reload).
 		if ( 'full_restore' === job.kind && ( 'completed' === job.status || 'partial' === job.status ) && window.sessionStorage ) {

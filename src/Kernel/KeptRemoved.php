@@ -62,6 +62,16 @@ final class KeptRemoved {
 	}
 
 	/**
+	 * Whether an adapter keeps a resource removed at a local key, asked without reading its payload.
+	 *
+	 * @param ResourceAdapter $adapter   Adapter.
+	 * @param string          $local_key Local key.
+	 */
+	public static function kept_at( ResourceAdapter $adapter, string $local_key ): bool {
+		return $adapter instanceof KeepsRemoved && $adapter->keeps_removed() && $adapter->kept_removed( $local_key );
+	}
+
+	/**
 	 * The payload of a resource an adapter keeps removed at a local key (KeepsRemoved::export_removed()), or
 	 * null when it does not keep it removed there.
 	 *
@@ -85,6 +95,23 @@ final class KeptRemoved {
 	public static function fingerprint_at( ResourceAdapter $adapter, string $local_key ): ?string {
 		$copy = self::copy_at( $adapter, $local_key );
 		return null === $copy ? null : Fingerprint::of( $copy );
+	}
+
+	/**
+	 * Fingerprint a resource a site keeps removed had in use (ComparesRemoved), under the local key its
+	 * identity map gives, or null when the site does not keep it removed or cannot tell.
+	 *
+	 * @param Site   $site Site.
+	 * @param string $type Resource type.
+	 * @param string $uuid Resource UUID.
+	 */
+	public static function fingerprint_in_use( Site $site, string $type, string $uuid ): ?string {
+		$adapter = $site->adapters()->get( $type );
+		if ( ! $adapter instanceof Contracts\ComparesRemoved || ! $adapter instanceof KeepsRemoved || ! $adapter->keeps_removed() ) {
+			return null;
+		}
+		$key = $site->identities()->local_key_for( $uuid );
+		return null === $key || '' === $key ? null : $adapter->removed_fingerprint( $key );
 	}
 
 	/**

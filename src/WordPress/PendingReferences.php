@@ -165,6 +165,21 @@ final class PendingReferences {
 	}
 
 	/**
+	 * Whether anything on this site waits for the resource of a UUID: a post, term or option that
+	 * refers to it and was written before the resource arrived here under that UUID.
+	 *
+	 * @param string $uuid Resource UUID.
+	 */
+	public function waits_for( string $uuid ): bool {
+		foreach ( $this->waiting( $uuid ) as $keys ) {
+			if ( array() !== $keys ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * A resource just arrived: write everything that waited for it again.
 	 *
 	 * Every waiting resource is tried, also after one of them failed; the failures

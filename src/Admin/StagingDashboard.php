@@ -15,8 +15,8 @@ defined( 'ABSPATH' ) || exit;
 /**
  * The only StageBridge page on a staging site.
  *
- * Staging changes are pushed to live from here, in the words of this site,
- * but the work runs on live: the button opens StageBridge on the live site,
+ * Staging changes go to live as a pull made on live, never from here: the
+ * button opens StageBridge on the live site,
  * where the person signs in as usual. Live keeps the safety copy and the undo
  * history, and someone who is only an administrator of staging can never
  * change live. Nothing on this page acts on its own.
@@ -62,7 +62,7 @@ final class StagingDashboard {
 		Admin::notice_area();
 		echo '<div class="sb-home sb-on-staging">';
 		echo '<header class="sb-header"><span class="sb-brand">' . esc_html__( 'StageBridge', 'stagebridge' ) . '</span><span class="sb-badge">' . esc_html__( 'Staging', 'stagebridge' ) . '</span></header>';
-		echo '<h1 class="sb-title">' . esc_html__( 'You are on staging.', 'stagebridge' ) . '<span class="sb-title-more">' . esc_html__( 'Edit freely. Push your changes to live when you are ready.', 'stagebridge' ) . '</span></h1>';
+		echo '<h1 class="sb-title">' . esc_html__( 'You are on staging.', 'stagebridge' ) . '<span class="sb-title-more">' . esc_html__( 'Edit freely. When you are ready, open StageBridge on live to pull your changes.', 'stagebridge' ) . '</span></h1>';
 
 		echo '<div class="sb-sites">';
 		echo wp_kses( '<section class="sb-site sb-site-live" aria-labelledby="sb-live-title">' . SitePreview::markup( $live, (string) get_bloginfo( 'name' ), 'live' ), Markup::allowed() );
@@ -71,7 +71,7 @@ final class StagingDashboard {
 		echo '<div class="sb-bridge"><svg class="sb-arrow sb-arrow-left" width="140" height="20" viewBox="0 0 140 20" aria-hidden="true" focusable="false"><path class="sb-arrow-line" d="M2 10h130"/><path class="sb-arrow-head" d="M128 4l8 6l-8 6"/></svg>';
 		if ( '' !== $live ) {
 			$target = trailingslashit( $live ) . 'wp-admin/admin.php?page=' . Admin::PAGE_HOME . '&from=staging';
-			echo '<a class="sb-btn sb-btn-primary sb-btn-large" href="' . esc_url( $target ) . '" target="_blank" rel="noopener">' . esc_html__( 'Push changes to live', 'stagebridge' ) . '<span class="screen-reader-text"> ' . esc_html__( '(opens your live site in a new tab)', 'stagebridge' ) . '</span></a>';
+			echo '<a class="sb-btn sb-btn-primary sb-btn-large" href="' . esc_url( $target ) . '" target="_blank" rel="noopener">' . esc_html__( 'Open StageBridge on live to pull your changes', 'stagebridge' ) . '<span class="screen-reader-text"> ' . esc_html__( '(opens your live site in a new tab)', 'stagebridge' ) . '</span></a>';
 		}
 		echo '</div>';
 

@@ -110,11 +110,11 @@ final class FailureDetails {
 			case StagingService::JOB_REMOVE:
 				return __( 'Staging could not be removed.', 'stagebridge' );
 			case RestorePoints::JOB_CREATE:
-				return __( 'The restore point could not be made.', 'stagebridge' );
+				return __( 'The full backup could not be made.', 'stagebridge' );
 			case RestorePoints::JOB_RESTORE:
 				return __( 'The restore could not be completed.', 'stagebridge' );
 			case Rollback::JOB_TYPE:
-				return __( 'The rollback could not be completed.', 'stagebridge' );
+				return __( 'The undo could not be completed.', 'stagebridge' );
 			case DeploymentService::PACKAGE_INSTALL:
 				return __( 'The update could not be installed.', 'stagebridge' );
 			case DeploymentService::JOB_TYPE:

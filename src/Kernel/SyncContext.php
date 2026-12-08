@@ -101,8 +101,9 @@ final class SyncContext {
 	 * @param array{boundary: int, site: string, at: int, label: string, parts?: array<string, int>, restores?: list<array{site: string, at: int, label: string, parts: list<string>}>}|null $restored Restore, or null.
 	 */
 	public function with_restore( ?array $restored ): self {
-		$context           = clone $this;
-		$context->restored = $restored;
+		$context            = clone $this;
+		$context->restored  = $restored;
+		$context->adoptions = new \ArrayObject();
 		return $context;
 	}
 
@@ -160,12 +161,143 @@ final class SyncContext {
 		return $entry->job_id() <= \StageBridge\Recovery\RestoredParts::boundary( $boundaries, \StageBridge\Recovery\RestoredParts::of( $entry->type(), $path ) );
 	}
 
-	/** Whether this pair predates the adapter type.
+	/**
+	 * Unrecorded types whose adapters on both sites adopt existing resources (AdoptsExistingResources).
+	 *
+	 * @var list<string>
+	 */
+	private $adoptable = array();
+
+	/**
+	 * Per adoptable type, whether the pair holds a baseline of it already, read once and shared by
+	 * the contexts cloned from this one, so the planner's adoption is seen by all of them.
+	 *
+	 * @var \ArrayObject<string, bool>
+	 */
+	private $adoptions;
+
+	/**
+	 * Whether adoption may change an identity a site already gives a resource. Off for the background check.
+	 *
+	 * @var bool
+	 */
+	private $remaps_identities = true;
+
+	/**
+	 * The same context with the unrecorded types the planner adopts instead of blocking (Daniel, 2026-12-07).
+	 *
+	 * Only types whose adapters on both sites implement AdoptsExistingResources are kept.
+	 *
+	 * @param string[] $types Unrecorded types to adopt.
+	 */
+	public function with_adoptable_types( array $types ): self {
+		$adoptable = array();
+		foreach ( $types as $type ) {
+			$type = (string) $type;
+			if ( $this->source->adapters()->get( $type ) instanceof Contracts\AdoptsExistingResources
+				&& $this->destination->adapters()->get( $type ) instanceof Contracts\AdoptsExistingResources ) {
+				$adoptable[] = $type;
+			}
+		}
+		$context            = clone $this;
+		$context->adoptable = $adoptable;
+		$context->adoptions = new \ArrayObject();
+		return $context;
+	}
+
+	/**
+	 * The same context whose adoption never changes an identity a site already gives a resource (the
+	 * background check, Daniel, 2026-11-24): a type that would need one is left for a check a person starts.
+	 */
+	public function without_identity_remaps(): self {
+		$context                    = clone $this;
+		$context->remaps_identities = false;
+		return $context;
+	}
+
+	/**
+	 * Whether adoption may replace an identity a site already gives a resource (Planner::adopt()).
+	 */
+	public function remaps_identities(): bool {
+		return $this->remaps_identities;
+	}
+
+	/** Whether this pair predates the adapter type and the type is blocked for it.
+	 *
+	 * An adoptable type never is: the planner adopts it instead (adopts_type()), or blocks it itself
+	 * when it cannot adopt it now.
 	 *
 	 * @param string $type Resource type.
 	 */
 	public function predates_type( string $type ): bool {
-		return in_array( $type, $this->unrecorded, true );
+		return in_array( $type, $this->unrecorded, true ) && ! in_array( $type, $this->adoptable, true );
+	}
+
+	/**
+	 * Whether the planner adopts this type's existing resources before planning it: the pair predates
+	 * the type, its adapters adopt, and the pair holds no baseline of it yet that a full restore did not
+	 * set aside. Once one is recorded, the resources adoption paired are planned like any other.
+	 *
+	 * @param string $type Resource type.
+	 */
+	public function adopts_type( string $type ): bool {
+		return in_array( $type, $this->unrecorded, true ) && in_array( $type, $this->adoptable, true ) && ! $this->recorded( $type );
+	}
+
+	/**
+	 * Types whose resources the pair adopts instead of blocking them: types it predates whose adapters on both
+	 * sites adopt existing resources (with_adoptable_types()). Empty for a pair made with every type.
+	 *
+	 * @return list<string>
+	 */
+	public function adoptable_types(): array {
+		return $this->adoptable;
+	}
+
+	/**
+	 * Note that the planner adopted the type, so the rest of this request plans it without adopting again.
+	 *
+	 * @param string $type Resource type.
+	 */
+	public function note_adopted( string $type ): void {
+		$this->adoptions[ $type ] = true;
+	}
+
+	/**
+	 * Note what an earlier request of the job learned: whether the pair holds a baseline of the type
+	 * (Planner::adopt_ahead()), so this request reads none to know it.
+	 *
+	 * @param string $type     Resource type.
+	 * @param bool   $recorded Whether the pair holds one.
+	 */
+	public function note_baseline( string $type, bool $recorded ): void {
+		$this->adoptions[ $type ] = $recorded;
+	}
+
+	/**
+	 * Whether the pair holds a baseline entry of the type that no full restore set aside, read once per
+	 * request (and once per job, Planner::adopt_ahead()). Without a restore one row tells: a store that
+	 * reads a page at a time is asked for one entry. After a restore, entries are read only until the
+	 * first one the restore did not set aside.
+	 *
+	 * @param string $type Resource type.
+	 */
+	private function recorded( string $type ): bool {
+		if ( ! isset( $this->adoptions[ $type ] ) ) {
+			$found = false;
+			if ( null === $this->restored && $this->baseline instanceof Contracts\PagesBaseline ) {
+				$found = array() !== $this->baseline->type_page( $type, 0, 1 )['entries'];
+			} else {
+				foreach ( $this->baseline->for_type( $type ) as $entry ) {
+					if ( ! $this->set_aside( $entry ) ) {
+						$found = true;
+						break;
+					}
+				}
+			}
+			$this->adoptions[ $type ] = $found;
+		}
+		return (bool) $this->adoptions[ $type ];
 	}
 
 	/**
@@ -181,6 +313,7 @@ final class SyncContext {
 		$this->source      = $source;
 		$this->destination = $destination;
 		$this->baseline    = $baseline;
+		$this->adoptions   = new \ArrayObject();
 	}
 
 	/**

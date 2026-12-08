@@ -470,6 +470,12 @@ final class Executor {
 			}
 		}
 
+		if ( $this->unread_row( $item, $context, $destination, $destination_key, $current ) ) {
+			// Still there in a state its adapter does not read: never written over, never duplicated.
+			$this->leave_unread( $item, $context );
+			return;
+		}
+
 		// With a copy to keep, the started state is saved with the copy's reference, still before anything is written.
 		$this->start( $item, null === $destination_key || null === $current );
 
@@ -1278,6 +1284,70 @@ final class Executor {
 	}
 
 	/**
+	 * Whether the key an item would write to still holds the resource in a state its adapter does not read.
+	 *
+	 * The destination's adapter reads nothing at the key, yet a row with that ID is still in the table whose rows
+	 * the type owns (KeyedByRowId): a post in a plugin's own status, a product or a variation in the trash (the
+	 * product adapter does not keep the trash), or, after a full restore made on 2.0.0, another object on a reused
+	 * ID. Written there, that object would be replaced with no recovery copy and Undo would then remove it, which
+	 * lost live's content on 2.0.0 (U1, U2). Created anew beside it, it would be duplicated and left without its
+	 * identity (P2 to P6, review of 2026-12-08). So it is not written, and nothing changes on either site, its
+	 * identity included: no check of the write path ever removes one.
+	 *
+	 * Asked at the moment of writing, after every late conflict and every reason to skip, so it never runs for an
+	 * item that would not be written. On a real site a product or variation in the trash reaches it, and 2.0.0 wrote
+	 * onto it with no recovery copy, so its Undo changed nothing. Only when the trash is as recent as the check, or
+	 * the site's record of people's saves has not started, does the late conflict stop it first. Left out, as before:
+	 *
+	 * - a key the destination's identity map does not map to this item's resource (a key from the plan alone);
+	 * - a key from this item's own earlier attempt: its local key, its recovery copy or a paused copy;
+	 * - what the destination keeps removed (KeepsRemoved), such as a post in the trash: it is written onto as the
+	 *   same resource, after a copy of it as it is there (Daniel, 2026-12-06);
+	 * - a type that does not own its rows, such as the Elementor design or the SEO settings of a post: the post's
+	 *   row is there whether or not the adapter reads anything of it, and writing there creates it;
+	 * - a type whose adapter makes no declaration, and a site whose identity map cannot look (ChecksRowIds);
+	 * - a row deleted for good: the resource is created as new.
+	 *
+	 * @param JobItem         $item        Item.
+	 * @param SyncContext     $context     Context.
+	 * @param ResourceAdapter $destination Destination adapter.
+	 * @param string|null     $key         Local key the item would write to.
+	 * @param string|null     $current     Fingerprint the destination reads there.
+	 * @throws \RuntimeException When the destination's table cannot be read.
+	 */
+	private function unread_row( JobItem $item, SyncContext $context, ResourceAdapter $destination, ?string $key, ?string $current ): bool {
+		if ( null === $key || null !== $current || isset( $item->result['local_key'] ) || isset( $item->result['recovery_ref'] ) || isset( $item->result['progress'] ) || ! IdSpaces::owns_rows( $item->type ) ) {
+			return false;
+		}
+		$space = IdSpaces::space( $item->type );
+		$rows  = $context->destination()->identities();
+		if ( null === $space || ! $rows instanceof Contracts\ChecksRowIds || $rows->local_key_for( $item->uuid ) !== $key || KeptRemoved::kept_at( $destination, $key ) ) {
+			return false;
+		}
+		return true === $rows->row_exists( $space, $key );
+	}
+
+	/**
+	 * Fail an item unread_row() stopped, with a message the person can act on. Nothing was written or captured.
+	 *
+	 * @param JobItem     $item    Item.
+	 * @param SyncContext $context Context.
+	 */
+	private function leave_unread( JobItem $item, SyncContext $context ): void {
+		switch ( $context->destination()->name() ) {
+			case 'live':
+				$message = __( 'Nothing was changed. This item on live is in a state StageBridge does not read, for example a custom status or the trash of a plugin\'s own type. Change it there and check again.', 'stagebridge' );
+				break;
+			case 'staging':
+				$message = __( 'Nothing was changed. This item on staging is in a state StageBridge does not read, for example a custom status or the trash of a plugin\'s own type. Change it there and check again.', 'stagebridge' );
+				break;
+			default:
+				$message = __( 'Nothing was changed. This item is in a state StageBridge does not read on the site it would be copied to, for example a custom status or the trash of a plugin\'s own type. Change it there and check again.', 'stagebridge' );
+		}
+		$this->fail( $item, self::ERROR_APPLY, $message, null, true );
+	}
+
+	/**
 	 * Record the local key an item's write ended on.
 	 *
 	 * A resource the write created did not exist before, so an older mapping of the same local key
@@ -1289,7 +1359,8 @@ final class Executor {
 	 * Only an object that carries this operation's creation marker counts as created (created_here()):
 	 * posts, attachments, menu items, terms and menus, and an adapter that proves its own creations.
 	 * Adapters keyed by name (options, plugin settings, plugin and theme state, files) never retire a
-	 * mapping. The same proof retires stale rows of the types that share the table (IdSpaces).
+	 * mapping. The same proof retires stale rows of the other types that own rows of the table, as their
+	 * adapters declare it (IdSpaces).
 	 *
 	 * @param SyncContext     $context     Context.
 	 * @param JobItem         $item        Item.
@@ -1505,18 +1576,19 @@ final class Executor {
 	/**
 	 * Fail the item. Nothing is committed.
 	 *
-	 * @param JobItem         $item    Item.
-	 * @param string          $code    Error code.
-	 * @param string          $message Detail.
-	 * @param \Throwable|null $cause   Exception that failed it, when one did.
+	 * @param JobItem         $item       Item.
+	 * @param string          $code       Error code.
+	 * @param string          $message    Detail.
+	 * @param \Throwable|null $cause      Exception that failed it, when one did.
+	 * @param bool            $for_people Whether the message is translated and names no internal detail.
 	 */
-	private function fail( JobItem $item, string $code, string $message, ?\Throwable $cause = null ): void {
+	private function fail( JobItem $item, string $code, string $message, ?\Throwable $cause = null, bool $for_people = false ): void {
 		$item->status                  = ItemStatus::FAILED;
 		$item->error                   = $code;
 		$item->result['error_message'] = $message;
 		// Only a message written for people may be shown; any other text stays in the database.
 		unset( $item->result['user_facing'] );
-		if ( $cause instanceof Contracts\UserFacingFailure ) {
+		if ( $for_people || $cause instanceof Contracts\UserFacingFailure ) {
 			$item->result['user_facing'] = true;
 		}
 		$this->jobs->save_item( $item );
@@ -1599,6 +1671,11 @@ final class Executor {
 			}
 			if ( ( null === $current ) !== ( null === $item->plan_string( 'destination_fingerprint' ) ) ) {
 				$this->late_conflict( $item, ConflictType::DESTINATION_CHANGED_AFTER_REVIEW, $item->plan_string( 'destination_fingerprint' ), $current );
+				return;
+			}
+			if ( $this->unread_row( $item, $context, $destination, $key, $current ) ) {
+				// Still there in a state its adapter does not read: never written over, never duplicated.
+				$this->leave_unread( $item, $context );
 				return;
 			}
 			// Saved with the copy's reference, or with the target just below, before the fields are written.

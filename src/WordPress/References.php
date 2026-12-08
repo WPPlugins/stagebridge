@@ -373,7 +373,7 @@ final class References {
 		if ( null !== $existing && $existing !== $uuid ) {
 			$this->identities->unmap( $existing );
 		}
-		// Types that use the same table's ids (a post, an attachment and a menu item; a term and a menu) can hold a stale row too.
+		// Other types that own rows of the same table (a post, an attachment, a menu item, a template, a product; a term, a menu) can hold a stale row too.
 		foreach ( \StageBridge\Kernel\IdSpaces::siblings( $type ) as $sibling ) {
 			$under = $this->identities->uuid_for( $sibling, $local_key );
 			if ( null !== $under && $under !== $uuid ) {

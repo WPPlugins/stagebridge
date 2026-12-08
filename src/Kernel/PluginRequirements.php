@@ -49,9 +49,7 @@ final class PluginRequirements {
 	public function of( SyncContext $context, string $type ): ?string {
 		$source = $context->source()->adapters()->get( $type );
 		if ( $context->predates_type( $type ) ) {
-			$platform = $source instanceof PluginAdapter ? $source->platform() : array();
-			/* translators: 1: adapter resource name, 2: resource noun, such as products. */
-			return sprintf( __( 'This staging site was created before StageBridge could match %1$s on both sites. Remove and recreate staging to sync %2$s.', 'stagebridge' ), $platform['resource_name'] ?? $platform['name'] ?? $type, $platform['resource_noun'] ?? __( 'this data', 'stagebridge' ) );
+			return $this->predated( $context, $type );
 		}
 		$destination = $context->destination()->adapters()->get( $type );
 		if ( $source instanceof SourceActivity && ! $source->source_active() ) {
@@ -61,6 +59,79 @@ final class PluginRequirements {
 			$this->cache[ $type ] = ( $source instanceof PluginAdapter && $destination instanceof PluginAdapter ? $destination->requirement( $source->platform() ) : null ) ?? $this->destination( $context, $type );
 		}
 		return $this->cache[ $type ];
+	}
+
+	/**
+	 * The note for a type the pair predates: staging must be made again to sync it.
+	 *
+	 * @param SyncContext $context Sites.
+	 * @param string      $type    Resource type.
+	 */
+	public function predated( SyncContext $context, string $type ): string {
+		$source   = $context->source()->adapters()->get( $type );
+		$platform = $source instanceof PluginAdapter ? $source->platform() : array();
+		/* translators: 1: adapter resource name, 2: resource noun, such as products. */
+		return sprintf( __( 'This staging site was created before StageBridge could match %1$s on both sites. Remove and recreate staging to sync %2$s.', 'stagebridge' ), $platform['resource_name'] ?? $platform['name'] ?? $type, $platform['resource_noun'] ?? __( 'this data', 'stagebridge' ) );
+	}
+
+	/**
+	 * The note for a type the pair predates whose adapters adopt existing resources, while its plugin
+	 * is switched off on one site: switching it on there is enough, the next check adopts it.
+	 *
+	 * @param SyncContext $context Sites.
+	 * @param string      $type    Resource type.
+	 * @param Site        $site    The site where it is switched off.
+	 */
+	public function switched_off( SyncContext $context, string $type, Site $site ): string {
+		$platform = array();
+		foreach ( array( $context->source(), $context->destination() ) as $side ) {
+			$adapter = $side->adapters()->get( $type );
+			if ( $adapter instanceof PluginAdapter ) {
+				$platform = $adapter->platform();
+				break;
+			}
+		}
+		$plugin = $platform['name'] ?? $type;
+		$things = $platform['resource_name'] ?? $plugin;
+		switch ( $site->name() ) {
+			case 'live':
+				/* translators: 1: plugin name, such as Elementor Pro, 2: adapter resource name, such as Elementor Pro templates. */
+				return sprintf( __( '%1$s is switched off on the live site. Switch it on there and choose Check again to compare %2$s.', 'stagebridge' ), $plugin, $things );
+			case 'staging':
+				/* translators: 1: plugin name, such as Elementor Pro, 2: adapter resource name, such as Elementor Pro templates. */
+				return sprintf( __( '%1$s is switched off on the staging site. Switch it on there and choose Check again to compare %2$s.', 'stagebridge' ), $plugin, $things );
+			default:
+				/* translators: 1: plugin name, such as Elementor Pro, 2: adapter resource name, such as Elementor Pro templates. */
+				return sprintf( __( '%1$s is switched off on one of the sites. Switch it on there and choose Check again to compare %2$s.', 'stagebridge' ), $plugin, $things );
+		}
+	}
+
+	/**
+	 * The note for a type the pair predates whose adapters adopt existing resources, in a job that moves
+	 * no baseline (a package install on staging): such a job never adopts, the next pull or push does.
+	 *
+	 * @param SyncContext $context Sites.
+	 * @param string      $type    Resource type.
+	 */
+	public function at_next_sync( SyncContext $context, string $type ): string {
+		$source   = $context->source()->adapters()->get( $type );
+		$platform = $source instanceof PluginAdapter ? $source->platform() : array();
+		/* translators: %s: adapter resource name, such as Elementor Pro templates. */
+		return sprintf( __( '%s are compared at the next pull or push.', 'stagebridge' ), $platform['resource_name'] ?? $platform['name'] ?? $type );
+	}
+
+	/**
+	 * The note for a type the background check leaves for a check a person starts, because matching it
+	 * on both sites would change an identity a site gives (Planner::adopt()).
+	 *
+	 * @param SyncContext $context Sites.
+	 * @param string      $type    Resource type.
+	 */
+	public function adoption_waits( SyncContext $context, string $type ): string {
+		$source   = $context->source()->adapters()->get( $type );
+		$platform = $source instanceof PluginAdapter ? $source->platform() : array();
+		/* translators: %s: adapter resource name, such as Elementor Pro templates. */
+		return sprintf( __( 'Choose Check again to compare %s.', 'stagebridge' ), $platform['resource_name'] ?? $platform['name'] ?? $type );
 	}
 
 	/** Resource-specific type/history guards, without loading unchanged payloads.

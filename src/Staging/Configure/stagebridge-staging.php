@@ -2,7 +2,7 @@
 /**
  * Plugin Name: StageBridge staging safety
  * Description: Keeps this StageBridge staging site from being indexed, cached, sending email, taking payments, calling webhooks or running live cron jobs.
- * Version:     2.0.0
+ * Version:     2.0.1
  * Author:      StageBridge
  * License:     GPL-2.0-or-later
  * Text Domain: stagebridge
@@ -574,6 +574,12 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		 * setting pass. Every other write to live is blocked, also when staging
 		 * is a subfolder of the live host.
 		 *
+		 * The URL WordPress sends decides (see sent_url()), and a URL with no
+		 * host left, or a host PHP and Requests could read differently (see
+		 * readable_host()), is blocked. When the URL as given differs from it and has a
+		 * host of its own, it must pass too, so a URL blocked before the filter
+		 * read the sent URL stays blocked.
+		 *
 		 * @param mixed                $pre  Short circuit value.
 		 * @param array<string, mixed> $args Request arguments.
 		 * @param string               $url  URL.
@@ -583,41 +589,130 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 			if ( false !== $pre ) {
 				return $pre;
 			}
-			$host = rtrim( strtolower( (string) wp_parse_url( (string) $url, PHP_URL_HOST ) ), '.' );
-			if ( '' === $host ) {
-				return $pre;
+			$given   = (string) $url;
+			$sent    = self::sent_url( $given );
+			$verdict = self::judge( $args, $sent );
+			if ( ! is_wp_error( $verdict ) && $given !== $sent && '' !== self::host( $given ) ) {
+				$as_given = self::judge( $args, $given );
+				$verdict  = is_wp_error( $as_given ) ? $as_given : $verdict;
+			}
+			if ( is_wp_error( $verdict ) ) {
+				return $verdict;
+			}
+			if ( 'update_check' === $verdict ) {
+				// A host may answer it through its own proxy, from inside this filter chain: see is_proxied_check().
+				self::$update_check = $sent;
+			}
+			return $pre;
+		}
+
+		/**
+		 * Judge one URL for filter_http(), without changing anything.
+		 *
+		 * @param array<string, mixed> $args Request arguments.
+		 * @param string               $url  URL.
+		 * @return WP_Error|string The error when it is blocked, "update_check" when it passes as one of WordPress's update checks, an empty string when it passes otherwise.
+		 */
+		private static function judge( $args, string $url ) {
+			$host = self::host( $url );
+			if ( '' === $host || ! self::readable_host( $url ) ) {
+				return self::blocked( '' );
 			}
 
-			if ( self::matches( $host, array_merge( self::PAYMENT_HOSTS, self::GOOGLE_ACCOUNT_HOSTS, self::ANALYTICS_HOSTS ) ) || self::is_payment_route( $host, (string) $url ) ) {
+			if ( self::matches( $host, array_merge( self::PAYMENT_HOSTS, self::GOOGLE_ACCOUNT_HOSTS, self::ANALYTICS_HOSTS ) ) || self::is_payment_route( $host, $url ) ) {
 				return self::blocked( $host );
 			}
 
 			$method = strtoupper( isset( $args['method'] ) ? (string) $args['method'] : 'GET' );
 			if ( 'GET' === $method || 'HEAD' === $method ) {
-				return $pre;
+				return '';
 			}
 
-			if ( self::is_live_route( $host, (string) $url ) ) {
-				return $pre;
+			if ( self::is_live_route( $host, $url ) ) {
+				return '';
 			}
-			if ( self::is_update_check( $host, (string) $url ) ) {
-				// A host may answer it through its own proxy, from inside this filter chain: see is_proxied_check().
-				self::$update_check = (string) $url;
-				return $pre;
+			if ( self::is_update_check( $host, $url ) ) {
+				return 'update_check';
 			}
-			if ( self::is_proxied_check( (string) $url ) ) {
-				return $pre;
+			if ( self::is_proxied_check( $url ) ) {
+				return '';
 			}
 
 			$allowed = (array) self::$settings['allowed_hosts'];
-			if ( ! self::on_live_path( $host, (string) $url ) ) {
+			if ( ! self::on_live_path( $host, $url ) ) {
 				$allowed[] = (string) self::$settings['staging_host'];
 				$allowed[] = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
 			}
 			if ( self::matches( $host, array_filter( array_map( 'strval', $allowed ) ) ) ) {
-				return $pre;
+				return '';
 			}
 			return self::blocked( $host );
+		}
+
+		/**
+		 * Lowercase host of a URL without trailing dots, empty when it has none.
+		 *
+		 * @param string $url URL.
+		 */
+		private static function host( string $url ): string {
+			return rtrim( strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) ), '.' );
+		}
+
+		/**
+		 * Whether PHP and the Requests library WordPress sends with read the same host in a URL.
+		 *
+		 * PHP's parse_url() takes the port after the last colon of the host and
+		 * port, and Requests (WpOrg\Requests\Iri) after the first. Requests also decodes
+		 * or encodes characters in the host that PHP keeps as written. So in
+		 * "https://api.stripe.com:x.staging.example.net:443/" PHP reads a
+		 * subdomain of staging and Requests connects to api.stripe.com, and
+		 * "https://%61pi.stripe.com/" is api.stripe.com to Requests only. Both
+		 * read alike a host of letters, digits, dots and hyphens, where a letter
+		 * may be Unicode (Requests sends that name in punycode), or an IPv6
+		 * address in brackets, with at most a port of digits after it. The
+		 * authority is found as Requests finds it, and its host and port follow
+		 * its last "@" for both.
+		 *
+		 * @param string $url URL.
+		 */
+		private static function readable_host( string $url ): bool {
+			if ( 1 !== preg_match( '#^(?:[^:/?\#]+:)?//([^/?\#]*)#', trim( $url, "\x20\x09\x0A\x0C\x0D" ), $authority ) ) {
+				return false;
+			}
+			$at       = strrpos( $authority[1], '@' );
+			$hostport = false === $at ? $authority[1] : substr( $authority[1], $at + 1 );
+			if ( 1 !== preg_match( '/^([a-z0-9.\-\p{L}\p{M}\p{N}]+|\[[0-9a-f:.]+\])(?::[0-9]*)?$/iDu', $hostport, $parts ) ) {
+				return false;
+			}
+			// Requests cannot read an address in brackets that is no IPv6 address, and fails without a WordPress error.
+			if ( '[' === $parts[1][0] && false === filter_var( substr( $parts[1], 1, -1 ), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+				return false;
+			}
+			return strtolower( $parts[1] ) === strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+		}
+
+		/**
+		 * The URL WordPress sends for the URL a request was made with.
+		 *
+		 * WP_Http::request() runs the pre_http_request filters on the URL as
+		 * given, and only afterwards cleans it with wp_kses_bad_protocol() and
+		 * the protocols http, https and ssl before it sends it. That drops
+		 * leading spaces, tabs and control characters and reads "&colon;",
+		 * "&#58;" or "&#x3a;" as a colon, so " https://host/" or
+		 * "https&colon;//host/", where PHP finds no host, go to that host. This
+		 * cleans the URL the same way, so the filter judges what is sent. With
+		 * reject_unsafe_urls, wp_http_validate_url() runs first and either refuses
+		 * the URL, so nothing is sent, or returns it with only the letter case of
+		 * its scheme changed, which cleans to the same URL.
+		 *
+		 * @param mixed $url URL the request was made with.
+		 */
+		private static function sent_url( $url ): string {
+			$url = (string) $url;
+			if ( '' !== $url && function_exists( 'wp_kses_bad_protocol' ) ) {
+				$url = (string) wp_kses_bad_protocol( $url, array( 'http', 'https', 'ssl' ) );
+			}
+			return $url;
 		}
 
 		/**
@@ -704,6 +799,8 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		/**
 		 * End the update check window once every pre_http_request filter of that check has run.
 		 *
+		 * The window holds the URL WordPress sends, so the URL is compared the same way.
+		 *
 		 * @param mixed                $pre  Short circuit value, returned unchanged.
 		 * @param array<string, mixed> $args Request arguments.
 		 * @param string               $url  URL.
@@ -711,7 +808,7 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		 */
 		public static function end_update_check( $pre, $args, $url ) {
 			unset( $args );
-			if ( (string) $url === self::$update_check ) {
+			if ( '' !== self::$update_check && self::sent_url( $url ) === self::$update_check ) {
 				self::$update_check = '';
 			}
 			return $pre;
@@ -1067,9 +1164,12 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		/**
 		 * Error for a blocked request.
 		 *
-		 * @param string $host Host.
+		 * @param string $host Host, empty for a URL without one that PHP and Requests read alike.
 		 */
 		private static function blocked( $host ): WP_Error {
+			if ( '' === $host ) {
+				return new WP_Error( 'stagebridge_staging_blocked', __( 'The staging site does not send a request to an address without a valid host name.', 'stagebridge' ) );
+			}
 			/* translators: %s: host name. */
 			return new WP_Error( 'stagebridge_staging_blocked', sprintf( __( 'The staging site does not contact %s.', 'stagebridge' ), $host ) );
 		}

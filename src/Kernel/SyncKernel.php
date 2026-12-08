@@ -178,10 +178,16 @@ final class SyncKernel {
 				return $this->record_converged( $context, $items, $owner );
 			}
 		);
+		$this->planner->adopt_with(
+			function ( Job $job, string $type, callable $work ) use ( $context, $owner ): bool {
+				return $this->adopt( $context, $job, $type, $work, $owner );
+			}
+		);
 		try {
 			return $this->plan_job( $context, $operation_id, $direction, $scope, $budget, $started, $owner );
 		} finally {
 			$this->planner->record_converged_with( null );
+			$this->planner->adopt_with( null );
 		}
 	}
 
@@ -258,6 +264,31 @@ final class SyncKernel {
 			}
 		}
 		return array_fill_keys( array_map( 'strval', array_keys( $found ) ), true );
+	}
+
+	/**
+	 * Adopt a type for the pair (Planner::adopt()) while holding it, so two plannings, a check and a
+	 * deployment, never pair its resources at the same time. A type another planning holds is tried
+	 * again in a later request.
+	 *
+	 * @param SyncContext $context Sites.
+	 * @param Job         $job     Job being planned.
+	 * @param string      $type    Resource type.
+	 * @param callable    $work    The adoption, returning whether it adopted the type.
+	 * @param string|null $owner   Holder of the job lease, null when the caller holds none.
+	 * @throws IncompleteWork When another planning holds the type.
+	 */
+	private function adopt( SyncContext $context, Job $job, string $type, callable $work, ?string $owner ): bool {
+		$key    = 'adopt:' . $context->pair_id() . ':' . $type;
+		$holder = $owner ?? 'plan:' . $job->id;
+		if ( ! $this->leases->acquire( $key, $holder, Executor::RESOURCE_LEASE_TTL, $job->id ) ) {
+			throw new IncompleteWork( 'adopting', array( 'type' => $type ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Progress kept in the job, never rendered as HTML.
+		}
+		try {
+			return (bool) $work();
+		} finally {
+			$this->leases->release( $key, $holder );
+		}
 	}
 
 	/**
@@ -406,8 +437,13 @@ final class SyncKernel {
 					);
 			} catch ( IncompleteWork $e ) {
 				// Discovery needs another request, for example to finish hashing large files. The page is
-				// planned again, so nothing it noted (left out counts) is kept.
-				$job->metrics                         = $metrics;
+				// planned again, so nothing it noted (left out counts) is kept. What adoption gave each type
+				// before it is kept: its identities are written, so the check's later requests read no keys.
+				$adopted      = $job->metrics[ Planner::ADOPTED_AHEAD ] ?? null;
+				$job->metrics = $metrics;
+				if ( null !== $adopted ) {
+					$job->metrics[ Planner::ADOPTED_AHEAD ] = $adopted;
+				}
 				$job->metrics['planning']             = $e->progress();
 				$job->metrics['plan_cursor']['tries'] = 0;
 				return $this->save_planning( $job ) ? $job : $this->job( $job->id );

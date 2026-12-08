@@ -34,7 +34,7 @@ defined( 'ABSPATH' ) || exit;
  * Fields: attribute (definition UUID), name, slug, description and order
  * (WooCommerce's custom term order). Counts and other term meta stay local.
  */
-final class AttributeTermAdapter implements SelectedFields, ResourceGuard, CreationData, ReviewLabels, InvalidatesCaches, \StageBridge\Contracts\CreatesScopedAdapter {
+final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, SelectedFields, ResourceGuard, CreationData, ReviewLabels, InvalidatesCaches, \StageBridge\Contracts\CreatesScopedAdapter {
 	public const TYPE = 'woocommerce_attribute_term';
 
 	/** Portable fields of a term. */
@@ -73,6 +73,14 @@ final class AttributeTermAdapter implements SelectedFields, ResourceGuard, Creat
 	/** Resource type. */
 	public function get_type(): string {
 		return self::TYPE;
+	}
+	/** The local key is a term ID. */
+	public function id_space(): string {
+		return \StageBridge\Kernel\IdSpaces::TERMS;
+	}
+	/** A attribute term is a resource of this type only. */
+	public function owns_rows(): bool {
+		return true;
 	}
 	/** Kind shown on review rows. */
 	public function type_label(): string {

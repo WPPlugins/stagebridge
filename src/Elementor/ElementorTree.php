@@ -27,16 +27,26 @@ defined( 'ABSPATH' ) || exit;
  * - Widget settings by widget type and path, for example the template ID
  *   of the Template widget or the menu of the WordPress menu widget.
  *   Plugins can add theirs with the stagebridge_elementor_references filter.
+ *   A setting can name a term by its term ID or by its term_taxonomy_id
+ *   (KIND_TERM_TAXONOMY, as Elementor Pro's query controls store terms).
+ *   Either way the term travels as its UUID and is written back in the same
+ *   form with the receiving site's numbers.
  * - HTML settings, such as the text editor, whose images carry wp-image-{ID}
  *   classes. These are translated like post content (BlockReferences).
  *
  * In a payload a reference reads stagebridge-ref-{UUID} when Elementor
  * stored a number and stagebridge-refstr-{UUID} when it stored a numeric
- * string, so the destination stores the same type. A reference to something
- * no adapter manages, such as a deleted image, travels as an empty string.
- * A reference whose target is not on the receiving site yet keeps its
- * marker there and is reported as unresolved, to be replaced when the
- * target arrives. Everything else in the tree is kept as Elementor stored it.
+ * string, so the destination stores the same type. A reference whose
+ * target is gone, such as a deleted image, travels as an empty string. A
+ * reference whose target is on the site but that no adapter carries (an
+ * Elementor atomic template, an Elementor Pro template without StageBridge
+ * Pro, a term of a taxonomy StageBridge does not copy) is copied as stored,
+ * like every ID StageBridge does not translate, and pro_references() lists
+ * its widget so the review says so. It is never blanked: the page would lose
+ * an embed that is still there. A reference whose target is not on the
+ * receiving site yet keeps its marker there and is reported as unresolved,
+ * to be replaced when the target arrives. Everything else in the tree is
+ * kept as Elementor stored it.
  *
  * Widgets of Elementor Pro are kept as stored. Their references are not
  * translated, because Pro adapters belong to StageBridge Pro, apart from
@@ -46,9 +56,10 @@ defined( 'ABSPATH' ) || exit;
  */
 final class ElementorTree {
 
-	public const KIND_POST = 'post';
-	public const KIND_TERM = 'term';
-	public const KIND_HTML = 'html';
+	public const KIND_POST          = 'post';
+	public const KIND_TERM          = 'term';
+	public const KIND_TERM_TAXONOMY = 'term_taxonomy';
+	public const KIND_HTML          = 'html';
 
 	private const PREFIX_NUMBER = 'stagebridge-ref-';
 	private const PREFIX_STRING = 'stagebridge-refstr-';
@@ -198,12 +209,14 @@ final class ElementorTree {
 	 */
 	public function referenced( array $elements, array $settings = array() ): array {
 		$found  = array(
-			'post' => array(),
-			'term' => array(),
+			'post'          => array(),
+			'term'          => array(),
+			'term_taxonomy' => array(),
 		);
 		$value  = static function ( $value, string $kind ) use ( &$found ) {
 			if ( ( is_int( $value ) || ( is_string( $value ) && '' !== $value && ctype_digit( $value ) ) ) && (int) $value > 0 ) {
-				$found[ self::KIND_TERM === $kind ? 'term' : 'post' ][ (int) $value ] = true;
+				$bucket                           = self::KIND_TERM === $kind ? 'term' : ( self::KIND_TERM_TAXONOMY === $kind ? 'term_taxonomy' : 'post' );
+				$found[ $bucket ][ (int) $value ] = true;
 			}
 			return $value;
 		};
@@ -221,6 +234,19 @@ final class ElementorTree {
 			}
 		);
 		$this->media( $settings, $value );
+		if ( array() !== $found['term_taxonomy'] ) {
+			// The terms behind term_taxonomy_ids, in one query.
+			$terms = get_terms(
+				array(
+					'term_taxonomy_id' => array_keys( $found['term_taxonomy'] ),
+					'hide_empty'       => false,
+					'fields'           => 'ids',
+				)
+			);
+			foreach ( is_array( $terms ) ? $terms : array() as $term_id ) {
+				$found['term'][ (int) $term_id ] = true;
+			}
+		}
 		return array(
 			'post' => array_keys( $found['post'] ),
 			'term' => array_keys( $found['term'] ),
@@ -236,14 +262,18 @@ final class ElementorTree {
 	 * of a global widget) of an Elementor Pro widget is copied as stored.
 	 * Dynamic tags are an Elementor Pro feature, and their settings are
 	 * never translated, so an ID inside a dynamic tag (the popup of a link,
-	 * a fallback image) counts in every widget.
+	 * a fallback image) counts in every widget. So does a positive number at
+	 * a path the widget definitions map or in a media control: the exporter
+	 * copies it as stored only when its target is on the site but no adapter
+	 * carries it.
 	 *
-	 * @param array<mixed> $elements Exported elements.
+	 * @param array<mixed>                         $elements Exported elements.
+	 * @param array<string, array<string, string>> $widgets  Widget definitions the tree was exported with (definitions()).
 	 * @return list<string> Widget types, sorted.
 	 */
-	public static function pro_references( array $elements ): array {
+	public static function pro_references( array $elements, array $widgets = self::WIDGETS ): array {
 		$found = array();
-		self::collect_pro( $elements, $found );
+		self::collect_pro( $elements, $widgets, $found );
 		$types = array_keys( $found );
 		sort( $types, SORT_STRING );
 		return $types;
@@ -252,10 +282,11 @@ final class ElementorTree {
 	/**
 	 * Collect the widget types of pro_references().
 	 *
-	 * @param array<mixed>        $elements Elements.
-	 * @param array<string, bool> $found    Widget types found so far.
+	 * @param array<mixed>                         $elements Elements.
+	 * @param array<string, array<string, string>> $widgets  Widget definitions.
+	 * @param array<string, bool>                  $found    Widget types found so far.
 	 */
-	private static function collect_pro( array $elements, array &$found ): void {
+	private static function collect_pro( array $elements, array $widgets, array &$found ): void {
 		foreach ( $elements as $element ) {
 			if ( ! is_array( $element ) ) {
 				continue;
@@ -264,12 +295,12 @@ final class ElementorTree {
 			$settings = isset( $element['settings'] ) && is_array( $element['settings'] ) ? $element['settings'] : array();
 			if ( '' !== $widget ) {
 				$pro = self::is_pro_widget( $widget );
-				if ( ( $pro && ( self::holds_ids( $settings ) || self::is_id( $element['templateID'] ?? null ) ) ) || self::dynamic_holds_ids( $settings ) ) {
+				if ( ( $pro && ( self::holds_ids( $settings ) || self::is_id( $element['templateID'] ?? null ) ) ) || self::dynamic_holds_ids( $settings ) || self::keeps_ids( $settings, $widgets[ $widget ] ?? array() ) ) {
 					$found[ $widget ] = true;
 				}
 			}
 			if ( isset( $element['elements'] ) && is_array( $element['elements'] ) ) {
-				self::collect_pro( $element['elements'], $found );
+				self::collect_pro( $element['elements'], $widgets, $found );
 			}
 		}
 	}
@@ -302,6 +333,60 @@ final class ElementorTree {
 				return true;
 			}
 			if ( is_array( $child ) && '__dynamic__' !== $key && self::holds_ids( $child ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Whether exported settings still hold a numeric ID at a mapped path or in a media control: one copied as stored.
+	 *
+	 * @param array<mixed>          $settings Exported widget settings.
+	 * @param array<string, string> $paths    The widget's mapped paths and their kinds.
+	 */
+	private static function keeps_ids( array $settings, array $paths ): bool {
+		foreach ( $paths as $path => $kind ) {
+			if ( self::KIND_HTML !== $kind && self::path_holds_id( $settings, explode( '.', $path ) ) ) {
+				return true;
+			}
+		}
+		return self::media_holds_ids( $settings );
+	}
+
+	/**
+	 * Whether a value at a path is a numeric ID.
+	 *
+	 * @param mixed    $node     Current node.
+	 * @param string[] $segments Remaining path segments; "*" matches every key.
+	 */
+	private static function path_holds_id( $node, array $segments ): bool {
+		if ( array() === $segments ) {
+			return self::is_id( $node );
+		}
+		if ( ! is_array( $node ) ) {
+			return false;
+		}
+		$segment = array_shift( $segments );
+		foreach ( $node as $key => $child ) {
+			if ( ( '*' === $segment || (string) $key === $segment ) && self::path_holds_id( $child, $segments ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Whether a media control value (an object with "url" and "id") in settings or part of them holds a numeric ID.
+	 *
+	 * @param array<mixed> $node Settings or part of them.
+	 */
+	private static function media_holds_ids( array $node ): bool {
+		if ( array_key_exists( 'id', $node ) && array_key_exists( 'url', $node ) && ! is_array( $node['id'] ) && self::is_id( $node['id'] ) ) {
+			return true;
+		}
+		foreach ( $node as $child ) {
+			if ( is_array( $child ) && self::media_holds_ids( $child ) ) {
 				return true;
 			}
 		}
@@ -411,8 +496,25 @@ final class ElementorTree {
 			if ( ! ( is_int( $value ) || ( $string && '' !== $value && ctype_digit( $value ) ) ) || (int) $value <= 0 ) {
 				return $value;
 			}
-			$uuid = self::KIND_TERM === $kind ? $this->references->term_uuid( (int) $value ) : $this->references->post_uuid( (int) $value );
-			return null === $uuid ? '' : self::marker( $uuid, $string );
+			$id = (int) $value;
+			if ( self::KIND_TERM_TAXONOMY === $kind ) {
+				// False means no such entry. Anything else is a term that is here, also a WP_Error for one whose taxonomy this request has not registered.
+				$term = get_term_by( 'term_taxonomy_id', $id );
+				$here = false !== $term;
+				$uuid = $term instanceof \WP_Term ? $this->references->term_uuid( (int) $term->term_id ) : null;
+			} elseif ( self::KIND_TERM === $kind ) {
+				$term = get_term( $id );
+				$here = $term instanceof \WP_Term || is_wp_error( $term );
+				$uuid = $here ? $this->references->term_uuid( $id ) : null;
+			} else {
+				$here = get_post( $id ) instanceof \WP_Post;
+				$uuid = $here ? $this->references->post_uuid( $id ) : null;
+			}
+			if ( null !== $uuid ) {
+				return self::marker( $uuid, $string );
+			}
+			// Gone travels as nothing. Here but carried by no adapter is copied as stored, and the review lists its widget.
+			return $here ? $value : '';
 		};
 	}
 
@@ -428,7 +530,11 @@ final class ElementorTree {
 			if ( ! is_string( $value ) || 1 !== preg_match( '/^stagebridge-ref(str)?-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/', $value, $found ) ) {
 				return $value;
 			}
-			$local = self::KIND_TERM === $kind ? $this->references->local_term( $found[2] ) : $this->references->local_post( $found[2] );
+			$local = self::KIND_TERM === $kind || self::KIND_TERM_TAXONOMY === $kind ? $this->references->local_term( $found[2] ) : $this->references->local_post( $found[2] );
+			if ( null !== $local && self::KIND_TERM_TAXONOMY === $kind ) {
+				$term  = get_term( $local );
+				$local = $term instanceof \WP_Term ? (int) $term->term_taxonomy_id : null;
+			}
 			if ( null === $local ) {
 				$unresolved->add( $field, $found[2] );
 				return $value;
@@ -521,20 +627,30 @@ final class ElementorTree {
 	 */
 	private function widgets(): array {
 		if ( null === $this->widgets ) {
-			/**
-			 * Elementor widget settings that hold numeric IDs of posts, attachments or terms, or HTML.
-			 *
-			 * Keys are widget types. Values map a settings path to "post" (any
-			 * post, template or attachment), "term" (a term or menu) or "html"
-			 * (markup with wp-image classes). Path segments are separated by
-			 * dots and "*" matches every element of a list or object. Media
-			 * controls (objects with "url" and "id") are translated anyway.
-			 *
-			 * @param array<string, array<string, string>> $widgets Widget references.
-			 */
-			$this->widgets = self::clean_widgets( apply_filters( 'stagebridge_elementor_references', self::WIDGETS ) );
+			$this->widgets = self::definitions();
 		}
 		return $this->widgets;
+	}
+
+	/**
+	 * Widget types and the setting paths that hold IDs, as the filter returns them now.
+	 *
+	 * @return array<string, array<string, string>>
+	 */
+	public static function definitions(): array {
+		/**
+		 * Elementor widget settings that hold numeric IDs of posts, attachments or terms, or HTML.
+		 *
+		 * Keys are widget types. Values map a settings path to "post" (any
+		 * post, template or attachment), "term" (a term or menu by its term
+		 * ID), "term_taxonomy" (a term by its term_taxonomy_id, since module
+		 * contract 1.4) or "html" (markup with wp-image classes). Path segments are separated by
+		 * dots and "*" matches every element of a list or object. Media
+		 * controls (objects with "url" and "id") are translated anyway.
+		 *
+		 * @param array<string, array<string, string>> $widgets Widget references.
+		 */
+		return self::clean_widgets( apply_filters( 'stagebridge_elementor_references', self::WIDGETS ) );
 	}
 
 	/**
@@ -547,7 +663,7 @@ final class ElementorTree {
 		$clean = array();
 		foreach ( is_array( $filtered ) ? $filtered : array() as $widget => $paths ) {
 			foreach ( is_array( $paths ) ? $paths : array() as $path => $kind ) {
-				if ( in_array( $kind, array( self::KIND_POST, self::KIND_TERM, self::KIND_HTML ), true ) && '' !== (string) $path ) {
+				if ( in_array( $kind, array( self::KIND_POST, self::KIND_TERM, self::KIND_TERM_TAXONOMY, self::KIND_HTML ), true ) && '' !== (string) $path ) {
 					$clean[ (string) $widget ][ (string) $path ] = $kind;
 				}
 			}

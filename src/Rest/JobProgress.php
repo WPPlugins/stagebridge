@@ -7,6 +7,7 @@
 
 namespace StageBridge\Rest;
 
+use StageBridge\Admin\Admin;
 use StageBridge\Files\FileAdapter;
 use StageBridge\Kernel\Compare\Action;
 use StageBridge\Kernel\Jobs\ItemStatus;
@@ -357,19 +358,22 @@ final class JobProgress {
 	 * @return array{percent: int|null, now: string, detail: string, steps: list<array{key: string, label: string, state: string, detail: string}>}
 	 */
 	private static function staging( Job $job ): array {
+		// Making staging uses the step names Home shows for the job, so both read the same.
+		$phases = Admin::phases();
 		$labels = StagingService::JOB_REMOVE === $job->job_type
 			? array(
+				'prepare'  => __( 'Letting the staging site prepare for removal', 'stagebridge' ),
 				'files'    => __( 'Removing the staging files', 'stagebridge' ),
 				'database' => __( 'Removing the staging database tables', 'stagebridge' ),
 				'pair'     => __( 'Forgetting the staging site', 'stagebridge' ),
 			)
 			: array(
-				'preflight' => __( 'Checking your server', 'stagebridge' ),
-				'files'     => __( 'Copying files', 'stagebridge' ),
-				'database'  => __( 'Copying the database', 'stagebridge' ),
-				'configure' => __( 'Switching on privacy and safety', 'stagebridge' ),
-				'seed'      => __( 'Remembering how both sites look', 'stagebridge' ),
-				'verify'    => __( 'Checking the staging site', 'stagebridge' ),
+				'preflight' => $phases['preflight'],
+				'files'     => $phases['files'],
+				'database'  => $phases['database'],
+				'configure' => $phases['configure'],
+				'seed'      => $phases['seed'],
+				'verify'    => $phases['verify'],
 			);
 		$items  = StagingProgress::items( $job );
 		$phase  = 'pair' === $job->phase && ! isset( $labels['pair'] ) ? 'configure' : $job->phase;

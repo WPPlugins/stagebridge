@@ -32,7 +32,7 @@ defined( 'ABSPATH' ) || exit;
  * Independent layout fields of a page or post: an overlay of its owner.
  * Owner identities are the only cross-site link.
  */
-final class LayoutAdapter implements \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, SelectedFields, OverlayAdapter, UnsupportedFields, InvalidatesCaches, CreatesScopedAdapter, CreationData, RepairsDerivedData, ReviewLabels, LegacySelectedFields, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
+final class LayoutAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, SelectedFields, OverlayAdapter, UnsupportedFields, InvalidatesCaches, CreatesScopedAdapter, CreationData, RepairsDerivedData, ReviewLabels, LegacySelectedFields, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
 
 	use \StageBridge\WordPress\KeepsManagedPosts;
 
@@ -92,6 +92,14 @@ final class LayoutAdapter implements \StageBridge\Kernel\Contracts\PagesDiscover
 	/** Resource type. */
 	public function get_type(): string {
 		return self::TYPE;
+	}
+	/** The local key is the ID of the post this belongs to. */
+	public function id_space(): string {
+		return \StageBridge\Kernel\IdSpaces::POSTS;
+	}
+	/** It belongs to a post, which is a resource of another type. */
+	public function owns_rows(): bool {
+		return false;
 	}
 	/** Kind shown on review rows. */
 	public function type_label(): string {

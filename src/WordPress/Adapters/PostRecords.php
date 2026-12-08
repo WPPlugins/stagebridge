@@ -28,7 +28,7 @@ defined( 'ABSPATH' ) || exit;
  * Subclasses decide which posts they manage, how a post reads as a portable
  * payload and how a payload is written. The local key is the post ID.
  */
-abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved {
+abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved {
 
 	/**
 	 * Posts loaded per page during discovery.
@@ -151,6 +151,20 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	}
 
 	/**
+	 * The local key is a post ID.
+	 */
+	public function id_space(): string {
+		return \StageBridge\Kernel\IdSpaces::POSTS;
+	}
+
+	/**
+	 * A post is a resource of one adapter of posts only.
+	 */
+	public function owns_rows(): bool {
+		return true;
+	}
+
+	/**
 	 * Posts of this kind go to the trash when they are deleted, and keep their ID there.
 	 */
 	public function keeps_removed(): bool {
@@ -191,6 +205,31 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		}
 		$payload[ self::REMOVED_FIELD ] = $kept;
 		return $payload;
+	}
+
+	/**
+	 * Fingerprint of a post in the trash as it was before WordPress trashed it: the status it had and
+	 * the slug it wanted (wp_trash_post() keeps both in the trash details and adds __trashed to the
+	 * slug), without the trash details. Compares with fingerprint() of the same post in use.
+	 *
+	 * @param string $local_key Post ID.
+	 */
+	public function removed_fingerprint( string $local_key ): ?string {
+		$payload = $this->export_removed( $local_key );
+		if ( null === $payload ) {
+			return null;
+		}
+		$kept = is_array( $payload[ self::REMOVED_FIELD ] ?? null ) ? $payload[ self::REMOVED_FIELD ] : array();
+		unset( $payload[ self::REMOVED_FIELD ] );
+		$status = is_array( $kept['_wp_trash_meta_status'] ?? null ) ? (string) reset( $kept['_wp_trash_meta_status'] ) : '';
+		if ( array_key_exists( 'status', $payload ) && '' !== $status ) {
+			$payload['status'] = $status;
+		}
+		$slug = is_array( $kept['_wp_desired_post_slug'] ?? null ) ? (string) reset( $kept['_wp_desired_post_slug'] ) : '';
+		if ( array_key_exists( 'slug', $payload ) && '' !== $slug ) {
+			$payload['slug'] = $slug;
+		}
+		return Fingerprint::of( $payload );
 	}
 
 	/**

@@ -143,20 +143,20 @@ final class Documents {
 	}
 
 	/**
-	 * Review warnings about an exported document: Elementor Pro widgets whose numeric IDs are copied as stored.
+	 * Review warnings about an exported document: widgets whose numeric IDs are copied as stored (ElementorTree::pro_references()).
 	 *
 	 * @param array<string, mixed> $payload Exported fields.
 	 * @return list<string>
 	 */
 	public static function warnings( array $payload ): array {
 		$data    = isset( $payload['data'] ) && is_array( $payload['data'] ) ? $payload['data'] : array();
-		$widgets = ElementorTree::pro_references( $data );
+		$widgets = ElementorTree::pro_references( $data, ElementorTree::definitions() );
 		if ( array() === $widgets ) {
 			return array();
 		}
 		return array(
 			/* translators: %s: comma separated Elementor widget types, such as posts, loop-grid. */
-			sprintf( __( 'Elementor Pro widgets here name images, posts or templates by numeric ID (%s). Those IDs are copied as stored and not translated, so check this design after the deployment.', 'stagebridge' ), implode( ', ', $widgets ) ),
+			sprintf( __( 'Some Elementor widgets here point to items by their number on this site (%s). StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. Check this design after the deployment.', 'stagebridge' ), implode( ', ', $widgets ) ),
 		);
 	}
 

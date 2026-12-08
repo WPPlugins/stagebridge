@@ -36,7 +36,7 @@ defined( 'ABSPATH' ) || exit;
  * an overlay of its owner. Reads scoped storage, writes only in a
  * destination-owned Yoast runtime.
  */
-final class PostAdapter implements \StageBridge\Kernel\Contracts\PagesDiscovery, RestoresSelectedFields, OverlayAdapter, UnsupportedFields, InvalidatesCaches, CreatesScopedAdapter, ReviewLabels, CreationData, RepairsDerivedData, RewritesPending, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
+final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\PagesDiscovery, RestoresSelectedFields, OverlayAdapter, UnsupportedFields, InvalidatesCaches, CreatesScopedAdapter, ReviewLabels, CreationData, RepairsDerivedData, RewritesPending, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
 
 	use \StageBridge\WordPress\KeepsManagedPosts;
 
@@ -138,6 +138,14 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\PagesDiscovery,
 	/** Resource type. */
 	public function get_type(): string {
 		return self::TYPE;
+	}
+	/** The local key is the ID of the post this belongs to. */
+	public function id_space(): string {
+		return \StageBridge\Kernel\IdSpaces::POSTS;
+	}
+	/** It belongs to a post, which is a resource of another type. */
+	public function owns_rows(): bool {
+		return false;
 	}
 	/** Kind shown on review rows. */
 	public function type_label(): string {

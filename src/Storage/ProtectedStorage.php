@@ -445,10 +445,10 @@ final class ProtectedStorage {
 		$this->contained( $file );
 		$stat = $this->fs->stat( $file );
 		if ( null === $stat || ! $stat->is_file() ) {
-			throw new \RuntimeException( function_exists( '__' ) ? __( 'The restore point part is missing or is not a regular file.', 'stagebridge' ) : 'The restore point part is missing or is not a regular file.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+			throw new \RuntimeException( function_exists( '__' ) ? __( 'The full backup part is missing or is not a regular file.', 'stagebridge' ) : 'The full backup part is missing or is not a regular file.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
 		if ( ! touch( $file ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_touch -- Native timestamp update after containment validation.
-			throw new \RuntimeException( function_exists( '__' ) ? __( 'The restore point part cannot be refreshed.', 'stagebridge' ) : 'The restore point part cannot be refreshed.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+			throw new \RuntimeException( function_exists( '__' ) ? __( 'The full backup part cannot be refreshed.', 'stagebridge' ) : 'The full backup part cannot be refreshed.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
 		clearstatcache( true, $file );
 	}

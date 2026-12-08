@@ -30,13 +30,25 @@ defined( 'ABSPATH' ) || exit;
  * folder stays. No other plugin on staging is ever activated, deactivated or
  * removed, and nothing is read or written when the recorded state already
  * matches live.
+ *
+ * The hosts the safety profile lets staging POST to follow live's
+ * stagebridge_staging_allowed_hosts filter the same way, so a staging site made
+ * earlier picks up a host live allows now, such as a licence server, and loses
+ * one live no longer allows.
  */
 final class StagingCompanions {
 
 	/**
-	 * Option on live holding, per pair ID, the companions last brought to that staging site: plugin file => key.
+	 * Option on live holding, per pair ID, the companions last brought to that staging site: plugin file => key,
+	 * and the hosts last written to its safety profile under HOSTS.
 	 */
 	public const OPTION = 'stagebridge_staging_companions';
+
+	/**
+	 * Entry of a pair's state in OPTION holding the hosts last written to that staging site's
+	 * safety profile. Not a plugin file, so the plugin steps never read it.
+	 */
+	private const HOSTS = '#allowed_hosts';
 
 	/**
 	 * Live site.
@@ -147,10 +159,15 @@ final class StagingCompanions {
 		$dir    = $this->live->plugins_dir();
 		$active = self::active( $dir );
 		$keys   = self::keys( $dir );
-		$state  = get_option( self::OPTION );
-		$state  = is_array( $state ) ? $state : array();
-		$known  = isset( $state[ $pair->id ] ) && is_array( $state[ $pair->id ] ) ? $state[ $pair->id ] : array();
-		if ( $known === $keys ) {
+		$hosts  = SafetyProfile::allowed_hosts();
+		$wanted = $keys;
+		if ( array() !== $hosts ) {
+			$wanted[ self::HOSTS ] = $hosts;
+		}
+		$state = get_option( self::OPTION );
+		$state = is_array( $state ) ? $state : array();
+		$known = isset( $state[ $pair->id ] ) && is_array( $state[ $pair->id ] ) ? $state[ $pair->id ] : array();
+		if ( $known === $wanted ) {
 			return false;
 		}
 
@@ -165,30 +182,31 @@ final class StagingCompanions {
 				$off[] = (string) $plugin;
 			}
 		}
-		$this->write_options( $target, array_keys( $keys ), $off, array() !== $keys ? SafetyProfile::allowed_live_routes() : array() );
+		$this->write_options( $target, array_keys( $keys ), $off, array() !== $keys ? SafetyProfile::allowed_live_routes() : array(), $hosts );
 
-		if ( array() === $keys ) {
+		if ( array() === $wanted ) {
 			unset( $state[ $pair->id ] );
 		} else {
-			$state[ $pair->id ] = $keys;
+			$state[ $pair->id ] = $wanted;
 		}
 		update_option( self::OPTION, $state, false );
 		return true;
 	}
 
 	/**
-	 * Switch companions on and off in staging's active plugins and set the live routes in its safety profile.
+	 * Switch companions on and off in staging's active plugins and set the live routes and hosts in its safety profile.
 	 *
-	 * Only the listed plugin entries of active_plugins and the
-	 * allowed_live_routes entry of the profile are changed, and only when they differ.
+	 * Only the listed plugin entries of active_plugins and the allowed_live_routes
+	 * and allowed_hosts entries of the profile are changed, and only when they differ.
 	 *
 	 * @param StagingTarget $target Staging site.
 	 * @param string[]      $on     Plugin files to switch on.
 	 * @param string[]      $off    Plugin files to switch off.
 	 * @param string[]      $routes Live routes staging may POST to.
+	 * @param string[]      $hosts  Hosts staging may POST to, as live's stagebridge_staging_allowed_hosts filter lists them now.
 	 * @throws StagingFailure When the options table is not staging's own or a write fails.
 	 */
-	private function write_options( StagingTarget $target, array $on, array $off, array $routes ): void {
+	private function write_options( StagingTarget $target, array $on, array $off, array $routes, array $hosts ): void {
 		$db    = $target->connect();
 		$table = $target->prefix() . 'options';
 		try {
@@ -206,8 +224,9 @@ final class StagingCompanions {
 			}
 
 			$profile = self::read_array( $db, $table, SafetyProfile::OPTION );
-			if ( array() !== $profile && (array) ( $profile['allowed_live_routes'] ?? array() ) !== $routes ) {
+			if ( array() !== $profile && ( (array) ( $profile['allowed_live_routes'] ?? array() ) !== $routes || (array) ( $profile['allowed_hosts'] ?? array() ) !== $hosts ) ) {
 				$profile['allowed_live_routes'] = $routes;
+				$profile['allowed_hosts']       = $hosts;
 				self::write_array( $db, $table, SafetyProfile::OPTION, $profile, 'yes' );
 			}
 		} finally {

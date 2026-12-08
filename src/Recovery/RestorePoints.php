@@ -541,7 +541,7 @@ final class RestorePoints {
 			throw new CorruptRecoveryCopy( 'The restore point is not complete.' );
 		}
 		if ( 2 !== ( $row['summary']['format'] ?? null ) ) {
-			throw new CorruptRecoveryCopy( __( 'This restore point uses the old storage format. Make a new backup.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Reported through authenticated application responses.
+			throw new CorruptRecoveryCopy( __( 'This full backup uses the old storage format. Make a new backup.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Reported through authenticated application responses.
 		}
 		if ( ! empty( $row['summary']['damage'] ) ) {
 			throw new CorruptRecoveryCopy( 'The restore point has recorded damage.' );
@@ -708,7 +708,7 @@ final class RestorePoints {
 	 */
 	public function delete( int $id ): void {
 		if ( ! $this->delete_unless_held( $id ) ) {
-			throw new \StageBridge\Deploy\Refusal( __( 'This restore point is being downloaded. Wait until the download has finished, then delete it.', 'stagebridge' ), \StageBridge\Deploy\Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated response.
+			throw new \StageBridge\Deploy\Refusal( __( 'This full backup is being downloaded. Wait until the download has finished, then delete it.', 'stagebridge' ), \StageBridge\Deploy\Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated response.
 		}
 	}
 

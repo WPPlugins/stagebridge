@@ -109,9 +109,17 @@ final class Module implements ModuleContract, CarriesContent, KeepsLocalSettings
 	/**
 	 * Settings each site keeps whole: never listed, compared, copied or deleted (KeepsLocalSettings).
 	 *
+	 * Also Elementor Pro's display conditions cache (Elementor::PRO_CONDITIONS_OPTION, decided for Daniel on
+	 * 2026-12-08): location, then template post ID, then condition strings, derived from that site's own
+	 * template meta, so it holds that site's own post IDs. Copied, it would give the other site's template
+	 * numbers and the wrong header or footer, or none. Kept here rather than only as bookkeeping
+	 * (ContentPolicy::is_bookkeeping_name()), so it stays on each site even when Elementor Pro is new to the
+	 * destination, where a plugin otherwise brings all its settings. StageBridge Pro rebuilds each site's
+	 * cache from its own templates after a job.
+	 *
 	 * @return list<string>
 	 */
 	public function local_settings(): array {
-		return array( self::TRACKING_TIME_OPTION, self::INSTALL_HISTORY_OPTION, self::PRO_INSTALL_HISTORY_OPTION );
+		return array( self::TRACKING_TIME_OPTION, self::INSTALL_HISTORY_OPTION, self::PRO_INSTALL_HISTORY_OPTION, Elementor::PRO_CONDITIONS_OPTION );
 	}
 }

@@ -434,7 +434,7 @@ final class StorageReset {
 	 * Why restore point work is refused while the reset is registered or pending.
 	 */
 	public static function busy_message(): string {
-		return __( 'StageBridge is removing restore points saved in an older storage format. Wait until this has finished, then try again.', 'stagebridge' );
+		return __( 'StageBridge is removing full backups saved in an older storage format. Wait until this has finished, then try again.', 'stagebridge' );
 	}
 
 	/**
@@ -442,9 +442,9 @@ final class StorageReset {
 	 */
 	public function notice(): string {
 		if ( self::restore_ready() ) {
-			return isset( self::restore_state()['job'] ) ? __( 'Restore points saved in an older storage format by a test version of StageBridge 2.0 were removed. Make a new backup if you need one.', 'stagebridge' ) : '';
+			return isset( self::restore_state()['job'] ) ? __( 'Full backups saved in an older storage format by a test version of StageBridge 2.0 were removed. Make a new backup if you need one.', 'stagebridge' ) : '';
 		}
-		$text   = __( 'Restore points saved in an older storage format are no longer available. StageBridge removes them first; make a new backup once this has finished.', 'stagebridge' );
+		$text   = __( 'Full backups saved in an older storage format are no longer available. StageBridge removes them first. Make a new backup once this has finished.', 'stagebridge' );
 		$failed = $this->stopped();
 		if ( null === $failed ) {
 			return $text;
@@ -584,8 +584,8 @@ final class StorageReset {
 			}
 			$job->phase = 'abandon';
 			$job->error = $outages >= self::OUTAGES
-				? __( 'The database kept failing while older restore points were being removed, so StageBridge stopped trying. Check the database, then retry.', 'stagebridge' )
-				: __( 'Removing the older restore points kept failing, so StageBridge stopped trying. Check the database and the protected storage folder, then retry.', 'stagebridge' );
+				? __( 'The database kept failing while older full backups were being removed, so StageBridge stopped trying. Check the database, then retry.', 'stagebridge' )
+				: __( 'Removing the older full backups kept failing, so StageBridge stopped trying. Check the database and the protected storage folder, then retry.', 'stagebridge' );
 			$this->save();
 			return true;
 		}
@@ -738,7 +738,7 @@ final class StorageReset {
 			return;
 		}
 		if ( $this->recent_legacy_job() ) {
-			$this->wait( __( 'Waiting for earlier StageBridge requests to finish before older restore points are removed. This takes a few minutes.', 'stagebridge' ) );
+			$this->wait( __( 'Waiting for earlier StageBridge requests to finish before older full backups are removed. This takes a few minutes.', 'stagebridge' ) );
 			return;
 		}
 		$job->phase                 = 'mark';
@@ -817,7 +817,7 @@ final class StorageReset {
 		if ( null === $legacy || ! in_array( $legacy->status, DeploymentService::OPEN, true ) ) {
 			return true;
 		}
-		$waiting  = __( 'Waiting for earlier StageBridge requests to finish before older restore points are removed. This takes a few minutes.', 'stagebridge' );
+		$waiting  = __( 'Waiting for earlier StageBridge requests to finish before older full backups are removed. This takes a few minutes.', 'stagebridge' );
 		$data     = $row['data'];
 		$state    = $this->observe( $legacy->id );
 		$observed = $data['observed'] ?? null;
@@ -855,7 +855,7 @@ final class StorageReset {
 			if ( $count >= self::ROW_CHANGES ) {
 				unset( $this->job()->cursor['row_changes'] );
 				$this->job()->phase                        = 'abandon';
-				$this->job()->error                        = __( 'An earlier StageBridge job kept changing while older restore points were being removed, so StageBridge stopped trying. Retry once no other StageBridge request is running.', 'stagebridge' );
+				$this->job()->error                        = __( 'An earlier StageBridge job kept changing while older full backups were being removed, so StageBridge stopped trying. Retry once no other StageBridge request is running.', 'stagebridge' );
 				$this->job()->metrics['error_user_facing'] = true;
 				return false;
 			}
@@ -934,7 +934,7 @@ final class StorageReset {
 		$guard->check();
 		Format::check( null !== $this->legacy );
 		if ( $this->observe( $this->legacy->id )['updated_at'] !== $this->expected ) {
-			$this->wait( __( 'Waiting for earlier StageBridge requests to finish before older restore points are removed. This takes a few minutes.', 'stagebridge' ) );
+			$this->wait( __( 'Waiting for earlier StageBridge requests to finish before older full backups are removed. This takes a few minutes.', 'stagebridge' ) );
 			return false;
 		}
 		return true;
@@ -964,7 +964,7 @@ final class StorageReset {
 			if ( null !== $point && RestorePoints::STATUS_COMPLETE !== $point['status'] ) {
 				$this->points->fail( (int) $point['id'] );
 			}
-			return $this->end_legacy( $legacy, $guard, JobStatus::FAILED, __( 'This restore point was stopped because StageBridge changed its storage format. Make a new backup.', 'stagebridge' ) );
+			return $this->end_legacy( $legacy, $guard, JobStatus::FAILED, __( 'This full backup was stopped because StageBridge changed its storage format. Make a new backup.', 'stagebridge' ) );
 		}
 		$cursor = $legacy->cursor;
 		if ( empty( $cursor['safety_job'] ) ) {
@@ -996,7 +996,7 @@ final class StorageReset {
 		if ( empty( $cursor['swapped'] ) && in_array( $legacy->phase, array( 'files', RestorePoints::DATABASE, 'cleanup_failed' ), true ) ) {
 			return $this->repair_before_swap( $row_id, $data, $legacy, $work, $guard );
 		}
-		$this->block( $row_id, $data, $legacy, __( 'A full restore started by an earlier StageBridge version stopped after it changed the database and needs repair before older restore points can be removed. Check that the site works, or recover it from an independent backup, then confirm it below. Do not resume that restore.', 'stagebridge' ) );
+		$this->block( $row_id, $data, $legacy, __( 'A full restore started by an earlier StageBridge version stopped after it changed the database and needs repair before older full backups can be removed. Check that the site works, or recover it from an independent backup, then confirm it below. Do not resume that restore.', 'stagebridge' ) );
 		return false;
 	}
 
@@ -1040,7 +1040,7 @@ final class StorageReset {
 		try {
 			$catalogue = $io->lock( RestorePoints::CATALOGUE_LOCK );
 		} catch ( WriterBusy $busy ) {
-			throw new \StageBridge\Deploy\Refusal( __( 'StageBridge is busy removing older restore points. Try again in a minute.', 'stagebridge' ), \StageBridge\Deploy\Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new \StageBridge\Deploy\Refusal( __( 'StageBridge is busy removing older full backups. Try again in a minute.', 'stagebridge' ), \StageBridge\Deploy\Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		$guard = null;
 		try {
@@ -1051,7 +1051,7 @@ final class StorageReset {
 				$guard->start();
 			} catch ( WriterBusy $busy ) {
 				$guard = null;
-				throw new \StageBridge\Deploy\Refusal( __( 'StageBridge is busy removing older restore points. Try again in a minute.', 'stagebridge' ), \StageBridge\Deploy\Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+				throw new \StageBridge\Deploy\Refusal( __( 'StageBridge is busy removing older full backups. Try again in a minute.', 'stagebridge' ), \StageBridge\Deploy\Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 			}
 			$work = new WorkRows( $this->wpdb, $this->schema, $job->id, $job->operation_id );
 			$work->bind( $guard );
@@ -1108,7 +1108,7 @@ final class StorageReset {
 	 * @return bool Whether this job needs nothing more.
 	 */
 	private function repair_before_swap( int $row_id, array $data, Job $legacy, WorkRows $work, RequestGuard $guard ): bool {
-		$blocked = __( 'A full restore started by an earlier StageBridge version stopped with site tables missing or replaced and needs repair before older restore points can be removed. Check that the site works, or recover it from an independent backup, then confirm it below. Do not resume that restore.', 'stagebridge' );
+		$blocked = __( 'A full restore started by an earlier StageBridge version stopped with site tables missing or replaced and needs repair before older full backups can be removed. Check that the site works, or recover it from an independent backup, then confirm it below. Do not resume that restore.', 'stagebridge' );
 		if ( ! isset( $data['tables'] ) ) {
 			$tables = array();
 			$after  = 0;
@@ -1168,7 +1168,7 @@ final class StorageReset {
 			return false;
 		}
 		// Files may already be restored, and a saved zero counter cannot prove they were not.
-		return $this->end_legacy( $legacy, $guard, JobStatus::PARTIAL, __( 'This restore was stopped part way because StageBridge changed its storage format. Some files may already be restored, the database was not changed. Check the site. Its safety restore point used the old format and is no longer available.', 'stagebridge' ) );
+		return $this->end_legacy( $legacy, $guard, JobStatus::PARTIAL, __( 'This restore was stopped part way because StageBridge changed its storage format. Some files may already be restored, the database was not changed. Check the site. The backup made just before it used the old format and is no longer available.', 'stagebridge' ) );
 	}
 
 	/**
@@ -1423,7 +1423,7 @@ final class StorageReset {
 			return $entry;
 		}
 		if ( ! self::loose_name( $name ) && ! self::loose_sidecar( $name ) ) {
-			$entry['reason'] = __( 'Not a name the old restore point storage used', 'stagebridge' );
+			$entry['reason'] = __( 'Not a name the old full backup storage used', 'stagebridge' );
 			return $entry;
 		}
 		$reason            = $this->protection( $name );
@@ -1635,7 +1635,7 @@ final class StorageReset {
 		$job->status                           = JobStatus::FAILED;
 			$job->phase                        = 'done';
 			$job->finished_at                  = (int) $this->clock->now();
-			$job->error                        = '' !== $job->error ? $job->error : __( 'Some restore point files of the older storage format could not be removed. Check the file permissions of the protected storage folder, then retry.', 'stagebridge' );
+			$job->error                        = '' !== $job->error ? $job->error : __( 'Some full backup files of the older storage format could not be removed. Check the file permissions of the protected storage folder, then retry.', 'stagebridge' );
 			$job->metrics['error_user_facing'] = true;
 		self::save_state( 'pending', $job->id, (int) ( self::restore_state()['attempt'] ?? 0 ) );
 	}

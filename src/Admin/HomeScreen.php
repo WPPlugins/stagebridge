@@ -1489,7 +1489,7 @@ final class HomeScreen {
 		$prominent = ! empty( $job->metrics['undo_prominent'] );
 		$text      = sprintf(
 			/* translators: %s: package name and version, such as "astra-pro 4.2". */
-			__( '%s is installed on staging. Live is not changed. Push to live when tested.', 'stagebridge' ),
+			__( '%s is installed on staging. Live is not changed. Pull it into live when tested.', 'stagebridge' ),
 			trim( Admin::package_name( $job ) . ' ' . (string) ( $job->scope['version'] ?? '' ) )
 		);
 		foreach ( (array) ( $job->metrics['warnings'] ?? array() ) as $warning ) {

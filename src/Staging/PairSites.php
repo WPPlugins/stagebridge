@@ -332,11 +332,12 @@ final class PairSites {
 			}
 		}
 		$unrecorded = array_values( array_unique( $unrecorded ) );
+		// with_adoptable_types(): types the planner adopts instead of blocking, when both sites' adapters opt in (Daniel, 2026-12-07).
 		if ( SyncKernel::DIRECTION_PUSH === $direction ) {
-			return ( new SyncContext( $this->pair->id, $staging, $live, $this->live_identities ) )->with_unrecorded_types( $unrecorded );
+			return ( new SyncContext( $this->pair->id, $staging, $live, $this->live_identities ) )->with_unrecorded_types( $unrecorded )->with_adoptable_types( $unrecorded );
 		}
 		if ( SyncKernel::DIRECTION_PULL === $direction ) {
-			return ( new SyncContext( $this->pair->id, $live, $staging, $this->live_identities ) )->with_unrecorded_types( $unrecorded );
+			return ( new SyncContext( $this->pair->id, $live, $staging, $this->live_identities ) )->with_unrecorded_types( $unrecorded )->with_adoptable_types( $unrecorded );
 		}
 		throw new \InvalidArgumentException( 'Direction must be push or pull.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 	}

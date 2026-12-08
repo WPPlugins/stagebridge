@@ -2,9 +2,9 @@
 Contributors: emunot
 Tags: staging, deployment, sync, rollback, backup
 Requires at least: 6.5
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.0.0
+Stable tag: 2.0.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -190,6 +190,22 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 
 == Changelog ==
 
+= 2.0.1 =
+* Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
+* Security: staging's block on outgoing requests now checks every address exactly as WordPress will send it, so an unusually written address can no longer pass it.
+* Fix: after a full restore, a pull or push no longer writes over a different post, page, term, menu or Elementor template that was given the number of an item from before the restore.
+* Fix: a post in a status added by a plugin, chosen from the other site, was written over without a recovery copy, and Undo then moved it to the trash. StageBridge now changes nothing in that case and says why. The same applies to any item that is in a state StageBridge does not read.
+* Fix: pushing a page whose Elementor Template widget names a template that is still on live no longer empties the widget on live.
+* Fix: when an item a page's Elementor design names does not arrive, StageBridge no longer leaves its own placeholder in that design. The page keeps its design until the item arrives.
+* Fix: Elementor query widgets that name categories or tags keep the right terms on sites where term numbers and term taxonomy numbers differ.
+* Fix: Elementor Pro's display conditions list is no longer offered in a pull or push. Each site keeps its own, because the list holds that site's own template numbers.
+* Fix: a post in one site's trash that differs on the other site is now shown as a conflict for you to choose, not as an unticked offer to bring it back.
+* Removing staging no longer stops when staging does not answer the last call before removal. When staging's database cannot be reached, the message now says so instead of calling it unsafe.
+* Staging sites made earlier now pick up changes to the outside services live lets staging reach.
+* Clearer wording for backups, safety copies, Undo and the steps of making staging.
+* Settings name, in one line, what StageBridge Pro adds. There is no link to a paid version.
+* For add-on developers: module contract 1.4.1. An adapter can opt in to pairing items that existed before its module was added to a pair, and can declare the database table whose row numbers its items use, so a full restore settles them.
+
 = 2.0.0 =
 * StageBridge 2.0 is a new engine, a complete rewrite of StageBridge for staging on your own server. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 * Same host staging in a subfolder or on a subdomain, with a separate database or a table prefix, a preflight and a staging safety profile. Plugins that connect to outside services, such as payment gateways, email services and Site Kit by Google, are disconnected on staging.
@@ -205,6 +221,9 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Reconnect staging finds staging again after your site moves to another server.
 
 == Upgrade Notice ==
+
+= 2.0.1 =
+Security and data fixes, recommended for everyone on 2.0.0. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 
 = 2.0.0 =
 StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over. They stay in place until you remove them by hand. Download any 1.x backups you want to keep before updating.

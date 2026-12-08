@@ -36,7 +36,7 @@ defined( 'ABSPATH' ) || exit;
  * (WooCommerce never edits them by itself), so every field that differs
  * from the baseline counts as authored, as for WordPress terms.
  */
-final class AttributeAdapter implements SelectedFields, ResourceGuard, CreationData, ReviewLabels, InvalidatesCaches, \StageBridge\Contracts\CreatesScopedAdapter {
+final class AttributeAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, SelectedFields, ResourceGuard, CreationData, ReviewLabels, InvalidatesCaches, \StageBridge\Contracts\CreatesScopedAdapter {
 	public const TYPE = 'woocommerce_attribute';
 
 	/** Portable fields of a definition. */
@@ -75,6 +75,14 @@ final class AttributeAdapter implements SelectedFields, ResourceGuard, CreationD
 	/** Resource type. */
 	public function get_type(): string {
 		return self::TYPE;
+	}
+	/** The local key is the ID of a row of WooCommerce's attribute definitions table. */
+	public function id_space(): string {
+		return 'woocommerce_attribute_taxonomies.attribute_id';
+	}
+	/** A definition is a resource of this type only. */
+	public function owns_rows(): bool {
+		return true;
 	}
 	/** Kind shown on review rows. */
 	public function type_label(): string {

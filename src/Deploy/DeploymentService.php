@@ -463,7 +463,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 				try {
 					$this->checkpoints->open( $receipt );
 				} catch ( \RuntimeException $e ) {
-					throw new Refusal( __( 'StageBridge could not record the undo checkpoint of this job, so nothing was approved. Try again.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+					throw new Refusal( __( 'StageBridge could not record the safety copy that lets you undo this job, so nothing was approved. Try again.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 				}
 				return $publish( $job );
 			} finally {
@@ -1582,7 +1582,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		if ( self::STAGING_UPDATE === $open->job_type ) {
 			return __( 'Staging is updating a plugin or theme right now. Try again when it has finished.', 'stagebridge' );
 		}
-		return __( 'This staging site already has a push, pull or rollback in progress. Finish or cancel it first.', 'stagebridge' );
+		return __( 'This staging site already has a push, pull or undo in progress. Finish or cancel it first.', 'stagebridge' );
 	}
 
 	/**
@@ -5583,7 +5583,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		$plugins     = array();
 		$unsupported = array();
 		foreach ( $context->shared_types() as $type ) {
-			if ( $context->predates_type( $type ) ) {
+			// A type the planner blocked as one the pair predates, adoptable or not, has no tier to show (Planner::skips_type()).
+			if ( $context->predates_type( $type ) || isset( $job->metrics['blocked_types'][ $type ] ) ) {
 				continue;
 			}
 			$adapter = $context->source()->adapter( $type );
@@ -5674,7 +5675,10 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			if ( array() !== $warnings ) {
 				$item->plan['warnings'] = $warnings;
 				$this->jobs->save_item( $item );
-				++$warned;
+				// Only Community's Elementor items warn about numeric IDs: other adapters' notes are their own (contract 1.3).
+				if ( in_array( $item->type, array( \StageBridge\Elementor\Adapters\DocumentAdapter::TYPE, \StageBridge\Elementor\Adapters\TemplateAdapter::TYPE, \StageBridge\Elementor\Adapters\KitAdapter::TYPE ), true ) ) {
+					++$warned;
+				}
 			}
 		}
 
@@ -5846,7 +5850,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			$notes[] = array(
 				'level'   => 'warning',
 				/* translators: %d: number of Elementor pages or templates. */
-				'message' => sprintf( _n( '%d Elementor page or template contains Elementor Pro widgets that name images, posts or templates by numeric ID. Those IDs are copied as stored and not translated, so they may point to other content or to nothing on the destination. The item is marked in the list below.', '%d Elementor pages or templates contain Elementor Pro widgets that name images, posts or templates by numeric ID. Those IDs are copied as stored and not translated, so they may point to other content or to nothing on the destination. The items are marked in the list below.', $warned, 'stagebridge' ), $warned ),
+				'message' => sprintf( _n( '%d Elementor page or template has widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The item is marked in the list below.', '%d Elementor pages or templates have widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The items are marked in the list below.', $warned, 'stagebridge' ), $warned ),
 			);
 		}
 
@@ -5920,6 +5924,35 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 	}
 
 	/**
+	 * Resource types of a scope group: Community's own, then those an extension's registered adapters add.
+	 *
+	 * @param string $group Scope group.
+	 * @return list<string>
+	 */
+	private static function group_types( string $group ): array {
+		$types = self::GROUPS[ $group ] ?? array();
+		if ( array() === $types ) {
+			return array();
+		}
+		/**
+		 * Resource types an extension's adapter module adds to a scope group (module contract 1.3).
+		 *
+		 * Only adds: Community's own types of the group always stay. A type no
+		 * registered adapter has is ignored by the kernel.
+		 *
+		 * @param mixed  $added Added types, a list of strings, none by default.
+		 * @param string $group Scope group: content, media, settings or files.
+		 */
+		$added = apply_filters( 'stagebridge_scope_group_types', array(), $group );
+		foreach ( is_array( $added ) ? $added : array() as $type ) {
+			if ( is_string( $type ) && 1 === preg_match( '/^[a-z0-9]+(?:[-_][a-z0-9]+)*$/', $type ) ) {
+				$types[] = $type;
+			}
+		}
+		return array_values( array_unique( $types ) );
+	}
+
+	/**
 	 * Context of a job for this request, limited to its scope, with a fresh file budget.
 	 *
 	 * @param Job             $job    Sync job.
@@ -5928,7 +5961,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 	private function context( Job $job, ?WorkBudget $budget = null ): SyncContext {
 		$types = array();
 		foreach ( (array) ( $job->scope['groups'] ?? array() ) as $group ) {
-			$types = array_merge( $types, self::GROUPS[ (string) $group ] ?? array() );
+			$types = array_merge( $types, self::group_types( (string) $group ) );
 		}
 		$sites = $this->staging->sites( $job->pair_id );
 		if ( self::STAGING_UPDATE === $job->job_type ) {
@@ -5949,6 +5982,10 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			// Only planning compares with baselines: only it reads whether a restore set them aside.
 			$marks   = $sites->restore_markers();
 			$context = $context->with_restore( $this->restore_boundary( $job, $marks ) )->with_restore_marks( $marks );
+			if ( 'background' === ( $job->scope['source'] ?? '' ) ) {
+				// The background check never changes an identity a site already gives a resource (Planner::adopt()).
+				$context = $context->without_identity_remaps();
+			}
 		}
 		return $context;
 	}

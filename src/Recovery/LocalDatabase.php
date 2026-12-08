@@ -1931,6 +1931,27 @@ final class LocalDatabase {
 	}
 
 	/**
+	 * Types of resource rows that hold a local key of digits alone and are none of the given types.
+	 *
+	 * Asked only when a restore could not learn every type's table (RestoredIdentities), to name the types whose rows
+	 * it left as they were. One statement on the resources table, no row is read but the type names.
+	 *
+	 * @param string   $resources Resources table.
+	 * @param string[] $known     Types whose rows were settled.
+	 * @param int      $limit     Most types to name.
+	 * @return list<string>
+	 */
+	public function numeric_key_types( string $resources, array $known, int $limit ): array {
+		$db    = $this->db;
+		$known = array() === $known ? array( '' ) : array_values( $known );
+		$in    = implode( ', ', array_fill( 0, count( $known ), '%s' ) );
+		$types = $db->get_col( // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only generated placeholders are concatenated.
+			$db->prepare( "SELECT DISTINCT resource_type FROM %i WHERE local_key REGEXP %s AND resource_type NOT IN ($in) ORDER BY resource_type LIMIT %d", ...array_merge( array( $resources, '^[0-9]+$' ), $known, array( max( 1, $limit ) ) ) )
+		);
+		return array_map( 'strval', (array) $types );
+	}
+
+	/**
 	 * Column names of a table.
 	 *
 	 * @param string $table Table name.

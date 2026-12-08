@@ -24,7 +24,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * The local key is the term ID.
  */
-abstract class TermRecords implements ResourceAdapter, RewritesPending, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery {
+abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\KeyedByRowId, RewritesPending, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery {
 
 	/**
 	 * Operation that created the term.
@@ -51,6 +51,20 @@ abstract class TermRecords implements ResourceAdapter, RewritesPending, \StageBr
 	public function __construct( LocalSite $site ) {
 		$this->site = $site;
 		$site->pending()->register( PendingReferences::KIND_TERM, $this );
+	}
+
+	/**
+	 * The local key is a term ID.
+	 */
+	public function id_space(): string {
+		return \StageBridge\Kernel\IdSpaces::TERMS;
+	}
+
+	/**
+	 * A term is a resource of one adapter of terms only.
+	 */
+	public function owns_rows(): bool {
+		return true;
 	}
 
 	/**

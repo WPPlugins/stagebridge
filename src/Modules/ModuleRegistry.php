@@ -27,9 +27,26 @@ final class ModuleRegistry {
 	 *
 	 * 1.1 adds the incoming_packages service (Contracts\IncomingPackages).
 	 * 1.2 adds the staging update backup of the deployments service (Contracts\StagingUpdates).
-	 * Modules written against 1.0 or 1.1 are still accepted.
+	 * 1.3 adds the stagebridge_elementor_handled filter (Elementor\Adapters\TemplateAdapter::unsupported()) and the
+	 * stagebridge_scope_group_types filter (a module's resource types in a scope group, DeploymentService), and counts
+	 * review notes as Elementor numeric ID warnings only for Community's Elementor types.
+	 * 1.4 adds Kernel\Contracts\AdoptsExistingResources: a type a pair predates is adopted instead of blocked when
+	 * both sites' adapters implement it (Daniel, 2026-12-07), and the "term_taxonomy" kind of the
+	 * stagebridge_elementor_references filter (a term named by its term_taxonomy_id, ElementorTree). It also adds the
+	 * stagebridge_staging_before_removal action, fired once on a staging site live is about to remove (Staging\Remover,
+	 * through the adapter runtime's before_removal method), and the stagebridge_staging_removal_notes filter on live,
+	 * which may add plain sentences to the removal's finish message from staging's options (Daniel, 2026-12-08).
+	 * The planner adopts every such type before it plans the first type of a request, so a resource naming one
+	 * reads the shared identity from the first check on.
+	 * 1.4.1 (Community 2.0.1) adds Kernel\Contracts\KeyedByRowId, an optional declaration: an adapter declares that
+	 * its local key is the ID of a row of one of the site's tables (Kernel\IdSpaces::POSTS, ::TERMS or
+	 * "table.column"), and whether it owns those rows. A full restore clears the local key of a declared type's rows
+	 * whose object it removed (Recovery\RestoredIdentities), and a write never lands on what a stale key of a type
+	 * that owns its rows names (Kernel\Executor). Adapters built on WordPress\Adapters\PostRecords or TermRecords
+	 * declare it without a change (2026-12-08). 1.5 is taken by Pro 1.1's contracts (Community 2.1.0).
+	 * Modules written against 1.0, 1.1, 1.2, 1.3 or 1.4 are still accepted.
 	 */
-	public const CONTRACT_VERSION = '1.2.0';
+	public const CONTRACT_VERSION = '1.4.1';
 
 	public const ERROR_INVALID_ID            = 'invalid_id';
 	public const ERROR_DUPLICATE_ID          = 'duplicate_id';

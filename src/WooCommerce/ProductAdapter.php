@@ -30,7 +30,7 @@ defined( 'ABSPATH' ) || exit;
  * own (Daniel: no all-or-nothing family in 2.0); after each write the parent
  * is synchronised by WooCommerce and its derived storage verified.
  */
-final class ProductAdapter implements \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, SelectedFields, ResourceGuard, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\InvalidatesCaches, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Contracts\CreatesScopedAdapter, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers {
+final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, SelectedFields, ResourceGuard, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\InvalidatesCaches, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Contracts\CreatesScopedAdapter, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers {
 
 	/**
 	 * Option name prefix of a product creation record, followed by the SHA-256 of the product UUID.
@@ -284,6 +284,14 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\FindsOwnCrea
 	/** Resource identity. */
 	public function get_type(): string {
 		return $this->type;
+	}
+	/** The local key is a post ID. */
+	public function id_space(): string {
+		return \StageBridge\Kernel\IdSpaces::POSTS;
+	}
+	/** A product or variation is a resource of this type only. */
+	public function owns_rows(): bool {
+		return true;
 	}
 	/** Kind shown on review rows. */
 	public function type_label(): string {

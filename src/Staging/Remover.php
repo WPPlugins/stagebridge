@@ -15,11 +15,19 @@ use StageBridge\Files\WpFilesystem;
 use StageBridge\Kernel\Contracts\Clock;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobStatus;
+use StageBridge\WordPress\AdapterRuntimeClient;
+use StageBridge\WordPress\AdapterRuntimeController;
 
 defined( 'ABSPATH' ) || exit;
 
 /**
  * Deletes a staging site: its folder, its tables, then the pair.
+ *
+ * First, once and best effort, staging hears that it is about to be removed: the adapter runtime
+ * fires stagebridge_staging_before_removal there, so a plugin can let go of what it holds outside
+ * staging, such as a site on a licence. That call never blocks or fails the removal. Then live's
+ * stagebridge_staging_removal_notes filter may add a sentence for the finish message, from
+ * staging's options, which are read before they are dropped.
  *
  * The folder is only emptied when its marker names this pair, symlinks are
  * unlinked and never followed, and a folder that existed before
@@ -33,7 +41,22 @@ final class Remover {
 	/**
 	 * Phases in order.
 	 */
-	public const PHASES = array( 'files', 'database', 'pair' );
+	public const PHASES = array( 'prepare', 'files', 'database', 'pair' );
+
+	/**
+	 * Job metric holding how the before_removal call to staging went: done, failed, timed_out,
+	 * no_pair (no ready staging pair to ask), unreachable (staging's database cannot be reached),
+	 * unsafe (the stored database settings may lead to live, so nothing was asked) or skipped (the
+	 * removal never reaches a staging database). The files phase then refuses an unreachable or
+	 * unsafe database, as before.
+	 */
+	public const BEFORE_REMOVAL = 'before_removal';
+
+	/**
+	 * Most sentences live may add to the finish message, and the longest one.
+	 */
+	private const MAX_NOTES       = 5;
+	private const MAX_NOTE_LENGTH = 300;
 
 	/**
 	 * Live site.
@@ -108,6 +131,9 @@ final class Remover {
 
 		while ( ! $budget->exhausted() ) {
 			switch ( $job->phase ) {
+				case 'prepare':
+					$done = $this->prepare( $job, $target, $budget );
+					break;
 				case 'files':
 					$done = $this->files( $job, $target, $budget );
 					break;
@@ -136,6 +162,142 @@ final class Remover {
 			$job->phase  = self::PHASES[ $next + 1 ];
 			$job->cursor = array();
 		}
+	}
+
+	/**
+	 * Tell staging it is about to be removed, once, then let live add notes for the finish message.
+	 *
+	 * Best effort: whatever happens here, the removal goes on with the files.
+	 *
+	 * @param Job           $job    Job.
+	 * @param StagingTarget $target Staging site.
+	 * @param StepBudget    $budget Budget.
+	 */
+	private function prepare( Job $job, StagingTarget $target, StepBudget $budget ): bool {
+		$budget->done();
+		if ( ! empty( $job->scope['skip_database'] ) ) {
+			$job->metrics[ self::BEFORE_REMOVAL ] = 'skipped';
+			return true;
+		}
+
+		$notes = array();
+		try {
+			$db = $target->connect();
+		} catch ( \Exception $e ) {
+			// The files phase says what is wrong with the database.
+			$job->metrics[ self::BEFORE_REMOVAL ] = 'unreachable';
+			return true;
+		}
+		try {
+			try {
+				SchemaGuard::check_connection( $target, $db, $this->wpdb );
+			} catch ( \Exception $e ) {
+				// Never write a ticket where live's tables may be. The files phase refuses the removal.
+				$job->metrics[ self::BEFORE_REMOVAL ] = 'unsafe';
+				return true;
+			}
+			try {
+				$outcome = $this->ask_staging( $target, $db );
+			} catch ( \Throwable $e ) {
+				$outcome = 'failed';
+			}
+			$job->metrics[ self::BEFORE_REMOVAL ] = $outcome;
+			try {
+				$notes = $this->notes( $target, $db, $outcome );
+			} catch ( \Throwable $e ) {
+				// An extension failed: the removal goes on without its note.
+				$notes = array();
+			}
+		} finally {
+			$db->close();
+		}
+		if ( array() !== $notes ) {
+			$job->metrics['warnings'] = $notes;
+		}
+		return true;
+	}
+
+	/**
+	 * Call before_removal on staging's adapter runtime, as the administrator removing it.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 * @param \wpdb         $db     Staging database.
+	 * @return string done, failed, timed_out or no_pair.
+	 */
+	private function ask_staging( StagingTarget $target, \wpdb $db ): string {
+		$pair            = $this->pairs->find_by_uuid( $target->pair_uuid() );
+		$staging_pair_id = null === $pair ? 0 : (int) ( $pair->security_meta['staging_pair_id'] ?? 0 );
+		if ( $staging_pair_id < 1 ) {
+			return 'no_pair';
+		}
+		$client = new AdapterRuntimeClient(
+			$db,
+			$target,
+			$staging_pair_id,
+			AdapterRuntimeController::STAGING,
+			array(
+				'home'    => (string) get_option( 'home' ),
+				'siteurl' => (string) get_option( 'siteurl' ),
+			)
+		);
+		try {
+			$client->call( AdapterRuntimeController::BEFORE_REMOVAL );
+		} catch ( \Exception $e ) {
+			return $client->last_timed_out() ? 'timed_out' : 'failed';
+		}
+		return 'done';
+	}
+
+	/**
+	 * Plain sentences live's extensions add to the removal's finish message.
+	 *
+	 * @param StagingTarget $target  Staging site.
+	 * @param \wpdb         $db      Staging database.
+	 * @param string        $outcome How the before_removal call went.
+	 * @return list<string>
+	 */
+	private function notes( StagingTarget $target, \wpdb $db, string $outcome ): array {
+		$table = $target->prefix() . 'options';
+		$read  = static function ( string $name ) use ( $db, $table ) {
+			$raw = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $table, $name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- One staging option, read before staging's tables are dropped.
+			if ( ! is_string( $raw ) ) {
+				return null;
+			}
+			if ( ! is_serialized( $raw ) ) {
+				return $raw;
+			}
+			// Staging's data never builds an object on live.
+			$value = @unserialize( $raw, array( 'allowed_classes' => false ) ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged,WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize -- No objects are allowed.
+			return is_object( $value ) ? null : $value;
+		};
+
+		/**
+		 * Filters the sentences the finish message of a staging removal adds, for what the removal leaves
+		 * for the person to do elsewhere. Runs on live once, after staging was asked to prepare
+		 * (stagebridge_staging_before_removal) and before anything of staging is deleted.
+		 *
+		 * @param string[] $notes   Plain translated sentences, no markup.
+		 * @param callable $read    Reads one option of the staging site by name: its value, or null when missing. Objects are never built.
+		 * @param string   $outcome How the call to staging went: done, failed, timed_out or no_pair.
+		 */
+		return self::plain( apply_filters( 'stagebridge_staging_removal_notes', array(), $read, $outcome ) );
+	}
+
+	/**
+	 * The plain, short, distinct sentences of what a filter returned, at most MAX_NOTES.
+	 *
+	 * @param mixed $notes What the filter returned.
+	 * @return list<string>
+	 */
+	private static function plain( $notes ): array {
+		$clean = array();
+		foreach ( is_array( $notes ) ? $notes : array() as $note ) {
+			$note = is_string( $note ) ? trim( wp_strip_all_tags( $note ) ) : '';
+			if ( '' !== $note && strlen( $note ) <= self::MAX_NOTE_LENGTH && ! in_array( $note, $clean, true ) ) {
+				$clean[] = $note;
+			}
+		}
+		return array_slice( $clean, 0, self::MAX_NOTES );
 	}
 
 	/**

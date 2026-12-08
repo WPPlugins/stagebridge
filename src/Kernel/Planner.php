@@ -7,6 +7,7 @@
 
 namespace StageBridge\Kernel;
 
+use StageBridge\Kernel\Contracts\AdoptsExistingResources;
 use StageBridge\Kernel\Contracts\SourceActivity;
 use StageBridge\Kernel\Contracts\SelectedFields;
 use StageBridge\Kernel\Compare\Action;
@@ -87,6 +88,24 @@ final class Planner {
 	 * Suffix of the baseline type that stores bucket summaries.
 	 */
 	public const BUCKET_TYPE_SUFFIX = '#bucket';
+
+	/**
+	 * Namespace of the UUIDs adoption derives for resources neither site has an identity for (adopted_uuid()).
+	 */
+	private const ADOPTED_NAMESPACE = '2b8e6c1d-4f7a-4d35-8a9e-5c0b7d3e1f62';
+
+	/**
+	 * Job metric holding what adoption gave each type in an earlier request of the job (adopt_ahead()):
+	 * true adopted, false waiting for a check a person starts, or NOT_ADOPTED when the pair holds a
+	 * baseline of the type. SyncKernel keeps it when a request ends in IncompleteWork, so the check's
+	 * later requests read no keys again, and no baseline to learn whether the type has one.
+	 */
+	public const ADOPTED_AHEAD = 'adopted_ahead';
+
+	/**
+	 * ADOPTED_AHEAD value of a type the pair holds a baseline of: nothing to adopt in this job.
+	 */
+	public const NOT_ADOPTED = 'recorded';
 
 	/**
 	 * Job metric listing baseline entries of excluded resources a pull or push retires (without_excluded()).
@@ -179,6 +198,22 @@ final class Planner {
 	 * @var callable|null
 	 */
 	private $converged_recorder;
+
+	/**
+	 * Holds a type while it is adopted (adopt_with()), or null.
+	 *
+	 * @var callable|null
+	 */
+	private $adoption_guard;
+
+	/**
+	 * What adopt() gave each type adopt_ahead() adopted in this request, for the job it was given: true
+	 * adopted, false waiting for a check a person starts, null not now; and the adopted types whose result
+	 * an earlier request of the job gave (earlier). Null until adopt_ahead() ran.
+	 *
+	 * @var array{job: int, types: array<string, bool|null>, earlier: array<string, true>}|null
+	 */
+	private $adopted_ahead = null;
 
 	/**
 	 * Told of each request that loads a paged type's discovery keys (note_discovery_with()), or null.
@@ -326,6 +361,8 @@ final class Planner {
 	 * @param Job $job Job.
 	 */
 	public function begin( Job $job ): void {
+		$this->adopted_ahead = null;
+		unset( $job->metrics[ self::ADOPTED_AHEAD ] );
 		unset( $job->metrics['left_out'], $job->metrics['left_out_more'], $job->metrics['left_out_groups'], $job->metrics['left_out_held'], $job->metrics['plan_scan'], $job->metrics[ self::EXCLUDED_BASELINE ] );
 		$this->left_out_seen = array();
 	}
@@ -430,8 +467,9 @@ final class Planner {
 	 * of each request, so a page never uses keys or summaries of an earlier one.
 	 */
 	public function begin_request(): void {
-		$this->page_cache = array();
-		$this->type_cache = array();
+		$this->page_cache    = array();
+		$this->type_cache    = array();
+		$this->adopted_ahead = null;
 	}
 
 	/**
@@ -483,7 +521,7 @@ final class Planner {
 		}
 		$source_adapter      = $context->source()->adapter( $type );
 		$destination_adapter = $context->destination()->adapter( $type );
-		if ( $this->skips_type( $context, $job, $type, $source_adapter, $destination_adapter ) ) {
+		if ( $this->skips_type( $context, $job, $type, $source_adapter, $destination_adapter, array() === $position ) ) {
 			return array(
 				'items' => array(),
 				'next'  => null,
@@ -1064,7 +1102,7 @@ final class Planner {
 	private function plan_type( SyncContext $context, Job $job, string $type ): array {
 		$source_adapter      = $context->source()->adapter( $type );
 		$destination_adapter = $context->destination()->adapter( $type );
-		if ( $this->skips_type( $context, $job, $type, $source_adapter, $destination_adapter ) ) {
+		if ( $this->skips_type( $context, $job, $type, $source_adapter, $destination_adapter, true ) ) {
 			return array();
 		}
 
@@ -1088,16 +1126,56 @@ final class Planner {
 
 	/**
 	 * Whether a type gets no items at all: a plugin or theme this pair predates,
-	 * or a source that reports itself inactive.
+	 * or a source that reports itself inactive. A type the pair predates whose
+	 * adapters adopt existing resources is adopted first (adopt()) and then
+	 * planned like any other.
+	 *
+	 * A type an earlier request of the check adopted ahead is adopted again at
+	 * its own turn (its first page), so resources both sites made since that
+	 * request are paired too, never planned as a copy on each site. That
+	 * adoption changes no identity either site gives (adopt()'s $keep_identities),
+	 * so nothing planned earlier in the check is remapped.
 	 *
 	 * @param SyncContext     $context             Sites.
 	 * @param Job             $job                 Job, noting blocked types.
 	 * @param string          $type                Resource type.
 	 * @param ResourceAdapter $source_adapter      Source adapter.
 	 * @param ResourceAdapter $destination_adapter Destination adapter.
+	 * @param bool            $first_page          Whether this is the type's first page, the start of its turn.
 	 */
-	private function skips_type( SyncContext $context, Job $job, string $type, ResourceAdapter $source_adapter, ResourceAdapter $destination_adapter ): bool {
-		if ( $context->predates_type( $type ) ) {
+	private function skips_type( SyncContext $context, Job $job, string $type, ResourceAdapter $source_adapter, ResourceAdapter $destination_adapter, bool $first_page ): bool {
+		$this->adopt_ahead( $context, $job );
+		if ( $first_page && isset( $this->adopted_ahead['earlier'][ $type ] ) ) {
+			$this->adopt( $context, $job, $type, $source_adapter, $destination_adapter, true );
+		}
+		$predated     = $context->predates_type( $type );
+		$switched_off = null;
+		$next_sync    = false;
+		if ( ! $predated && $context->adopts_type( $type ) ) {
+			$ahead   = $this->adopted_ahead['types'] ?? array();
+			$adopted = array_key_exists( $type, $ahead ) ? $ahead[ $type ] : $this->adopt( $context, $job, $type, $source_adapter, $destination_adapter );
+			if ( true === $adopted ) {
+				$context->note_adopted( $type );
+			} elseif ( false === $adopted ) {
+				// Only a check a person starts may change an identity a site gives: no items now, and no
+				// note that staging must be made again, which would not be true.
+				$job->metrics['blocked_types'][ $type ] = ( new PluginRequirements() )->adoption_waits( $context, $type );
+				return true;
+			} else {
+				// Not now: blocked as a type the pair predates, as before. A plugin switched off on one
+				// site is all that stops it, so the note says to switch it on, not to make staging again.
+				$predated = true;
+				foreach ( array( array( $source_adapter, $context->source() ), array( $destination_adapter, $context->destination() ) ) as list( $adapter, $site ) ) {
+					if ( $adapter instanceof SourceActivity && ! $adapter->source_active() ) {
+						$switched_off = $site;
+						break;
+					}
+				}
+				// A job that moves no baseline (a package install) never adopts: the next pull or push does.
+				$next_sync = null === $switched_off && ( ! $context->advances_baseline() || $context->replaces_folders() );
+			}
+		}
+		if ( $predated ) {
 			// Dormant data on two sites that both report the plugin or theme off is left untouched, without a note.
 			if ( $source_adapter instanceof \StageBridge\Kernel\Contracts\PluginAdapter && $destination_adapter instanceof \StageBridge\Kernel\Contracts\PluginAdapter
 				&& 'no' === ( $source_adapter->platform()['active'] ?? '' ) && 'no' === ( $destination_adapter->platform()['active'] ?? '' ) ) {
@@ -1110,13 +1188,357 @@ final class Planner {
 					&& ! $adapter->has_creation_data() ) {
 					continue;
 				}
-				$job->metrics['blocked_types'][ $type ] = ( new PluginRequirements() )->of( $context, $type );
+				$requirements = new PluginRequirements();
+				if ( null !== $switched_off ) {
+					$note = $requirements->switched_off( $context, $type, $switched_off );
+				} elseif ( $next_sync ) {
+					$note = $requirements->at_next_sync( $context, $type );
+				} else {
+					$note = $requirements->predated( $context, $type );
+				}
+				$job->metrics['blocked_types'][ $type ] = $note;
 				break;
 			}
 			return true;
 		}
 
 		return $source_adapter instanceof SourceActivity && ! $source_adapter->source_active();
+	}
+
+	/**
+	 * Adopt every type the pair adopts (SyncContext::adopts_type()) before the first type of a request is planned.
+	 *
+	 * A design, a menu or any other resource can name resources of an adoptable type, and is often planned
+	 * before that type's own turn (Elementor pages before Elementor Pro's templates). Until the type is
+	 * adopted, each site reads such a reference as an identity of its own, so a page nobody edited
+	 * differed between the sites and was a conflict on the first check after the type became adoptable
+	 * (installing StageBridge Pro, or switching Elementor Pro on, on a pair made before). Adopted first,
+	 * both sites read the one identity adoption gives, from the first check on.
+	 *
+	 * Once in each job: what adopt() gave each type is kept for the type's own turn (skips_type()), and
+	 * an adopted type, or one left for a check a person starts, is kept in the job (ADOPTED_AHEAD), so
+	 * the job's later requests read no keys again, but for the adopted type's own turn when that comes
+	 * in a later request (skips_type()). A type adoption cannot settle now is left to its own turn, which
+	 * blocks it as before. Only types the context plans. Nothing but identities is written, under the
+	 * adoption guard, which may throw IncompleteWork to try in a later request.
+	 *
+	 * @param SyncContext $context Sites and baseline.
+	 * @param Job         $job     Job being planned.
+	 */
+	private function adopt_ahead( SyncContext $context, Job $job ): void {
+		if ( null !== $this->adopted_ahead && $this->adopted_ahead['job'] === $job->id ) {
+			return;
+		}
+		$earlier = (array) ( $job->metrics[ self::ADOPTED_AHEAD ] ?? array() );
+		$results = array();
+		$before  = array();
+		foreach ( array_intersect( $context->adoptable_types(), $context->shared_types() ) as $type ) {
+			$known = $earlier[ $type ] ?? null;
+			if ( self::NOT_ADOPTED === $known ) {
+				// An earlier request found the type's baseline: this one reads none to know.
+				$context->note_baseline( $type, true );
+				continue;
+			}
+			if ( is_bool( $known ) ) {
+				// Adopted, or left for a check a person starts, while the pair held no baseline of the type.
+				$context->note_baseline( $type, false );
+				$results[ $type ] = $known;
+				if ( true === $known ) {
+					$before[ $type ] = true;
+				}
+			} elseif ( ! $context->adopts_type( $type ) ) {
+				$job->metrics[ self::ADOPTED_AHEAD ][ $type ] = self::NOT_ADOPTED;
+				continue;
+			} else {
+				$results[ $type ] = $this->adopt( $context, $job, $type, $context->source()->adapter( $type ), $context->destination()->adapter( $type ) );
+			}
+			if ( null !== $results[ $type ] ) {
+				$job->metrics[ self::ADOPTED_AHEAD ][ $type ] = $results[ $type ];
+			}
+			if ( true === $results[ $type ] ) {
+				$context->note_adopted( $type );
+			}
+		}
+		$this->adopted_ahead = array(
+			'job'     => $job->id,
+			'types'   => $results,
+			'earlier' => $before,
+		);
+	}
+
+	/**
+	 * Adopt the existing resources of a type the pair predates (AdoptsExistingResources, Daniel, 2026-12-07).
+	 *
+	 * Resources the adapters match on both sites get one identity: the one either site already gives
+	 * it, else one derived from the pair, the type and the match key (adopted_uuid()), so every
+	 * planning, in either direction and in any order, picks the same. Then the type is planned like any
+	 * other: with no baseline, a matched resource held alike is a converged one (a check records its
+	 * baseline and plans no item), one that differs is a conflict for a person to choose, one on the
+	 * source only is new and one on the destination only is preserved. Nothing is deleted, nothing
+	 * changes on either site, and nothing but identities is written: no baseline of its own. So it
+	 * runs again on each check until the type has a baseline (SyncContext::adopts_type()).
+	 *
+	 * Two resources match when their keys are equal. A key listed twice on a site matches nothing. A
+	 * resource both sites already give different identities (each site's reference reading gives one)
+	 * keeps, on both sites, the one other content already uses, and the other is forgotten (Daniel,
+	 * 2026-12-07): see kept_identity(). The lower of the two only breaks a tie, when neither or both
+	 * are in use. The background check never changes an identity and leaves the whole type for a check
+	 * a person starts. A pair whose identity the other site gives another resource is left unpaired.
+	 *
+	 * Only while both sites' adapters adopt, both are active and the context moves the baseline, and
+	 * under the adoption guard (adopt_with()), which holds the type for one planning at a time.
+	 *
+	 * With $keep_identities (the type's own turn in a later request of a check that adopted it ahead,
+	 * skips_type()), only resources that neither site, or one site only, gives an identity are paired:
+	 * a resource both sites give one is left as it is, so nothing planned earlier is remapped.
+	 *
+	 * @param SyncContext     $context             Sites and baseline.
+	 * @param Job             $job                 Job being planned.
+	 * @param string          $type                Resource type.
+	 * @param ResourceAdapter $source_adapter      Source adapter.
+	 * @param ResourceAdapter $destination_adapter Destination adapter.
+	 * @param bool            $keep_identities     Whether to leave every identity a site gives as it is.
+	 * @return bool|null True when the type was adopted, false when it waits for a check a person starts
+	 *                   (an identity would have to change), null when it cannot be adopted now.
+	 */
+	private function adopt( SyncContext $context, Job $job, string $type, ResourceAdapter $source_adapter, ResourceAdapter $destination_adapter, bool $keep_identities = false ): ?bool {
+		if ( ! $source_adapter instanceof AdoptsExistingResources || ! $destination_adapter instanceof AdoptsExistingResources
+			|| ! $context->advances_baseline() || $context->replaces_folders() ) {
+			return null;
+		}
+		foreach ( array( $source_adapter, $destination_adapter ) as $adapter ) {
+			if ( $adapter instanceof SourceActivity && ! $adapter->source_active() ) {
+				return null;
+			}
+		}
+		$work = function () use ( $context, $type, $source_adapter, $destination_adapter, $keep_identities ): bool {
+			return $this->pair_identities( $context, $type, $source_adapter, $destination_adapter, $keep_identities );
+		};
+		return null === $this->adoption_guard ? $work() : (bool) ( $this->adoption_guard )( $job, $type, $work );
+	}
+
+	/**
+	 * Let a caller hold a type while it is adopted (adopt()): the guard gets the job, the type and the
+	 * work, runs the work and returns its result, or throws IncompleteWork to try in a later request.
+	 *
+	 * @param callable|null $guard function ( Job $job, string $type, callable $work ): bool.
+	 */
+	public function adopt_with( ?callable $guard ): void {
+		$this->adoption_guard = $guard;
+	}
+
+	/**
+	 * Give matched resources of a type one identity on both sites (adopt()).
+	 *
+	 * @param SyncContext             $context             Sites.
+	 * @param string                  $type                Resource type.
+	 * @param AdoptsExistingResources $source_adapter      Source adapter.
+	 * @param AdoptsExistingResources $destination_adapter Destination adapter.
+	 * @param bool                    $keep_identities     Whether to leave every identity a site gives as it is.
+	 * @return bool False when an identity would have to change and the context does not allow it.
+	 */
+	private function pair_identities( SyncContext $context, string $type, AdoptsExistingResources $source_adapter, AdoptsExistingResources $destination_adapter, bool $keep_identities ): bool {
+		$source      = self::by_match_key( $source_adapter->adoption_keys() );
+		$destination = self::by_match_key( $destination_adapter->adoption_keys() );
+		$matched     = array_intersect_key( $source, $destination );
+		if ( array() === $matched ) {
+			return true;
+		}
+		$source_ids = $context->source()->identities();
+		$target_ids = $context->destination()->identities();
+		// One query for each 500 resources on each site, never one for each resource.
+		$from_all    = self::identities_of( $source_ids, $type, array_values( array_intersect_key( $source, $matched ) ) );
+		$to_all      = self::identities_of( $target_ids, $type, array_values( array_intersect_key( $destination, $matched ) ) );
+		$assignments = array();
+		foreach ( $matched as $match => $source_key ) {
+			$destination_key = $destination[ $match ];
+			$from            = $from_all[ $source_key ] ?? null;
+			$to              = $to_all[ $destination_key ] ?? null;
+			if ( null !== $from && $from === $to ) {
+				continue;
+			}
+			if ( $keep_identities && null !== $from && null !== $to ) {
+				// Both sites gave it an identity of its own since the check adopted ahead: left as it is.
+				continue;
+			}
+			if ( null !== $from && null !== $to ) {
+				if ( ! $context->remaps_identities() ) {
+					return false;
+				}
+				$uuid = self::kept_identity( $context, $from, $to, $source_adapter, $destination_adapter );
+			} else {
+				$uuid = $from ?? $to ?? self::adopted_uuid( $context->pair_id(), $type, (string) $match );
+			}
+			$assignments[] = array( $uuid, $source_key, $from, $destination_key, $to );
+		}
+		if ( array() === $assignments ) {
+			return true;
+		}
+		$uuids = array_column( $assignments, 0 );
+		foreach ( array( $source_ids, $target_ids ) as $identities ) {
+			if ( $identities instanceof \StageBridge\Kernel\Contracts\ReadsAhead ) {
+				$identities->read_ahead( $uuids );
+			}
+		}
+		$writes = array();
+		try {
+			foreach ( $assignments as list( $uuid, $source_key, $from, $destination_key, $to ) ) {
+				$held_source      = $from === $uuid ? $source_key : $source_ids->local_key_for( $uuid );
+				$held_destination = $to === $uuid ? $destination_key : $target_ids->local_key_for( $uuid );
+				if ( ( null !== $held_source && $held_source !== $source_key ) || ( null !== $held_destination && $held_destination !== $destination_key ) ) {
+					// The identity names another resource on one site: never two resources with one identity.
+					continue;
+				}
+				$writes[] = array( $uuid, $source_key, $from, $destination_key, $to );
+			}
+		} finally {
+			foreach ( array( $source_ids, $target_ids ) as $identities ) {
+				if ( $identities instanceof \StageBridge\Kernel\Contracts\ReadsAhead ) {
+					$identities->forget_read_ahead();
+				}
+			}
+		}
+		foreach ( $writes as list( $uuid, $source_key, $from, $destination_key, $to ) ) {
+			try {
+				foreach ( array( array( $source_ids, $source_key, $from ), array( $target_ids, $destination_key, $to ) ) as list( $identities, $key, $had ) ) {
+					if ( $had === $uuid ) {
+						continue;
+					}
+					if ( null !== $had ) {
+						$identities->unmap( $had );
+					}
+					$identities->map( $uuid, $type, $key );
+				}
+			} catch ( \RuntimeException $e ) {
+				// Another request gave the resource an identity meanwhile: the read back below fails this
+				// request. A normal try pairs it next time. In keep mode both sites now hold an identity, so
+				// the retry skips the pair and the template stays split (known limit, docs/pro-1.0.1.md).
+				unset( $e );
+			}
+		}
+		self::confirm_identities( $type, $source_ids, $target_ids, $writes );
+		return true;
+	}
+
+	/**
+	 * Read back the identities adoption wrote, one query for each 500 resources on each site, and fail the
+	 * request when a pair it matched has no one identity on both sites.
+	 *
+	 * A site's store can lose a write without a word: WpdbResourceTable::map() only notes the database's
+	 * error. Planned on, discovery gave that resource a random identity on that site, so the review offered
+	 * it as new plus a copy on the destination only, and a push from that review added a second copy for
+	 * good. DiscoveryUnreadable fails the planning step instead: it is tried again, and after the usual
+	 * tries the check stops with nothing planned (SyncKernel::PLAN_TRIES).
+	 *
+	 * @param string                                                                             $type       Resource type.
+	 * @param IdentityMap                                                                        $source_ids Source identities.
+	 * @param IdentityMap                                                                        $target_ids Destination identities.
+	 * @param array<int, array{0: string, 1: string, 2: string|null, 3: string, 4: string|null}> $writes     Pairs written: identity, source key, its earlier identity, destination key, its earlier identity.
+	 * @throws \StageBridge\WordPress\Adapters\DiscoveryUnreadable When a pair has no one identity on both sites.
+	 */
+	private static function confirm_identities( string $type, IdentityMap $source_ids, IdentityMap $target_ids, array $writes ): void {
+		if ( array() === $writes ) {
+			return;
+		}
+		$from_all = self::identities_of( $source_ids, $type, array_column( $writes, 1 ) );
+		$to_all   = self::identities_of( $target_ids, $type, array_column( $writes, 3 ) );
+		$missing  = 0;
+		foreach ( $writes as $write ) {
+			$from = $from_all[ $write[1] ] ?? null;
+			if ( null === $from || ( $to_all[ $write[3] ] ?? null ) !== $from ) {
+				++$missing;
+			}
+		}
+		if ( $missing > 0 ) {
+			throw new \StageBridge\WordPress\Adapters\DiscoveryUnreadable( 'the identities adoption wrote for ' . $type, sprintf( '%1$d of %2$d not stored on both sites', $missing, count( $writes ) ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is a fixed translated sentence, escaped where shown; the detail is admin only technical text.
+		}
+	}
+
+	/**
+	 * Identities a site already gives local keys of a type, by local key, read in pages.
+	 *
+	 * @param IdentityMap $identities Site identities.
+	 * @param string      $type       Resource type.
+	 * @param string[]    $keys       Local keys.
+	 * @return array<string, string> UUID by local key, for the keys that have one.
+	 */
+	private static function identities_of( IdentityMap $identities, string $type, array $keys ): array {
+		$found = array();
+		if ( ! $identities instanceof PrimesIdentities ) {
+			foreach ( $keys as $key ) {
+				$uuid = $identities->uuid_for( $type, $key );
+				if ( null !== $uuid ) {
+					$found[ $key ] = $uuid;
+				}
+			}
+			return $found;
+		}
+		foreach ( array_chunk( $keys, 500 ) as $page ) {
+			foreach ( $identities->prime_identities( array( $type => $page ) ) as $type_key => $uuid ) {
+				if ( null !== $uuid ) {
+					$found[ substr( (string) $type_key, strlen( $type ) + 1 ) ] = (string) $uuid;
+				}
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Which of two identities both sites give one resource it keeps: the one other content already uses
+	 * (Daniel, 2026-12-07), else the lower, which only breaks a tie when neither or both are in use.
+	 *
+	 * In use means StageBridge recorded it as used: the pair's baseline holds an entry for it, or
+	 * content on either site waits for it (AdoptsExistingResources::identity_in_use(), a reference
+	 * a sync wrote that could not find it there). Content refers to other resources by local ID and
+	 * gets the UUID only when it is read, so these are what still name the forgotten UUID afterwards.
+	 * Asked only for a resource both sites give different identities, which is rare.
+	 *
+	 * @param SyncContext             $context             Sites and baseline.
+	 * @param string                  $from                Source's identity.
+	 * @param string                  $to                  Destination's identity.
+	 * @param AdoptsExistingResources $source_adapter      Source adapter.
+	 * @param AdoptsExistingResources $destination_adapter Destination adapter.
+	 */
+	private static function kept_identity( SyncContext $context, string $from, string $to, AdoptsExistingResources $source_adapter, AdoptsExistingResources $destination_adapter ): string {
+		$used      = static function ( string $uuid ) use ( $context, $source_adapter, $destination_adapter ): bool {
+			return null !== $context->baseline()->get( $uuid ) || $source_adapter->identity_in_use( $uuid ) || $destination_adapter->identity_in_use( $uuid );
+		};
+		$from_used = $used( $from );
+		$to_used   = $used( $to );
+		if ( $from_used !== $to_used ) {
+			return $from_used ? $from : $to;
+		}
+		return strcmp( $from, $to ) <= 0 ? $from : $to;
+	}
+
+	/**
+	 * Local keys by match key, leaving out match keys listed more than once.
+	 *
+	 * @param array<int|string, string> $keys Match key by local key.
+	 * @return array<string, string> Local key by match key.
+	 */
+	private static function by_match_key( array $keys ): array {
+		$by    = array();
+		$twice = array();
+		foreach ( $keys as $local_key => $match ) {
+			$name = (string) $match;
+			if ( isset( $by[ $name ] ) ) {
+				$twice[ $name ] = true;
+			}
+			$by[ $name ] = (string) $local_key;
+		}
+		return array_diff_key( $by, $twice );
+	}
+
+	/**
+	 * The identity adoption gives a matched resource neither site has one for, the same in every planning.
+	 *
+	 * @param int    $pair_id   Pair.
+	 * @param string $type      Resource type.
+	 * @param string $match_key Match key.
+	 */
+	public static function adopted_uuid( int $pair_id, string $type, string $match_key ): string {
+		return Uuid::derive( self::ADOPTED_NAMESPACE, $pair_id . "\n" . $type . "\n" . $match_key );
 	}
 
 	/**
@@ -2245,6 +2667,20 @@ final class Planner {
 			if ( null === $compared_entry && $decision->is_conflict() && ConflictType::UNKNOWN_CHANGED_ON_BOTH === $decision->conflict_type() ) {
 				$decision = self::empty_side( $source_adapter, $destination_adapter, $source_state, $destination_state ) ?? $decision;
 			}
+			$kept_unrecorded = null === $entry && null === $destination_state && Action::CREATE === $decision->action()
+				&& KeptRemoved::on( $context->destination(), $type, $uuid ) && ! KeptRemoved::undone( $context->destination(), $type, $uuid );
+			if ( $kept_unrecorded ) {
+				// No baseline, and the destination keeps this very resource in its trash (an adopted pair's
+				// template trashed there after the copy): it keeps its identity (Daniel, 2026-12-06), never a
+				// second copy. As the comparator does against a baseline: the source holding what the destination
+				// held before removing it is the destination's deletion, offered unticked to bring back
+				// (BringBack). Anything else, or content that cannot be compared, is deleted on the destination
+				// and edited on the source, a choice for a person.
+				$kept_as  = KeptRemoved::fingerprint_in_use( $context->destination(), $type, $uuid );
+				$decision = null !== $kept_as && null !== $source_state && $kept_as === $source_state->fingerprint()
+					? \StageBridge\Kernel\Compare\Decision::act( Action::SKIP, \StageBridge\Kernel\Compare\Reason::DESTINATION_DELETED )
+					: \StageBridge\Kernel\Compare\Decision::conflict( ConflictType::MODIFY_VS_DELETE );
+			}
 			if ( isset( $aside[ $uuid ] ) ) {
 				// Judged on the whole resource as each site holds it: the field selection without a
 				// baseline may count fields as authored on both sites even when they are the same.
@@ -2313,7 +2749,7 @@ final class Planner {
 			if ( array() !== $held ) {
 				$item->plan['held_fields'] = $held;
 			}
-			if ( null === $destination_state && null !== $source_state && null !== $entry && KeptRemoved::kept_by( $context->destination(), $type ) ) {
+			if ( null === $destination_state && null !== $source_state && ( null !== $entry || $kept_unrecorded ) && KeptRemoved::kept_by( $context->destination(), $type ) ) {
 				// Kept in the destination's trash: what the write checks it still is, as the person reviewed it (R1-3).
 				$kept_key = $context->destination()->identities()->local_key_for( $uuid );
 				$kept     = null === $kept_key || '' === $kept_key ? null : KeptRemoved::state_at( $destination_adapter, $kept_key );

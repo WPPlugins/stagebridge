@@ -31,7 +31,7 @@ defined( 'ABSPATH' ) || exit;
  * Use wrap() so adapters keep the contracts the kernel looks for: the
  * plugin contract, telling person changes apart and being restored last.
  */
-class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, KeepsRemoved {
+class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved {
 
 	/**
 	 * Staging adapter.
@@ -191,6 +191,23 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 		return $this->scope->run(
 			static function () use ( $inner, $local_key ): ?string {
 				return $inner->removed_state( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * Fingerprint a resource staging keeps removed had in use, read inside the scope.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function removed_fingerprint( string $local_key ): ?string {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\ComparesRemoved ) {
+			return null;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): ?string {
+				return $inner->removed_fingerprint( $local_key );
 			}
 		);
 	}

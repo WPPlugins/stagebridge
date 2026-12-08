@@ -281,8 +281,10 @@ final class FullRestore {
 				$cursor['swapped'] = true;
 				// StageBridge's own tables kept what the restored tables no longer hold. Settled here, in the request
 				// that swapped them, so no request in between can hand out one of those ids first.
+				// The note is technical, for administrators: why some types' rows were left as they were.
 				try {
-					$cursor['settled'] = RestoredIdentities::settle( $this->database, $this->table_names() );
+					$cursor['settled']   = RestoredIdentities::settle( $this->database, $this->table_names() );
+					$cursor['unsettled'] = RestoredIdentities::unsettled();
 				} catch ( \Exception $e ) {
 					// The restore itself is sound: it goes on, says so in its warnings, and creates retire any stale mapping they meet (Executor::map_written()).
 					$cursor['settled']       = 0;
@@ -313,6 +315,7 @@ final class FullRestore {
 						'kept_user'      => $cursor['kept_user'] ?? null,
 						'duplicates'     => (array) ( $cursor['duplicates'] ?? array() ),
 						'settled'        => (int) ( $cursor['settled'] ?? 0 ),
+						'unsettled'      => (string) ( $cursor['unsettled'] ?? '' ),
 						'parts'          => array_values( (array) ( $cursor['parts'] ?? array() ) ),
 						'message'        => self::finished_message( $job, (array) ( $cursor['parts'] ?? array() ), $this->points->get( $id ) ),
 						'activation'     => array(
@@ -406,10 +409,10 @@ final class FullRestore {
 			}
 			if ( in_array( RestorePoints::DATABASE, $parts, true ) ) {
 				if ( $manifest['prefix'] !== $this->database->prefix() ) {
-					throw new DatabaseFailure( __( 'This restore point was made with another table prefix, so StageBridge cannot restore its database here.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+					throw new DatabaseFailure( __( 'This full backup was made with another table prefix, so StageBridge cannot restore its database here.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
 				}
 				if ( (int) ( $manifest['versions']['db_version'] ?? 0 ) > (int) $this->database->option( 'db_version' ) ) {
-					throw new DatabaseFailure( __( 'This restore point comes from a newer version of WordPress than the one installed. Update WordPress first.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+					throw new DatabaseFailure( __( 'This full backup comes from a newer version of WordPress than the one installed. Update WordPress first.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
 				}
 			}
 		}
@@ -1337,7 +1340,7 @@ final class FullRestore {
 		$outside = $this->database->outside_references( $tables );
 		if ( array() !== $outside ) {
 			/* translators: %s: comma separated table names. */
-			throw new DatabaseFailure( sprintf( __( 'The database was not restored because these tables point at tables the restore would replace: %s. A plugin installed after this restore point probably added them. Remove that plugin and its tables, or use a newer restore point.', 'stagebridge' ), implode( ', ', $outside ) ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new DatabaseFailure( sprintf( __( 'The database was not restored because these tables point at tables the restore would replace: %s. A plugin installed after this full backup probably added them. Remove that plugin and its tables, or use a newer full backup.', 'stagebridge' ), implode( ', ', $outside ) ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 	}
 

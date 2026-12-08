@@ -653,12 +653,12 @@ final class StagingService {
 	 */
 	private function removal( string $operation_id, array $target, int $pair_id, int $provision_id, bool $skip_database ): Job {
 		if ( $pair_id > 0 && array() !== $this->jobs->latest( array( DeploymentService::JOB_TYPE, DeploymentService::PACKAGE_INSTALL, \StageBridge\Kernel\Recovery\Rollback::JOB_TYPE ), array( JobStatus::READY, JobStatus::RUNNING ), $pair_id, 1 ) ) {
-			throw new Refusal( __( 'This staging site has an approved push, pull or rollback. Finish it before removing the site.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This staging site has an approved push, pull or undo. Finish it before removing the site.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		$job           = new Job( $operation_id, $pair_id, '', (int) $this->clock->now() );
 		$job->job_type = self::JOB_REMOVE;
 		$job->status   = JobStatus::READY;
-		$job->phase    = 'files';
+		$job->phase    = Remover::PHASES[0];
 		$job->scope    = array(
 			'target'           => $target,
 			'pair_id'          => $pair_id,

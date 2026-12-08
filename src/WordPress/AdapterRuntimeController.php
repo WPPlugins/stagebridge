@@ -75,7 +75,7 @@ final class AdapterRuntimeController {
 	/**
 	 * Methods a ticket may name. Each has its own adapter contract.
 	 */
-	public const METHODS = array( 'runtime', 'apply', 'verify', 'regenerate', 'restore', 'remove', 'pending', self::SAVE_EVENTS, self::PACKAGE_HEALTH );
+	public const METHODS = array( 'runtime', 'apply', 'verify', 'regenerate', 'restore', 'remove', 'pending', self::SAVE_EVENTS, self::PACKAGE_HEALTH, self::BEFORE_REMOVAL );
 
 	/**
 	 * Method that fires WordPress's save events for posts a job changed on
@@ -89,6 +89,18 @@ final class AdapterRuntimeController {
 	 * site's own request (PackageHealth). Needs no module adapter and changes nothing.
 	 */
 	public const PACKAGE_HEALTH = 'package_health';
+
+	/**
+	 * Method that tells this staging site it is about to be removed (Remover): it fires
+	 * stagebridge_staging_before_removal, so a plugin can let go of what it holds outside staging,
+	 * such as a site on a licence. Needs no module adapter, takes no arguments and removes nothing.
+	 */
+	public const BEFORE_REMOVAL = 'before_removal';
+
+	/**
+	 * Ticket type of a call about the staging site as a whole, such as BEFORE_REMOVAL.
+	 */
+	public const STAGING = 'staging';
 
 	/**
 	 * Most posts one save events call may name.
@@ -238,6 +250,9 @@ final class AdapterRuntimeController {
 			if ( self::PACKAGE_HEALTH === $record['method'] ) {
 				return self::package_health( (string) $record['type'], (array) ( $record['args'] ?? array() ) );
 			}
+			if ( self::BEFORE_REMOVAL === $record['method'] ) {
+				return self::before_removal( (string) $record['type'], (array) ( $record['args'] ?? array() ) );
+			}
 			global $wpdb;
 			$identities = WpdbResourceTable::for_schema( $wpdb, new Schema( $wpdb->prefix, '' ), (int) $record['pair_id'], new SystemClock() );
 			$adapter    = ( $this->resolver )( (string) $record['type'], new LocalSite( $identities, self::partner_urls( $record['partner'] ?? null ) ) );
@@ -370,6 +385,28 @@ final class AdapterRuntimeController {
 			return self::refused();
 		}
 		return self::result( PackageHealth::report( $kind, $slug ) );
+	}
+
+	/**
+	 * Let this staging site's plugins prepare for its removal.
+	 *
+	 * @param string       $type Ticket type; only STAGING.
+	 * @param array<mixed> $args Approved arguments: none.
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	private static function before_removal( string $type, array $args ) {
+		if ( self::STAGING !== $type || array() !== $args ) {
+			return self::refused();
+		}
+		/**
+		 * Fires on a staging site that live is about to remove, before anything of it is deleted.
+		 *
+		 * Runs once, in staging's own request, as the administrator who removes it, with person changes
+		 * paused. Best effort: live waits for it at most AdapterRuntimeClient::TIMEOUT seconds, and
+		 * removes staging whatever happens here.
+		 */
+		do_action( 'stagebridge_staging_before_removal' );
+		return self::result( true );
 	}
 
 	/**

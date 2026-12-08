@@ -34,7 +34,8 @@ final class StagingProgress {
 	 * Weight of each removal phase out of 100, in order.
 	 */
 	private const REMOVE_WEIGHTS = array(
-		'files'    => 60,
+		'prepare'  => 5,
+		'files'    => 55,
 		'database' => 35,
 		'pair'     => 5,
 	);

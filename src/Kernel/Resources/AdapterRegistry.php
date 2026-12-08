@@ -72,6 +72,8 @@ final class AdapterRegistry {
 		}
 
 		$this->adapters[ $type ] = $adapter;
+		// Which table's ids the type uses is a fact about the type, kept for the request (IdSpaces).
+		\StageBridge\Kernel\IdSpaces::note( $adapter );
 	}
 
 	/**

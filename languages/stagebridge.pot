@@ -2,14 +2,14 @@
 # This file is distributed under the GPL-2.0-or-later.
 msgid ""
 msgstr ""
-"Project-Id-Version: StageBridge 2.0.0\n"
+"Project-Id-Version: StageBridge 2.0.1\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/stagebridge\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"POT-Creation-Date: 2026-12-06T04:09:20+00:00\n"
+"POT-Creation-Date: 2026-12-08T17:18:14+00:00\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "X-Generator: WP-CLI 2.12.0\n"
 "X-Domain: stagebridge\n"
@@ -24,9 +24,14 @@ msgstr ""
 msgid "StageBridge"
 msgstr ""
 
+#. Plugin URI of the plugin
+#: stagebridge.php
+msgid "https://emunot.com/stagebridge/"
+msgstr ""
+
 #. Description of the plugin
 #: stagebridge.php
-msgid "Same host staging, push and pull with confirmed deletions, conflict review and rollback."
+msgid "Same host staging, push and pull with confirmed deletions, conflict review and undo."
 msgstr ""
 
 #. Author of the plugin
@@ -126,7 +131,7 @@ msgid "Technical details"
 msgstr ""
 
 #: src/Admin/Admin.php:227
-msgid "Open Full backups to restore the point made just before this restore"
+msgid "Open Full backups to restore the backup made just before this restore"
 msgstr ""
 
 #: src/Admin/Admin.php:228
@@ -154,8 +159,8 @@ msgid "Staging cannot be made yet. Fix what is listed, then try again."
 msgstr ""
 
 #: src/Admin/Admin.php:234
-#: src/Rest/JobProgress.php:367
-msgid "Checking your server"
+#: src/Admin/Admin.php:532
+msgid "Checking the server"
 msgstr ""
 
 #: src/Admin/Admin.php:235
@@ -164,7 +169,7 @@ msgstr ""
 #: src/Admin/HomeScreen.php:418
 #: src/Admin/HomeScreen.php:1654
 #: src/Admin/SettingsScreen.php:122
-#: src/Rest/JobProgress.php:82
+#: src/Rest/JobProgress.php:83
 msgid "Looking for changes"
 msgstr ""
 
@@ -203,7 +208,7 @@ msgid "Remove what the unfinished staging site left behind? Your live site is no
 msgstr ""
 
 #: src/Admin/Admin.php:245
-msgid "Confirm only after you checked that the site works, or recovered it from an independent backup. StageBridge then stops that old restore for good and removes the older restore points."
+msgid "Confirm only after you checked that the site works, or recovered it from an independent backup. StageBridge then stops that old restore for good and removes the older full backups."
 msgstr ""
 
 #: src/Admin/Admin.php:246
@@ -583,25 +588,18 @@ msgstr ""
 msgid "Steps"
 msgstr ""
 
-#: src/Admin/Admin.php:532
-msgid "Checking the server"
-msgstr ""
-
 #: src/Admin/Admin.php:533
-#: src/Rest/JobProgress.php:226
-#: src/Rest/JobProgress.php:368
+#: src/Rest/JobProgress.php:227
 msgid "Copying files"
 msgstr ""
 
 #. translators: 1: number done, 2: number in total.
 #: src/Admin/Admin.php:534
-#: src/Rest/JobProgress.php:217
-#: src/Rest/JobProgress.php:369
+#: src/Rest/JobProgress.php:218
 msgid "Copying the database"
 msgstr ""
 
 #: src/Admin/Admin.php:535
-#: src/Rest/JobProgress.php:370
 msgid "Switching on privacy and safety"
 msgstr ""
 
@@ -856,7 +854,7 @@ msgid "Cancelled"
 msgstr ""
 
 #: src/Admin/Admin.php:788
-#: src/WooCommerce/ProductAdapter.php:290
+#: src/WooCommerce/ProductAdapter.php:298
 msgid "Product"
 msgstr ""
 
@@ -867,7 +865,7 @@ msgid "Theme"
 msgstr ""
 
 #: src/Admin/Admin.php:797
-#: src/Deploy/DeploymentService.php:6357
+#: src/Deploy/DeploymentService.php:6394
 #: src/Recovery/PartNames.php:30
 #: src/Recovery/RecoveryService.php:333
 msgid "Must use plugins"
@@ -937,7 +935,7 @@ msgid "Rank Math SEO fields"
 msgstr ""
 
 #: src/Admin/Admin.php:821
-#: src/WooCommerce/AttributeAdapter.php:81
+#: src/WooCommerce/AttributeAdapter.php:89
 msgid "Product attribute"
 msgstr ""
 
@@ -946,7 +944,7 @@ msgid "Product attribute value"
 msgstr ""
 
 #: src/Admin/Admin.php:823
-#: src/WooCommerce/ProductAdapter.php:290
+#: src/WooCommerce/ProductAdapter.php:298
 msgid "Product variation"
 msgstr ""
 
@@ -1288,11 +1286,11 @@ msgid "On disk %s."
 msgstr ""
 
 #: src/Admin/HistoryScreen.php:926
-msgid "Retry removing older restore points"
+msgid "Retry removing older full backups"
 msgstr ""
 
 #: src/Admin/HistoryScreen.php:932
-msgid "A full restore started by an earlier StageBridge version stopped part way. Check that the site works, or recover it from an independent backup. Then confirm here so older restore points can be removed."
+msgid "A full restore started by an earlier StageBridge version stopped part way. Check that the site works, or recover it from an independent backup. Then confirm here so older full backups can be removed."
 msgstr ""
 
 #. translators: %s: comma separated table names.
@@ -1319,8 +1317,8 @@ msgstr ""
 
 #: src/Admin/HistoryScreen.php:947
 #: src/Admin/HomeScreen.php:210
-#: src/WooCommerce/AttributeAdapter.php:89
-#: src/WooCommerce/AttributeTermAdapter.php:88
+#: src/WooCommerce/AttributeAdapter.php:97
+#: src/WooCommerce/AttributeTermAdapter.php:96
 msgid "Name"
 msgstr ""
 
@@ -1397,7 +1395,7 @@ msgid "Site data is what a restore puts back: the database exported as text, and
 msgstr ""
 
 #: src/Admin/HistoryScreen.php:1016
-msgid "Deleting a restore point may not free space yet because another restore point still uses its packs. The next restore point build can copy needed data into new packs. Old packs are removed only after no retained restore point uses them."
+msgid "Deleting a full backup may not free space yet because another full backup still uses its packs. The next full backup can copy needed data into new packs. Old packs are removed only after no kept full backup uses them."
 msgstr ""
 
 #: src/Admin/HistoryScreen.php:1030
@@ -2513,7 +2511,7 @@ msgstr[1] ""
 #. translators: %s: package name and version, such as "astra-pro 4.2".
 #: src/Admin/HomeScreen.php:1492
 #, php-format
-msgid "%s is installed on staging. Live is not changed. Push to live when tested."
+msgid "%s is installed on staging. Live is not changed. Pull it into live when tested."
 msgstr ""
 
 #: src/Admin/HomeScreen.php:1525
@@ -2899,7 +2897,7 @@ msgid "Site settings and design"
 msgstr ""
 
 #: src/Admin/SettingsScreen.php:104
-#: src/Rest/JobProgress.php:158
+#: src/Rest/JobProgress.php:159
 msgid "Files"
 msgstr ""
 
@@ -3074,11 +3072,11 @@ msgid "You are on staging."
 msgstr ""
 
 #: src/Admin/StagingDashboard.php:65
-msgid "Edit freely. Push your changes to live when you are ready."
+msgid "Edit freely. When you are ready, open StageBridge on live to pull your changes."
 msgstr ""
 
 #: src/Admin/StagingDashboard.php:74
-msgid "Push changes to live"
+msgid "Open StageBridge on live to pull your changes"
 msgstr ""
 
 #: src/Admin/StagingDashboard.php:74
@@ -3093,78 +3091,78 @@ msgstr ""
 msgid "The review opens on your live site, where you sign in as usual. Live keeps the safety copy and the undo history."
 msgstr ""
 
-#: src/Astra/LayoutAdapter.php:98
+#: src/Astra/LayoutAdapter.php:106
 msgid "Page layout"
 msgstr ""
 
-#: src/Astra/LayoutAdapter.php:109
+#: src/Astra/LayoutAdapter.php:117
 msgid "Page layout settings to copy"
 msgstr ""
 
-#: src/Astra/LayoutAdapter.php:152
-#: src/RankMath/PostAdapter.php:211
-#: src/Yoast/PostAdapter.php:209
+#: src/Astra/LayoutAdapter.php:160
+#: src/RankMath/PostAdapter.php:219
+#: src/Yoast/PostAdapter.php:217
 msgid "not recorded"
 msgstr ""
 
 #. translators: 1: source Astra version, 2: destination Astra version.
-#: src/Astra/LayoutAdapter.php:156
+#: src/Astra/LayoutAdapter.php:164
 #, php-format
 msgid "Layouts need Astra or an Astra child theme as the active theme on both sites. Astra version on the source: %1$s; on the destination: %2$s. Switch the theme separately and plan again."
 msgstr ""
 
 #. translators: 1: source Astra version, 2: destination Astra version.
-#: src/Astra/LayoutAdapter.php:160
+#: src/Astra/LayoutAdapter.php:168
 #, php-format
 msgid "Layouts need a recorded Astra version on both sites, and one site has none StageBridge can read. Recorded Astra version on the source: %1$s; on the destination: %2$s. Open the WordPress dashboard on that site once so Astra records its version, then plan again."
 msgstr ""
 
-#: src/Astra/LayoutAdapter.php:166
+#: src/Astra/LayoutAdapter.php:174
 msgid "Layouts need a fresh destination request with Astra or an Astra child theme active. No settings were written."
 msgstr ""
 
-#: src/Astra/LayoutAdapter.php:177
+#: src/Astra/LayoutAdapter.php:185
 msgid "Astra layouts: only page and post layout controls with values Astra itself offers travel. A setting with another value stays as it is on both sites. Unknown settings, backgrounds, legacy layouts and Astra Pro data stay local. A site without Astra active keeps its data and baselines."
 msgstr ""
 
-#: src/Astra/LayoutAdapter.php:185
+#: src/Astra/LayoutAdapter.php:193
 msgid "Inherited and default layouts use the destination Astra global settings. Unknown Astra settings are preserved and are not copied."
 msgstr ""
 
 #. translators: %s: page or post title.
-#: src/Astra/LayoutAdapter.php:193
+#: src/Astra/LayoutAdapter.php:201
 #, php-format
 msgid "Astra layout: %s"
 msgstr ""
 
 #. translators: 1: page or post title, 2: setting name.
-#: src/Astra/LayoutAdapter.php:486
+#: src/Astra/LayoutAdapter.php:494
 #, php-format
 msgid "Astra layout of “%1$s”: %2$s has a value StageBridge does not recognise on one of the sites, so it stays as it is on both sites. Choose it again in the editor to sync it."
 msgstr ""
 
 #. translators: 1: page or post title, 2: setting name, 3: Astra version on that site.
-#: src/Astra/LayoutAdapter.php:494
+#: src/Astra/LayoutAdapter.php:502
 #, php-format
 msgid "Astra layout of “%1$s”: %2$s stays as it is on both sites, because it was added in Astra 4.2 and one of the sites has Astra %3$s. Update Astra there, then plan again."
 msgstr ""
 
 #. translators: 1: page or post title, 2: setting name.
-#: src/Astra/LayoutAdapter.php:496
+#: src/Astra/LayoutAdapter.php:504
 #, php-format
 msgid "Astra layout of “%1$s”: %2$s stays as it is on both sites, because Astra still reads this page’s container from its storage from before Astra 4.2 on one of the sites. Open the page there in the WordPress editor and update it so Astra moves it, then plan again."
 msgstr ""
 
-#: src/Astra/LayoutAdapter.php:535
+#: src/Astra/LayoutAdapter.php:543
 msgid "The Astra layout owner must arrive by StageBridge identity before its settings can be copied."
 msgstr ""
 
-#: src/Astra/LayoutAdapter.php:564
+#: src/Astra/LayoutAdapter.php:572
 msgid "Unsupported Astra layout selection. No settings were written."
 msgstr ""
 
 #. translators: %s: page or post title.
-#: src/Astra/LayoutAdapter.php:628
+#: src/Astra/LayoutAdapter.php:636
 #, php-format
 msgid "Astra layout of “%s”: Elementor’s “Hide title” setting and Astra’s page title setting differ on this page on one of the sites, so the page title setting stays as it is on both sites until they match. In Elementor, set “Hide title” on that page to the setting you want there, then plan again."
 msgstr ""
@@ -3329,7 +3327,7 @@ msgid "The undo storage of this job does not match its destination, so nothing w
 msgstr ""
 
 #: src/Deploy/DeploymentService.php:466
-msgid "StageBridge could not record the undo checkpoint of this job, so nothing was approved. Try again."
+msgid "StageBridge could not record the safety copy that lets you undo this job, so nothing was approved. Try again."
 msgstr ""
 
 #: src/Deploy/DeploymentService.php:566
@@ -3481,7 +3479,7 @@ msgid "Staging is updating a plugin or theme right now. Try again when it has fi
 msgstr ""
 
 #: src/Deploy/DeploymentService.php:1585
-msgid "This staging site already has a push, pull or rollback in progress. Finish or cancel it first."
+msgid "This staging site already has a push, pull or undo in progress. Finish or cancel it first."
 msgstr ""
 
 #. translators: %s: plugin or theme name.
@@ -3654,7 +3652,7 @@ msgid "Select only the independent fields offered in this review."
 msgstr ""
 
 #: src/Deploy/DeploymentService.php:3236
-#: src/Deploy/DeploymentService.php:6189
+#: src/Deploy/DeploymentService.php:6226
 #: src/Rest/Controller.php:979
 msgid "This push or pull does not exist."
 msgstr ""
@@ -3762,45 +3760,45 @@ msgid "This generated files folder cannot be changed right now. Reload the page 
 msgstr ""
 
 #. translators: %d: number of products.
-#: src/Deploy/DeploymentService.php:5634
+#: src/Deploy/DeploymentService.php:5635
 #, php-format
 msgid "%d product has different stock on the two sites; stock is not copied in this version"
 msgid_plural "%d products have different stock on the two sites; stock is not copied in this version"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Deploy/DeploymentService.php:5749
+#: src/Deploy/DeploymentService.php:5753
 msgid "Users, comments, WordPress core files and wp-config.php are never copied. A plugin new to the destination brings its own tables. A plugin the destination already has keeps its tables as they are, because they may hold orders, entries and other records."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5755
+#: src/Deploy/DeploymentService.php:5759
 msgid "The source Media Library could not be checked, so these possibly generated files were left unticked."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5762
+#: src/Deploy/DeploymentService.php:5766
 msgid "Media library records are included without files. New images will be missing until their files are copied too."
 msgstr ""
 
 #. translators: 1: plugin or theme name, 2: version now, 3: version after the deployment.
-#: src/Deploy/DeploymentService.php:5777
+#: src/Deploy/DeploymentService.php:5781
 #, php-format
 msgid "%1$s changes from version %2$s to %3$s."
 msgstr ""
 
 #. translators: %s: plugin or theme name.
-#: src/Deploy/DeploymentService.php:5780
+#: src/Deploy/DeploymentService.php:5784
 #, php-format
 msgid "Files of %s change."
 msgstr ""
 
 #. translators: %s: file path inside wp-content, for example uploads/2026/11/feed.csv.
-#: src/Deploy/DeploymentService.php:5793
+#: src/Deploy/DeploymentService.php:5797
 #, php-format
 msgid "%s was left out because it kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: %s: number of files.
-#: src/Deploy/DeploymentService.php:5801
+#: src/Deploy/DeploymentService.php:5805
 #, php-format
 msgid "%s more file was left out because it kept changing while StageBridge looked at it. It will be checked again next time."
 msgid_plural "%s more files were left out because they kept changing while StageBridge looked at them. They will be checked again next time."
@@ -3808,33 +3806,33 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: child theme folder, for example themes/astra-child, 2: its parent theme folder, 3: file path inside the parent.
-#: src/Deploy/DeploymentService.php:5810
+#: src/Deploy/DeploymentService.php:5814
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is the active theme), because its parent theme %2$s has a file %3$s that kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: 1: theme folder, for example themes/astra, 2: file path inside it.
-#: src/Deploy/DeploymentService.php:5813
+#: src/Deploy/DeploymentService.php:5817
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is the active theme), because its file %2$s kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: 1: plugin folder, for example plugins/akismet, 2: file path inside it.
-#: src/Deploy/DeploymentService.php:5816
+#: src/Deploy/DeploymentService.php:5820
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is switched on), because its file %2$s kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: %d: number of Elementor pages or templates.
-#: src/Deploy/DeploymentService.php:5849
+#: src/Deploy/DeploymentService.php:5853
 #, php-format
-msgid "%d Elementor page or template contains Elementor Pro widgets that name images, posts or templates by numeric ID. Those IDs are copied as stored and not translated, so they may point to other content or to nothing on the destination. The item is marked in the list below."
-msgid_plural "%d Elementor pages or templates contain Elementor Pro widgets that name images, posts or templates by numeric ID. Those IDs are copied as stored and not translated, so they may point to other content or to nothing on the destination. The items are marked in the list below."
+msgid "%d Elementor page or template has widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The item is marked in the list below."
+msgid_plural "%d Elementor pages or templates have widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The items are marked in the list below."
 msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of settings.
-#: src/Deploy/DeploymentService.php:5858
+#: src/Deploy/DeploymentService.php:5862
 #, php-format
 msgid "%s setting was left as it is on both sites, because a plugin changed it by itself."
 msgid_plural "%s settings were left as they are on both sites, because plugins changed them by themselves."
@@ -3842,78 +3840,78 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: database table name, 2: plugin folder, for example plugins/akismet.
-#: src/Deploy/DeploymentService.php:5867
+#: src/Deploy/DeploymentService.php:5871
 #, php-format
 msgid "The table %1$s of %2$s is not copied, because it has no primary or unique key StageBridge can copy it by safely. The plugin may create it again when it is switched on."
 msgstr ""
 
 #. translators: %d: number of files.
-#: src/Deploy/DeploymentService.php:5881
+#: src/Deploy/DeploymentService.php:5885
 #, php-format
 msgid "%d file was left out by the safety exclusions, for example caches, backups and executable uploads."
 msgid_plural "%d files were left out by the safety exclusions, for example caches, backups and executable uploads."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Deploy/DeploymentService.php:5896
+#: src/Deploy/DeploymentService.php:5900
 msgid "portable"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5898
+#: src/Deploy/DeploymentService.php:5902
 msgid "structurally understood"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5900
+#: src/Deploy/DeploymentService.php:5904
 msgid "semantically supported"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5902
+#: src/Deploy/DeploymentService.php:5906
 msgid "transactionally certified"
 msgstr ""
 
 #. translators: 1: plugin name, 2: compatibility tier, such as structurally understood.
-#: src/Deploy/DeploymentService.php:5915
+#: src/Deploy/DeploymentService.php:5919
 #, php-format
 msgid "Compatibility tier of %1$s data: %2$s."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5917
+#: src/Deploy/DeploymentService.php:5921
 msgid "StageBridge understands its fields and structure and translates the IDs inside it, but does not check how the plugin behaves with it. Check the changed pages after the deployment."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6258
+#: src/Deploy/DeploymentService.php:6295
 msgid "Failed: it was written but did not read back the same, for example because a plugin changed it while it was saved. Check it, then try again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6260
+#: src/Deploy/DeploymentService.php:6297
 msgid "Failed: it was still there after it was removed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6262
+#: src/Deploy/DeploymentService.php:6299
 msgid "Failed: StageBridge could not keep a copy of the current version first, so it was left as it is."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6264
+#: src/Deploy/DeploymentService.php:6301
 msgid "Failed: it could not be saved."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6266
+#: src/Deploy/DeploymentService.php:6303
 msgid "Failed: it could not be removed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6268
+#: src/Deploy/DeploymentService.php:6305
 msgid "Failed: something unexpected stopped it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6643
+#: src/Deploy/DeploymentService.php:6680
 msgid "(no title)"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6786
+#: src/Deploy/DeploymentService.php:6823
 msgid "Yes"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6786
+#: src/Deploy/DeploymentService.php:6823
 msgid "No"
 msgstr ""
 
@@ -3963,12 +3961,12 @@ msgid "WooCommerce products"
 msgstr ""
 
 #: src/Deploy/PlanningLabels.php:42
-#: src/WooCommerce/ProductAdapter.php:349
+#: src/WooCommerce/ProductAdapter.php:357
 msgid "WooCommerce product variations"
 msgstr ""
 
 #: src/Deploy/PlanningLabels.php:43
-#: src/WooCommerce/AttributeAdapter.php:121
+#: src/WooCommerce/AttributeAdapter.php:129
 msgid "WooCommerce product attributes"
 msgstr ""
 
@@ -4027,28 +4025,28 @@ msgid "Tick to remove it from %s too."
 msgstr ""
 
 #. translators: %s: the page or post title.
-#: src/Elementor/Adapters/DocumentAdapter.php:468
+#: src/Elementor/Adapters/DocumentAdapter.php:482
 #, php-format
 msgid "Elementor design of %s"
 msgstr ""
 
 #. translators: %d: number of templates.
-#: src/Elementor/Adapters/TemplateAdapter.php:238
+#: src/Elementor/Adapters/TemplateAdapter.php:250
 #, php-format
 msgid "%d Elementor Pro template (theme builder parts, popups or loop items) and its display conditions stay as they are on each site."
 msgid_plural "%d Elementor Pro templates (theme builder parts, popups or loop items) and their display conditions stay as they are on each site."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Elementor/Adapters/TemplateAdapter.php:240
+#: src/Elementor/Adapters/TemplateAdapter.php:252
 msgid "Elementor Pro display conditions stay as they are on each site."
 msgstr ""
 
-#: src/Elementor/Adapters/TemplateAdapter.php:245
+#: src/Elementor/Adapters/TemplateAdapter.php:257
 msgid "Elementor Pro form submissions are never copied."
 msgstr ""
 
-#: src/Elementor/Adapters/TemplateAdapter.php:249
+#: src/Elementor/Adapters/TemplateAdapter.php:261
 msgid "Elementor Pro widgets inside pages are copied as they are stored. IDs inside them are not translated, so check them after the deployment."
 msgstr ""
 
@@ -4063,7 +4061,7 @@ msgstr ""
 #. translators: %s: comma separated Elementor widget types, such as posts, loop-grid.
 #: src/Elementor/Documents.php:159
 #, php-format
-msgid "Elementor Pro widgets here name images, posts or templates by numeric ID (%s). Those IDs are copied as stored and not translated, so check this design after the deployment."
+msgid "Some Elementor widgets here point to items by their number on this site (%s). StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. Check this design after the deployment."
 msgstr ""
 
 #: src/Elementor/Elementor.php:112
@@ -4354,8 +4352,20 @@ msgstr ""
 msgid "You cannot recover package switches."
 msgstr ""
 
-#: src/Kernel/Executor.php:1006
+#: src/Kernel/Executor.php:1091
 msgid "The plugin data could not be verified. Retry this item before continuing."
+msgstr ""
+
+#: src/Kernel/Executor.php:1339
+msgid "Nothing was changed. This item on live is in a state StageBridge does not read, for example a custom status or the trash of a plugin's own type. Change it there and check again."
+msgstr ""
+
+#: src/Kernel/Executor.php:1342
+msgid "Nothing was changed. This item on staging is in a state StageBridge does not read, for example a custom status or the trash of a plugin's own type. Change it there and check again."
+msgstr ""
+
+#: src/Kernel/Executor.php:1345
+msgid "Nothing was changed. This item is in a state StageBridge does not read on the site it would be copied to, for example a custom status or the trash of a plugin's own type. Change it there and check again."
 msgstr ""
 
 #: src/Kernel/Jobs/FailureDetails.php:109
@@ -4368,7 +4378,7 @@ msgstr ""
 
 #: src/Kernel/Jobs/FailureDetails.php:113
 #: src/Recovery/RecoveryService.php:2551
-msgid "The restore point could not be made."
+msgid "The full backup could not be made."
 msgstr ""
 
 #: src/Kernel/Jobs/FailureDetails.php:115
@@ -4376,7 +4386,7 @@ msgid "The restore could not be completed."
 msgstr ""
 
 #: src/Kernel/Jobs/FailureDetails.php:117
-msgid "The rollback could not be completed."
+msgid "The undo could not be completed."
 msgstr ""
 
 #: src/Kernel/Jobs/FailureDetails.php:119
@@ -4392,28 +4402,58 @@ msgid "StageBridge could not complete this job. Please try again."
 msgstr ""
 
 #. translators: %s: name of the menu this job removes.
-#: src/Kernel/Planner.php:792
+#: src/Kernel/Planner.php:830
 #, php-format
 msgid "Added at the next check. The other menu named %s is removed first, because two menus cannot share a name."
 msgstr ""
 
-#: src/Kernel/Planner.php:1008
+#: src/Kernel/Planner.php:1046
 msgid "Kept: these settings are only removed together with the page, post or product they belong to."
 msgstr ""
 
+#: src/Kernel/PluginRequirements.php:56
+msgid "The source plugin is inactive; its dormant data is preserved."
+msgstr ""
+
 #. translators: 1: adapter resource name, 2: resource noun, such as products.
-#: src/Kernel/PluginRequirements.php:54
+#: src/Kernel/PluginRequirements.php:74
 #, php-format
 msgid "This staging site was created before StageBridge could match %1$s on both sites. Remove and recreate staging to sync %2$s."
 msgstr ""
 
 #. translators: 1: adapter resource name, 2: resource noun, such as products.
-#: src/Kernel/PluginRequirements.php:54
+#: src/Kernel/PluginRequirements.php:74
 msgid "this data"
 msgstr ""
 
-#: src/Kernel/PluginRequirements.php:58
-msgid "The source plugin is inactive; its dormant data is preserved."
+#. translators: 1: plugin name, such as Elementor Pro, 2: adapter resource name, such as Elementor Pro templates.
+#: src/Kernel/PluginRequirements.php:99
+#, php-format
+msgid "%1$s is switched off on the live site. Switch it on there and choose Check again to compare %2$s."
+msgstr ""
+
+#. translators: 1: plugin name, such as Elementor Pro, 2: adapter resource name, such as Elementor Pro templates.
+#: src/Kernel/PluginRequirements.php:102
+#, php-format
+msgid "%1$s is switched off on the staging site. Switch it on there and choose Check again to compare %2$s."
+msgstr ""
+
+#. translators: 1: plugin name, such as Elementor Pro, 2: adapter resource name, such as Elementor Pro templates.
+#: src/Kernel/PluginRequirements.php:105
+#, php-format
+msgid "%1$s is switched off on one of the sites. Switch it on there and choose Check again to compare %2$s."
+msgstr ""
+
+#. translators: %s: adapter resource name, such as Elementor Pro templates.
+#: src/Kernel/PluginRequirements.php:120
+#, php-format
+msgid "%s are compared at the next pull or push."
+msgstr ""
+
+#. translators: %s: adapter resource name, such as Elementor Pro templates.
+#: src/Kernel/PluginRequirements.php:134
+#, php-format
+msgid "Choose Check again to compare %s."
 msgstr ""
 
 #: src/Kernel/Regeneration.php:188
@@ -4458,7 +4498,7 @@ msgid "On this site this translation group has an older member that it does not 
 msgstr ""
 
 #. translators: %s: language code, for example "ja".
-#: src/Polylang/Languages.php:785
+#: src/Polylang/Languages.php:806
 #, php-format
 msgid "This site has no Polylang language with the code %s. Add the language under Languages, then try again."
 msgstr ""
@@ -4530,87 +4570,87 @@ msgstr ""
 msgid "Twitter uses Facebook settings"
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:146
-#: src/RankMath/PostAdapter.php:193
+#: src/RankMath/PostAdapter.php:154
+#: src/RankMath/PostAdapter.php:201
 msgid "Rank Math post SEO"
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:158
+#: src/RankMath/PostAdapter.php:166
 msgid "Rank Math SEO fields to copy"
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:194
-#: src/Yoast/PostAdapter.php:192
+#: src/RankMath/PostAdapter.php:202
+#: src/Yoast/PostAdapter.php:200
 msgid "post SEO"
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:214
+#: src/RankMath/PostAdapter.php:222
 msgid "Rank Math post SEO is not copied: Rank Math SEO must be active on both sites. Complete activation separately and plan again."
 msgstr ""
 
 #. translators: 1: Rank Math version recorded on the source site, 2: on the destination site.
-#: src/RankMath/PostAdapter.php:218
+#: src/RankMath/PostAdapter.php:226
 #, php-format
 msgid "Rank Math post SEO needs a recorded Rank Math version on both sites, and one site has none StageBridge can read. Recorded Rank Math version on the source: %1$s; on the destination: %2$s. Open the WordPress dashboard on that site once so Rank Math records its version, then plan again."
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:225
+#: src/RankMath/PostAdapter.php:233
 msgid "Rank Math post SEO requires a destination-owned WordPress request with Rank Math active."
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:239
+#: src/RankMath/PostAdapter.php:247
 msgid "Rank Math term SEO, schema, pillar content, primary terms of other taxonomies, breadcrumb titles, the lock modified date setting, SEO scores, analysis, link counts, analytics, redirections and Content AI data are not copied; each site keeps its own. Inactive Rank Math storage and its baselines remain untouched."
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:241
-#: src/Yoast/PostAdapter.php:239
+#: src/RankMath/PostAdapter.php:249
+#: src/Yoast/PostAdapter.php:247
 msgid "(version not recorded)"
 msgstr ""
 
 #. translators: 1: Rank Math version on the source site, 2: version the stored formats were first checked against.
-#: src/RankMath/PostAdapter.php:243
+#: src/RankMath/PostAdapter.php:251
 #, php-format
 msgid "Rank Math %1$s on the source site. StageBridge checks the format of every stored SEO value (formats first checked against Rank Math %2$s); a value in a format it does not recognise stays as it is on both sites."
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:246
-#: src/Yoast/PostAdapter.php:244
+#: src/RankMath/PostAdapter.php:254
+#: src/Yoast/PostAdapter.php:252
 msgid "Multiple SEO plugins are active. Their output may overlap; each plugin keeps its own SEO data."
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:257
+#: src/RankMath/PostAdapter.php:265
 msgid "Rank Math category or social image references are waiting for their matching StageBridge identities."
 msgstr ""
 
 #. translators: %s: post title.
-#: src/RankMath/PostAdapter.php:266
+#: src/RankMath/PostAdapter.php:274
 #, php-format
 msgid "Rank Math SEO: %s"
 msgstr ""
 
 #. translators: 1: post title, 2: SEO field name.
-#: src/RankMath/PostAdapter.php:581
+#: src/RankMath/PostAdapter.php:589
 #, php-format
 msgid "Rank Math SEO of “%1$s”: %2$s looks like a key, password, token or licence on one of the sites, so it is not copied and stays as it is on both sites."
 msgstr ""
 
 #. translators: 1: post title, 2: SEO field name.
-#: src/RankMath/PostAdapter.php:584
+#: src/RankMath/PostAdapter.php:592
 #, php-format
 msgid "Rank Math SEO of “%1$s”: %2$s points at a category or image StageBridge cannot match between the sites, so it stays as it is on both sites. Choose it again in the editor to sync it."
 msgstr ""
 
 #. translators: 1: post title, 2: SEO field name.
-#: src/RankMath/PostAdapter.php:587
+#: src/RankMath/PostAdapter.php:595
 #, php-format
 msgid "Rank Math SEO of “%1$s”: %2$s is stored in a format StageBridge does not recognise on one of the sites, so it stays as it is on both sites. Save it again in the editor to sync it."
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:640
+#: src/RankMath/PostAdapter.php:648
 msgid "Rank Math post SEO requires its matching owner and supported editorial fields. Nothing was written."
 msgstr ""
 
-#: src/RankMath/PostAdapter.php:798
+#: src/RankMath/PostAdapter.php:806
 msgid "Unsupported Rank Math post SEO value. The whole SEO row is left untouched."
 msgstr ""
 
@@ -4627,7 +4667,7 @@ msgid "The category or image arrived, but the Rank Math SEO fields of %s that wa
 msgstr ""
 
 #: src/Recovery/CheckpointReset.php:327
-msgid "This push, pull or undo was approved before the undo storage changed. It waits for the one time storage reset in Recovery, which ends it safely; it is never replayed."
+msgid "This push, pull or undo was approved before the undo storage changed. It waits for the one time storage reset in History, which ends it safely. It is never replayed."
 msgstr ""
 
 #: src/Recovery/CheckpointReset.php:400
@@ -4670,7 +4710,7 @@ msgid "A registered staging site cannot be reached, so its older undo files are 
 msgstr ""
 
 #: src/Recovery/CheckpointReset.php:978
-msgid "The protected undo folder cannot be read. Check its permissions, then open Recovery again."
+msgid "The protected undo folder cannot be read. Check its permissions, then open History again."
 msgstr ""
 
 #: src/Recovery/CheckpointReset.php:1064
@@ -4678,7 +4718,7 @@ msgid "The protected undo folder keeps changing while it is checked. The storage
 msgstr ""
 
 #: src/Recovery/CheckpointReset.php:1295
-msgid "Some older undo files could not be removed. Check the protected storage folder permissions, then open Recovery again."
+msgid "Some older undo files could not be removed. Check the protected storage folder permissions, then open History again."
 msgstr ""
 
 #: src/Recovery/CheckpointReset.php:1340
@@ -4690,59 +4730,59 @@ msgid "Cancelled because its undo expired"
 msgstr ""
 
 #. translators: 1: number of rows, 2: table name.
-#: src/Recovery/FullRestore.php:328
+#: src/Recovery/FullRestore.php:331
 #, php-format
 msgid "%1$d duplicated row in the backup was resolved (%2$s)."
 msgid_plural "%1$d duplicated rows in the backup were resolved (%2$s)."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Recovery/FullRestore.php:331
+#: src/Recovery/FullRestore.php:334
 msgid "The restore is complete, but StageBridge could not tidy its own list of pages and categories afterwards. Pages and categories created in the next pull or push are recorded as they are made."
 msgstr ""
 
 #. translators: 1: version, 2: table name.
-#: src/Recovery/FullRestore.php:336
+#: src/Recovery/FullRestore.php:339
 #, php-format
 msgid "This backup was made before %1$s and may be missing rows in tables like %2$s. Make a fresh backup."
 msgstr ""
 
-#: src/Recovery/FullRestore.php:343
+#: src/Recovery/FullRestore.php:346
 msgid "The restore is complete, but StageBridge could not give some database keys back their names, so they keep temporary names. The restored site works."
 msgstr ""
 
 #. translators: 1: name or date of the backup, 2: the parts put back, such as "Themes only" or "Database, plugins and uploads".
-#: src/Recovery/FullRestore.php:371
+#: src/Recovery/FullRestore.php:374
 #, php-format
 msgid "Restore finished. Put back from the backup %1$s: %2$s."
 msgstr ""
 
-#: src/Recovery/FullRestore.php:409
-msgid "This restore point was made with another table prefix, so StageBridge cannot restore its database here."
+#: src/Recovery/FullRestore.php:412
+msgid "This full backup was made with another table prefix, so StageBridge cannot restore its database here."
 msgstr ""
 
-#: src/Recovery/FullRestore.php:412
-msgid "This restore point comes from a newer version of WordPress than the one installed. Update WordPress first."
+#: src/Recovery/FullRestore.php:415
+msgid "This full backup comes from a newer version of WordPress than the one installed. Update WordPress first."
 msgstr ""
 
 #. translators: 1: table name, 2: size such as "5 MB", 3: size such as "4 MB".
-#: src/Recovery/FullRestore.php:1078
+#: src/Recovery/FullRestore.php:1081
 #, php-format
 msgid "A row of the table %1$s holds a value of %2$s, but the database server accepts at most %3$s in one value (max_allowed_packet). Ask your host to raise max_allowed_packet, then restore again."
 msgstr ""
 
-#: src/Recovery/FullRestore.php:1136
+#: src/Recovery/FullRestore.php:1139
 msgid "A large value in a working table does not match the restore progress, so the restore stopped before the tables were swapped."
 msgstr ""
 
-#: src/Recovery/FullRestore.php:1169
+#: src/Recovery/FullRestore.php:1172
 msgid "A restored large value does not match its saved copy, so the restore stopped before the tables were swapped."
 msgstr ""
 
 #. translators: %s: comma separated table names.
-#: src/Recovery/FullRestore.php:1340
+#: src/Recovery/FullRestore.php:1343
 #, php-format
-msgid "The database was not restored because these tables point at tables the restore would replace: %s. A plugin installed after this restore point probably added them. Remove that plugin and its tables, or use a newer restore point."
+msgid "The database was not restored because these tables point at tables the restore would replace: %s. A plugin installed after this full backup probably added them. Remove that plugin and its tables, or use a newer full backup."
 msgstr ""
 
 #: src/Recovery/LocalDatabase.php:200
@@ -4839,15 +4879,15 @@ msgstr ""
 msgid "Resource rows could not be settled."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1973
+#: src/Recovery/LocalDatabase.php:1994
 msgid "Only the site tables can be renamed."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1980
+#: src/Recovery/LocalDatabase.php:2001
 msgid "The tables could not be swapped."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1992
+#: src/Recovery/LocalDatabase.php:2013
 msgid "Only StageBridge working tables are dropped."
 msgstr ""
 
@@ -4880,7 +4920,7 @@ msgid "This directory cannot be resumed within the host request budget."
 msgstr ""
 
 #: src/Recovery/Packed/Store.php:370
-msgid "The restore point damage could not be recorded."
+msgid "The damage to the full backup could not be recorded."
 msgstr ""
 
 #: src/Recovery/Packed/WorkRows.php:209
@@ -4958,7 +4998,7 @@ msgstr ""
 #: src/Recovery/RecoveryService.php:1172
 #: src/Recovery/RecoveryService.php:1203
 #: src/Recovery/RecoveryService.php:3328
-msgid "This checkpoint does not exist or has expired."
+msgid "This safety copy does not exist or has expired."
 msgstr ""
 
 #. translators: 1: plugin or theme name, 2: its old version, such as "Astra Pro 4.2".
@@ -4993,21 +5033,21 @@ msgstr ""
 
 #: src/Recovery/RecoveryService.php:1001
 #: src/Recovery/RecoveryService.php:1023
-msgid "Choose resources from this checkpoint."
+msgid "Choose items from this safety copy."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1144
-msgid "Conflicts can only be resolved while the rollback waits for review."
+msgid "Conflicts can only be resolved while the undo waits for review."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1259
-msgid "Another restore point is being made or restored. Wait until it has finished."
+msgid "Another full backup is being made or restored. Wait until it has finished."
 msgstr ""
 
 #. translators: %s: date and time.
 #: src/Recovery/RecoveryService.php:1264
 #, php-format
-msgid "Restore point of %s"
+msgid "Full backup of %s"
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1285
@@ -5024,7 +5064,7 @@ msgstr ""
 
 #: src/Recovery/RecoveryService.php:1417
 #: src/Recovery/RecoveryService.php:1466
-msgid "This restore point does not exist."
+msgid "This full backup does not exist."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1423
@@ -5033,23 +5073,23 @@ msgstr ""
 
 #: src/Recovery/RecoveryService.php:1427
 #: src/Recovery/RecoveryService.php:1438
-msgid "Another job is in progress. Finish or cancel every push, pull, rollback and restore point first."
+msgid "Another job is in progress. Finish or cancel every push, pull, undo and full backup first."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1470
-msgid "A restore is using this restore point. Wait until it has finished."
+msgid "A restore is using this full backup. Wait until it has finished."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1490
-msgid "This restore point job was started by an earlier version of StageBridge and cannot continue. Make a new backup or start the restore again."
+msgid "This full backup job was started by an earlier version of StageBridge and cannot continue. Make a new backup or start the restore again."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1547
-msgid "This restore point does not exist or is damaged."
+msgid "This full backup does not exist or is damaged."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1549
-msgid "This restore point is busy, for example because it is being deleted. Try again in a minute."
+msgid "This full backup is busy, for example because it is being deleted. Try again in a minute."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1557
@@ -5057,18 +5097,18 @@ msgid "StageBridge could not read its records because of a temporary database pr
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1586
-msgid "Recovery settings could not be saved. Please try again."
+msgid "Undo and backups settings could not be saved. Please try again."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1631
-#: src/Recovery/RecoveryService.php:3544
+#: src/Recovery/RecoveryService.php:3545
 #: src/Rest/Controller.php:1718
 msgid "This job does not exist."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1754
 #: src/Recovery/RestorePoints.php:544
-msgid "This restore point uses the old storage format. Make a new backup."
+msgid "This full backup uses the old storage format. Make a new backup."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1754
@@ -5076,7 +5116,7 @@ msgid "Restore data is missing or damaged. Make a new backup."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1794
-msgid "The push or pull this rollback belongs to no longer exists."
+msgid "The push or pull this undo belongs to no longer exists."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:1985
@@ -5106,23 +5146,23 @@ msgid "Another process kept changing this job while StageBridge worked on it, so
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2503
-msgid "This directory cannot be resumed within the host request budget. The restore point remains incomplete; no restore has started."
+msgid "This directory cannot be resumed within the host request budget. The full backup is still incomplete, so no restore has started."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2506
-msgid "This directory cannot be resumed within the host request budget. The safety restore point remains incomplete, so nothing was restored."
+msgid "This directory cannot be resumed within the host request budget. The backup made just before the restore is still incomplete, so nothing was restored."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2508
-msgid "This directory cannot be resumed within the host request budget, so the restore stopped part way and some files may already be restored. Use the restore point made just before it to go back."
+msgid "This directory cannot be resumed within the host request budget, so the restore stopped part way and some files may already be restored. Use the backup made just before the restore to go back."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2545
-msgid "There is not enough space for this restore point. Free some disk space or raise the storage limit in the retention settings, then try again."
+msgid "There is not enough space for this full backup. Free some disk space or raise the storage limit under Undo and backups in Settings, then try again."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2667
-msgid "The restore stopped part way because of a temporary database problem. Try the restore again, or use the restore point made just before it to go back."
+msgid "The restore stopped part way because of a temporary database problem. Try the restore again, or use the backup made just before the restore to go back."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2668
@@ -5130,19 +5170,19 @@ msgid "The restore could not continue because of a temporary database problem. N
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2678
-msgid "The restore point is damaged, so the restore stopped part way. Use the restore point made just before it to go back."
+msgid "The full backup is damaged, so the restore stopped part way. Use the backup made just before the restore to go back."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2679
-msgid "The restore point is damaged, so it was not restored. Nothing was changed."
+msgid "The full backup is damaged, so it was not restored. Nothing was changed."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2684
-msgid "There is not enough space to make the safety restore point, so nothing was restored. Free some disk space or raise the storage limit."
+msgid "There is not enough space for the backup made just before the restore, so nothing was restored. Free some disk space or raise the storage limit."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2693
-msgid "The restore stopped part way. Use the restore point made just before it to go back."
+msgid "The restore stopped part way. Use the backup made just before the restore to go back."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2693
@@ -5156,7 +5196,7 @@ msgid "%1$s %2$s"
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:2816
-msgid "The safety restore point could not be made, so nothing was restored."
+msgid "The backup made just before the restore could not be saved, so nothing was restored."
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:3234
@@ -5188,7 +5228,7 @@ msgid "The copy it made here is kept and marked as StageBridge's own, so the nex
 msgstr ""
 
 #: src/Recovery/RecoveryService.php:3359
-msgid "Another push, pull, rollback or restore is in progress. Finish or cancel it first."
+msgid "Another push, pull, undo or restore is in progress. Finish or cancel it first."
 msgstr ""
 
 #. translators: %s: name of the backup.
@@ -5233,36 +5273,36 @@ msgstr ""
 msgid "An update made on staging"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3425
-msgid "A push to staging"
-msgstr ""
-
-#: src/Recovery/RecoveryService.php:3425
+#: src/Recovery/RecoveryService.php:3426
 msgid "A pull from staging"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3427
+#: src/Recovery/RecoveryService.php:3426
+msgid "A push to staging"
+msgstr ""
+
+#: src/Recovery/RecoveryService.php:3428
 msgid "Another job"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3458
-msgid "There is no checkpoint storage reset to retry."
+#: src/Recovery/RecoveryService.php:3459
+msgid "There is no undo storage reset to retry."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3513
-msgid "Restore points are not available on multisite networks."
+#: src/Recovery/RecoveryService.php:3514
+msgid "Full backups are not available on multisite networks."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3528
+#: src/Recovery/RecoveryService.php:3529
 msgid "The package of this update is no longer available."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3530
+#: src/Recovery/RecoveryService.php:3531
 msgid "The staging site of this push or pull no longer exists."
 msgstr ""
 
 #: src/Recovery/RestorePoints.php:711
-msgid "This restore point is being downloaded. Wait until the download has finished, then delete it."
+msgid "This full backup is being downloaded. Wait until the download has finished, then delete it."
 msgstr ""
 
 #. translators: %s: name of the restore point being restored.
@@ -5284,15 +5324,15 @@ msgid "Before restoring %s (again)"
 msgstr ""
 
 #: src/Recovery/StorageReset.php:437
-msgid "StageBridge is removing restore points saved in an older storage format. Wait until this has finished, then try again."
+msgid "StageBridge is removing full backups saved in an older storage format. Wait until this has finished, then try again."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:445
-msgid "Restore points saved in an older storage format by a test version of StageBridge 2.0 were removed. Make a new backup if you need one."
+msgid "Full backups saved in an older storage format by a test version of StageBridge 2.0 were removed. Make a new backup if you need one."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:447
-msgid "Restore points saved in an older storage format are no longer available. StageBridge removes them first; make a new backup once this has finished."
+msgid "Full backups saved in an older storage format are no longer available. StageBridge removes them first. Make a new backup once this has finished."
 msgstr ""
 
 #. translators: %s: why the last attempt stopped.
@@ -5318,25 +5358,25 @@ msgid "Fix the cause, then retry."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:587
-msgid "The database kept failing while older restore points were being removed, so StageBridge stopped trying. Check the database, then retry."
+msgid "The database kept failing while older full backups were being removed, so StageBridge stopped trying. Check the database, then retry."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:588
-msgid "Removing the older restore points kept failing, so StageBridge stopped trying. Check the database and the protected storage folder, then retry."
+msgid "Removing the older full backups kept failing, so StageBridge stopped trying. Check the database and the protected storage folder, then retry."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:741
 #: src/Recovery/StorageReset.php:820
 #: src/Recovery/StorageReset.php:937
-msgid "Waiting for earlier StageBridge requests to finish before older restore points are removed. This takes a few minutes."
+msgid "Waiting for earlier StageBridge requests to finish before older full backups are removed. This takes a few minutes."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:858
-msgid "An earlier StageBridge job kept changing while older restore points were being removed, so StageBridge stopped trying. Retry once no other StageBridge request is running."
+msgid "An earlier StageBridge job kept changing while older full backups were being removed, so StageBridge stopped trying. Retry once no other StageBridge request is running."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:967
-msgid "This restore point was stopped because StageBridge changed its storage format. Make a new backup."
+msgid "This full backup was stopped because StageBridge changed its storage format. Make a new backup."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:975
@@ -5348,7 +5388,7 @@ msgid "This restore was stopped part way because StageBridge changed its storage
 msgstr ""
 
 #: src/Recovery/StorageReset.php:999
-msgid "A full restore started by an earlier StageBridge version stopped after it changed the database and needs repair before older restore points can be removed. Check that the site works, or recover it from an independent backup, then confirm it below. Do not resume that restore."
+msgid "A full restore started by an earlier StageBridge version stopped after it changed the database and needs repair before older full backups can be removed. Check that the site works, or recover it from an independent backup, then confirm it below. Do not resume that restore."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:1037
@@ -5358,15 +5398,15 @@ msgstr ""
 
 #: src/Recovery/StorageReset.php:1043
 #: src/Recovery/StorageReset.php:1054
-msgid "StageBridge is busy removing older restore points. Try again in a minute."
+msgid "StageBridge is busy removing older full backups. Try again in a minute."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:1111
-msgid "A full restore started by an earlier StageBridge version stopped with site tables missing or replaced and needs repair before older restore points can be removed. Check that the site works, or recover it from an independent backup, then confirm it below. Do not resume that restore."
+msgid "A full restore started by an earlier StageBridge version stopped with site tables missing or replaced and needs repair before older full backups can be removed. Check that the site works, or recover it from an independent backup, then confirm it below. Do not resume that restore."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:1171
-msgid "This restore was stopped part way because StageBridge changed its storage format. Some files may already be restored, the database was not changed. Check the site. Its safety restore point used the old format and is no longer available."
+msgid "This restore was stopped part way because StageBridge changed its storage format. Some files may already be restored, the database was not changed. Check the site. The backup made just before it used the old format and is no longer available."
 msgstr ""
 
 #: src/Recovery/StorageReset.php:1422
@@ -5374,7 +5414,7 @@ msgid "Protection file"
 msgstr ""
 
 #: src/Recovery/StorageReset.php:1426
-msgid "Not a name the old restore point storage used"
+msgid "Not a name the old full backup storage used"
 msgstr ""
 
 #: src/Recovery/StorageReset.php:1456
@@ -5408,7 +5448,7 @@ msgid "Could not be removed"
 msgstr ""
 
 #: src/Recovery/StorageReset.php:1638
-msgid "Some restore point files of the older storage format could not be removed. Check the file permissions of the protected storage folder, then retry."
+msgid "Some full backup files of the older storage format could not be removed. Check the file permissions of the protected storage folder, then retry."
 msgstr ""
 
 #: src/Rest/Controller.php:741
@@ -5435,39 +5475,39 @@ msgstr ""
 msgid "StageBridge could not complete this request. Please try again."
 msgstr ""
 
-#: src/Rest/JobProgress.php:82
+#: src/Rest/JobProgress.php:83
 msgid "Getting the earlier versions ready"
 msgstr ""
 
-#: src/Rest/JobProgress.php:157
+#: src/Rest/JobProgress.php:158
 msgid "Putting back pages, posts and settings"
 msgstr ""
 
-#: src/Rest/JobProgress.php:157
+#: src/Rest/JobProgress.php:158
 msgid "Pages, posts and settings"
 msgstr ""
 
 #. translators: %s: number of files.
-#: src/Rest/JobProgress.php:158
-#: src/Rest/JobProgress.php:335
+#: src/Rest/JobProgress.php:159
+#: src/Rest/JobProgress.php:336
 msgid "Putting back files"
 msgstr ""
 
-#: src/Rest/JobProgress.php:172
+#: src/Rest/JobProgress.php:173
 msgid "Checking it arrived and clearing the page cache"
 msgstr ""
 
 #. translators: 1: number done, 2: number in total.
-#: src/Rest/JobProgress.php:217
-#: src/Rest/JobProgress.php:337
-#: src/Rest/JobProgress.php:382
+#: src/Rest/JobProgress.php:218
+#: src/Rest/JobProgress.php:338
+#: src/Rest/JobProgress.php:386
 #, php-format
 msgid "%1$s of %2$s tables"
 msgstr ""
 
 #. translators: %s: number of files.
-#: src/Rest/JobProgress.php:221
-#: src/Rest/JobProgress.php:335
+#: src/Rest/JobProgress.php:222
+#: src/Rest/JobProgress.php:336
 #, php-format
 msgid "%s file so far"
 msgid_plural "%s files so far"
@@ -5475,60 +5515,56 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: files copied so far, 2: files the last backup held.
-#: src/Rest/JobProgress.php:224
+#: src/Rest/JobProgress.php:225
 #, php-format
 msgid "%1$s of about %2$s files"
 msgstr ""
 
-#: src/Rest/JobProgress.php:228
+#: src/Rest/JobProgress.php:229
 msgid "Saving the backup"
 msgstr ""
 
-#: src/Rest/JobProgress.php:331
+#: src/Rest/JobProgress.php:332
 msgid "Checking the backup is complete"
 msgstr ""
 
-#: src/Rest/JobProgress.php:333
+#: src/Rest/JobProgress.php:334
 msgid "Saving the site as it is now"
 msgstr ""
 
 #. translators: 1: number done, 2: number in total.
-#: src/Rest/JobProgress.php:337
+#: src/Rest/JobProgress.php:338
 msgid "Putting back the database"
 msgstr ""
 
-#: src/Rest/JobProgress.php:338
+#: src/Rest/JobProgress.php:339
 msgid "Switching over"
 msgstr ""
 
-#: src/Rest/JobProgress.php:362
+#: src/Rest/JobProgress.php:365
+msgid "Letting the staging site prepare for removal"
+msgstr ""
+
+#: src/Rest/JobProgress.php:366
 msgid "Removing the staging files"
 msgstr ""
 
-#: src/Rest/JobProgress.php:363
+#: src/Rest/JobProgress.php:367
 msgid "Removing the staging database tables"
 msgstr ""
 
-#: src/Rest/JobProgress.php:364
+#: src/Rest/JobProgress.php:368
 msgid "Forgetting the staging site"
 msgstr ""
 
-#: src/Rest/JobProgress.php:371
-msgid "Remembering how both sites look"
-msgstr ""
-
-#: src/Rest/JobProgress.php:372
-msgid "Checking the staging site"
-msgstr ""
-
 #. translators: 1: number done, 2: number in total.
-#: src/Rest/JobProgress.php:382
+#: src/Rest/JobProgress.php:386
 #, php-format
 msgid "%1$s of %2$s files"
 msgstr ""
 
 #. translators: 1: number done, 2: number in total.
-#: src/Rest/JobProgress.php:445
+#: src/Rest/JobProgress.php:449
 #, php-format
 msgid "%1$s of %2$s"
 msgstr ""
@@ -5571,7 +5607,7 @@ msgstr ""
 
 #. translators: 1: table name, 2: database error such as "MySQL 1153: Got a packet bigger than 'max_allowed_packet' bytes".
 #: src/Staging/Cloning/DatabaseCloner.php:724
-#: src/Staging/Remover.php:207
+#: src/Staging/Remover.php:369
 #, php-format
 msgid "Table %1$s: %2$s"
 msgstr ""
@@ -5605,7 +5641,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: src/Staging/Configure/SafetyRefresher.php:227
-#: src/Staging/Remover.php:164
+#: src/Staging/Remover.php:326
 msgid "The staging folder does not carry this staging site's marker, so StageBridge left it alone."
 msgstr ""
 
@@ -5629,129 +5665,133 @@ msgstr ""
 msgid "[Staging] %1$s (to: %2$s)"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:899
+#: src/Staging/Configure/stagebridge-staging.php:996
 msgid "Payments are switched off on this staging site."
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:910
+#: src/Staging/Configure/stagebridge-staging.php:1007
 msgid "Site Kit by Google"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:912
+#: src/Staging/Configure/stagebridge-staging.php:1009
 msgid "WildApricot Press"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:914
+#: src/Staging/Configure/stagebridge-staging.php:1011
 msgid "Jetpack"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:916
+#: src/Staging/Configure/stagebridge-staging.php:1013
 msgid "WooPayments"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:918
+#: src/Staging/Configure/stagebridge-staging.php:1015
 msgid "WooCommerce Stripe Gateway"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:920
+#: src/Staging/Configure/stagebridge-staging.php:1017
 msgid "WooCommerce PayPal Payments"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:922
+#: src/Staging/Configure/stagebridge-staging.php:1019
 msgid "Square for WooCommerce"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:924
+#: src/Staging/Configure/stagebridge-staging.php:1021
 msgid "WP Mail SMTP"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:926
+#: src/Staging/Configure/stagebridge-staging.php:1023
 msgid "FluentSMTP"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:928
+#: src/Staging/Configure/stagebridge-staging.php:1025
 msgid "Post SMTP"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:930
+#: src/Staging/Configure/stagebridge-staging.php:1027
 msgid "MonsterInsights"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:932
+#: src/Staging/Configure/stagebridge-staging.php:1029
 msgid "ExactMetrics"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:934
+#: src/Staging/Configure/stagebridge-staging.php:1031
 msgid "Rank Math SEO"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:936
+#: src/Staging/Configure/stagebridge-staging.php:1033
 msgid "Akismet"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:938
+#: src/Staging/Configure/stagebridge-staging.php:1035
 msgid "Mailchimp for WooCommerce"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:940
+#: src/Staging/Configure/stagebridge-staging.php:1037
 msgid "Mailchimp for WordPress"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:942
+#: src/Staging/Configure/stagebridge-staging.php:1039
 msgid "HubSpot"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:944
+#: src/Staging/Configure/stagebridge-staging.php:1041
 msgid "Klaviyo"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:946
+#: src/Staging/Configure/stagebridge-staging.php:1043
 msgid "Facebook for WooCommerce"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:948
+#: src/Staging/Configure/stagebridge-staging.php:1045
 msgid "Google for WooCommerce"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:950
+#: src/Staging/Configure/stagebridge-staging.php:1047
 msgid "UpdraftPlus"
 msgstr ""
 
 #. translators: %s: plugin names as a list, such as "Site Kit by Google and Akismet".
-#: src/Staging/Configure/stagebridge-staging.php:978
+#: src/Staging/Configure/stagebridge-staging.php:1075
 #, php-format
 msgid "%s was disconnected on staging so it cannot act as your live site."
 msgid_plural "%s were disconnected on staging so they cannot act as your live site."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Staging/Configure/stagebridge-staging.php:983
+#: src/Staging/Configure/stagebridge-staging.php:1080
 msgid "Google services used by Site Kit are blocked on staging on purpose, so Site Kit may report a connection error here."
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:996
+#: src/Staging/Configure/stagebridge-staging.php:1093
 msgid "You’re on staging"
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:999
+#: src/Staging/Configure/stagebridge-staging.php:1096
 msgid "This is a StageBridge staging site. Email, payment calls, webhooks and cron are switched off."
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:1027
+#: src/Staging/Configure/stagebridge-staging.php:1124
 msgid "Staging site. Changes here reach the live site only when you pull them into live."
 msgstr ""
 
+#: src/Staging/Configure/stagebridge-staging.php:1171
+msgid "The staging site does not send a request to an address without a valid host name."
+msgstr ""
+
 #. translators: %s: host name.
-#: src/Staging/Configure/stagebridge-staging.php:1074
+#: src/Staging/Configure/stagebridge-staging.php:1174
 #, php-format
 msgid "The staging site does not contact %s."
 msgstr ""
 
-#: src/Staging/Configure/stagebridge-staging.php:1091
+#: src/Staging/Configure/stagebridge-staging.php:1191
 msgid "This staging site needs a user name and password."
 msgstr ""
 
-#: src/Staging/Configure/StagingCompanions.php:196
+#: src/Staging/Configure/StagingCompanions.php:214
 #: src/Staging/Configure/StagingConfigurator.php:341
 #: src/Staging/Configure/StagingDisconnector.php:169
 #: src/Staging/PairLinkSecret.php:158
@@ -5759,13 +5799,13 @@ msgstr ""
 msgid "StageBridge refused to write a table without the staging prefix."
 msgstr ""
 
-#: src/Staging/Configure/StagingCompanions.php:235
+#: src/Staging/Configure/StagingCompanions.php:254
 #: src/Staging/Configure/StagingDisconnector.php:191
 #: src/Staging/Configure/StagingDisconnector.php:314
 msgid "A setting on the staging site could not be read, so StageBridge left it alone."
 msgstr ""
 
-#: src/Staging/Configure/StagingCompanions.php:261
+#: src/Staging/Configure/StagingCompanions.php:280
 msgid "StageBridge could not switch a plugin on or off on the staging site."
 msgstr ""
 
@@ -5846,7 +5886,7 @@ msgid "StageBridge refused to create a staging database with this name."
 msgstr ""
 
 #: src/Staging/Database/DatabaseDetector.php:298
-msgid "Your hosting refused to create the staging database. Open Advanced and choose this database with a table prefix, or create the database in your hosting panel and enter it there."
+msgid "Your hosting refused to create the staging database. Open “Change where and how staging is made”, then “Choose the database yourself”, and pick “This database with its own tables”. Or create the database in your hosting panel and enter it there."
 msgstr ""
 
 #: src/Staging/Database/SchemaGuard.php:47
@@ -6318,11 +6358,11 @@ msgstr ""
 msgid "The staging site there has the address %1$s, but StageBridge has stored %2$s. Changing the address of staging is not part of Reconnect."
 msgstr ""
 
-#: src/Staging/Remover.php:121
+#: src/Staging/Remover.php:147
 msgid "The removal job is in an unknown state."
 msgstr ""
 
-#: src/Staging/Remover.php:209
+#: src/Staging/Remover.php:371
 msgid "A staging table could not be deleted."
 msgstr ""
 
@@ -6461,7 +6501,7 @@ msgid "Stopped so the partial staging site can be removed."
 msgstr ""
 
 #: src/Staging/StagingService.php:656
-msgid "This staging site has an approved push, pull or rollback. Finish it before removing the site."
+msgid "This staging site has an approved push, pull or undo. Finish it before removing the site."
 msgstr ""
 
 #: src/Storage/Packs/Format.php:240
@@ -6519,11 +6559,11 @@ msgid "Cannot sync protected storage data."
 msgstr ""
 
 #: src/Storage/ProtectedStorage.php:448
-msgid "The restore point part is missing or is not a regular file."
+msgid "The full backup part is missing or is not a regular file."
 msgstr ""
 
 #: src/Storage/ProtectedStorage.php:451
-msgid "The restore point part cannot be refreshed."
+msgid "The full backup part cannot be refreshed."
 msgstr ""
 
 #: src/Storage/ProtectedStorage.php:598
@@ -6550,69 +6590,69 @@ msgstr ""
 msgid "This item is too large to keep an undo copy within this host's PHP memory limit, so StageBridge left it unchanged. Raise memory_limit or change it by hand."
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:90
-#: src/WooCommerce/AttributeTermAdapter.php:89
+#: src/WooCommerce/AttributeAdapter.php:98
+#: src/WooCommerce/AttributeTermAdapter.php:97
 #: src/WooCommerce/Catalog.php:156
 msgid "Slug"
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:91
+#: src/WooCommerce/AttributeAdapter.php:99
 msgid "Type"
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:92
+#: src/WooCommerce/AttributeAdapter.php:100
 msgid "Default sort order"
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:93
+#: src/WooCommerce/AttributeAdapter.php:101
 msgid "Archives enabled"
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:98
+#: src/WooCommerce/AttributeAdapter.php:106
 msgid "Product attribute fields to copy"
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:121
+#: src/WooCommerce/AttributeAdapter.php:129
 msgid "product attributes"
 msgstr ""
 
 #. translators: %s: attribute name, such as Colour.
-#: src/WooCommerce/AttributeAdapter.php:173
+#: src/WooCommerce/AttributeAdapter.php:181
 #, php-format
 msgid "Product attribute: %s"
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:181
-#: src/WooCommerce/AttributeAdapter.php:345
+#: src/WooCommerce/AttributeAdapter.php:189
+#: src/WooCommerce/AttributeAdapter.php:353
 msgid "Removing product attributes is not supported in this version yet"
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:271
+#: src/WooCommerce/AttributeAdapter.php:279
 msgid "A new product attribute needs all of its fields. Tick every field of this attribute and plan again."
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:276
+#: src/WooCommerce/AttributeAdapter.php:284
 msgid "This product attribute has a name or slug WooCommerce cannot store. Nothing was written."
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:280
+#: src/WooCommerce/AttributeAdapter.php:288
 msgid "A different product attribute with the same slug already exists on this site. StageBridge never merges attributes by slug: rename one of them and plan again. Nothing was written."
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:314
+#: src/WooCommerce/AttributeAdapter.php:322
 msgid "WooCommerce refused this product attribute. Nothing was written."
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:423
+#: src/WooCommerce/AttributeAdapter.php:431
 msgid "Product attributes are not copied: WooCommerce must be active on both sites. Complete activation separately and plan again."
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:426
-#: src/WooCommerce/AttributeAdapter.php:440
+#: src/WooCommerce/AttributeAdapter.php:434
+#: src/WooCommerce/AttributeAdapter.php:448
 msgid "WooCommerce must install its product attribute table on both sites before product attributes can be copied."
 msgstr ""
 
-#: src/WooCommerce/AttributeAdapter.php:438
+#: src/WooCommerce/AttributeAdapter.php:446
 msgid "Product attributes require a destination-owned WordPress request with WooCommerce active. Nothing was written."
 msgstr ""
 
@@ -6629,63 +6669,63 @@ msgstr ""
 msgid "A product attribute this item uses has not arrived on this site yet. Include the attribute in the deployment and plan again."
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:79
+#: src/WooCommerce/AttributeTermAdapter.php:87
 msgid "Product attribute term"
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:87
+#: src/WooCommerce/AttributeTermAdapter.php:95
 msgid "Attribute it belongs to"
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:90
+#: src/WooCommerce/AttributeTermAdapter.php:98
 #: src/WooCommerce/Catalog.php:153
 msgid "Description"
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:91
+#: src/WooCommerce/AttributeTermAdapter.php:99
 msgid "Custom order"
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:96
+#: src/WooCommerce/AttributeTermAdapter.php:104
 msgid "Product attribute term fields to copy"
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:119
+#: src/WooCommerce/AttributeTermAdapter.php:127
 msgid "WooCommerce product attribute terms"
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:119
+#: src/WooCommerce/AttributeTermAdapter.php:127
 msgid "product attribute terms"
 msgstr ""
 
 #. translators: 1: attribute name, such as Colour, 2: term name, such as Blue.
-#: src/WooCommerce/AttributeTermAdapter.php:176
+#: src/WooCommerce/AttributeTermAdapter.php:184
 #, php-format
 msgid "Attribute term: %1$s: %2$s"
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:184
-#: src/WooCommerce/AttributeTermAdapter.php:377
+#: src/WooCommerce/AttributeTermAdapter.php:192
+#: src/WooCommerce/AttributeTermAdapter.php:385
 msgid "Removing product attribute terms is not supported in this version yet"
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:293
+#: src/WooCommerce/AttributeTermAdapter.php:301
 msgid "A new product attribute term needs all of its fields. Tick every field of this term and plan again."
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:298
+#: src/WooCommerce/AttributeTermAdapter.php:306
 msgid "The product attribute this term belongs to has not arrived on this site yet. Include the attribute in the deployment and plan again."
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:303
+#: src/WooCommerce/AttributeTermAdapter.php:311
 msgid "A product attribute term cannot move to another attribute. Nothing was written."
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:314
+#: src/WooCommerce/AttributeTermAdapter.php:322
 msgid "A different term with the same name or slug already exists in this product attribute here. StageBridge never merges terms by name or slug: rename one of them and plan again. Nothing was written."
 msgstr ""
 
-#: src/WooCommerce/AttributeTermAdapter.php:343
+#: src/WooCommerce/AttributeTermAdapter.php:351
 msgid "WordPress refused this product attribute term, for example because another term of the attribute has the same name. Nothing was written."
 msgstr ""
 
@@ -6813,227 +6853,227 @@ msgstr ""
 msgid "This staging site was created before StageBridge could match shipping classes on both sites. Remove and recreate staging to sync shipping classes."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:301
+#: src/WooCommerce/ProductAdapter.php:309
 msgid "Variation fields to copy"
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:301
+#: src/WooCommerce/ProductAdapter.php:309
 msgid "Product fields to copy"
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:350
+#: src/WooCommerce/ProductAdapter.php:358
 msgid "product variations"
 msgstr ""
 
 #. translators: 1: source WooCommerce version, 2: destination WooCommerce version.
-#: src/WooCommerce/ProductAdapter.php:362
+#: src/WooCommerce/ProductAdapter.php:370
 #, php-format
 msgid "Products are not copied: WooCommerce must be active on both sites. Source: %1$s; destination: %2$s. Complete activation separately and plan again."
 msgstr ""
 
 #. translators: 1: source WooCommerce version, 2: destination WooCommerce version.
-#: src/WooCommerce/ProductAdapter.php:362
+#: src/WooCommerce/ProductAdapter.php:370
 msgid "not active"
 msgstr ""
 
 #. translators: 1: storage note, 2: source WooCommerce version, 3: destination WooCommerce version.
-#: src/WooCommerce/ProductAdapter.php:368
+#: src/WooCommerce/ProductAdapter.php:376
 #, php-format
 msgid "%1$s Source WooCommerce: %2$s; destination: %3$s."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:372
+#: src/WooCommerce/ProductAdapter.php:380
 msgid "WooCommerce must install its tax class configuration before products can be copied."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:376
+#: src/WooCommerce/ProductAdapter.php:384
 msgid "Products are not copied: set the same currency, price decimal precision, weight and dimension units and tax classes on both sites, then plan again."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:384
+#: src/WooCommerce/ProductAdapter.php:392
 msgid "Products require a destination-owned WordPress request with WooCommerce active. No product storage was written."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:387
+#: src/WooCommerce/ProductAdapter.php:395
 msgid "This WooCommerce product data store is not supported. Products are left untouched."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:404
+#: src/WooCommerce/ProductAdapter.php:412
 msgid "WooCommerce: inventory and stock replacement, orders and sales, grouped and external products, product type conversion, removing products, attributes or attribute terms, downloads and product brand assignments are not copied (brand terms travel) in this version."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:406
+#: src/WooCommerce/ProductAdapter.php:414
 msgid "WooCommerce products are not offered: the plugin is inactive. Existing products and baselines stay untouched."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:408
+#: src/WooCommerce/ProductAdapter.php:416
 msgid "WooCommerce products are not offered: its product storage structure is not recognised on this site. Existing products and baselines stay untouched."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:419
+#: src/WooCommerce/ProductAdapter.php:427
 msgid "A variation waits for its product, its attributes and their terms to arrive: include them in the deployment. Each variation is copied, verified and saved on its own; if one fails, the others that succeeded stay, and its product shows the prices of the variations it has. Stock quantity, stock status and sales are not copied; a new variation starts with zero stock and cannot be sold until inventory is set there."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:421
+#: src/WooCommerce/ProductAdapter.php:429
 msgid "Product relationships wait for matching categories, tags, shipping classes, media and products to arrive. Include those resources in the deployment; skipped references remain pending and keep the current destination field until they arrive."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:421
+#: src/WooCommerce/ProductAdapter.php:429
 msgid "Stock quantity, stock status, inventory configuration and sales are not copied in this version. Existing products keep destination inventory; new products start with zero stock and cannot be sold until inventory is configured there."
 msgstr ""
 
 #. translators: %s: variation title, which names its product and attribute choices.
-#: src/WooCommerce/ProductAdapter.php:453
+#: src/WooCommerce/ProductAdapter.php:461
 #, php-format
 msgid "Variation: %s"
 msgstr ""
 
 #. translators: %s: product title.
-#: src/WooCommerce/ProductAdapter.php:456
+#: src/WooCommerce/ProductAdapter.php:464
 #, php-format
 msgid "Product: %s"
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:634
+#: src/WooCommerce/ProductAdapter.php:642
 msgid "This variation does not belong to a variable product. It is left untouched."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:644
+#: src/WooCommerce/ProductAdapter.php:652
 #: src/WooCommerce/ProductRelations.php:58
 msgid "Product relationships require the WooCommerce product taxonomies on this site."
 msgstr ""
 
 #. translators: %s: product or variation title.
-#: src/WooCommerce/ProductAdapter.php:674
+#: src/WooCommerce/ProductAdapter.php:682
 #, php-format
 msgid "%s: the price is stored in a format StageBridge does not recognise, so prices are not copied for this product. Its other fields still are."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:681
+#: src/WooCommerce/ProductAdapter.php:689
 msgid "This field has an unsupported measurement format."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:693
+#: src/WooCommerce/ProductAdapter.php:701
 msgid "This product uses an unsupported tax status."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:698
+#: src/WooCommerce/ProductAdapter.php:706
 msgid "This product uses a tax class that is not configured on this site."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:703
+#: src/WooCommerce/ProductAdapter.php:711
 msgid "The product this variation belongs to has not arrived on this site yet."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:815
-#: src/WooCommerce/ProductAdapter.php:1310
+#: src/WooCommerce/ProductAdapter.php:823
+#: src/WooCommerce/ProductAdapter.php:1318
 msgid "Removing products is not supported in this version yet"
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:822
+#: src/WooCommerce/ProductAdapter.php:830
 msgid "Kept: this variation was removed together with its product, and removing products is not supported in this version yet. The variation stays with its product."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:826
+#: src/WooCommerce/ProductAdapter.php:834
 msgid "Kept: this variation's product is a different product type on the two sites, and product type conversion is not supported in this version. The variation stays with its product."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:827
+#: src/WooCommerce/ProductAdapter.php:835
 msgid "Left out: this variation's product is a different product type on the two sites, and product type conversion is not supported in this version."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:836
+#: src/WooCommerce/ProductAdapter.php:844
 msgid "This product is left untouched: it is not a product StageBridge can copy."
 msgstr ""
 
 #. translators: %s: WooCommerce product type slug.
-#: src/WooCommerce/ProductAdapter.php:845
+#: src/WooCommerce/ProductAdapter.php:853
 #, php-format
 msgid "Product type %s is not supported. The whole product is left untouched."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:852
-#: src/WooCommerce/ProductAdapter.php:1655
+#: src/WooCommerce/ProductAdapter.php:860
+#: src/WooCommerce/ProductAdapter.php:1663
 msgid "This product is a different product type on the two sites. Product type conversion is not supported in this version: the product and its variations are left untouched. Change the type by hand on both sites to sync it again."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:897
+#: src/WooCommerce/ProductAdapter.php:905
 msgid "This product is still being saved by another StageBridge request. Retry after it finishes."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:928
+#: src/WooCommerce/ProductAdapter.php:936
 msgid "Only the supported product fields can be copied. Inventory replacement is blocked."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:957
-#: src/WooCommerce/ProductAdapter.php:961
-#: src/WooCommerce/ProductAdapter.php:974
+#: src/WooCommerce/ProductAdapter.php:965
+#: src/WooCommerce/ProductAdapter.php:969
+#: src/WooCommerce/ProductAdapter.php:982
 msgid "An interrupted product creation needs review before it can be retried with different values."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:980
+#: src/WooCommerce/ProductAdapter.php:988
 msgid "An interrupted product creation needs review because the draft changed after its creation intent was recorded."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1010
+#: src/WooCommerce/ProductAdapter.php:1018
 msgid "A selected product field is stored in a format StageBridge does not recognise here. It was not changed."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1017
+#: src/WooCommerce/ProductAdapter.php:1025
 msgid "SKU collision: a different destination product already uses this SKU. No product was adopted or changed."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1043
+#: src/WooCommerce/ProductAdapter.php:1051
 msgid "This tax status is not supported."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1049
+#: src/WooCommerce/ProductAdapter.php:1057
 msgid "Configure this tax class on the destination before copying products."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1067
+#: src/WooCommerce/ProductAdapter.php:1075
 msgid "This product status is not supported."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1094
+#: src/WooCommerce/ProductAdapter.php:1102
 msgid "Product content references resources that have not arrived. Copy those dependencies first and plan again."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1155
+#: src/WooCommerce/ProductAdapter.php:1163
 msgid "WordPress could not take this variation out of the trash, so it was not restored. Nothing was written."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1165
-#: src/WooCommerce/ProductAdapter.php:1177
+#: src/WooCommerce/ProductAdapter.php:1173
+#: src/WooCommerce/ProductAdapter.php:1185
 msgid "WooCommerce could not save this product."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1412
-#: src/WooCommerce/ProductAdapter.php:1416
+#: src/WooCommerce/ProductAdapter.php:1420
+#: src/WooCommerce/ProductAdapter.php:1424
 msgid "Product relationship recovery material is missing."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1457
+#: src/WooCommerce/ProductAdapter.php:1465
 msgid "Product recovery could not capture the destination lookup row."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1536
+#: src/WooCommerce/ProductAdapter.php:1544
 msgid "WooCommerce could not rebuild the attribute filter data of this product."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1643
+#: src/WooCommerce/ProductAdapter.php:1651
 msgid "This variation's product has not arrived on this site yet, or its \"Product it belongs to\" field was left out. Include the product, tick that field and plan again."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1646
+#: src/WooCommerce/ProductAdapter.php:1654
 msgid "Moving a variation to another product is not supported. Nothing was written."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1650
+#: src/WooCommerce/ProductAdapter.php:1658
 msgid "This variation's product is not a variable product on this site. Product type conversion is not supported in this version, so the variation is left out."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1687
+#: src/WooCommerce/ProductAdapter.php:1695
 msgid "This product or variation is no longer on this site, so it was not written. Nothing was changed."
 msgstr ""
 
@@ -7091,19 +7131,19 @@ msgstr ""
 msgid "The staging site did not return a verifiable result for the plugin data request."
 msgstr ""
 
-#: src/WordPress/AdapterRuntimeController.php:252
+#: src/WordPress/AdapterRuntimeController.php:267
 msgid "The plugin on the staging site could not finish this item. Nothing more was changed; check the item there and try again."
 msgstr ""
 
-#: src/WordPress/AdapterRuntimeController.php:324
+#: src/WordPress/AdapterRuntimeController.php:339
 msgid "The recovery copy of these fields is incomplete or changed. Nothing was restored."
 msgstr ""
 
-#: src/WordPress/AdapterRuntimeController.php:437
+#: src/WordPress/AdapterRuntimeController.php:474
 msgid "This item changed on the destination before its plugin could save it. Check again."
 msgstr ""
 
-#: src/WordPress/AdapterRuntimeController.php:444
+#: src/WordPress/AdapterRuntimeController.php:481
 msgid "Plugin data work requires a valid single-use destination ticket and an administrator with manage_options and unfiltered_html on both sites."
 msgstr ""
 
@@ -7187,77 +7227,77 @@ msgstr ""
 msgid "Schema page and article types"
 msgstr ""
 
-#: src/Yoast/PostAdapter.php:144
-#: src/Yoast/PostAdapter.php:191
+#: src/Yoast/PostAdapter.php:152
+#: src/Yoast/PostAdapter.php:199
 msgid "Yoast post SEO"
 msgstr ""
 
-#: src/Yoast/PostAdapter.php:156
+#: src/Yoast/PostAdapter.php:164
 msgid "SEO fields to copy"
 msgstr ""
 
-#: src/Yoast/PostAdapter.php:212
+#: src/Yoast/PostAdapter.php:220
 msgid "Post SEO is not copied: Yoast SEO must be active on both sites. Complete activation separately and plan again."
 msgstr ""
 
 #. translators: 1: Yoast SEO version recorded on the source site, 2: on the destination site.
-#: src/Yoast/PostAdapter.php:216
+#: src/Yoast/PostAdapter.php:224
 #, php-format
 msgid "Post SEO needs a recorded Yoast SEO version on both sites, and one site has none StageBridge can read. Recorded Yoast SEO version on the source: %1$s; on the destination: %2$s. Open the WordPress dashboard on that site once so Yoast SEO records its version, then plan again."
 msgstr ""
 
-#: src/Yoast/PostAdapter.php:223
+#: src/Yoast/PostAdapter.php:231
 msgid "Post SEO requires a destination-owned WordPress request with Yoast SEO active."
 msgstr ""
 
-#: src/Yoast/PostAdapter.php:237
+#: src/Yoast/PostAdapter.php:245
 msgid "Yoast term SEO, premium and extension schema inputs, scores, readability, cornerstone, indexables and link bookkeeping are not copied. Inactive Yoast storage and its baselines remain untouched."
 msgstr ""
 
 #. translators: 1: Yoast SEO version on the source site, 2: version the stored formats were first checked against.
-#: src/Yoast/PostAdapter.php:241
+#: src/Yoast/PostAdapter.php:249
 #, php-format
 msgid "Yoast SEO %1$s on the source site. StageBridge checks the format of every stored SEO value (formats first checked against Yoast SEO %2$s); a value in a format it does not recognise stays as it is on both sites."
 msgstr ""
 
-#: src/Yoast/PostAdapter.php:255
+#: src/Yoast/PostAdapter.php:263
 msgid "Yoast category or social image references are waiting for their matching StageBridge identities."
 msgstr ""
 
 #. translators: %s: post title.
-#: src/Yoast/PostAdapter.php:264
+#: src/Yoast/PostAdapter.php:272
 #, php-format
 msgid "Yoast SEO: %s"
 msgstr ""
 
 #. translators: 1: post title, 2: SEO field name.
-#: src/Yoast/PostAdapter.php:578
+#: src/Yoast/PostAdapter.php:586
 #, php-format
 msgid "Yoast SEO of “%1$s”: %2$s looks like a key, password, token or licence on one of the sites, so it is not copied and stays as it is on both sites."
 msgstr ""
 
 #. translators: 1: post title, 2: SEO field name.
-#: src/Yoast/PostAdapter.php:581
+#: src/Yoast/PostAdapter.php:589
 #, php-format
 msgid "Yoast SEO of “%1$s”: %2$s points at a category or image StageBridge cannot match between the sites, so it stays as it is on both sites. Choose it again in the editor to sync it."
 msgstr ""
 
 #. translators: 1: post title, 2: SEO field name.
-#: src/Yoast/PostAdapter.php:584
+#: src/Yoast/PostAdapter.php:592
 #, php-format
 msgid "Yoast SEO of “%1$s”: %2$s is stored in a format StageBridge does not recognise on one of the sites, so it stays as it is on both sites. Save it again in the editor to sync it."
 msgstr ""
 
-#: src/Yoast/PostAdapter.php:637
+#: src/Yoast/PostAdapter.php:645
 msgid "Yoast post SEO requires its matching owner and supported editorial fields. Nothing was written."
 msgstr ""
 
-#: src/Yoast/PostAdapter.php:806
+#: src/Yoast/PostAdapter.php:814
 msgid "Unsupported Yoast post SEO value. The whole SEO row is left untouched."
 msgstr ""
 
-#: src/Yoast/PostAdapter.php:1110
-#: src/Yoast/PostAdapter.php:1115
+#: src/Yoast/PostAdapter.php:1118
+#: src/Yoast/PostAdapter.php:1123
 msgid "Yoast could not refresh this post indexable. Retry before committing its baseline."
 msgstr ""
 

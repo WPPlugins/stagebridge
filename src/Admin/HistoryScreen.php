@@ -923,13 +923,13 @@ final class HistoryScreen {
 		if ( '' !== (string) ( $overview['storage_reset'] ?? '' ) ) {
 			echo '<div class="notice notice-' . ( empty( $overview['storage_retry'] ) ? 'info' : 'warning' ) . ' inline"><p>' . esc_html( (string) $overview['storage_reset'] ) . '</p>';
 			if ( ! empty( $overview['storage_retry'] ) ) {
-				echo '<p><button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-restore-reset-retry="1">' . esc_html__( 'Retry removing older restore points', 'stagebridge' ) . '</button></p>';
+				echo '<p><button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-restore-reset-retry="1">' . esc_html__( 'Retry removing older full backups', 'stagebridge' ) . '</button></p>';
 			}
 			echo '</div>';
 		}
 		if ( ! empty( $overview['storage_repair']['job'] ) ) {
 			$repair = (array) $overview['storage_repair'];
-			echo '<div class="notice notice-warning inline"><p>' . esc_html__( 'A full restore started by an earlier StageBridge version stopped part way. Check that the site works, or recover it from an independent backup. Then confirm here so older restore points can be removed.', 'stagebridge' ) . '</p>';
+			echo '<div class="notice notice-warning inline"><p>' . esc_html__( 'A full restore started by an earlier StageBridge version stopped part way. Check that the site works, or recover it from an independent backup. Then confirm here so older full backups can be removed.', 'stagebridge' ) . '</p>';
 			if ( array() !== (array) ( $repair['tables'] ?? array() ) ) {
 				/* translators: %s: comma separated table names. */
 				echo '<p class="sb-muted sb-small">' . esc_html( sprintf( __( 'Tables involved: %s', 'stagebridge' ), implode( ', ', array_map( 'strval', (array) $repair['tables'] ) ) ) ) . '</p>';
@@ -1013,7 +1013,7 @@ final class HistoryScreen {
 				: sprintf( __( 'All backups together use %1$s of real space. With undo copies and work in progress StageBridge keeps %2$s. Data shared between backups is stored once. There is no limit.', 'stagebridge' ), (string) size_format( $backups ), (string) size_format( $used ) )
 		) . '</p>';
 		echo '<p class="sb-muted sb-small">' . esc_html__( 'Site data is what a restore puts back: the database exported as text, and the files. On disk is the space StageBridge keeps for a backup. Data two backups share is stored once and counted with the oldest backup that still uses it.', 'stagebridge' ) . '</p>';
-		echo '<p class="sb-muted sb-small">' . esc_html__( 'Deleting a restore point may not free space yet because another restore point still uses its packs. The next restore point build can copy needed data into new packs. Old packs are removed only after no retained restore point uses them.', 'stagebridge' ) . '</p>';
+		echo '<p class="sb-muted sb-small">' . esc_html__( 'Deleting a full backup may not free space yet because another full backup still uses its packs. The next full backup can copy needed data into new packs. Old packs are removed only after no kept full backup uses them.', 'stagebridge' ) . '</p>';
 	}
 
 	/**

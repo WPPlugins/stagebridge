@@ -9,11 +9,13 @@ namespace StageBridge\Kernel\Storage;
 
 use StageBridge\Database\Schema;
 use StageBridge\Kernel\Contracts\BaselineStore;
+use StageBridge\Kernel\Contracts\ChecksRowIds;
 use StageBridge\Kernel\Contracts\Clock;
 use StageBridge\Kernel\Contracts\CommitsBaselines;
 use StageBridge\Kernel\Contracts\IdentityMap;
 use StageBridge\Kernel\Contracts\MapsIdentitiesInBulk;
 use StageBridge\Kernel\Contracts\PrimesIdentities;
+use StageBridge\Kernel\IdSpaces;
 use StageBridge\Kernel\Resources\BaselineEntry;
 use StageBridge\Kernel\Uuid;
 
@@ -26,7 +28,12 @@ defined( 'ABSPATH' ) || exit;
  * site that coordinates a pair also keeps the baseline in the same rows.
  * A row with a UUID and local key but no baseline fingerprint is identity only.
  */
-final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIdentitiesInBulk, BaselineStore, CommitsBaselines, \StageBridge\Kernel\Contracts\PagesBaseline, \StageBridge\Kernel\Contracts\ReadsAhead {
+final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIdentitiesInBulk, BaselineStore, CommitsBaselines, \StageBridge\Kernel\Contracts\PagesBaseline, \StageBridge\Kernel\Contracts\ReadsAhead, ChecksRowIds {
+
+	/**
+	 * Name of the resources table without the site prefix.
+	 */
+	private const OWN_TABLE = 'stagebridge_resources';
 
 	/**
 	 * Most entries commit_many() writes with one statement.
@@ -579,6 +586,51 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 			\StageBridge\DebugLog::write( 'StageBridge: could not unmap a resource: ' . $error );
 			throw new \RuntimeException( 'A resource could not be unmapped.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing.
 		}
+	}
+
+	/**
+	 * Tables of this site known to be there, in this request.
+	 *
+	 * @var array<string, true>
+	 */
+	private $tables_seen = array();
+
+	/**
+	 * Whether the table of a space holds a row with an ID, in this site's own database (ChecksRowIds).
+	 *
+	 * The table is the space's, with the prefix of this site's own tables, as a full restore settles it
+	 * (Recovery\RestoredIdentities): on a staging site it is staging's table. Its name and ID column come from an
+	 * adapter's declaration and are used only as IdSpaces::table() validates them, as identifiers of a prepared
+	 * statement; the key only when it is a whole number. One row is read, and only its ID.
+	 *
+	 * @param string $space     Space, as KeyedByRowId::id_space() gives it.
+	 * @param string $local_key Local key: the row's ID.
+	 * @return bool|null Null when it cannot tell: the space or the key is not one, or the table is not on this site.
+	 * @throws \RuntimeException When the table cannot be read.
+	 */
+	public function row_exists( string $space, string $local_key ): ?bool {
+		$table = IdSpaces::table( $space );
+		$own   = strlen( self::OWN_TABLE );
+		if ( null === $table || 1 !== preg_match( '/^[1-9][0-9]{0,17}$/', $local_key ) || strlen( $this->table ) <= $own || self::OWN_TABLE !== substr( $this->table, -$own ) ) {
+			return null;
+		}
+		$objects = substr( $this->table, 0, -$own ) . $table[0];
+		$wpdb    = $this->wpdb;
+		if ( ! isset( $this->tables_seen[ $objects ] ) ) {
+			$listed = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $objects ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Asked once per table and request, only before a write.
+			if ( '' !== $wpdb->last_error ) {
+				throw new \RuntimeException( 'A table of the site could not be listed.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing.
+			}
+			if ( $objects !== $listed ) {
+				return null;
+			}
+			$this->tables_seen[ $objects ] = true;
+		}
+		$found = $wpdb->get_var( $wpdb->prepare( 'SELECT %i FROM %i WHERE %i = %d LIMIT 1', $table[1], $objects, $table[1], (int) $local_key ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- The row as it is now, right before a write.
+		if ( '' !== $wpdb->last_error ) {
+			throw new \RuntimeException( 'A row of the site could not be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing.
+		}
+		return null !== $found;
 	}
 
 	/**
