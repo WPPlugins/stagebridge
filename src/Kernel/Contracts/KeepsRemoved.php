@@ -18,6 +18,15 @@ defined( 'ABSPATH' ) || exit;
 interface KeepsRemoved {
 
 	/**
+	 * Field of export_removed() for what the site keeps for itself on a resource it keeps removed, which Undo
+	 * puts back as the copy read it but no fingerprint compares (KeptRemoved::comparable()): for a post in the
+	 * trash, when it was last modified (F21-2), which any write or trash changes, and the recorded statuses of
+	 * comments added while a pull had brought it back, which Undo recorded when it trashed it again (Daniel,
+	 * 2026-12-08). Copies from before 2.1.0 have none.
+	 */
+	public const LOCAL_FIELD = '_kept_local';
+
+	/**
 	 * Whether this adapter keeps its deleted resources at all. A wrapper answers for the adapter it wraps.
 	 */
 	public function keeps_removed(): bool;

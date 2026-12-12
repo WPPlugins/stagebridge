@@ -213,6 +213,24 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 	}
 
 	/**
+	 * What a resource staging keeps removed held in use, read inside the scope.
+	 *
+	 * @param string $local_key Local key.
+	 * @return array<string, mixed>|null
+	 */
+	public function removed_in_use( string $local_key ): ?array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\ComparesRemoved ) {
+			return null;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): ?array {
+				return $inner->removed_in_use( $local_key );
+			}
+		);
+	}
+
+	/**
 	 * Put a resource staging keeps removed back as it was, inside the scope.
 	 *
 	 * @param string               $uuid         Resource UUID.

@@ -612,6 +612,9 @@ final class Rollback {
 				$copy  = $this->recovery->load( (string) $entry->recovery_ref() );
 				$plain = $copy['payload'];
 				unset( $plain[ Executor::RECOVERY_MATERIAL ] );
+				if ( $entry->removed() ) {
+					$plain = KeptRemoved::comparable( $plain );
+				}
 				if ( $copy['uuid'] === $entry->uuid() && Fingerprint::of( $plain ) === $checkpoint ) {
 					if ( null !== $key && null !== $current && ! $trashed ) {
 						$legacy_current = $adapter->restore_legacy_fields( $adapter->export( $key ), $plain );
@@ -949,8 +952,11 @@ final class Rollback {
 			if ( ! $this->switched_by_this_job( $job, $item, $context ) ) {
 				$item->plan['reason'] = 'already_restored';
 			}
-			if ( null === $target && null !== $key && ItemStatus::APPLYING === $item->status ) {
+			if ( null === $target && null !== $key && ItemStatus::APPLYING === $item->status && isset( $item->result['removed_key'] ) && $this->removed_as_reviewed( $job, $item, $context, $adapter, $key ) ) {
 				// An earlier attempt of this item removed what the deployment created: marked as StageBridge's own Undo (O20-2).
+				// Only one that got as far as the removal: gone after an attempt that stopped before it, a person trashed it.
+				// And only while it holds what the review found: a request that died inside the removal, before the trash,
+				// followed by a person who changed it and trashed it, is that person's deletion.
 				self::mark_undone( $item, $adapter, $key );
 			}
 			$this->commit( $job, $item, $context, $key );
@@ -992,6 +998,10 @@ final class Rollback {
 			$payload = $copy['payload'];
 			$plain   = $payload;
 			unset( $plain[ Executor::RECOVERY_MATERIAL ] );
+			if ( $removed ) {
+				// What the site keeps for itself goes back with the copy, unchecked by its fingerprint (F21-2).
+				$plain = KeptRemoved::comparable( $plain );
+			}
 			if ( null !== $fields ) {
 				$plain = FieldSelection::values( $plain, $fields );
 			}
@@ -1039,8 +1049,10 @@ final class Rollback {
 
 		if ( null === $payload ) {
 			if ( null !== $key ) {
-				// Which member left its group by this Undo (LinkOnlyChange::moved_by_job()).
+				// Which member left its group by this Undo (LinkOnlyChange::moved_by_job()). Saved before the removal,
+				// so a retry after a request that died in it knows the removal was this Undo's own (mark_undone()).
 				$item->result['removed_key'] = $key;
+				$this->jobs->save_item( $item );
 				$adapter->remove( $key, $item->operation_id );
 				if ( null !== self::present( $adapter, $key, true ) ) {
 					$this->fail( $item, Executor::ERROR_ABSENCE, 'The resource is still present after removal.' );
@@ -1163,6 +1175,32 @@ final class Rollback {
 	}
 
 	/**
+	 * Whether what an earlier attempt of an item set out to remove is kept removed holding what the review found:
+	 * its fingerprint in use (ComparesRemoved::removed_fingerprint()) is the plan's current fingerprint, or only its
+	 * group link differs, in the same group but for members this Undo itself moved, as the check before the removal
+	 * accepts (LinkOnlyChange): a member trashed after the one its group is linked through names itself once that
+	 * one is in the trash. A person who changed or relinked it changed it.
+	 *
+	 * @param Job             $job     Rollback job.
+	 * @param JobItem         $item    Item.
+	 * @param SyncContext     $context Context.
+	 * @param ResourceAdapter $adapter Adapter.
+	 * @param string          $key     Local key.
+	 */
+	private function removed_as_reviewed( Job $job, JobItem $item, SyncContext $context, ResourceAdapter $adapter, string $key ): bool {
+		$reviewed = $item->plan_string( 'current_fingerprint' );
+		$in_use   = null !== $reviewed && $adapter instanceof \StageBridge\Kernel\Contracts\ComparesRemoved ? $adapter->removed_in_use( $key ) : null;
+		if ( null === $in_use ) {
+			return false;
+		}
+		if ( Fingerprint::of( $in_use ) === $reviewed ) {
+			return true;
+		}
+		return LinkOnlyChange::only_link( $item->plan_string( 'current_unlinked' ), LinkOnlyChange::of_payload( $adapter, $in_use ) )
+			&& LinkOnlyChange::same_members( $item->plan['current_members'] ?? null, LinkOnlyChange::members( $adapter, $key ), $this->moved_by( $job->id, $item->type, $key, $context ) );
+	}
+
+	/**
 	 * Mark what an Undo just moved to the trash, having created it, as StageBridge's own Undo (KeepsRemoved::mark_undone()).
 	 * The item remembers it, so the mark is recorded again once the Undo removed all it removes (refresh_undone()).
 	 *
@@ -1235,7 +1273,7 @@ final class Rollback {
 			return false;
 		}
 		$copy  = $this->recovery->load( $ref );
-		$plain = $copy['payload'];
+		$plain = KeptRemoved::comparable( $copy['payload'] );
 		unset( $plain[ Executor::RECOVERY_MATERIAL ] );
 		if ( $copy['uuid'] !== $item->uuid || Fingerprint::of( $plain ) !== ( $item->plan_string( 'original_checkpoint' ) ?? $target ) ) {
 			// Checked again, and refused, before anything is written.

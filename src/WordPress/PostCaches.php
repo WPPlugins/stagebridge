@@ -29,6 +29,19 @@ final class PostCaches {
 	public const KEEP_BYTES = 131072;
 
 	/**
+	 * Cache group of the term IDs of posts as stored (PostRecords), by post ID and taxonomy. They are kept
+	 * for the request like the post rows, which are small too, in the object cache of the site that read
+	 * them (a staging scope has its own, new for each run), never in a persistent cache. A change of a
+	 * post's terms drops its entry (forget_terms_of()).
+	 */
+	public const TERMS_GROUP = 'stagebridge_post_terms';
+
+	/**
+	 * Actions WordPress runs when a post's term relationships change or its term cache is cleaned.
+	 */
+	private const TERM_CHANGES = array( 'set_object_terms', 'deleted_term_relationships', 'clean_object_term_cache' );
+
+	/**
 	 * Memory used when a persistent cache's runtime copy was last flushed.
 	 *
 	 * @var int
@@ -38,9 +51,10 @@ final class PostCaches {
 	/**
 	 * Drop the request's copies of the post meta a page of posts loaded.
 	 *
-	 * The post rows stay: they are small, and what the planner reads next
-	 * (labels, exports of changed items) finds them without a query. A page
-	 * whose meta is small stays cached too (KEEP_BYTES).
+	 * The post rows and their terms as stored (TERMS_GROUP) stay: they are
+	 * small, and what the planner reads next (labels, exports of changed
+	 * items) finds them without a query. A page whose meta is small stays
+	 * cached too (KEEP_BYTES).
 	 *
 	 * @param int[] $ids Post IDs.
 	 */
@@ -49,6 +63,71 @@ final class PostCaches {
 			return;
 		}
 		self::drop( $ids, array( 'post_meta' ), self::cached_bytes( $ids, 'post_meta' ) );
+	}
+
+	/**
+	 * Drop a post's kept term IDs whenever its terms change (forget_terms_of()), in every request. Added when
+	 * StageBridge loads, not when a request keeps terms: an object cache drop-in that ignores non-persistent
+	 * groups keeps them from an earlier request. The actions run on every term change and clean_post_cache
+	 * of any request, so the group is declared non-persistent here too: with a persistent cache that honours
+	 * it, their deletes stay in the request's memory instead of each costing a call to the cache backend. A
+	 * drop-in that ignores it still makes the call, which keeps its copy right.
+	 */
+	public static function watch(): void {
+		wp_cache_add_non_persistent_groups( self::TERMS_GROUP );
+		foreach ( self::TERM_CHANGES as $action ) {
+			if ( false === has_action( $action, array( self::class, 'forget_terms_of' ) ) ) {
+				add_action( $action, array( self::class, 'forget_terms_of' ) );
+			}
+		}
+	}
+
+	/**
+	 * Keep the term IDs of some posts as stored for the rest of the request (TERMS_GROUP). A change of their
+	 * terms drops them (watch()).
+	 *
+	 * @param array<int, array<string, list<int>>> $terms Term IDs by post ID and taxonomy, of every post read.
+	 */
+	public static function keep_terms( array $terms ): void {
+		wp_cache_add_non_persistent_groups( self::TERMS_GROUP );
+		wp_cache_set_multiple( $terms, self::TERMS_GROUP );
+	}
+
+	/**
+	 * Term IDs of a post by taxonomy that keep_terms() kept, or null when none are kept.
+	 *
+	 * @param int $id Post ID.
+	 * @return array<string, list<int>>|null
+	 */
+	public static function kept_terms( int $id ): ?array {
+		$kept = wp_cache_get( (string) $id, self::TERMS_GROUP );
+		return is_array( $kept ) ? $kept : null;
+	}
+
+	/**
+	 * Which of these posts have no term IDs kept.
+	 *
+	 * @param int[] $ids Post IDs.
+	 * @return list<int>
+	 */
+	public static function terms_missing( array $ids ): array {
+		$missing = array();
+		foreach ( wp_cache_get_multiple( array_map( 'intval', $ids ), self::TERMS_GROUP ) as $id => $kept ) {
+			if ( ! is_array( $kept ) ) {
+				$missing[] = (int) $id;
+			}
+		}
+		return $missing;
+	}
+
+	/**
+	 * Drop the kept term IDs of objects whose terms changed, in the cache of the site that changed them.
+	 * Public for the actions only.
+	 *
+	 * @param int|int[] $object_ids Object IDs. A user or link with a post's ID only costs that post a query.
+	 */
+	public static function forget_terms_of( $object_ids ): void {
+		wp_cache_delete_multiple( array_map( 'intval', (array) $object_ids ), self::TERMS_GROUP );
 	}
 
 	/**

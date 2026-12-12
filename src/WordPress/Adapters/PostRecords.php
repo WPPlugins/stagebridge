@@ -8,6 +8,7 @@
 namespace StageBridge\WordPress\Adapters;
 
 use StageBridge\Kernel\Contracts\ExportsWithFingerprint;
+use StageBridge\Kernel\Contracts\KeepsRemoved;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
@@ -60,12 +61,30 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * Meta WordPress keeps on a trashed post (how it was before the trash, and when it went there), with
 	 * StageBridge's own Undo marker. A write that brings the post back clears what untrashing clears.
 	 */
-	private const REMOVED_META = array( '_wp_trash_meta_status', '_wp_trash_meta_time', '_wp_trash_meta_comments_status', '_wp_desired_post_slug', '_wp_old_slug', self::UNDONE_META );
+	private const REMOVED_META = array( '_wp_trash_meta_status', '_wp_trash_meta_time', self::COMMENTS_META, '_wp_desired_post_slug', '_wp_old_slug', self::UNDONE_META );
 
 	/**
-	 * Of REMOVED_META, what WordPress clears when it untrashes a post, with StageBridge's Undo marker.
+	 * Of REMOVED_META, WordPress's record of the statuses a trashed post's comments had, by comment ID.
 	 */
-	private const UNTRASH_META = array( '_wp_trash_meta_status', '_wp_trash_meta_time', '_wp_desired_post_slug', self::UNDONE_META );
+	private const COMMENTS_META = '_wp_trash_meta_comments_status';
+
+	/**
+	 * Of KeepsRemoved::LOCAL_FIELD, the statuses that record holds of comments added while a pull had brought the
+	 * post back, which Undo recorded when it trashed the post again (COMMENTS_SINCE_META) and no fingerprint
+	 * compares (Daniel, 2026-12-08).
+	 */
+	private const COMMENTS_SINCE = 'comments_since';
+
+	/**
+	 * Set on a post restore_removed() put back in the trash: the IDs of the comments whose statuses it added to the
+	 * record (COMMENTS_SINCE), with the trash time it wrote back, so they are kept aside in that trash only.
+	 */
+	private const COMMENTS_SINCE_META = '_stagebridge_comments_since';
+
+	/**
+	 * What WordPress clears when it untrashes a post, with StageBridge's Undo marker and the comments Undo kept aside.
+	 */
+	private const UNTRASH_META = array( '_wp_trash_meta_status', '_wp_trash_meta_time', '_wp_desired_post_slug', self::UNDONE_META, self::COMMENTS_SINCE_META );
 
 	/**
 	 * The site.
@@ -80,6 +99,14 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * @var array<string, array<int, int>>
 	 */
 	private $whole_weights = array();
+
+	/**
+	 * IDs of the discovery page, only while discover_ids() reads the payload of one of its posts: terms are
+	 * then read for the posts of the page that have none kept yet, with one query (terms_of()).
+	 *
+	 * @var int[]
+	 */
+	private $page = array();
 
 	/**
 	 * Constructor.
@@ -139,13 +166,39 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	abstract protected function write( ?\WP_Post $existing, array $payload, Unresolved $unresolved, string $operation_id ): int;
 
 	/**
-	 * Move a post out of active use.
+	 * Move a post out of active use: to the trash, as WordPress's own trash moves it, but for the dates of a draft
+	 * or pending post whose date floats.
+	 *
+	 * WordPress gives a draft or pending post without a GMT date (its date floats) the trash time as its date.
+	 * StageBridge's trash keeps both dates of such a post, so the post in the trash holds what it held in use
+	 * (removed_fingerprint()), and a restore in WordPress brings it back as it was. Any other post goes to the
+	 * trash as in WordPress: one stored without a GMT date (imported content) gets it there, so a restore and
+	 * Publish keep its date.
 	 *
 	 * @param \WP_Post $post Post.
 	 * @throws \RuntimeException When WordPress refuses.
 	 */
 	protected function deactivate( \WP_Post $post ): void {
-		if ( ! wp_trash_post( $post->ID ) instanceof \WP_Post ) {
+		$id   = (int) $post->ID;
+		$keep = null;
+		if ( in_array( $post->post_status, array( 'draft', 'pending' ), true ) && '0000-00-00 00:00:00' === $post->post_date_gmt ) {
+			$dates = array(
+				'post_date'     => $post->post_date,
+				'post_date_gmt' => $post->post_date_gmt,
+			);
+			$keep  = static function ( $data, $postarr ) use ( $id, $dates ) {
+				return is_array( $data ) && is_array( $postarr ) && (int) ( $postarr['ID'] ?? 0 ) === $id ? array_merge( $data, $dates ) : $data;
+			};
+			add_filter( 'wp_insert_post_data', $keep, PHP_INT_MAX, 2 );
+		}
+		try {
+			$trashed = wp_trash_post( $id );
+		} finally {
+			if ( null !== $keep ) {
+				remove_filter( 'wp_insert_post_data', $keep, PHP_INT_MAX );
+			}
+		}
+		if ( ! $trashed instanceof \WP_Post ) {
 			throw new \RuntimeException( 'WordPress did not move the post to the trash.' );
 		}
 	}
@@ -182,7 +235,10 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	}
 
 	/**
-	 * Payload of a post in the trash, with the trash details WordPress keeps on it (REMOVED_META).
+	 * Payload of a post in the trash, with the trash details WordPress keeps on it (REMOVED_META), and what
+	 * restore_removed() puts back but no fingerprint compares (KeepsRemoved::LOCAL_FIELD): when the post was last
+	 * modified (F21-2), and the statuses its trash details record of comments Undo added while a pull had brought
+	 * it back (trash_details()), only when there are any.
 	 *
 	 * @param string $local_key Post ID.
 	 * @return array<string, mixed>|null
@@ -195,48 +251,162 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		if ( null === $post ) {
 			return null;
 		}
+		return $this->removed_payload( $post, $this->trash_details( (int) $post->ID ) );
+	}
+
+	/**
+	 * What export_removed() reads of a trashed post, from its trash details.
+	 *
+	 * @param \WP_Post                                                   $post    Post.
+	 * @param array{0: array<string, list<mixed>>, 1: array<int, mixed>} $details What trash_details() read.
+	 * @return array<string, mixed>
+	 */
+	private function removed_payload( \WP_Post $post, array $details ): array {
 		$payload = $this->payload( $post );
 		$kept    = array();
-		foreach ( self::REMOVED_META as $key ) {
-			$values = get_post_meta( $post->ID, $key, false );
-			if ( is_array( $values ) && array() !== $values ) {
-				$kept[ $key ] = array_values( $values );
+		foreach ( $details[0] as $key => $values ) {
+			if ( array() !== $values ) {
+				$kept[ $key ] = $values;
 			}
 		}
-		$payload[ self::REMOVED_FIELD ] = $kept;
+		$local = array(
+			'post_modified'     => $post->post_modified,
+			'post_modified_gmt' => $post->post_modified_gmt,
+		);
+		if ( array() !== $details[1] ) {
+			$local[ self::COMMENTS_SINCE ] = $details[1];
+		}
+		$payload[ self::REMOVED_FIELD ]       = $kept;
+		$payload[ KeepsRemoved::LOCAL_FIELD ] = $local;
 		return $payload;
+	}
+
+	/**
+	 * The trash details of a post, each of REMOVED_META with its values as stored, and apart from them the
+	 * statuses their record holds of the comments Undo added to it (COMMENTS_SINCE_META), by comment ID, which
+	 * the record then leaves out. Undo adds the comments added while a pull had brought the post back when it
+	 * trashes the post again (restore_removed()), and leaving them out of what is compared keeps every
+	 * fingerprint as it was before 2.1.0, when no record held one. A trash Undo did not put back keeps none aside.
+	 *
+	 * @param int $id Post ID.
+	 * @return array{0: array<string, list<mixed>>, 1: array<int, mixed>}
+	 */
+	private function trash_details( int $id ): array {
+		$details = array();
+		foreach ( self::REMOVED_META as $key ) {
+			$values          = get_post_meta( $id, $key, false );
+			$details[ $key ] = is_array( $values ) ? array_values( $values ) : array();
+		}
+		$record = self::comment_record( $details[ self::COMMENTS_META ] );
+		$since  = null === $record || array() === $record ? array() : array_intersect_key( $record, array_flip( self::kept_aside( $id, $details['_wp_trash_meta_time'] ) ) );
+		if ( null !== $record && array() !== $since ) {
+			$record                         = array_diff_key( $record, $since );
+			$details[ self::COMMENTS_META ] = array() === $record ? array() : array( $record );
+		}
+		return array( $details, $since );
+	}
+
+	/**
+	 * The statuses a record of comment statuses holds, by comment ID: none for no record, null for one WordPress
+	 * does not write (several values, or not a list of statuses), which is compared and put back as it is.
+	 *
+	 * @param array<int, mixed> $values Values of COMMENTS_META, as a list.
+	 * @return array<int, mixed>|null
+	 */
+	private static function comment_record( array $values ): ?array {
+		if ( array() === $values ) {
+			return array();
+		}
+		return 1 === count( $values ) && is_array( $values[0] ) ? $values[0] : null;
+	}
+
+	/**
+	 * IDs of the comments restore_removed() added to a trashed post's record (COMMENTS_SINCE_META), while the post
+	 * is still in the trash it put back: none once a person restored it and trashed it again, which writes
+	 * another trash time.
+	 *
+	 * @param int               $id   Post ID.
+	 * @param array<int, mixed> $time Values of the post's trash time (_wp_trash_meta_time), as a list.
+	 * @return list<int>
+	 */
+	private static function kept_aside( int $id, array $time ): array {
+		$listed = get_post_meta( $id, self::COMMENTS_SINCE_META, true );
+		if ( ! is_array( $listed ) || ! is_array( $listed['ids'] ?? null ) || ( $listed['time'] ?? null ) !== $time ) {
+			return array();
+		}
+		return array_values( array_map( 'intval', $listed['ids'] ) );
+	}
+
+	/**
+	 * Record which comments restore_removed() added to a trashed post's record (kept_aside()), with the trash time
+	 * it wrote back.
+	 *
+	 * @param int   $id  Post ID.
+	 * @param int[] $ids Comment IDs.
+	 */
+	private static function keep_aside( int $id, array $ids ): void {
+		delete_post_meta( $id, self::COMMENTS_SINCE_META );
+		if ( array() === $ids ) {
+			return;
+		}
+		$time = get_post_meta( $id, '_wp_trash_meta_time', false );
+		add_post_meta(
+			$id,
+			self::COMMENTS_SINCE_META,
+			wp_slash(
+				array(
+					'time' => is_array( $time ) ? array_values( $time ) : array(),
+					'ids'  => $ids,
+				)
+			)
+		);
 	}
 
 	/**
 	 * Fingerprint of a post in the trash as it was before WordPress trashed it: the status it had and
 	 * the slug it wanted (wp_trash_post() keeps both in the trash details and adds __trashed to the
-	 * slug), without the trash details. Compares with fingerprint() of the same post in use.
+	 * slug), without the trash details. Compares with fingerprint() of the same post in use. The slug a
+	 * draft or pending post without one wanted is empty. The dates of a draft or pending post whose date
+	 * floats are as they were when StageBridge trashed it (deactivate()); WordPress's own trash dates it now.
 	 *
 	 * @param string $local_key Post ID.
 	 */
 	public function removed_fingerprint( string $local_key ): ?string {
+		$payload = $this->removed_in_use( $local_key );
+		return null === $payload ? null : Fingerprint::of( $payload );
+	}
+
+	/**
+	 * Payload of a post in the trash as it read in use, as removed_fingerprint() reads it.
+	 *
+	 * @param string $local_key Post ID.
+	 * @return array<string, mixed>|null
+	 */
+	public function removed_in_use( string $local_key ): ?array {
 		$payload = $this->export_removed( $local_key );
 		if ( null === $payload ) {
 			return null;
 		}
 		$kept = is_array( $payload[ self::REMOVED_FIELD ] ?? null ) ? $payload[ self::REMOVED_FIELD ] : array();
-		unset( $payload[ self::REMOVED_FIELD ] );
+		unset( $payload[ self::REMOVED_FIELD ], $payload[ KeepsRemoved::LOCAL_FIELD ] );
 		$status = is_array( $kept['_wp_trash_meta_status'] ?? null ) ? (string) reset( $kept['_wp_trash_meta_status'] ) : '';
 		if ( array_key_exists( 'status', $payload ) && '' !== $status ) {
 			$payload['status'] = $status;
 		}
-		$slug = is_array( $kept['_wp_desired_post_slug'] ?? null ) ? (string) reset( $kept['_wp_desired_post_slug'] ) : '';
-		if ( array_key_exists( 'slug', $payload ) && '' !== $slug ) {
+		$slug = is_array( $kept['_wp_desired_post_slug'] ?? null ) ? (string) reset( $kept['_wp_desired_post_slug'] ) : null;
+		if ( array_key_exists( 'slug', $payload ) && null !== $slug ) {
 			$payload['slug'] = $slug;
 		}
-		return Fingerprint::of( $payload );
+		return $payload;
 	}
 
 	/**
 	 * Put a trashed post back as export_removed() read it: its content written with the status it had before
 	 * the trash, moved to the trash again (its comments with it, as wp_trash_post() does), and its trash
-	 * details as they were. Idempotent per operation ID: apply() knows its own write, a post already in the
-	 * trash is not trashed again, and the trash details are always written back.
+	 * details and the date it was last modified as they were (F21-2). The record of comment statuses also
+	 * keeps those of comments added since (comment_record_after()). Idempotent per operation ID: apply()
+	 * knows its own write, a post already in the trash is not trashed again, and the trash details and the
+	 * date are always written back.
 	 *
 	 * @param string               $uuid         Resource UUID.
 	 * @param string               $local_key    Post ID.
@@ -249,8 +419,9 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		if ( null === $post || ! $this->handles_post_type( $post->post_type ) || ManagedPosts::covers( $post ) ) {
 			throw new \RuntimeException( sprintf( 'No %1$s with local key %2$s.', $this->get_type(), $local_key ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
-		$kept = is_array( $payload[ self::REMOVED_FIELD ] ?? null ) ? $payload[ self::REMOVED_FIELD ] : array();
-		unset( $payload[ self::REMOVED_FIELD ] );
+		$kept  = is_array( $payload[ self::REMOVED_FIELD ] ?? null ) ? $payload[ self::REMOVED_FIELD ] : array();
+		$local = is_array( $payload[ KeepsRemoved::LOCAL_FIELD ] ?? null ) ? $payload[ KeepsRemoved::LOCAL_FIELD ] : array();
+		unset( $payload[ self::REMOVED_FIELD ], $payload[ KeepsRemoved::LOCAL_FIELD ] );
 		$before            = is_array( $kept['_wp_trash_meta_status'] ?? null ) ? (string) reset( $kept['_wp_trash_meta_status'] ) : '';
 		$payload['status'] = in_array( $before, $this->writable_statuses(), true ) && 'trash' !== $before ? $before : 'draft';
 		$this->apply( $uuid, $local_key, $payload, $operation_id );
@@ -258,6 +429,10 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			// Not trashed again by an earlier attempt that stopped before the trash details were written back.
 			$this->remove( $local_key, $operation_id );
 		}
+		// The write and the trash dated it now. Put back before the trash details, which a retry checks: once they are back, so is the date.
+		$this->restore_modified( $post->ID, $local );
+		// Read before the record the trash just made is replaced: comments added since keep the statuses it holds.
+		list( $kept[ self::COMMENTS_META ], $aside ) = self::comment_record_after( (int) $post->ID, $kept, $local );
 		// Always written back, so a retry replaces the trash time and comment statuses of a trash it repeated.
 		foreach ( self::REMOVED_META as $key ) {
 			delete_post_meta( $post->ID, $key );
@@ -265,7 +440,35 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 				add_post_meta( $post->ID, $key, wp_slash( $value ) );
 			}
 		}
+		self::keep_aside( (int) $post->ID, $aside );
 		clean_post_cache( $post->ID );
+	}
+
+	/**
+	 * The record of comment statuses restore_removed() writes back, and which of its comments the trash details
+	 * keep aside (kept_aside()). The record holds the copy's own statuses, those it compares and those it kept
+	 * aside of comments the post still has, then those the trash just recorded of comments the copy does not know,
+	 * added while the post was back (option (a), Daniel, 2026-12-08). A comment the copy knows keeps the copy's
+	 * status. The comments kept aside are those the copy kept aside and those added: its trash details then read
+	 * as the copy's (trash_details()). A record WordPress does not write goes back as the copy holds it.
+	 *
+	 * @param int                 $id    Post ID.
+	 * @param array<mixed, mixed> $kept  The copy's trash details (REMOVED_FIELD).
+	 * @param array<mixed, mixed> $local What the copy kept aside (KeepsRemoved::LOCAL_FIELD).
+	 * @return array{0: list<mixed>, 1: list<int>}
+	 */
+	private static function comment_record_after( int $id, array $kept, array $local ): array {
+		$copied = is_array( $kept[ self::COMMENTS_META ] ?? null ) ? array_values( $kept[ self::COMMENTS_META ] ) : array();
+		$record = self::comment_record( $copied );
+		if ( null === $record ) {
+			return array( $copied, array() );
+		}
+		$since = is_array( $local[ self::COMMENTS_SINCE ] ?? null ) ? $local[ self::COMMENTS_SINCE ] : array();
+		// What the trash recorded of every comment the post has; on a retry, what an earlier attempt wrote back.
+		$now   = self::comment_record( array_values( (array) get_post_meta( $id, self::COMMENTS_META, false ) ) );
+		$aside = null === $now ? $since : array_intersect_key( $since, $now ) + array_diff_key( $now, $record + $since );
+		$all   = $record + $aside;
+		return array( array() === $all ? array() : array( $all ), array_map( 'intval', array_keys( $aside ) ) );
 	}
 
 	/**
@@ -297,11 +500,31 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * @param array<string, mixed> $payload Payload.
 	 */
 	private function restored_content( array $payload ): string {
-		unset( $payload['status'], $payload[ self::REMOVED_FIELD ] );
+		unset( $payload['status'], $payload[ self::REMOVED_FIELD ], $payload[ KeepsRemoved::LOCAL_FIELD ] );
 		if ( $this instanceof \StageBridge\Kernel\Contracts\LinksGroupMembers && '' !== $this->group_field() ) {
 			unset( $payload[ $this->group_field() ] );
 		}
 		return Fingerprint::of( $payload );
+	}
+
+	/**
+	 * Put back when a post was last modified, as export_removed() read it. WordPress dates every update now and
+	 * no API writes these columns, so the row is updated directly. A copy without the dates (from before 2.1.0)
+	 * or with anything but MySQL datetimes in them changes nothing.
+	 *
+	 * @param int                 $id    Post ID.
+	 * @param array<mixed, mixed> $local What the copy holds under KeepsRemoved::LOCAL_FIELD.
+	 */
+	private function restore_modified( int $id, array $local ): void {
+		$modified = $local['post_modified'] ?? null;
+		$gmt      = $local['post_modified_gmt'] ?? null;
+		$format   = '/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/';
+		if ( ! is_string( $modified ) || ! is_string( $gmt ) || 1 !== preg_match( $format, $modified ) || 1 !== preg_match( $format, $gmt ) ) {
+			return;
+		}
+		global $wpdb;
+		$wpdb->query( $wpdb->prepare( 'UPDATE %i SET post_modified = %s, post_modified_gmt = %s WHERE ID = %d', $wpdb->posts, $modified, $gmt, $id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- No API writes these columns. The post cache is cleaned next.
+		clean_post_cache( $id );
 	}
 
 	/**
@@ -357,8 +580,9 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 
 	/**
 	 * Fingerprint of the trash details WordPress keeps on a trashed post (when it went there and how it was
-	 * before), without StageBridge's Undo mark. A person who restores the post and trashes it again changes
-	 * it; a write of another resource the post refers to never does. Null when the post is not in the trash.
+	 * before), without StageBridge's Undo mark and the comments added since (trash_details()). A person who
+	 * restores the post and trashes it again changes it; a write of another resource the post refers to never
+	 * does. Null when the post is not in the trash.
 	 *
 	 * @param string $local_key Post ID.
 	 */
@@ -366,13 +590,17 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		if ( ! $this->kept_removed( $local_key ) ) {
 			return null;
 		}
-		$kept = array();
-		foreach ( self::REMOVED_META as $key ) {
-			if ( self::UNDONE_META !== $key ) {
-				$kept[ $key ] = get_post_meta( (int) $local_key, $key, false );
-			}
-		}
-		return Fingerprint::of( $kept );
+		return self::state_of( $this->trash_details( (int) $local_key )[0] );
+	}
+
+	/**
+	 * Fingerprint of trash details as removed_state() reads them.
+	 *
+	 * @param array<string, list<mixed>> $details Trash details (trash_details()).
+	 */
+	private static function state_of( array $details ): string {
+		unset( $details[ self::UNDONE_META ] );
+		return Fingerprint::of( $details );
 	}
 
 	/**
@@ -384,16 +612,18 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * @param string $local_key Post ID.
 	 */
 	private function undone_mark( string $local_key ): ?string {
-		$payload = $this->export_removed( $local_key );
-		if ( null === $payload ) {
+		$post = $this->kept_removed( $local_key ) ? $this->post( $local_key ) : null;
+		if ( null === $post ) {
 			return null;
 		}
-		unset( $payload[ self::REMOVED_FIELD ][ self::UNDONE_META ] );
+		$details = $this->trash_details( (int) $post->ID );
+		$payload = $this->removed_payload( $post, $details );
+		unset( $payload[ self::REMOVED_FIELD ][ self::UNDONE_META ], $payload[ KeepsRemoved::LOCAL_FIELD ] );
 		if ( $this instanceof \StageBridge\Kernel\Contracts\LinksGroupMembers && '' !== $this->group_field() ) {
 			// Its link follows the other members of its group, which the same Undo may trash after it.
 			unset( $payload[ $this->group_field() ] );
 		}
-		return Fingerprint::of( $payload ) . ' ' . (string) $this->removed_state( $local_key );
+		return Fingerprint::of( $payload ) . ' ' . self::state_of( $details[0] );
 	}
 
 	/**
@@ -476,7 +706,13 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			foreach ( $chunk as $id ) {
 				$post = get_post( $id );
 				if ( $post instanceof \WP_Post && ! ManagedPosts::covers( $post ) && $this->owns( $post ) ) {
-					yield new DiscoveredResource( (string) $id, Fingerprint::of( null === $read ? $this->payload( $post ) : $this->payload_from_rows( $post, $read ) ) );
+					$this->page = $chunk;
+					try {
+						$fingerprint = Fingerprint::of( null === $read ? $this->payload( $post ) : $this->payload_from_rows( $post, $read ) );
+					} finally {
+						$this->page = array();
+					}
+					yield new DiscoveredResource( (string) $id, $fingerprint );
 				}
 			}
 			unset( $read );
@@ -1036,17 +1272,26 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	/**
 	 * Portable term references per taxonomy, sorted, including waiting ones.
 	 *
+	 * The relationships are read as stored (terms_of()), never through get_the_terms(): its filters and
+	 * those of the term query let a plugin hide terms in some requests (an admin screen, a REST request,
+	 * WP-Cron), which changed the post's fingerprint on both sites alike (review of rc.15). A type without
+	 * portable taxonomies, such as pages, reads none.
+	 *
 	 * @param \WP_Post                    $post    Post.
 	 * @param array<string, list<string>> $pending Waiting references.
 	 * @return array<string, list<string>>
 	 */
 	protected function read_terms( \WP_Post $post, array $pending ): array {
-		$terms = array();
-		foreach ( $this->site->policy()->taxonomies_for( $post->post_type ) as $taxonomy ) {
+		$terms      = array();
+		$taxonomies = $this->site->policy()->taxonomies_for( $post->post_type );
+		if ( array() === $taxonomies ) {
+			return $terms;
+		}
+		$stored = $this->terms_of( (int) $post->ID );
+		foreach ( $taxonomies as $taxonomy ) {
 			$uuids = $pending[ 'terms:' . $taxonomy ] ?? array();
-			$found = get_the_terms( $post, $taxonomy );
-			foreach ( is_array( $found ) ? $found : array() as $term ) {
-				$uuid = $this->site->references()->term_uuid( $term->term_id );
+			foreach ( $stored[ $taxonomy ] ?? array() as $term_id ) {
+				$uuid = $this->site->references()->term_uuid( $term_id );
 				if ( null !== $uuid ) {
 					$uuids[] = $uuid;
 				}
@@ -1056,6 +1301,59 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			$terms[ $taxonomy ] = $uuids;
 		}
 		return $terms;
+	}
+
+	/**
+	 * Term IDs of a post by taxonomy as stored, kept for the request with the post rows (PostCaches::keep_terms()).
+	 * A post of the page discovery is reading has them read with those of the page's other posts that have none
+	 * kept, any other post alone: once per page, not once per post, for what reads the page next (seeding, the
+	 * review's names). A change of the post's terms drops what was kept.
+	 *
+	 * @param int $id Post ID.
+	 * @return array<string, list<int>>
+	 * @throws DiscoveryUnreadable When the database does not return the relationships. Nothing is kept then.
+	 */
+	private function terms_of( int $id ): array {
+		$kept = PostCaches::kept_terms( $id );
+		if ( null !== $kept ) {
+			return $kept;
+		}
+		$ids  = in_array( $id, $this->page, true ) ? array_merge( array( $id ), PostCaches::terms_missing( $this->page ) ) : array( $id );
+		$read = $this->stored_terms( $ids );
+		PostCaches::keep_terms( $read );
+		return $read[ $id ];
+	}
+
+	/**
+	 * Term IDs related to each of these posts, by taxonomy, read from the term tables with one prepared query.
+	 * Every post asked for has an entry, empty when it has no terms.
+	 *
+	 * @param int[] $ids Post IDs.
+	 * @return array<int, array<string, list<int>>>
+	 * @throws DiscoveryUnreadable When the database does not return the relationships: never read as no terms.
+	 */
+	private function stored_terms( array $ids ): array {
+		global $wpdb;
+		$ids   = array_values( array_unique( array_map( 'intval', $ids ) ) );
+		$found = array_fill_keys( $ids, array() );
+		if ( array() === $ids ) {
+			return $found;
+		}
+		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read as stored, past every term filter; one query per post or discovery page, kept by terms_of().
+			$wpdb->prepare(
+				'SELECT tr.object_id, tt.taxonomy, tt.term_id FROM %i AS tr INNER JOIN %i AS tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tr.object_id IN (' . implode( ', ', array_fill( 0, count( $ids ), '%d' ) ) . ') ORDER BY tt.term_id ASC', // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are generated.
+				array_merge( array( $wpdb->term_relationships, $wpdb->term_taxonomy ), $ids )
+			),
+			ARRAY_N
+		);
+		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+			// Never no terms in their place: a write from that payload would take every term off the other site's post.
+			throw new DiscoveryUnreadable( 'terms of posts', (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is a fixed translated sentence, escaped where shown; the detail is admin only technical text.
+		}
+		foreach ( $rows as $row ) {
+			$found[ (int) $row[0] ][ (string) $row[1] ][] = (int) $row[2];
+		}
+		return $found;
 	}
 
 	/**

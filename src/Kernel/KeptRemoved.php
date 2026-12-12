@@ -94,7 +94,19 @@ final class KeptRemoved {
 	 */
 	public static function fingerprint_at( ResourceAdapter $adapter, string $local_key ): ?string {
 		$copy = self::copy_at( $adapter, $local_key );
-		return null === $copy ? null : Fingerprint::of( $copy );
+		return null === $copy ? null : Fingerprint::of( self::comparable( $copy ) );
+	}
+
+	/**
+	 * A copy of a resource kept removed (copy_at()) as its fingerprint reads it: without what the site keeps
+	 * for itself (KeepsRemoved::LOCAL_FIELD), which the copy holds only so Undo puts it back.
+	 *
+	 * @param array<string, mixed> $copy Copy.
+	 * @return array<string, mixed>
+	 */
+	public static function comparable( array $copy ): array {
+		unset( $copy[ KeepsRemoved::LOCAL_FIELD ] );
+		return $copy;
 	}
 
 	/**

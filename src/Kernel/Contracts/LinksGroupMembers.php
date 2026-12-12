@@ -34,7 +34,8 @@ interface LinksGroupMembers extends ResourceAdapter {
 
 	/**
 	 * Local keys of the other members of a resource's group on this site, those in the trash
-	 * included: the group's membership, which only a person changes (LinkOnlyChange).
+	 * included: the group's membership, which only a person changes (LinkOnlyChange). Also of a
+	 * resource the site keeps removed (KeepsRemoved), whose group a retried Undo compares.
 	 *
 	 * @param string $local_key Local key.
 	 * @return list<string>

@@ -2,14 +2,14 @@
 # This file is distributed under the GPL-2.0-or-later.
 msgid ""
 msgstr ""
-"Project-Id-Version: StageBridge 2.0.1\n"
+"Project-Id-Version: StageBridge 2.1.0\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/stagebridge\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"POT-Creation-Date: 2026-12-08T17:18:14+00:00\n"
+"POT-Creation-Date: 2026-12-08T17:48:42+00:00\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "X-Generator: WP-CLI 2.12.0\n"
 "X-Domain: stagebridge\n"
@@ -4031,22 +4031,30 @@ msgid "Elementor design of %s"
 msgstr ""
 
 #. translators: %d: number of templates.
-#: src/Elementor/Adapters/TemplateAdapter.php:250
+#: src/Elementor/Adapters/TemplateAdapter.php:235
 #, php-format
 msgid "%d Elementor Pro template (theme builder parts, popups or loop items) and its display conditions stay as they are on each site."
 msgid_plural "%d Elementor Pro templates (theme builder parts, popups or loop items) and their display conditions stay as they are on each site."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Elementor/Adapters/TemplateAdapter.php:252
+#: src/Elementor/Adapters/TemplateAdapter.php:237
 msgid "Elementor Pro display conditions stay as they are on each site."
 msgstr ""
 
-#: src/Elementor/Adapters/TemplateAdapter.php:257
+#. translators: %d: number of templates.
+#: src/Elementor/Adapters/TemplateAdapter.php:244
+#, php-format
+msgid "%d Elementor template of a kind StageBridge does not copy stays as it is on each site."
+msgid_plural "%d Elementor templates of a kind StageBridge does not copy stay as they are on each site."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/Elementor/Adapters/TemplateAdapter.php:249
 msgid "Elementor Pro form submissions are never copied."
 msgstr ""
 
-#: src/Elementor/Adapters/TemplateAdapter.php:261
+#: src/Elementor/Adapters/TemplateAdapter.php:253
 msgid "Elementor Pro widgets inside pages are copied as they are stored. IDs inside them are not translated, so check them after the deployment."
 msgstr ""
 
@@ -4064,18 +4072,18 @@ msgstr ""
 msgid "Some Elementor widgets here point to items by their number on this site (%s). StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. Check this design after the deployment."
 msgstr ""
 
-#: src/Elementor/Elementor.php:112
+#: src/Elementor/Elementor.php:138
 msgid "Elementor data is not copied: the source site has no Elementor version recorded. Install and activate Elementor there, then plan again."
 msgstr ""
 
 #. translators: %s: Elementor version of the source site.
-#: src/Elementor/Elementor.php:115
+#: src/Elementor/Elementor.php:141
 #, php-format
 msgid "Elementor data is not copied: Elementor is not installed on the destination site. Install Elementor %s there, then plan again."
 msgstr ""
 
 #. translators: 1: Elementor version of the source site, 2: Elementor version of the destination site.
-#: src/Elementor/Elementor.php:118
+#: src/Elementor/Elementor.php:144
 #, php-format
 msgid "Elementor data is not copied: the source site runs Elementor %1$s and the destination runs Elementor %2$s. Update Elementor so both sites run the same major version, then plan again."
 msgstr ""

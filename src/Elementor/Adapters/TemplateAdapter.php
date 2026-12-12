@@ -209,7 +209,7 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 	}
 
 	/**
-	 * Elementor Pro data on this site that StageBridge Community leaves alone.
+	 * Elementor and Elementor Pro data on this site that StageBridge Community leaves alone.
 	 *
 	 * @return list<string>
 	 */
@@ -226,30 +226,22 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 		 *
 		 * @param list<string> $handled Handled parts, none by default.
 		 */
-		$handled = (array) apply_filters( 'stagebridge_elementor_handled', array() );
-		$notes   = array();
-		$pro     = in_array( 'theme_templates', $handled, true ) ? array() : get_posts(
-			array(
-				'post_type'      => Elementor::LIBRARY,
-				'post_status'    => $this->site->policy()->post_statuses(),
-				'fields'         => 'ids',
-				'posts_per_page' => -1,
-				'no_found_rows'  => true,
-				'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Runs once when a review is prepared.
-					array(
-						'key'     => Elementor::META_TEMPLATE_TYPE,
-						'value'   => array_merge( Elementor::FREE_TEMPLATE_TYPES, array( Elementor::KIT_TYPE ) ),
-						'compare' => 'NOT IN',
-					),
-				),
-			)
-		);
-		$count   = count( $pro );
+		$handled   = (array) apply_filters( 'stagebridge_elementor_handled', array() );
+		$templates = ! in_array( 'theme_templates', $handled, true );
+		$notes     = array();
+		$count     = $templates ? $this->library_count( 'IN', Elementor::PRO_TEMPLATE_TYPES ) : 0;
 		if ( $count > 0 ) {
 			/* translators: %d: number of templates. */
 			$notes[] = sprintf( _n( '%d Elementor Pro template (theme builder parts, popups or loop items) and its display conditions stay as they are on each site.', '%d Elementor Pro templates (theme builder parts, popups or loop items) and their display conditions stay as they are on each site.', $count, 'stagebridge' ), $count );
-		} elseif ( ! in_array( 'theme_templates', $handled, true ) && array() !== (array) get_option( Elementor::PRO_CONDITIONS_OPTION, array() ) ) {
+		} elseif ( $templates && array() !== (array) get_option( Elementor::PRO_CONDITIONS_OPTION, array() ) ) {
 			$notes[] = __( 'Elementor Pro display conditions stay as they are on each site.', 'stagebridge' );
+		}
+
+		// Types Elementor registers itself, such as its atomic templates, are Elementor's, not Elementor Pro's.
+		$other = $templates ? $this->library_count( 'NOT IN', array_merge( Elementor::FREE_TEMPLATE_TYPES, array( Elementor::KIT_TYPE ), Elementor::PRO_TEMPLATE_TYPES ) ) : 0;
+		if ( $other > 0 ) {
+			/* translators: %d: number of templates. */
+			$notes[] = sprintf( _n( '%d Elementor template of a kind StageBridge does not copy stays as it is on each site.', '%d Elementor templates of a kind StageBridge does not copy stay as they are on each site.', $other, 'stagebridge' ), $other );
 		}
 
 		$table = $wpdb->prefix . 'e_submissions';
@@ -262,6 +254,33 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 		}
 
 		return $notes;
+	}
+
+	/**
+	 * Library templates in the statuses StageBridge compares whose type is (IN) or is not (NOT IN) one of the given types.
+	 *
+	 * @param string   $compare IN or NOT IN.
+	 * @param string[] $types   Template types.
+	 */
+	private function library_count( string $compare, array $types ): int {
+		return count(
+			get_posts(
+				array(
+					'post_type'      => Elementor::LIBRARY,
+					'post_status'    => $this->site->policy()->post_statuses(),
+					'fields'         => 'ids',
+					'posts_per_page' => -1,
+					'no_found_rows'  => true,
+					'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Runs once when a review is prepared.
+						array(
+							'key'     => Elementor::META_TEMPLATE_TYPE,
+							'value'   => $types,
+							'compare' => $compare,
+						),
+					),
+				)
+			)
+		);
 	}
 
 	/**

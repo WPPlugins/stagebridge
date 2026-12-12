@@ -1,18 +1,27 @@
 === StageBridge ===
 Contributors: emunot
-Tags: staging, deployment, sync, rollback, backup
+Tags: staging, clone, backup, rollback, deployment
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.0.1
+Stable tag: 2.1.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Private staging on your own server. Review every change before it goes live, undo a pull, and keep full backups. Nothing leaves your server.
+Free staging site on your own server. Review every change, pull it into live and undo it. Works on shared hosting. No SSH, no account.
 
 == Description ==
 
-StageBridge creates a private staging copy of your site on your own server. It never sends your data to an outside service, and it works on ordinary shared hosting with no SSH. Make your changes on staging, then pull them into live. Before anything is written, you see every addition, change, deletion and conflict, and you choose what goes. Every pull can be undone, plugin and theme updates included, and full backups of the whole site can be made, restored or downloaded. On staging, payments, email and outside connections are switched off, so it can never act as your live site. Elementor and Polylang are supported.
+StageBridge makes a staging site for WordPress: a private copy of your site where you can test plugin updates, a new design or new content without touching the live site. When you are happy, you pull the changes into live. This is what other tools call "push staging to live", and in StageBridge it is free.
+
+* **Free from start to finish.** Create staging, pull changes into live, undo and full backups are all in this free plugin. Nothing is locked.
+* **You see every change first.** Before anything is written, StageBridge lists every addition, change, deletion and conflict. You tick what goes.
+* **Every pull can be undone.** Plugin and theme updates included.
+* **Nothing leaves your server.** No account, no cloud, no outside service. Staging lives next to your live site.
+* **Made for shared hosting.** No SSH and no command line. It works inside a 30 second time limit and 128 MB of memory.
+* **Safe by default.** On staging, payments, email and outside connections are switched off, so it can never act as your live site.
+
+Elementor and Polylang are supported, and StageBridge is tested with WooCommerce, Yoast SEO, Rank Math and Astra.
 
 Read the full user guide at [emunot.com/stagebridge](https://emunot.com/stagebridge/).
 
@@ -64,6 +73,14 @@ StageBridge works in short browser requests. Each request stays inside a time an
 * A plugin or theme moves with its settings and whether it is switched on, so setup done on staging is not repeated on live. Tables that hold live data, such as orders and form entries, are never overwritten.
 * It never sends your data to an outside service. The only requests StageBridge makes go between your live site and your staging site, on the same server.
 
+= StageBridge Pro =
+
+StageBridge Pro is a separate, paid add-on. Everything described above is in this free plugin, which has no locked features, no trial and no licence checks, and keeps working on its own. Pro adds:
+
+* Premium plugin and theme updates on staging. Staging lists the updates your live site is offered through its own licences, and live downloads them, so you can test a new version on staging before it reaches live. Staging never contacts the plugin's maker.
+* A copy of the whole old folder, kept on live, before any plugin or theme on staging is updated or replaced, with Undo that puts the folder back.
+* Elementor Pro Theme Builder templates in pulls and pushes: headers, footers, single and archive templates, popups and loop items, with their display conditions. Undo puts them back.
+
 == Installation ==
 
 1. Install StageBridge from the Plugins screen, or upload the stagebridge folder to wp-content/plugins.
@@ -75,6 +92,22 @@ The [StageBridge user guide](https://emunot.com/stagebridge/) walks through ever
 Only administrators who have both the manage_options and the unfiltered_html capabilities can use StageBridge. On a multisite network that means super administrators.
 
 == Frequently Asked Questions ==
+
+= How do I make a staging site for WordPress? =
+
+Install StageBridge, open StageBridge in the admin menu and choose to create a staging site. StageBridge checks your server first, then copies your site into a subfolder or onto a subdomain of the same server. You do not need to create a database by hand in the usual case.
+
+= Is pushing staging to live really free? =
+
+Yes. StageBridge calls it a pull: you pull your staging changes into live. It is part of this free plugin, together with the review, Undo and full backups. There is no limit on how often you use it.
+
+= Can I test plugin and theme updates before they reach my live site? =
+
+Yes. Update on staging, check that the site still works, then pull the update into live. If something is wrong after the pull, undo it from History. Updates for paid plugins that need a licence on staging are the one case that needs StageBridge Pro.
+
+= Does it work on cheap shared hosting? =
+
+Yes, it was built for it. StageBridge needs PHP 7.4 or newer, WordPress 6.5 or newer, enough disk space for a copy of the site, and permission for WordPress to write files. It needs no SSH. Staging is made on the same hosting account as the live site.
 
 = Does StageBridge send any data to an outside service? =
 
@@ -141,6 +174,10 @@ User accounts are not synchronized by push or pull. A new staging site starts as
 
 The free Elementor plugin is supported for page designs, templates and the global kit. Data of Elementor Pro and other builders is left untouched and listed in the review.
 
+= Is there a paid version? =
+
+The free plugin is complete. Nothing in it is locked, there is no trial, and it has no licence checks. StageBridge Pro is a separate, paid add-on for premium plugin and theme updates on staging, Undo of updates made on staging, and Elementor Pro Theme Builder templates. The StageBridge Pro part of the description says more. Please send questions about Pro to support@emunot.com, because the support forum here is for the free plugin only.
+
 = Does it work with multilingual sites? =
 
 Sites with Polylang work. Posts, pages, categories, tags, menus and the front page settings are compared in every language, whatever language is chosen in the admin. A post, page, category or tag that a pull or push creates or changes keeps its language and its translation links, and Undo puts them back as they were, apart from the cases under known limits. Polylang's synchronization is paused while StageBridge writes, so a pull or push does not change the date or other fields of a translation it did not choose. Polylang Pro's synchronized posts are the exception. Translated media (images and other attachments) still arrive in Polylang's default language without their translation links, so set those on the destination after the pull. WPML is not supported yet.
@@ -190,6 +227,16 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 
 == Changelog ==
 
+= 2.1.0 =
+* Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
+* Fix: Undo of a pull that brought a post back from the trash now puts back the date the post was last modified. Comments added to the post while it was back keep their own status.
+* Fix: when an Undo stopped part way and was run again, a post, draft or translation it had already moved to the trash is now recognised as its own work. A post that a person trashed or changed in between is no longer counted as part of the Undo.
+* Fix: a draft or pending post that was never given a date keeps that empty date when StageBridge moves it to the trash, so it is not dated by the move.
+* Fix: a post's categories and tags are read as stored. A plugin that changes the lists WordPress shows, such as a language plugin, can no longer make StageBridge see a change that is not there.
+* Fix: Elementor's own newer template kinds, such as its flexbox, grid, div block and form templates, are listed in the review as Elementor templates that stay as they are on each site, not as Elementor Pro templates.
+* Checks read the categories and tags of posts in one query for a whole batch, and none for pages, so large sites are checked faster.
+* For add-on developers: module contract stays at 1.4.1. An adapter that implements ComparesRemoved itself must now also provide removed_in_use(). Adapters built on Community's post classes need no change.
+
 = 2.0.1 =
 * Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
 * Security: staging's block on outgoing requests now checks every address exactly as WordPress will send it, so an unusually written address can no longer pass it.
@@ -221,6 +268,9 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Reconnect staging finds staging again after your site moves to another server.
 
 == Upgrade Notice ==
+
+= 2.1.0 =
+Undo and review fixes, recommended for everyone on 2.0. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 
 = 2.0.1 =
 Security and data fixes, recommended for everyone on 2.0.0. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.

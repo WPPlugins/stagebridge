@@ -495,7 +495,7 @@ final class Executor {
 			if ( null !== $removed ) {
 				// Written onto what the destination keeps in its trash: the copy kept is of it as it is there,
 				// so Undo puts back its content and its trash, not only the trash (O20-1, CheckpointEntry::removed()).
-				$item->result['checkpoint_fingerprint'] = Fingerprint::of( $removed );
+				$item->result['checkpoint_fingerprint'] = Fingerprint::of( KeptRemoved::comparable( $removed ) );
 				$item->result['removed']                = true;
 				if ( ! $this->capture( $item, $destination, $destination_key, $removed ) ) {
 					return;

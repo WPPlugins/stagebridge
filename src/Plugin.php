@@ -37,7 +37,7 @@ final class Plugin {
 	/**
 	 * Plugin version. Keep in sync with the stagebridge.php header.
 	 */
-	public const VERSION = '2.0.1';
+	public const VERSION = '2.1.0';
 
 	/**
 	 * Daily recovery retention event.
@@ -100,6 +100,8 @@ final class Plugin {
 			add_action( 'admin_post_stagebridge_retry_package_switch', array( \StageBridge\Files\SwitchRecovery::class, 'retry' ) );
 			add_action( 'admin_notices', array( \StageBridge\Files\SwitchRecovery::class, 'admin_notice' ) );
 			add_action( 'init', array( \StageBridge\Elementor\AfterChanges::class, 'pending' ), 1 );
+			// A change of a post's terms drops what PostRecords kept of them, in every request.
+			\StageBridge\WordPress\PostCaches::watch();
 			add_action( 'plugins_loaded', array( self::$instance, 'boot' ) );
 		}
 

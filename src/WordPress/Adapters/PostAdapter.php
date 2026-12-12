@@ -271,14 +271,16 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers {
 	}
 
 	/**
-	 * Local keys of the other members of its translation group here, those in the trash included.
+	 * Local keys of the other members of its translation group here, those in the trash included, also of a
+	 * post in the trash itself.
 	 *
 	 * @param string $local_key Local key.
 	 * @return list<string>
 	 */
 	public function group_member_keys( string $local_key ): array {
 		$languages = $this->site->languages();
-		$found     = $this->load( $local_key );
+		// In the trash too: a retried Undo compares the group of the post it trashed (Rollback::removed_as_reviewed()).
+		$found = $this->load( $local_key ) ?? ( $this->kept_removed( $local_key ) ? $this->post( $local_key ) : null );
 		return null === $languages || null === $found ? array() : array_map( 'strval', $languages->group_member_ids( (int) $found->ID, false ) );
 	}
 

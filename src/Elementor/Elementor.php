@@ -62,9 +62,35 @@ final class Elementor {
 	public const GENERATED_META = array( '_elementor_css', '_elementor_element_cache' );
 
 	/**
-	 * Library template types of the free plugin. Every other type except kits belongs to Elementor Pro.
+	 * Library template types of the free plugin that Community carries.
+	 *
+	 * Kits are carried on their own. Elementor Pro's types are PRO_TEMPLATE_TYPES.
+	 * Elementor itself registers other library types too (its atomic templates
+	 * such as e-div-block, e-flexbox, e-grid and e-form, and a not-supported
+	 * fallback), which Community does not carry either.
 	 */
 	public const FREE_TEMPLATE_TYPES = array( 'page', 'section', 'container' );
+
+	/**
+	 * Library template types Elementor Pro registers (checked against Elementor Pro 4.4.2).
+	 *
+	 * Used only to name them in the review. Community never carries them.
+	 */
+	public const PRO_TEMPLATE_TYPES = array(
+		'header',
+		'footer',
+		'single',
+		'single-post',
+		'single-page',
+		'product',
+		'archive',
+		'search-results',
+		'product-archive',
+		'error-404',
+		'popup',
+		'loop-item',
+		'widget',
+	);
 
 	/**
 	 * Template type of a kit.
