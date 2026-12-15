@@ -335,7 +335,17 @@ final class StagingService {
 						}
 					);
 				} else {
-					( new Remover( $this->live, $this->wpdb, $this->schema, $this->clock, $this->box, $this->pairs ) )->run( $job, $budget );
+					( new Remover(
+						$this->live,
+						$this->wpdb,
+						$this->schema,
+						$this->clock,
+						$this->box,
+						$this->pairs,
+						function (): array {
+							return $this->busy( 0 );
+						}
+					) )->run( $job, $budget );
 				}
 				unset( $job->metrics['waiting'] );
 			} catch ( IncompleteWork $e ) {

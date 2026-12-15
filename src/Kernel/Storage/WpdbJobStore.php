@@ -15,6 +15,7 @@ use StageBridge\Kernel\Contracts\JobStore;
 use StageBridge\Kernel\Contracts\PagesRunnableItems;
 use StageBridge\Kernel\Contracts\ResumesPlanning;
 use StageBridge\Kernel\Jobs\Job;
+use StageBridge\Kernel\Jobs\JobEnds;
 use StageBridge\Kernel\Jobs\JobItem;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Recovery\CheckpointEntry;
@@ -256,6 +257,28 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	}
 
 	/**
+	 * IDs of every job of some types (and statuses), oldest first, read along an index without loading a row.
+	 *
+	 * Not part of the JobStore contract: the same filter as latest(), with no limit.
+	 *
+	 * @param string[] $job_types Job types.
+	 * @param string[] $statuses  Statuses, every status when empty.
+	 * @return list<int>
+	 */
+	public function ids( array $job_types, array $statuses = array() ): array {
+		if ( array() === $job_types ) {
+			return array();
+		}
+		$wpdb  = $this->wpdb;
+		$where = $this->latest_where( $job_types, $statuses, 0 );
+
+		$ids = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live job state, never cached; the optional status filter adds only placeholders, and every value is a prepare() argument; IN() is kept for the job lookup index, which FIND_IN_SET cannot use.
+			$wpdb->prepare( 'SELECT id FROM %i' . $where[0] . ' ORDER BY id', ...array_merge( array( $this->jobs_table ), $where[1] ) ) // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- The optional status filter adds only placeholders, and every value is a prepare() argument; IN() is kept for the job lookup index, which FIND_IN_SET cannot use.
+		);
+		return array_map( 'intval', $ids );
+	}
+
+	/**
 	 * The WHERE clause of latest() and exists(): placeholders only, so no SQL is assembled from the lists.
 	 *
 	 * @param string[] $job_types Job types.
@@ -353,6 +376,8 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		if ( array_key_exists( '_pack_attempt', $job->cursor ) ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'A packed job must be saved under its current request guard.', 'stagebridge' ) : 'A packed job must be saved under its current request guard.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the caller.
 		}
+		// A job that ended: what the listener adds is part of this write.
+		JobEnds::ending( $job );
 
 		$wpdb = $this->wpdb;
 		$sets = array();
@@ -389,6 +414,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 				return false;
 			}
 			return 0;
+		}
+		if ( false !== $result ) {
+			JobEnds::ended( $job );
 		}
 		return $result;
 	}
@@ -820,7 +848,8 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 					continue;
 				}
 				$actions = CheckpointEntry::actions( null !== $reference );
-				if ( ! isset( $actions[ $row['item_action'] ] ) ) {
+				if ( ! isset( $actions[ $row['item_action'] ] ) || ( null === $reference && ! empty( $result[ CheckpointEntry::ALREADY_SAME ] ) ) ) {
+					// Already the same: put there by something else, so it has no undo (CheckpointEntry::of()).
 					continue;
 				}
 				yield array(

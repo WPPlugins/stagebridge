@@ -11,13 +11,15 @@ defined( 'ABSPATH' ) || exit;
 
 /**
  * Carries a translated message and the HTTP status the REST routes answer with:
- * 400 for invalid input, 404 for something that does not exist, 409 when
- * the job or pair is not in a state that allows the request and 503 when a
- * brief database problem stopped it and the same request can be tried again.
+ * 400 for invalid input, 403 when the current user may not do this, 404 for
+ * something that does not exist, 409 when the job or pair is not in a state
+ * that allows the request and 503 when a brief database problem stopped it
+ * and the same request can be tried again.
  */
 final class Refusal extends \RuntimeException {
 
 	public const INVALID   = 400;
+	public const FORBIDDEN = 403;
 	public const NOT_FOUND = 404;
 	public const CONFLICT  = 409;
 	public const RETRY     = 503;

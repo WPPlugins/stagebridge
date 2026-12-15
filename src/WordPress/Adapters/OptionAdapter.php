@@ -40,7 +40,7 @@ defined( 'ABSPATH' ) || exit;
  * Polylang create translations of that category for its other languages by
  * itself: those exist only on the destination and are preserved.
  */
-final class OptionAdapter implements ResourceAdapter, RewritesPending {
+final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
 
 	/**
 	 * Last operation applied per option.
@@ -147,6 +147,20 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending {
 			throw new \RuntimeException( sprintf( 'No portable option %s.', $local_key ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 		return $payload;
+	}
+
+	/**
+	 * The option a create of this one would write: apply() writes over one that exists (D2).
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return array{key: string, fingerprint: string|null}|null
+	 */
+	public function create_target( array $payload ): ?array {
+		$name = (string) ( $payload['name'] ?? '' );
+		return ! $this->site->policy()->is_portable_option( $name ) || ! $this->exists( $name ) ? null : array(
+			'key'         => $name,
+			'fingerprint' => $this->fingerprint( $name ),
+		);
 	}
 
 	/**

@@ -34,6 +34,11 @@ final class Installer {
 	public const VERSION_OPTION = 'stagebridge_db_version';
 
 	/**
+	 * Schema version from which a background grant lives in its job's row instead of an option.
+	 */
+	private const GRANTS_IN_JOBS = 10;
+
+	/**
 	 * Every fixed option StageBridge 2.0 writes. Uninstall deletes exactly these and DYNAMIC_OPTIONS.
 	 */
 	public const OPTIONS = array(
@@ -83,13 +88,19 @@ final class Installer {
 		\StageBridge\Staging\StagingLocation::OPTION,
 		// When staging was reconnected after a server move: dates and which details changed, never a secret or a folder.
 		\StageBridge\Staging\Reconnect\ReconnectLog::OPTION,
+		// Set while any job may run in the background with the tab closed.
+		\StageBridge\Contracts\BackgroundJobs::ANY_OPTION,
 	);
 
 	/**
 	 * Option names 2.0 writes with a variable part: prefix => regular expression of the rest.
 	 *
 	 * Uninstall deletes a row only when its whole name has this shape, so StageBridge 1.x
-	 * options (stagebridge_staging_slug and the like) and other plugins' options stay.
+	 * options (stagebridge_staging_slug and the like) and other plugins' options stay. The one
+	 * exception is the old grant prefix: every name the database takes to start with it goes
+	 * (remove_old_grants()). A grant was an option only before schema version 10, so the options
+	 * API added any such name since: a spelling the database matches to a grant name, or a name
+	 * longer than option_name that the database cut short, maybe ending in spaces.
 	 */
 	public const DYNAMIC_OPTIONS = array(
 		PersonChanges::SAVING_PREFIX                     => '[0-9a-f]{12}',
@@ -103,6 +114,8 @@ final class Installer {
 		'_transient_timeout_' . \StageBridge\Staging\StagingLogin::RATE_TRANSIENT => '[0-9]+',
 		'_transient_' . \StageBridge\Staging\StagingService::PROBE_PREFIX => '[0-9]+_[0-9a-f]{16}',
 		'_transient_timeout_' . \StageBridge\Staging\StagingService::PROBE_PREFIX => '[0-9]+_[0-9a-f]{16}',
+		// A person's permission for one job to run in the background, by job ID, before schema version 10.
+		\StageBridge\Deploy\GrantGuard::PREFIX           => '[0-9]+',
 	);
 
 	/**
@@ -159,7 +172,8 @@ final class Installer {
 		global $wpdb;
 		Schema::drop_legacy_unique( $wpdb, $this->schema->table( 'resources' ) );
 
-		if ( false === get_option( self::VERSION_OPTION ) ) {
+		$installed = get_option( self::VERSION_OPTION );
+		if ( false === $installed ) {
 			// A fresh install has no loose restore points or checkpoints; an upgrade keeps both
 			// gates pending for their resets. Each family saves only its own key of the shared option.
 			\StageBridge\Recovery\StorageReset::install_fresh();
@@ -168,7 +182,46 @@ final class Installer {
 			// Jobs created from now on were planned by this code, even before anyone opens History.
 			\StageBridge\Recovery\CheckpointReset::mark_upgrade( time() );
 		}
+		if ( false === $installed || (int) $installed < self::GRANTS_IN_JOBS ) {
+			// Grants from before this version are not carried over: their jobs wait until a person allows them again.
+			self::remove_old_grants( $wpdb );
+			// A site that went back to schema 9 and forward again keeps the column, since dbDelta never drops one.
+			$wpdb->query( $wpdb->prepare( 'UPDATE %i SET background = NULL WHERE background IS NOT NULL', $this->schema->table( 'jobs' ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Grants a downgrade left in the jobs table.
+			$this->settle_any( $wpdb );
+		}
 		update_option( self::VERSION_OPTION, Schema::VERSION, true );
+	}
+
+	/**
+	 * Remove every row the database takes to start with the old grant prefix, each by its stored name: where
+	 * background grants were kept before schema version 10. delete_option() trims a name, and one the database
+	 * cut short to the column can end in white space, so each row goes by the name it is stored under.
+	 *
+	 * @param \wpdb $wpdb Database of this site.
+	 */
+	private static function remove_old_grants( \wpdb $wpdb ): void {
+		$names = $wpdb->get_col( $wpdb->prepare( 'SELECT option_name FROM %i WHERE option_name LIKE %s', $wpdb->options, $wpdb->esc_like( \StageBridge\Deploy\GrantGuard::PREFIX ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Rows under the old grant prefix.
+		foreach ( $names as $name ) {
+			$name = (string) $name;
+			$wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE option_name = %s', $wpdb->options, $name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- One row under the old grant prefix, by its stored name.
+			wp_cache_delete( $name, 'options' );
+		}
+		if ( array() !== $names ) {
+			wp_cache_delete( 'alloptions', 'options' );
+			wp_cache_delete( 'notoptions', 'options' );
+		}
+	}
+
+	/**
+	 * The option that says a grant is open, set from the jobs table once the old grants are gone.
+	 *
+	 * @param \wpdb $wpdb Database of this site.
+	 */
+	private function settle_any( \wpdb $wpdb ): void {
+		$held = $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE background IS NOT NULL LIMIT 1', $this->schema->table( 'jobs' ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Whether any job holds a grant, through its index.
+		if ( null === $held ) {
+			update_option( \StageBridge\Contracts\BackgroundJobs::ANY_OPTION, '0', true );
+		}
 	}
 
 	/**
@@ -190,11 +243,17 @@ final class Installer {
 		}
 		// Markers, nonces, creation and login records left by interrupted work. Never 1.x or other plugins' options.
 		foreach ( self::DYNAMIC_OPTIONS as $prefix => $rest ) {
+			if ( \StageBridge\Deploy\GrantGuard::PREFIX === $prefix ) {
+				// Grants were options only before schema version 10: every row left under the prefix goes.
+				self::remove_old_grants( $wpdb );
+				continue;
+			}
 			$names = $wpdb->get_col( $wpdb->prepare( 'SELECT option_name FROM %i WHERE option_name LIKE %s', $wpdb->options, $wpdb->esc_like( $prefix ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Find 2.0's own dynamic option names.
 			foreach ( $names as $name ) {
-				if ( 1 === preg_match( '/^' . preg_quote( $prefix, '/' ) . $rest . '$/D', (string) $name ) ) {
+				$name = (string) $name;
+				if ( 1 === preg_match( '/^' . preg_quote( $prefix, '/' ) . $rest . '$/D', $name ) ) {
 					// The API removes cached values along with the row.
-					delete_option( (string) $name );
+					delete_option( $name );
 				}
 			}
 		}

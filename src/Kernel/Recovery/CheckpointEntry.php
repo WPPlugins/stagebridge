@@ -46,6 +46,13 @@ final class CheckpointEntry {
 	public const KEEP_RESOLUTIONS = array( Resolution::KEEP_DESTINATION, Resolution::PRESERVE_DESTINATION );
 
 	/**
+	 * Result flag of an item the destination already held as reviewed because something else put it there
+	 * (an outside updater changed a plugin file to the source version after the check). StageBridge wrote
+	 * nothing, so undo never touches it.
+	 */
+	public const ALREADY_SAME = 'already_same';
+
+	/**
 	 * Deployment item.
 	 *
 	 * @var JobItem
@@ -87,6 +94,10 @@ final class CheckpointEntry {
 			return new self( $item, Rollback::REOPEN );
 		}
 		$copied = isset( $item->result['recovery_ref'] ) && is_string( $item->result['recovery_ref'] );
+		if ( ! $copied && ! empty( $item->result[ self::ALREADY_SAME ] ) ) {
+			// Put there by something else, not by this deployment: undo leaves it as it is.
+			return null;
+		}
 		if ( ! $copied && Action::DELETE === $item->action && isset( $item->plan['follows_owner'] ) ) {
 			// An overlay removed with its owner whose copy was not needed (it was already absent): it comes back with the owner.
 			return new self( $item, Rollback::RECREATE );

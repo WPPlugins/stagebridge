@@ -7,6 +7,7 @@
 
 namespace StageBridge\Admin;
 
+use StageBridge\Deploy\BackgroundJobs;
 use StageBridge\Deploy\DeploymentService;
 use StageBridge\Deploy\SyncScope;
 use StageBridge\Kernel\Jobs\Job;
@@ -217,6 +218,8 @@ final class Admin {
 				'backgroundMoved'      => __( 'Staging changed since this check.', 'stagebridge' ),
 				'backgroundFallback'   => __( 'The background check did not answer, so Home is looking for changes in your browser instead.', 'stagebridge' ),
 				'working'              => __( 'Keep this tab open. If it closes, the job pauses and picks up where it left off.', 'stagebridge' ),
+				// A job a person allowed to run in the background goes on when the tab closes.
+				'workingBackground'    => __( 'You can close this tab. The job keeps running on the server, and StageBridge shows a notice when it ends.', 'stagebridge' ),
 				'waiting'              => __( 'Another request is still working on this job. Waiting for it to finish.', 'stagebridge' ),
 				'done'                 => __( 'Finished.', 'stagebridge' ),
 				'partial'              => __( 'Finished, but some items failed or were left as they were.', 'stagebridge' ),
@@ -511,6 +514,24 @@ final class Admin {
 	 */
 	public static function context( string $what ): string {
 		return '' === $what ? '' : '<span class="screen-reader-text">: ' . esc_html( $what ) . '</span>';
+	}
+
+	/**
+	 * Whether a pull, push or other job ran in the background, as History and Home say it, or empty when it never did.
+	 *
+	 * Read from what the job noted when it ended: how many steps ran in the background, and where its last one ran.
+	 *
+	 * @param Job $job Job.
+	 */
+	public static function background_text( Job $job ): string {
+		$steps = $job->metrics[ BackgroundJobs::METRIC_STEPS ] ?? 0;
+		if ( ! is_numeric( $steps ) || (int) $steps < 1 ) {
+			return '';
+		}
+		if ( 'background' === ( $job->metrics[ BackgroundJobs::METRIC_ENDED_BY ] ?? '' ) ) {
+			return __( 'Ran in the background', 'stagebridge' );
+		}
+		return __( 'Ran partly in the background', 'stagebridge' );
 	}
 
 	/**

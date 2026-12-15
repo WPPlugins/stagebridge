@@ -9,6 +9,7 @@ namespace StageBridge\Staging;
 
 use StageBridge\Database\Schema;
 use StageBridge\Files\UnsafePath;
+use StageBridge\Staging\Database\DatabaseDetector;
 use StageBridge\Staging\Database\DbError;
 use StageBridge\Staging\Database\SchemaGuard;
 use StageBridge\Files\WpFilesystem;
@@ -32,7 +33,8 @@ defined( 'ABSPATH' ) || exit;
  * The folder is only emptied when its marker names this pair, symlinks are
  * unlinked and never followed, and a folder that existed before
  * provisioning is kept. Only tables carrying the staging prefix are dropped,
- * never one that could be live's; the database itself is never dropped. The
+ * never one that could be live's, another staging site's or another
+ * install's under a longer prefix; the database itself is never dropped. The
  * pair goes last, so a removal that stops keeps the pair for a person to
  * look at. Every phase can run again.
  */
@@ -101,6 +103,13 @@ final class Remover {
 	private $pairs;
 
 	/**
+	 * Folders and table keys of staging sites and unfinished staging jobs.
+	 *
+	 * @var callable(): list<string>
+	 */
+	private $busy;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param LiveEnvironment $live   Live site.
@@ -109,14 +118,17 @@ final class Remover {
 	 * @param Clock           $clock  Clock.
 	 * @param SecretBox       $box    Credential box.
 	 * @param PairStore       $pairs  Live pairs.
+	 * @param callable        $busy   Returns the folders and table keys of staging sites and unfinished staging jobs, read when the tables are dropped.
+	 * @phpstan-param callable(): list<string> $busy
 	 */
-	public function __construct( LiveEnvironment $live, \wpdb $wpdb, Schema $schema, Clock $clock, SecretBox $box, PairStore $pairs ) {
+	public function __construct( LiveEnvironment $live, \wpdb $wpdb, Schema $schema, Clock $clock, SecretBox $box, PairStore $pairs, callable $busy ) {
 		$this->live   = $live;
 		$this->wpdb   = $wpdb;
 		$this->schema = $schema;
 		$this->clock  = $clock;
 		$this->box    = $box;
 		$this->pairs  = $pairs;
+		$this->busy   = $busy;
 	}
 
 	/**
@@ -332,7 +344,13 @@ final class Remover {
 	}
 
 	/**
-	 * Drop every table with the staging prefix in the staging database.
+	 * Drop the tables of this staging site in the staging database.
+	 *
+	 * These are the tables with the staging prefix, except those under a longer prefix that belongs
+	 * to someone else: another staging site or unfinished staging job in the same database whose
+	 * prefix starts with the staging prefix, or another install whose options and posts tables are
+	 * both there (the staging prefix plus more letters plus "options" and "posts"). The list
+	 * is read again on every run, so a removal that stopped half way finishes the same tables.
 	 *
 	 * @param Job           $job    Job.
 	 * @param StagingTarget $target Staging site.
@@ -355,12 +373,13 @@ final class Remover {
 		$checks = (string) $db->get_var( 'SELECT @@SESSION.foreign_key_checks' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging session setting.
 		try {
 			$db->query( 'SET SESSION foreign_key_checks = 0' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging session setting, put back below.
-			$tables = $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $target->prefix() ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+			$tables = array_map( 'strval', (array) $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $target->prefix() ) . '%' ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+			$others = $this->others( $target, $tables );
 			foreach ( $tables as $table ) {
-				if ( ! $target->owns_table( (string) $table, $this->live->table_prefix() ) ) {
+				if ( ! $target->owns_table( $table, $this->live->table_prefix() ) || self::under( $table, $others ) ) {
 					continue;
 				}
-				SchemaGuard::check( $target, $db, $this->wpdb, $this->live->table_prefix(), (string) $table );
+				SchemaGuard::check( $target, $db, $this->wpdb, $this->live->table_prefix(), $table );
 				if ( false === $db->query( $db->prepare( 'DROP TABLE IF EXISTS %i', $table ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Drops a staging table, checked above.
 					$error  = DbError::of( $db );
 					$detail = (string) $table;
@@ -383,6 +402,50 @@ final class Remover {
 		}
 		$budget->done();
 		return true;
+	}
+
+	/**
+	 * Longer prefixes under the staging prefix whose tables belong to someone else.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 * @param string[]      $tables Tables with the staging prefix.
+	 * @return list<string>
+	 */
+	private function others( StagingTarget $target, array $tables ): array {
+		$prefix = $target->prefix();
+		$others = array();
+		foreach ( DatabaseDetector::overlapping_prefixes( ( $this->busy )(), $target->db_host(), $target->db_name(), $prefix ) as $other ) {
+			if ( strlen( $other ) > strlen( $prefix ) ) {
+				$others[] = $other;
+			}
+		}
+		$names = array_fill_keys( array_map( 'strtolower', $tables ), true );
+		foreach ( $tables as $table ) {
+			// Another install: the staging prefix, at least one more letter, then both "options" and
+			// "posts". A plugin table that only ends in "options" is staging's own.
+			if ( strlen( $table ) > strlen( $prefix . 'options' ) && 0 === stripos( $table, $prefix ) && 'options' === strtolower( substr( $table, -7 ) ) ) {
+				$install = substr( $table, 0, -7 );
+				if ( isset( $names[ strtolower( $install . 'posts' ) ] ) ) {
+					$others[] = $install;
+				}
+			}
+		}
+		return $others;
+	}
+
+	/**
+	 * Whether a table name starts with one of some prefixes, without regard to case.
+	 *
+	 * @param string   $table    Table name.
+	 * @param string[] $prefixes Prefixes.
+	 */
+	private static function under( string $table, array $prefixes ): bool {
+		foreach ( $prefixes as $prefix ) {
+			if ( 0 === stripos( $table, $prefix ) ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**

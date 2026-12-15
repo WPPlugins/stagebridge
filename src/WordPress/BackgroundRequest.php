@@ -13,8 +13,9 @@ defined( 'ABSPATH' ) || exit;
  * Tells background work apart from a person's save: the Heartbeat (which
  * also carries autosaves), the post lock release, Action Scheduler's async
  * queue runner (an admin-ajax loopback sent with the admin's cookies when an
- * admin page shuts down), and the rest of any request in which Action
- * Scheduler started a scheduled action, whichever runner started it.
+ * admin page shuts down), the rest of any request in which Action
+ * Scheduler started a scheduled action, whichever runner started it, and the
+ * rest of a request in which StageBridge's background runner continues a job.
  *
  * Once a scheduled action starts, the request is background until it ends,
  * so a missed end hook (an ignored or invalid action) can never leave it
@@ -71,6 +72,21 @@ final class BackgroundRequest {
 	 * @var bool
 	 */
 	private static $scheduled = false;
+
+	/**
+	 * Whether StageBridge's background runner continues a job in this request.
+	 *
+	 * @var bool
+	 */
+	private static $runner = false;
+
+	/**
+	 * The background runner continues a job in this request: the rest of it is background work, even once
+	 * the approver is set as the current user. Set before that, never cleared until the request ends.
+	 */
+	public static function runner(): void {
+		self::$runner = true;
+	}
 
 	/**
 	 * Follow Action Scheduler's actions. Safe to call more than once.
@@ -180,6 +196,7 @@ final class BackgroundRequest {
 	 * Start afresh, as a new request would. For tests.
 	 */
 	public static function forget_request(): void {
+		self::$runner     = false;
 		self::$scheduled  = false;
 		self::$upgrading  = false;
 		self::$completing = 0;
@@ -238,7 +255,7 @@ final class BackgroundRequest {
 	 * Whether this request, right now, is background work.
 	 */
 	public static function now(): bool {
-		if ( self::$scheduled || self::own_rest_request() ) {
+		if ( self::$runner || self::$scheduled || self::own_rest_request() ) {
 			return true;
 		}
 		if ( ! wp_doing_ajax() ) {

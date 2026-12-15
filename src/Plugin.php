@@ -13,6 +13,8 @@ use StageBridge\Database\Installer;
 use StageBridge\Deploy\BackgroundCheck;
 use StageBridge\Deploy\DeploymentService;
 use StageBridge\Kernel\Contracts\Clock;
+use StageBridge\Kernel\Jobs\Job;
+use StageBridge\Kernel\Jobs\JobEnds;
 use StageBridge\Kernel\Leases\LeaseManager;
 use StageBridge\Kernel\Storage\WpdbJobStore;
 use StageBridge\Kernel\Storage\WpdbLeaseStore;
@@ -37,7 +39,7 @@ final class Plugin {
 	/**
 	 * Plugin version. Keep in sync with the stagebridge.php header.
 	 */
-	public const VERSION = '2.1.0';
+	public const VERSION = '2.2.0';
 
 	/**
 	 * Daily recovery retention event.
@@ -91,6 +93,9 @@ final class Plugin {
 	public static function bootstrap( string $file ): self {
 		if ( null === self::$instance ) {
 			self::$instance = new self( $file );
+			self::settle_background_on_job_end( self::$instance );
+			// Grants are written only with direct SQL: never through the options API, wp-admin/options.php included.
+			add_filter( 'pre_update_option', array( \StageBridge\Deploy\GrantGuard::class, 'keep' ), PHP_INT_MAX, 3 );
 
 			register_activation_hook( $file, array( self::class, 'activate' ) );
 			register_deactivation_hook( $file, array( self::class, 'deactivate' ) );
@@ -116,7 +121,7 @@ final class Plugin {
 	}
 
 	/**
-	 * Activation hook: install the schema.
+	 * Activation hook: install the schema, then stop every background grant again (stop_background_jobs()).
 	 */
 	public static function activate(): void {
 		global $wpdb;
@@ -124,14 +129,78 @@ final class Plugin {
 		$installer = Installer::for_wpdb( $wpdb );
 		// Activating a newer copy over an older schema is an upgrade; a reactivation is not.
 		$installer->install( $installer->upgrading() );
+		self::stop_background_jobs();
 	}
 
 	/**
-	 * Deactivation hook: stop the daily clean up. Tables, options and storage stay until uninstall.
+	 * Deactivation hook: stop the daily clean up, the background check and every job running in the background.
+	 * Tables, options and storage stay until uninstall.
 	 */
 	public static function deactivate(): void {
 		wp_clear_scheduled_hook( self::CLEANUP_HOOK );
 		BackgroundCheck::unschedule();
+		self::stop_background_jobs();
+	}
+
+	/**
+	 * Wherever a job ends (a step in a tab or in the background, a cancel or a failure), the job store's write
+	 * tells BackgroundJobs, which settles the job's grant at once. A site with no grant allowed or paused pays
+	 * one autoloaded option read per job end, and the service is built only when a grant may need it.
+	 *
+	 * @param Plugin $plugin Shared instance.
+	 */
+	private static function settle_background_on_job_end( Plugin $plugin ): void {
+		JobEnds::listen(
+			static function ( string $phase, Job $job ) use ( $plugin ): void {
+				if ( ! \StageBridge\Deploy\BackgroundJobs::may_settle( $job ) || ! $plugin->container->has( 'background_jobs' ) ) {
+					return;
+				}
+				try {
+					$background = $plugin->container->get( 'background_jobs' );
+					if ( ! $background instanceof \StageBridge\Deploy\BackgroundJobs ) {
+						return;
+					}
+					if ( JobEnds::ENDING === $phase ) {
+						$background->note_steps( $job );
+					} else {
+						$background->settle( $job );
+					}
+				} catch ( \Throwable $e ) {
+					// The job's end is written anyway; continue_job() and stop_all() remove a grant left behind.
+					\StageBridge\DebugLog::write( 'StageBridge could not settle the background permission of an ended job (' . get_class( $e ) . ').' );
+				}
+			}
+		);
+	}
+
+	/**
+	 * Stop every background grant that is allowed or paused, on deactivation and again on activation. The jobs
+	 * stay part done and carry on the next time someone opens StageBridge, as without a grant.
+	 *
+	 * Deactivation stops them so that no job runs on in the background while StageBridge is off. A grant lives in
+	 * its job's row in the jobs table, which wp-admin/options.php cannot reach, so nothing on that page lifts
+	 * the stop while StageBridge is off. Activation stops every grant again all the same, before any later
+	 * request runs: a defence for a grant a deactivation could not stop, or one written into the jobs table some
+	 * other way. Only a person allows a job again.
+	 *
+	 * Pro's background setting is still an option: while Pro or Community is off, options.php can turn
+	 * Background running back on. That only affects approvals made later, each by a person with both
+	 * capabilities, which then allow their job by themselves. It never steps a job on its own.
+	 */
+	private static function stop_background_jobs(): void {
+		$plugin = self::$instance;
+		if ( null === $plugin || ! $plugin->container->has( 'background_jobs' ) ) {
+			return;
+		}
+		try {
+			$jobs = $plugin->container->get( 'background_jobs' );
+			if ( $jobs instanceof \StageBridge\Contracts\BackgroundJobs ) {
+				$jobs->stop_all( 'deactivated' );
+			}
+		} catch ( \Throwable $e ) {
+			// Deactivation and activation never fail over this. Grants written before the failure stay stopped.
+			\StageBridge\DebugLog::write( 'StageBridge could not stop every background job (' . get_class( $e ) . ').' );
+		}
 	}
 
 	/**
@@ -353,6 +422,38 @@ final class Plugin {
 				return \StageBridge\Files\IncomingPackageStore::for_current_site( new \StageBridge\Staging\StagingInstalledPackages( $this->staging() ), $leases, $clock );
 			}
 		);
+		// Contract 1.5: a job a person approved may keep running with the tab closed.
+		$this->container->set(
+			'background_jobs',
+			function ( Container $container ): \StageBridge\Contracts\BackgroundJobs {
+				global $wpdb;
+				$jobs   = $container->get( 'kernel.job_store' );
+				$clock  = $container->get( 'kernel.clock' );
+				$leases = $container->get( 'kernel.leases' );
+				if ( ! $jobs instanceof WpdbJobStore || ! $clock instanceof Clock || ! $leases instanceof LeaseManager ) {
+					throw new \LogicException( 'The background_jobs service needs kernel.job_store, kernel.clock and kernel.leases.' );
+				}
+				// The same services, built on first use, that step a job for the browser.
+				$deployments = static function () use ( $container ): DeploymentService {
+					$deployments = $container->get( 'deployments' );
+					if ( ! $deployments instanceof DeploymentService ) {
+						throw new \LogicException( 'The deployments service must be a DeploymentService.' );
+					}
+					return $deployments;
+				};
+				$stepper     = new \StageBridge\Deploy\JobStepper(
+					function (): StagingService {
+						return $this->staging();
+					},
+					$deployments,
+					static function () use ( $deployments ): RecoveryService {
+						return RecoveryService::for_current_site( $deployments() );
+					},
+					$jobs
+				);
+				return new \StageBridge\Deploy\BackgroundJobs( $wpdb, $jobs, $clock, $leases, $stepper );
+			}
+		);
 	}
 
 	/**
@@ -374,7 +475,12 @@ final class Plugin {
 			return RecoveryService::for_current_site( $deployments() );
 		};
 
-		$controller = new Controller( $staging, $deployments, $recovery );
+		$background = function (): ?\StageBridge\Deploy\BackgroundJobs {
+			$jobs = $this->container->get( 'background_jobs' );
+			return $jobs instanceof \StageBridge\Deploy\BackgroundJobs ? $jobs : null;
+		};
+
+		$controller = new Controller( $staging, $deployments, $recovery, $background );
 		add_action(
 			'rest_api_init',
 			static function () use ( $controller ): void {

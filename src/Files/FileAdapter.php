@@ -336,11 +336,24 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 	 */
 	public function fingerprint( string $local_key ): ?string {
 		$path = $this->path_of( $local_key );
-		if ( null === $path ) {
+		return null === $path ? null : $this->fingerprint_at( $path );
+	}
+
+	/**
+	 * Live fingerprint of the file at a portable path, also when this site has no local key for it yet
+	 * (a long path it never recorded). Null when nothing readable is there, or the path is not this site's.
+	 *
+	 * @param string $path Portable path.
+	 * @throws IncompleteWork When hashing a large file needs another request.
+	 */
+	public function fingerprint_at( string $path ): ?string {
+		$file = $this->files->current( $path );
+		if ( null === $file ) {
 			return null;
 		}
-		$file = $this->files->current( $path );
-		return null === $file ? null : Fingerprint::of( self::payload( $path, $file['size'], $file['hash'] ) );
+		// Found here, so its local key (key_for()) names it on this site from now on, as a scan would.
+		$this->files->remember( $path );
+		return Fingerprint::of( self::payload( $path, $file['size'], $file['hash'] ) );
 	}
 
 	/**

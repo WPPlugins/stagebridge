@@ -24,7 +24,7 @@ defined( 'ABSPATH' ) || exit;
  * WordPress switches the theme. On a staging site reached through a scope,
  * only the theme options are written.
  */
-final class ThemeStateAdapter implements RestoredLast, \StageBridge\Kernel\Contracts\HeldWithPackage {
+final class ThemeStateAdapter implements RestoredLast, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
 
 	public const TYPE = 'theme_state';
 
@@ -140,6 +140,21 @@ final class ThemeStateAdapter implements RestoredLast, \StageBridge\Kernel\Contr
 			throw new \RuntimeException( 'No installed theme is active.' );
 		}
 		return $payload;
+	}
+
+	/**
+	 * The active theme, when an installed one is active here: the review saw none (D2).
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 * @return array{key: string, fingerprint: string|null}|null
+	 */
+	public function create_target( array $payload ): ?array {
+		// A selected theme whose folder is gone is no active theme, as for discover(): the switch repairs the site.
+		$found = $this->installed( $this->stylesheet() ) ? $this->fingerprint( self::KEY ) : null;
+		return null === $found ? null : array(
+			'key'         => self::KEY,
+			'fingerprint' => $found,
+		);
 	}
 
 	/**

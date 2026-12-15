@@ -43,10 +43,13 @@ final class ModuleRegistry {
 	 * "table.column"), and whether it owns those rows. A full restore clears the local key of a declared type's rows
 	 * whose object it removed (Recovery\RestoredIdentities), and a write never lands on what a stale key of a type
 	 * that owns its rows names (Kernel\Executor). Adapters built on WordPress\Adapters\PostRecords or TermRecords
-	 * declare it without a change (2026-12-08). 1.5 is taken by Pro 1.1's contracts (Community 2.1.0).
+	 * declare it without a change (2026-12-08). 1.5 is taken by Pro 1.1's contracts (Community 2.2.0).
+	 * 1.5 adds Contracts\BackgroundJobs (service background_jobs): a job a person approved may keep running with the
+	 * tab closed, through the stagebridge_background_runner filter and the stagebridge_job_approved and
+	 * stagebridge_background_changed actions (Daniel, 2026-12-08).
 	 * Modules written against 1.0, 1.1, 1.2, 1.3 or 1.4 are still accepted.
 	 */
-	public const CONTRACT_VERSION = '1.4.1';
+	public const CONTRACT_VERSION = '1.5.0';
 
 	public const ERROR_INVALID_ID            = 'invalid_id';
 	public const ERROR_DUPLICATE_ID          = 'duplicate_id';

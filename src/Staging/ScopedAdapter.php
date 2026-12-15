@@ -31,7 +31,7 @@ defined( 'ABSPATH' ) || exit;
  * Use wrap() so adapters keep the contracts the kernel looks for: the
  * plugin contract, telling person changes apart and being restored last.
  */
-class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved {
+class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
 
 	/**
 	 * Staging adapter.
@@ -406,6 +406,24 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 			throw new \LogicException( 'The staging adapter does not page its discovery.' );
 		}
 		return $this->inner;
+	}
+
+	/**
+	 * What the staging adapter finds where a create would write (ReadsCreateTarget), null when it does not say.
+	 *
+	 * @param array<string, mixed> $payload Portable payload of the source.
+	 * @return array{key: string, fingerprint: string|null}|null
+	 */
+	public function create_target( array $payload ): ?array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\ReadsCreateTarget ) {
+			return null;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $payload ): ?array {
+				return $inner->create_target( $payload );
+			}
+		);
 	}
 
 	/**

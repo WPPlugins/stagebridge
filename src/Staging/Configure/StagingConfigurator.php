@@ -8,6 +8,7 @@
 namespace StageBridge\Staging\Configure;
 
 use StageBridge\Database\Schema;
+use StageBridge\Deploy\BackgroundJobs;
 use StageBridge\Staging\Cloning\CopyPlan;
 use StageBridge\Files\Filesystem;
 use StageBridge\Files\NativeFilesystem;
@@ -183,6 +184,10 @@ final class StagingConfigurator {
 		$this->set_option( SafetyProfile::OPTION, serialize( $profile ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Stored the way update_option() stores arrays.
 		// Staging records who changes what from its creation on, so its record covers every change there. Live's record is not staging's.
 		$this->set_option( PersonChanges::OPTION, serialize( PersonChanges::fresh( 0 ) ), 'no' ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Stored the way update_option() stores arrays.
+		// A background permission names a live person and a live job, with a hash derived from their password: live's own.
+		// It lives in live's jobs table, which the copy never takes, and staging's own tables below start empty. Rows
+		// under the names grants had before schema version 10, and the option that says one is open, are removed.
+		$this->delete_background_permissions();
 		if ( null === $this->get_option( ProtectedStorage::SECRET_OPTION ) || $this->get_option( ProtectedStorage::SECRET_OPTION ) === $this->live_secret() ) {
 			// Staging names its private files with its own secret, never live's.
 			$this->set_option( ProtectedStorage::SECRET_OPTION, bin2hex( random_bytes( 32 ) ), 'no' );
@@ -328,6 +333,32 @@ final class StagingConfigurator {
 		if ( false === $done ) {
 			throw new StagingFailure( __( 'A staging setting could not be saved.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
 		}
+	}
+
+	/**
+	 * Remove rows the copy brought from live under the option names grants had before schema version 10, and set
+	 * the option that says a grant is open to '0'.
+	 *
+	 * @throws StagingFailure When one cannot be removed.
+	 */
+	private function delete_background_permissions(): void {
+		$db    = $this->db;
+		$table = $this->options_table();
+		$names = $db->get_col( $db->prepare( 'SELECT option_name FROM %i WHERE option_name LIKE %s OR option_name = %s', $table, $db->esc_like( BackgroundJobs::GRANT_PREFIX ) . '%', BackgroundJobs::ANY_OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
+		foreach ( $names as $name ) {
+			$name = (string) $name;
+			if ( BackgroundJobs::ANY_OPTION !== $name && 1 !== preg_match( '/^' . preg_quote( BackgroundJobs::GRANT_PREFIX, '/' ) . '[0-9]+$/D', $name ) ) {
+				continue;
+			}
+			if ( BackgroundJobs::ANY_OPTION === $name ) {
+				continue;
+			}
+			if ( false === $db->query( $db->prepare( 'DELETE FROM %i WHERE option_name = %s', $table, $name ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
+				throw new StagingFailure( __( 'A staging setting could not be saved.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+			}
+		}
+		// Staging holds no grant: an autoloaded '0', so its admin pages pay no query for it either.
+		$this->set_option( BackgroundJobs::ANY_OPTION, '0' );
 	}
 
 	/**

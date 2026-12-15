@@ -141,7 +141,7 @@ final class DatabaseDetector {
 			}
 			return $prefix;
 		}
-		return self::random_prefix();
+		return self::random_free( $db, $busy, $host, $name );
 	}
 
 	/**
@@ -198,7 +198,41 @@ final class DatabaseDetector {
 			}
 			return $prefix;
 		}
-		return self::random_prefix();
+		return self::random_free( $this->wpdb, $busy, $this->live->db_host(), $this->live->db_name(), $live_prefix );
+	}
+
+	/**
+	 * Table prefixes of other staging sites and unfinished staging jobs in a database that overlap a prefix.
+	 *
+	 * Two prefixes overlap when one starts with the other, so a table of one could be taken for a table
+	 * of the other. The prefix itself is left out. Letters are compared without case, since some
+	 * servers store table names in lower case.
+	 *
+	 * @param string[] $busy   Folders and table keys of staging sites and unfinished staging jobs.
+	 * @param string   $host   Database host as staging sites store it.
+	 * @param string   $name   Database name.
+	 * @param string   $prefix Table prefix.
+	 * @return list<string>
+	 */
+	public static function overlapping_prefixes( array $busy, string $host, string $name, string $prefix ): array {
+		$key   = strtolower( $host . '/' . $name . '/' );
+		$own   = strtolower( $prefix );
+		$found = array();
+		foreach ( $busy as $entry ) {
+			$entry = (string) $entry;
+			if ( 0 !== strpos( $entry, $key ) ) {
+				continue;
+			}
+			$other = substr( $entry, strlen( $key ) );
+			$lower = strtolower( $other );
+			if ( '' === $other || '' === $own || $lower === $own || false !== strpos( $other, '/' ) ) {
+				continue;
+			}
+			if ( 0 === strpos( $lower, $own ) || 0 === strpos( $own, $lower ) ) {
+				$found[] = $other;
+			}
+		}
+		return array_values( array_unique( $found ) );
 	}
 
 	/**
@@ -319,7 +353,8 @@ final class DatabaseDetector {
 	}
 
 	/**
-	 * Whether no table and no staging site uses a prefix in a database.
+	 * Whether no table and no staging site uses a prefix in a database, and no staging site uses a
+	 * prefix that starts with it or that it starts with.
 	 *
 	 * @param \wpdb    $db     Connection to the database.
 	 * @param string[] $busy   Folders and table keys of other staging sites.
@@ -331,7 +366,32 @@ final class DatabaseDetector {
 		if ( in_array( strtolower( $host . '/' . $name . '/' ) . $prefix, $busy, true ) ) {
 			return false;
 		}
+		if ( array() !== self::overlapping_prefixes( $busy, $host, $name, $prefix ) ) {
+			return false;
+		}
 		return array() === $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $prefix ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read every time.
+	}
+
+	/**
+	 * A random prefix that is free in a database, tried a few times, else one more random prefix.
+	 * Preflight then refuses a prefix that is still taken.
+	 *
+	 * @param \wpdb    $db          Connection to the database.
+	 * @param string[] $busy        Folders and table keys of other staging sites.
+	 * @param string   $host        Database host as staging sites store it.
+	 * @param string   $name        Database name.
+	 * @param string   $live_prefix Live table prefix when the database is live's, so the two never overlap.
+	 */
+	private static function random_free( \wpdb $db, array $busy, string $host, string $name, string $live_prefix = '' ): string {
+		$prefix = self::random_prefix();
+		for ( $try = 1; $try < 5; $try++ ) {
+			$overlaps_live = '' !== $live_prefix && ( 0 === strpos( $prefix, $live_prefix ) || 0 === strpos( $live_prefix, $prefix ) );
+			if ( ! $overlaps_live && self::free( $db, $busy, $host, $name, $prefix ) ) {
+				break;
+			}
+			$prefix = self::random_prefix();
+		}
+		return $prefix;
 	}
 
 	/**

@@ -829,6 +829,49 @@
 	// Jobs this page is driving now, so a second click never starts a second loop.
 	var running = {};
 
+	// Jobs this page drives that a person allowed to run in the background, from their last progress.
+	var granted = {};
+	var handoverHooked = false;
+
+	/**
+	 * The line under the progress. A job allowed to run in the background goes on when the tab closes; any
+	 * other job pauses until StageBridge is opened again.
+	 *
+	 * @param {number}      jobId Job ID.
+	 * @param {Object|null} job   Progress, if any.
+	 * @return {string} The line.
+	 */
+	function keepText( jobId, job ) {
+		var allowed = !! ( job && job.background && 'allowed' === job.background.state );
+		granted[ jobId ] = allowed;
+		if ( allowed && ! handoverHooked ) {
+			handoverHooked = true;
+			window.addEventListener( 'pagehide', handOver );
+		}
+		return allowed && strings.workingBackground ? strings.workingBackground : strings.working;
+	}
+
+	/**
+	 * As the tab closes, hand each job it drives with a background grant back to the server, so the background
+	 * goes on at once instead of after this tab's lease runs out. A beacon cannot set headers, so both nonces
+	 * go in its body.
+	 */
+	function handOver() {
+		if ( ! window.navigator || ! window.navigator.sendBeacon || ! window.FormData ) {
+			return;
+		}
+		Object.keys( granted ).forEach( function ( jobId ) {
+			if ( ! granted[ jobId ] || ! running[ jobId ] ) {
+				return;
+			}
+			var form = new window.FormData();
+			form.append( 'owner', owner );
+			form.append( '_wpnonce', config.restNonce );
+			form.append( config.nonceField, config.nonce );
+			window.navigator.sendBeacon( config.root + 'jobs/' + jobId + '/handover', form );
+		} );
+	}
+
 	function run( jobId, opts, initial ) {
 		opts = opts || {};
 		running[ jobId ] = true;
@@ -840,9 +883,9 @@
 			// The progress area says it quietly under the line. Without one, a notice does.
 			var keep = document.querySelector( '#stagebridge-progress .sb-progress-keep' );
 			if ( keep ) {
-				keep.textContent = strings.working;
+				keep.textContent = keepText( jobId, initial );
 			} else {
-				notice( strings.working, 'info' );
+				notice( keepText( jobId, initial ), 'info' );
 			}
 		}
 
@@ -863,6 +906,12 @@
 				// pull that just finished, and the check's own steps are not that job's.
 				if ( ! opts.quiet ) {
 					progress( job );
+					// The grant can start, stop or pause while the job runs.
+					var line = document.querySelector( '#stagebridge-progress .sb-progress-keep' );
+					var said = keepText( jobId, job );
+					if ( line && line.textContent !== said ) {
+						line.textContent = said;
+					}
 				}
 				if ( job.done || job.waiting_for_person || ( opts.planningOnly && 'planning' !== job.status ) ) {
 					return job;

@@ -95,6 +95,9 @@ final class Preflight {
 
 		if ( in_array( $target->root(), $busy, true ) || in_array( $target->tables_key(), $busy, true ) ) {
 			$report->add( 'concurrent', Check::FAIL, __( 'Another staging site or an unfinished staging job already uses this folder or these database tables.', 'stagebridge' ) );
+		} elseif ( array() !== DatabaseDetector::overlapping_prefixes( $busy, $target->db_host(), $target->db_name(), $target->prefix() ) ) {
+			// Removing one of the two staging sites must never be able to take the other one's tables.
+			$report->add( 'concurrent', Check::FAIL, __( 'Another staging site in this database uses a table prefix that starts with this prefix, or this prefix starts with its prefix. Choose a different table prefix.', 'stagebridge' ) );
 		} else {
 			$report->add( 'concurrent', Check::PASS, __( 'No other staging job uses this folder or these tables.', 'stagebridge' ) );
 		}

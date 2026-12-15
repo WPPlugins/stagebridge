@@ -222,6 +222,10 @@ final class HistoryScreen {
 				if ( null !== $job && ! empty( $job->metrics['elementor_css_note'] ) ) {
 					echo '<p class="sb-muted sb-small">' . esc_html( (string) $job->metrics['elementor_css_note'] ) . '</p>';
 				}
+				$ran = null === $job ? '' : Admin::background_text( $job );
+				if ( '' !== $ran ) {
+					echo '<p class="sb-muted sb-small sb-event-background">' . esc_html( $ran ) . '</p>';
+				}
 				if ( $id === $open ) {
 					$this->checkpoint( $id, (int) $row['expires_at'], $job );
 				}

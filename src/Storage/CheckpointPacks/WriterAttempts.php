@@ -154,7 +154,7 @@ final class WriterAttempts implements AttemptStore {
 	 */
 	public function load(): array {
 		$wpdb = $this->wpdb;
-		$uuid = Uuid::derive( $this->owner->uuid, 'checkpoint-writer-v2' );
+		$uuid = self::row_uuid( $this->owner->uuid );
 		$row  = $this->select( $uuid );
 		if ( null === $row ) {
 			Format::check( false !== $wpdb->query( $wpdb->prepare( 'INSERT IGNORE INTO %i (snapshot_uuid, snapshot_type, pair_id, job_id, owner_id, status, manifest, created_at) VALUES (%s, %s, %d, %d, %d, %s, %s, %s)', $this->table, $uuid, self::SNAPSHOT_TYPE, $this->owner->pair_id, $this->owner->job_id, $this->owner->id, 'open', '', UtcDatetime::format( (int) $this->clock->now() ) ) ) );
@@ -304,6 +304,46 @@ final class WriterAttempts implements AttemptStore {
 	 */
 	private function key(): string {
 		return 'checkpoint-writer:' . $this->owner->job_id;
+	}
+
+	/**
+	 * Where the writer of one checkpoint stands, for a progress signature: its cursor without the request
+	 * attempt token, which every request renews whether or not it moved anything, and the lowest pending index
+	 * row still kept. Sealing publishes the index a batch per request and saves that position in the cursor;
+	 * its cleanup then removes the pending rows a batch per request, lowest first, and saves the cursor only
+	 * after the last batch, so the lowest remaining row is what moves. Three reads on unique or leading
+	 * indexes: the checkpoint row and the writer row by their UUIDs, and the pending rows by type and owner.
+	 *
+	 * @param \wpdb  $wpdb       Coordinator.
+	 * @param Schema $schema     Tables.
+	 * @param string $checkpoint Checkpoint UUID (Recovery\Checkpoints::uuid() of its job).
+	 * @return array<string, mixed> Empty while the checkpoint has no row.
+	 */
+	public static function progress( \wpdb $wpdb, Schema $schema, string $checkpoint ): array {
+		$table = $schema->table( 'snapshots' );
+		$owner = $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE snapshot_uuid = %s AND snapshot_type = %s', $table, $checkpoint, 'checkpoint' ) );
+		if ( null === $owner ) {
+			return array();
+		}
+		$raw    = (string) $wpdb->get_var( $wpdb->prepare( 'SELECT manifest FROM %i WHERE snapshot_uuid = %s AND snapshot_type = %s', $table, self::row_uuid( $checkpoint ), self::SNAPSHOT_TYPE ) );
+		$cursor = '' === $raw ? array() : json_decode( $raw, true );
+		if ( is_array( $cursor ) ) {
+			unset( $cursor[ RequestGuard::CURSOR_KEY ] );
+		}
+		$pending = $wpdb->get_var( $wpdb->prepare( 'SELECT MIN(id) FROM %i WHERE snapshot_type = %s AND owner_id = %d', $table, CheckpointIndex::PENDING_TYPE, (int) $owner ) );
+		return array(
+			'writer'  => $cursor,
+			'pending' => null === $pending ? null : (int) $pending,
+		);
+	}
+
+	/**
+	 * UUID of the writer row of a checkpoint.
+	 *
+	 * @param string $checkpoint Checkpoint UUID.
+	 */
+	private static function row_uuid( string $checkpoint ): string {
+		return Uuid::derive( $checkpoint, 'checkpoint-writer-v2' );
 	}
 
 	/**

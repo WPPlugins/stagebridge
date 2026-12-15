@@ -7,6 +7,7 @@
 
 namespace StageBridge\Recovery;
 
+use StageBridge\Deploy\BackgroundJobs;
 use StageBridge\Files\SwitchRecovery;
 use StageBridge\Staging\Configure\SafetyProfile;
 use StageBridge\Staging\Configure\SafetyRefresher;
@@ -115,6 +116,8 @@ final class LocalDatabase {
 		\StageBridge\Recovery\StorageReset::OPTION  => false, // Format gate and reset progress of both recovery families (CheckpointReset::OPTION too).
 		RestoreMarker::OPTION                       => false, // The last full restore of this site, kept through every later restore.
 		\StageBridge\Staging\PairLinkSecret::OPTION => false, // The secret shared by a staging site and its live site.
+		BackgroundJobs::GRANT_PREFIX                => true,  // Background permissions as stored before schema version 10.
+		BackgroundJobs::ANY_OPTION                  => false, // Whether a background permission is open.
 	);
 
 	/**

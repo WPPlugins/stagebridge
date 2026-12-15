@@ -420,6 +420,27 @@ final class Executor {
 			$this->commit_write( $job, $item, $context, $source, $destination_key, null );
 			return;
 		}
+		if ( null === $destination_key && Action::CREATE === $item->action ) {
+			// A file create has no key on the destination, so nothing above read its path (D1).
+			$found = $this->file_at_create( $job, $item, $source, $destination );
+			if ( null !== $found && $found['fingerprint'] !== $target ) {
+				// Put there after the check by someone else: never written over, nothing copied or removed.
+				unset( $item->result[ CheckpointEntry::ALREADY_SAME ] );
+				$this->late_conflict( $item, ConflictType::DESTINATION_CHANGED_AFTER_REVIEW, $planned_destination, $found['fingerprint'] );
+				return;
+			}
+			if ( null !== $found && ItemStatus::APPLYING !== $item->status ) {
+				// Already the reviewed content, put there by something else: StageBridge writes nothing, so Undo leaves it
+				// (CheckpointEntry::of()). An item this job already started wrote it itself and goes on below as its own.
+				$item->result[ CheckpointEntry::ALREADY_SAME ] = true;
+				$this->commit_write( $job, $item, $context, $source, $found['key'], null );
+				return;
+			}
+			if ( null === $found ) {
+				// Gone again since the plan marked it already the same: StageBridge writes it below, so it is its own.
+				unset( $item->result[ CheckpointEntry::ALREADY_SAME ] );
+			}
+		}
 
 		if ( $current !== $planned_destination && ! $this->changed_by_itself( $destination, $destination_key, $item, $job ) ) {
 			if ( ! $this->link_moved( $job, $item, $context, $destination, $destination_key, $destination_read ) ) {
@@ -448,6 +469,33 @@ final class Executor {
 		if ( $source_now !== $planned_source ) {
 			$this->late_conflict( $item, ConflictType::SOURCE_CHANGED_AFTER_REVIEW, $planned_source, $source_now );
 			return;
+		}
+		if ( null === $destination_key && Action::CREATE === $item->action && $destination instanceof Contracts\ReadsCreateTarget ) {
+			// Created at a place the payload names, such as an option's name: nothing above read it (D2, as D1 for files).
+			$source_read = array(
+				'payload'     => $source_read['payload'] ?? $source->export( $source_key ),
+				'fingerprint' => $source_now,
+			);
+			$found       = $destination->create_target( $source_read['payload'] );
+			if ( null !== $found && $found['fingerprint'] === $target ) {
+				if ( ItemStatus::APPLYING !== $item->status ) {
+					// Already the reviewed content, put there by something else: written by nobody here, so Undo leaves it.
+					$item->result[ CheckpointEntry::ALREADY_SAME ] = true;
+					$this->commit_write( $job, $item, $context, $source, $found['key'], null );
+					return;
+				}
+				// An item this job already started wrote it itself: it goes on below as its own, as for files (D1).
+			} elseif ( null !== $found && null !== $found['fingerprint'] && $this->changed_by_itself( $destination, $found['key'], $item, $job ) ) {
+				// Put there by its plugin by itself, which is no change: written over as reviewed, after a copy of it,
+				// so Undo puts the plugin's own value back instead of removing it.
+				$destination_key  = $found['key'];
+				$destination_read = self::read( $destination, $destination_key );
+				$current          = $found['fingerprint'];
+			} elseif ( null !== $found ) {
+				// Put there after the check by a person, or in a state not read here: never written over, nothing copied or removed.
+				$this->late_conflict( $item, ConflictType::DESTINATION_CHANGED_AFTER_REVIEW, $planned_destination, $found['fingerprint'] );
+				return;
+			}
 		}
 
 		// A child (a menu item) is never written where its parent is not: it would be invisible there (ParentFollowers).
@@ -590,6 +638,41 @@ final class Executor {
 		return $adapter->export_with_fingerprint( $local_key ) ?? array(
 			'payload'     => null,
 			'fingerprint' => null,
+		);
+	}
+
+	/**
+	 * What a file create finds at its path on the destination now, or null when nothing is there or the rule does not apply.
+	 *
+	 * The review saw no file there, so the create has no destination key and nothing else reads the path before the
+	 * write: a file uploaded there since, or put there by an outside updater, would be replaced with no recovery copy,
+	 * and Undo would then remove it (D1). Left out, as before: other types, and a file of a plugin or theme folder this
+	 * job switched as a whole, which the switch put there itself (PackageChanges), unless the package plan left it out
+	 * of the build as already the same.
+	 *
+	 * @param Job             $job         Job.
+	 * @param JobItem         $item        Create item.
+	 * @param ResourceAdapter $source      Source adapter.
+	 * @param ResourceAdapter $destination Destination adapter.
+	 * @return array{key: string, fingerprint: string}|null
+	 * @throws IncompleteWork When hashing a large file needs another request.
+	 */
+	private function file_at_create( Job $job, JobItem $item, ResourceAdapter $source, ResourceAdapter $destination ): ?array {
+		if ( ! $source instanceof \StageBridge\Files\FileAdapter || ! $destination instanceof \StageBridge\Files\FileAdapter ) {
+			return null;
+		}
+		$path = $source->path_of( (string) $item->plan_string( 'source_key' ) );
+		if ( null === $path ) {
+			return null;
+		}
+		$switched = $job->metrics['switched_packages'] ?? array();
+		if ( is_array( $switched ) && in_array( \StageBridge\Files\Packages::of( $path ), $switched, true ) && empty( $item->result[ CheckpointEntry::ALREADY_SAME ] ) ) {
+			return null;
+		}
+		$found = $destination->fingerprint_at( $path );
+		return null === $found ? null : array(
+			'key'         => \StageBridge\Files\FileAdapter::key_for( $path ),
+			'fingerprint' => $found,
 		);
 	}
 

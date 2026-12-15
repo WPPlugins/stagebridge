@@ -4,7 +4,7 @@ Tags: staging, clone, backup, rollback, deployment
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.1.0
+Stable tag: 2.2.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -191,6 +191,8 @@ Sites with Polylang work. Posts, pages, categories, tags, menus and the front pa
 * Undo puts a post back in the trash with its original trash date. WordPress empties posts from the trash once they have been there for its set period, so a post that was already in the trash for a long time can be emptied soon after, as it would have been without the pull.
 * Data of Elementor Pro and other page builders is left untouched and listed in the review.
 * Reconnect staging needs a Unix-style folder path. Windows drive paths are not supported.
+* Content that plugins keep in their own fields, such as form plugin forms, ACF fields and event dates and venues, is not copied yet.
+* Remove staging deletes every table that starts with the staging prefix, apart from another staging site's tables and another WordPress install's (one with its own options and posts tables). A single table that another program made in the same database under a longer prefix, for example stg_app_users next to staging stg_, cannot be told apart from staging's own and is deleted too. Give other programs a prefix that does not start with the staging prefix.
 
 = Can I go back to a full backup of the whole site? =
 
@@ -226,6 +228,17 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 8. StageBridge follows your system's dark or light mode.
 
 == Changelog ==
+
+= 2.2.0 =
+* Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
+* Fix: when a plugin or theme was updated on live to the staging version after the check, for example by an automatic update tool, the pull now counts it as already the same instead of reporting "1 change failed".
+* Fix: when live changed a plugin or theme file to something else after the check, that file is shown as changed after the check and the rest of that plugin or theme, including its activation, is held for your decision. Other changes in the same pull still go through instead of the whole pull failing.
+* Fix: a file added on live while a pull waited in review, for example a photo uploaded to the same month folder, is never written over by a staging file with the same name. It is shown as changed after the check for your decision, nothing is written, and Undo never removes it. A file live already holds in the staging version counts as already the same, and Undo leaves it.
+* Fix: a plugin setting, a WordPress setting or a plugin switched on that appeared on live while a pull waited in review is never written over, and Undo never removes it. It is shown as changed after the check for your decision. A value live already has the same as staging counts as already the same. A plugin setting the plugin wrote by itself is still replaced, with a copy kept so Undo puts it back.
+* Fix: Remove staging no longer deletes the tables of another staging site or another WordPress install in the same database whose table prefix starts with the staging prefix. Create staging now refuses a table prefix that overlaps another staging site's.
+* Fix: on Settings, the form to reconnect a staging site stays hidden until you press "Reconnect staging".
+* Adds what StageBridge Pro 1.1 needs to let a pull, push or Undo you approved keep running with the browser tab closed. Without Pro nothing changes in how StageBridge works. The database is updated to schema 10 on update.
+* For add-on developers: module contract 1.5.0 adds the background jobs service.
 
 = 2.1.0 =
 * Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
@@ -268,6 +281,9 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Reconnect staging finds staging again after your site moves to another server.
 
 == Upgrade Notice ==
+
+= 2.2.0 =
+Pull fixes: a file or setting added on live during the review is never written over. Support for StageBridge Pro 1.1. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 
 = 2.1.0 =
 Undo and review fixes, recommended for everyone on 2.0. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.

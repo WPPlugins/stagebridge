@@ -201,7 +201,9 @@ final class WpdbAttemptStore implements AttemptStore {
 		$written = UtcDatetime::format( (int) $this->clock->now() );
 		$fields  = array();
 		if ( null !== $this->state_job ) {
-			$job    = $this->state_job;
+			$job = $this->state_job;
+			// A job that ended: what the listener adds is part of this write.
+			\StageBridge\Kernel\Jobs\JobEnds::ending( $job );
 			$fields = array(
 				'status'        => $job->status,
 				'phase'         => $job->phase,
@@ -253,6 +255,7 @@ final class WpdbAttemptStore implements AttemptStore {
 		if ( $saved && null !== $this->state_job ) {
 			$this->state_job->cursor = $next;
 			$this->synced            = array_intersect_key( $fields, array_flip( self::FENCED ) );
+			\StageBridge\Kernel\Jobs\JobEnds::ended( $this->state_job );
 		}
 		if ( ! $saved && $fenced && $this->load() === $old && $this->owns( $attempt ) && $this->fence_moved() ) {
 			// The cursor and the lease still match and a fenced column really differs.

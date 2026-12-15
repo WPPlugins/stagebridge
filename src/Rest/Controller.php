@@ -10,11 +10,12 @@ namespace StageBridge\Rest;
 use StageBridge\Admin\Access;
 use StageBridge\Admin\ColorScheme;
 use StageBridge\Deploy\BackgroundCheck;
+use StageBridge\Deploy\BackgroundJobs;
 use StageBridge\Deploy\DeploymentService;
 use StageBridge\Deploy\IgnoredSelfChanges;
+use StageBridge\Deploy\JobStepper;
 use StageBridge\Deploy\Refusal;
 use StageBridge\Deploy\SyncScope;
-use StageBridge\Deploy\RequestBudget;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\FailureDetails;
 use StageBridge\Kernel\Jobs\JobStatus;
@@ -44,7 +45,14 @@ defined( 'ABSPATH' ) || exit;
  * time through the step route, which claims the job lease, works within a
  * fresh budget, stores the cursor and returns progress. Nothing runs
  * between requests, so closing the browser pauses a job and calling step
- * again resumes it.
+ * again resumes it, unless the person allowed it to run in the background
+ * (Pro, Contracts\BackgroundJobs). Then the open tab still drives first: each
+ * step holds the advisory lease driver:job:{id} under the tab's token, and
+ * the handover route frees it when the tab closes.
+ *
+ * After a person approved a job, approved an Undo, or started a full backup
+ * or a full restore, stagebridge_job_approved fires with the job ID and type,
+ * before the answer is built.
  */
 final class Controller {
 
@@ -72,18 +80,35 @@ final class Controller {
 	private $recovery;
 
 	/**
+	 * Steps one job by one request, the same for every caller.
+	 *
+	 * @var JobStepper
+	 */
+	private $stepper;
+
+	/**
+	 * Builds Community's background jobs, or null where there are none.
+	 *
+	 * @var (callable(): (BackgroundJobs|null))|null
+	 */
+	private $background;
+
+	/**
 	 * Constructor. Services are built on first use, so refused requests build nothing.
 	 *
-	 * @param callable(): StagingService         $staging     Builds the staging service.
-	 * @param callable(): DeploymentService      $deployments Builds the deployment service.
-	 * @param (callable(): RecoveryService)|null $recovery    Builds the recovery service, from the deployment service when null.
+	 * @param callable(): StagingService               $staging     Builds the staging service.
+	 * @param callable(): DeploymentService            $deployments Builds the deployment service.
+	 * @param (callable(): RecoveryService)|null       $recovery    Builds the recovery service, from the deployment service when null.
+	 * @param (callable(): (BackgroundJobs|null))|null $background  Builds the background jobs, or null for none.
 	 */
-	public function __construct( callable $staging, callable $deployments, ?callable $recovery = null ) {
+	public function __construct( callable $staging, callable $deployments, ?callable $recovery = null, ?callable $background = null ) {
 		$this->staging     = $staging;
 		$this->deployments = $deployments;
 		$this->recovery    = $recovery ?? function (): RecoveryService {
 			return RecoveryService::for_current_site( $this->deployments() );
 		};
+		$this->stepper     = new JobStepper( $this->staging, $this->deployments, $this->recovery );
+		$this->background  = $background;
 	}
 
 	/**
@@ -526,6 +551,24 @@ final class Controller {
 			register_rest_route( self::NAMESPACE, $route, $args, $override );
 		}
 
+		// A closing tab hands its job to the background with navigator.sendBeacon, which sends the nonce in the body.
+		register_rest_route(
+			self::NAMESPACE,
+			'/jobs/(?P<job_id>\d+)/handover',
+			array(
+				array(
+					'methods'             => WP_REST_Server::CREATABLE,
+					'callback'            => array( $this, 'handover' ),
+					'permission_callback' => array( Access::class, 'rest_form' ),
+					'args'                => array(
+						'job_id' => $id,
+						'owner'  => $uuid,
+					),
+				),
+			),
+			$override
+		);
+
 		// Downloads are a form POST, so the browser saves the stream. Never a GET, never a public URL.
 		register_rest_route(
 			self::NAMESPACE,
@@ -839,59 +882,71 @@ final class Controller {
 	}
 
 	/**
-	 * One request of work on a staging or sync job, with a fresh budget.
+	 * One request of work on a staging, sync or recovery job, with a fresh budget, through Deploy\JobStepper.
 	 *
 	 * @param WP_REST_Request $request Request.
 	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
 	 * @return WP_REST_Response|\WP_Error
 	 */
 	public function step( WP_REST_Request $request ) {
-		try {
-			return $this->guard(
-				function () use ( $request ) {
-					$job_id = (int) $request['job_id'];
-					// The browser's coordinator token is validated but never used as the lease owner. Each
-					// request holds the job's leases under its own token, so a retry sent while the first
-					// request still works (a proxy timed out, PHP did not) waits until that request releases
-					// the lease or the lease expires, instead of renewing it and running the job beside it.
-					$owner = Uuid::v4();
-					$job   = $this->any_job( $job_id );
-					\StageBridge\Files\PackageChanges::response_factory(
-						function () use ( $job_id ): array {
-							return $this->progress( $this->any_job( $job_id ), 0, false );
-						}
-					);
-
-					if ( in_array( $job->job_type, DeploymentService::JOB_TYPES, true ) ) {
-						if ( $request['planning_only'] && JobStatus::PLANNING !== $job->status ) {
-							// Approved, running, in review or over: this request only says where the job is.
-							return $this->progress( $job, 0, false );
-						}
-						$step     = $this->deployments()->step( $job_id, $owner );
-						$progress = $this->progress( $step['job'], $step['processed'], $step['busy'] );
-						if ( $step['busy'] ) {
-							// Never taken over: another request holds the job until it releases it or its lease runs out.
-							$progress['retry_after'] = $this->deployments()->retry_after( $job_id );
-						}
-						return \StageBridge\Files\PackageChanges::response() ?? $progress;
-					}
-					if ( in_array( $job->job_type, RecoveryService::JOB_TYPES, true ) ) {
-						$step     = $this->recovery_service()->step( $job_id, $owner );
-						$progress = $this->progress( $step['job'], $step['processed'], $step['busy'] );
-						if ( $step['busy'] ) {
-							// The browser asks again when the holder's lease runs out, not on a fixed long wait.
-							$progress['retry_after'] = $this->recovery_service()->retry_after( $job_id );
-						}
-						return \StageBridge\Files\PackageChanges::response() ?? $progress;
-					}
-
-					$step = $this->staging()->step( $job_id, $owner, RequestBudget::kernel() );
-					return $this->progress( $this->any_job( $job_id ), $step->processed(), $step->is_busy() );
+		return $this->guard(
+			function () use ( $request ) {
+				$job_id = (int) $request['job_id'];
+				// The browser's coordinator token is validated but never used as the lease owner. Each
+				// request holds the job's leases under its own token, so a retry sent while the first
+				// request still works (a proxy timed out, PHP did not) waits until that request releases
+				// the lease or the lease expires, instead of renewing it and running the job beside it.
+				$owner = Uuid::v4();
+				$job   = $this->any_job( $job_id );
+				if ( $request['planning_only'] && in_array( $job->job_type, DeploymentService::JOB_TYPES, true ) && JobStatus::PLANNING !== $job->status ) {
+					// Approved, running, in review or over: this request only says where the job is.
+					return $this->progress( $job, 0, false );
 				}
-			);
-		} finally {
-			\StageBridge\Files\PackageChanges::response_factory( null );
-		}
+
+				// While the job may run in the background, this open tab drives it first.
+				$background = $this->background();
+				$driving    = null !== $background && $background->drive( $job_id, (string) $request['owner'] );
+
+				// A package switch ends the request at its first rename, so the answer is built just before it, with all its queries.
+				$prepared = null;
+				$step     = $this->stepper->step_job(
+					$job,
+					$owner,
+					function () use ( $job_id, &$prepared ): void {
+						$prepared = $this->progress( $this->any_job( $job_id ), 0, false );
+					}
+				);
+				$progress = $this->progress( $step['job'], $step['processed'], $step['busy'] );
+				if ( $driving && ! $step['busy'] && ! $step['switched'] && ! $step['job']->is_finished() ) {
+					// The tab may have closed while this step held the job: the background takes over now.
+					$background->stepped( $job_id, (string) $request['owner'] );
+				}
+				if ( null !== $step['retry_after'] ) {
+					// Never taken over: the browser asks again when the holder's lease runs out.
+					$progress['retry_after'] = $step['retry_after'];
+				}
+				return $prepared ?? $progress;
+			}
+		);
+	}
+
+	/**
+	 * The open tab with this coordinator token is closing: the background may take the job over at once.
+	 *
+	 * @param WP_REST_Request $request Request.
+	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
+	 * @return WP_REST_Response|\WP_Error
+	 */
+	public function handover( WP_REST_Request $request ) {
+		return $this->guard(
+			function () use ( $request ) {
+				$background = $this->background();
+				if ( null === $background ) {
+					throw new Refusal( __( 'This job is not running in the background.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+				}
+				return $background->handover( (int) $request['job_id'], (string) $request['owner'] );
+			}
+		);
 	}
 
 	/**
@@ -1045,7 +1100,9 @@ final class Controller {
 	public function approve( WP_REST_Request $request ) {
 		return $this->guard(
 			function () use ( $request ) {
-				return $this->progress( $this->deployments()->approve( (int) $request['job_id'], (int) $request['selection'] ), 0, false );
+				$job = $this->deployments()->approve( (int) $request['job_id'], (int) $request['selection'] );
+				$this->approved( $job );
+				return $this->progress( $job, 0, false );
 			}
 		);
 	}
@@ -1161,7 +1218,9 @@ final class Controller {
 	public function approve_rollback( WP_REST_Request $request ) {
 		return $this->guard(
 			function () use ( $request ) {
-				return $this->progress( $this->recovery_service()->approve_rollback( (int) $request['job_id'] ), 0, false );
+				$job = $this->recovery_service()->approve_rollback( (int) $request['job_id'] );
+				$this->approved( $job );
+				return $this->progress( $job, 0, false );
 			}
 		);
 	}
@@ -1207,6 +1266,7 @@ final class Controller {
 		return $this->guard(
 			function () use ( $request ) {
 				$job = $this->recovery_service()->start_restore_point( array_map( 'strval', (array) $request['parts'] ), (string) $request['label'], (string) $request['operation_id'] );
+				$this->approved( $job );
 				return $this->progress( $job, 0, false );
 			}
 		);
@@ -1223,6 +1283,7 @@ final class Controller {
 		return $this->guard(
 			function () use ( $request ) {
 				$job = $this->recovery_service()->start_full_restore( (int) $request['id'], array_map( 'strval', (array) $request['parts'] ), (string) $request['operation_id'] );
+				$this->approved( $job );
 				return $this->progress( $job, 0, false );
 			}
 		);
@@ -1517,7 +1578,7 @@ final class Controller {
 		// Item counts by resource type and status: one grouped read, also what the progress rows are built from.
 		$by_type = $sync || $rollback ? $this->deployments()->counts_by_type( $job->id ) : array();
 
-		return array(
+		$progress   = array(
 			'id'                 => $job->id,
 			'kind'               => $job->job_type,
 			'direction'          => $job->direction,
@@ -1542,6 +1603,12 @@ final class Controller {
 			'created_at'         => $job->created_at,
 			'finished_at'        => $job->finished_at,
 		);
+		$background = $this->background();
+		if ( null !== $background && true === (bool) apply_filters( 'stagebridge_background_runner', false ) ) {
+			// Only while a runner exists: the tab then says it may close while the job runs in the background.
+			$progress['background'] = $background->brief( $job );
+		}
+		return $progress;
 	}
 
 	/**
@@ -1713,11 +1780,7 @@ final class Controller {
 	 * @throws Refusal When it does not exist.
 	 */
 	private function any_job( int $job_id ): Job {
-		$job = $this->staging()->job( $job_id ) ?? $this->deployments()->job( $job_id ) ?? $this->recovery_service()->job( $job_id );
-		if ( null === $job ) {
-			throw new Refusal( __( 'This job does not exist.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
-		}
-		return $job;
+		return $this->stepper->job( $job_id );
 	}
 
 	/**
@@ -1736,6 +1799,29 @@ final class Controller {
 			'baseline'  => $pair->baseline_at,
 			'same_host' => $pair->same_host,
 		);
+	}
+
+	/**
+	 * Tell listeners, such as Pro's runner, that a person approved this job or started it. Fired only after the
+	 * service accepted it, never on a refusal. The job is approved whatever a listener does, so a listener that
+	 * throws never turns the answer into an error.
+	 *
+	 * @param Job $job The job as approved or started.
+	 */
+	private function approved( Job $job ): void {
+		try {
+			do_action( 'stagebridge_job_approved', $job->id, $job->job_type );
+		} catch ( \Throwable $e ) {
+			// The approval stands: the job runs while its page is open.
+			return;
+		}
+	}
+
+	/**
+	 * Background jobs, or null where there are none.
+	 */
+	private function background(): ?BackgroundJobs {
+		return null === $this->background ? null : ( $this->background )();
 	}
 
 	/**

@@ -30,7 +30,7 @@ defined( 'ABSPATH' ) || exit;
  * addresses inside values travel as tokens. Values PHP objects would need
  * to be rebuilt from are left alone.
  */
-final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPerSite, ComparesEmptyAlike, \StageBridge\Kernel\Contracts\HeldWithPackage {
+final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPerSite, ComparesEmptyAlike, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
 
 	public const TYPE = 'plugin_setting';
 
@@ -221,6 +221,31 @@ final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPer
 			throw new \RuntimeException( sprintf( 'No plugin setting %s.', $local_key ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 		return $payload;
+	}
+
+	/**
+	 * The option a create of this setting would write: apply() writes over one that exists (D2). An option whose
+	 * compared value is empty is no setting (is_empty()), and one that holds only parts each site keeps, such as
+	 * the menu locations a menu of this job wrote into a theme's settings, keeps those parts (keep_local()).
+	 * Both only for a value this adapter reads: one it does not, such as a PHP object or an incomplete class
+	 * while its plugin is off here, would compare as empty, yet it is a setting and is never written over.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return array{key: string, fingerprint: string|null}|null
+	 */
+	public function create_target( array $payload ): ?array {
+		$name = (string) ( $payload['name'] ?? '' );
+		if ( '' === $name || ! $this->exists( $name ) ) {
+			return null;
+		}
+		$found = $this->fingerprint( $name );
+		if ( null !== $found && self::is_empty( $name, get_option( $name ) ) ) {
+			return null;
+		}
+		return array(
+			'key'         => $name,
+			'fingerprint' => $found,
+		);
 	}
 
 	/**

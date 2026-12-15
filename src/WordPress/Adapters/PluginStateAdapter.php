@@ -31,7 +31,7 @@ defined( 'ABSPATH' ) || exit;
  * of active plugins is written, because its code must not run inside live's
  * request. StageBridge itself is never switched on or off.
  */
-final class PluginStateAdapter implements RestoredLast, \StageBridge\Kernel\Contracts\HeldWithPackage {
+final class PluginStateAdapter implements RestoredLast, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
 
 	public const TYPE = 'plugin_state';
 
@@ -147,6 +147,21 @@ final class PluginStateAdapter implements RestoredLast, \StageBridge\Kernel\Cont
 			throw new \RuntimeException( sprintf( 'Plugin %s is not active.', $local_key ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 		return self::payload_of( $local_key );
+	}
+
+	/**
+	 * The plugin's switch, when it is on here: switched on since the review, it is not this job's to switch off (D2).
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 * @return array{key: string, fingerprint: string|null}|null
+	 */
+	public function create_target( array $payload ): ?array {
+		$plugin = (string) ( $payload['plugin'] ?? '' );
+		$found  = $this->fingerprint( $plugin );
+		return null === $found ? null : array(
+			'key'         => $plugin,
+			'fingerprint' => $found,
+		);
 	}
 
 	/**

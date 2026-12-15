@@ -1528,6 +1528,10 @@ final class HomeScreen {
 			// The same moment History shows for it (a real site, rc.10: History said 6:55 PM, Home 6:56 PM).
 			$when = Admin::date( $this->deployments->happened_at( $job ) );
 			echo '<li><span class="sb-recent-what">' . esc_html( $title ) . '</span><span class="sb-muted sb-small">' . esc_html( $when ) . '</span>';
+			$ran = Admin::background_text( $job );
+			if ( '' !== $ran ) {
+				echo '<span class="sb-muted sb-small sb-recent-background">' . esc_html( $ran ) . '</span>';
+			}
 			if ( $this->deployments->fully_undone( $job ) ) {
 				// Everything it changed is back as it was, so there is nothing left to undo.
 				echo '<span class="sb-muted sb-small sb-recent-undone">' . esc_html__( 'Undone', 'stagebridge' ) . '</span></li>';

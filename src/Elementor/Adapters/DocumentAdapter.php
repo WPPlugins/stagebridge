@@ -42,7 +42,7 @@ defined( 'ABSPATH' ) || exit;
  * way Elementor does, keeping Elementor's data on the post, so a page that
  * is trashed and restored afterwards still has its design.
  */
-final class DocumentAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, PluginAdapter, RewritesPending, PagesDiscovery, WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
+final class DocumentAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, PluginAdapter, RewritesPending, PagesDiscovery, WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
 
 	use \StageBridge\WordPress\KeepsManagedPosts;
 
@@ -349,6 +349,23 @@ final class DocumentAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowI
 			throw new \RuntimeException( sprintf( 'No Elementor design on post %s.', $local_key ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 		return $payload;
+	}
+
+	/**
+	 * The design on the post this one belongs to here: a page built with Elementor on this site since the
+	 * review would be written over by apply() (D2). Nothing there while the post is not built with Elementor.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return array{key: string, fingerprint: string|null}|null
+	 */
+	public function create_target( array $payload ): ?array {
+		$post_uuid = isset( $payload['post'] ) && is_string( $payload['post'] ) ? $payload['post'] : '';
+		$post_id   = Uuid::is_valid( $post_uuid ) ? $this->site->references()->local_post( $post_uuid ) : null;
+		$found     = null === $post_id ? null : $this->fingerprint( (string) $post_id );
+		return null === $found ? null : array(
+			'key'         => (string) $post_id,
+			'fingerprint' => $found,
+		);
 	}
 
 	/**

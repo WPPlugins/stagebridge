@@ -20,7 +20,7 @@ final class Schema {
 	/**
 	 * Schema version stored in the stagebridge_db_version option.
 	 */
-	public const VERSION = 9;
+	public const VERSION = 10;
 
 	/**
 	 * Drop the unique index "resource_key" an early build put on (resource_type, local_key). An
@@ -239,11 +239,15 @@ final class Schema {
 					'  updated_at datetime NOT NULL',
 					'  started_at datetime NULL',
 					'  finished_at datetime NULL',
+					// A person's permission for the job to run in the background, as JSON. Only BackgroundJobs writes it.
+					'  background longtext NULL',
 					'  PRIMARY KEY  (id)',
 					'  UNIQUE KEY operation_id (operation_id)',
 					'  KEY pair_status (pair_id,status)',
 					'  KEY type_status (job_type,status,id)',
 					'  KEY pair_type_status (pair_id,job_type,status,id)',
+					// One character is enough to find the few jobs that hold a grant without reading every job.
+					'  KEY background (background(1))',
 				)
 			),
 			// Planned resource operations, payload references, results, conflicts and errors.

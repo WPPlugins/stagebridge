@@ -8,6 +8,7 @@
 namespace StageBridge\Files;
 
 use StageBridge\Kernel\Compare\Action;
+use StageBridge\Kernel\Compare\ConflictType;
 use StageBridge\Kernel\Jobs\FailureDetails;
 use StageBridge\Kernel\Contracts\JobStore;
 use StageBridge\Kernel\Contracts\RecoveryStore;
@@ -16,9 +17,13 @@ use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\IncompleteWork;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\Job;
+use StageBridge\Kernel\Jobs\JobItem;
+use StageBridge\Kernel\Recovery\CheckpointEntry;
 use StageBridge\Kernel\Recovery\Rollback;
 use StageBridge\Kernel\SyncContext;
 use StageBridge\Storage\ProtectedStorage;
+use StageBridge\WordPress\Adapters\PluginStateAdapter;
+use StageBridge\WordPress\Adapters\ThemeStateAdapter;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -241,6 +246,11 @@ final class PackageChanges {
 				return 'done';
 			}
 			if ( 'switched' === $state['phase'] ) {
+				// Remembered for the job before the old folders are cleaned up, which may fail and leave the job to go on:
+				// an undo counts the files of these folders as put back, and the executor takes a create in them as
+				// written by the switch, not as found already there (Executor::file_at_create()).
+				$job->metrics['switched_packages'] = array_column( $state['renames'], 'target' );
+				$jobs->save( $job );
 				foreach ( $state['renames'] as $rename ) {
 					$this->remove_old_tree( $rename['old'], $rename['target'], $state );
 					$storage = $this->site->storage();
@@ -250,9 +260,6 @@ final class PackageChanges {
 					}
 					$jobs->save( $job );
 				}
-				// Remembered for the job: an undo counts the files of these folders as put back.
-				$job->metrics['switched_packages'] = array_column( $state['renames'], 'target' );
-				$jobs->save( $job );
 				$state['phase'] = 'done';
 				$this->save( $state );
 				return 'done';
@@ -530,6 +537,7 @@ final class PackageChanges {
 			'made'        => array(),
 		);
 		$changes = array();
+		$changed = array();
 		$undo    = Rollback::JOB_TYPE === $job->job_type;
 		foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
 			if ( FileAdapter::TYPE !== $item->type || ! in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::DELETE ), true ) ) {
@@ -549,8 +557,27 @@ final class PackageChanges {
 			}
 			$current  = $this->adapter->fingerprint( FileAdapter::key_for( $path ) );
 			$expected = $item->plan_string( $undo ? 'current_fingerprint' : 'destination_fingerprint' );
-			if ( $current !== $expected ) {
+			if ( $current !== $expected && $undo ) {
 				throw new SourceChanged( 'The destination package changed after review.' );
+			}
+			if ( isset( $item->result[ CheckpointEntry::ALREADY_SAME ] ) ) {
+				// Marked by a planning pass that paused: decided again from what the destination holds now.
+				unset( $item->result[ CheckpointEntry::ALREADY_SAME ] );
+				$jobs->save_item( $item );
+			}
+			if ( $current !== $expected ) {
+				// Changed on the destination since the check, by an outside updater for example.
+				if ( $current === $item->plan_string( 'source_fingerprint' ) ) {
+					// Already the reviewed source version: left out of the build, and the
+					// executor commits it as already the same, writing nothing. Marked so
+					// Undo never touches it: StageBridge did not put it there (CheckpointEntry::of()).
+					$item->result[ CheckpointEntry::ALREADY_SAME ] = true;
+					$jobs->save_item( $item );
+					continue;
+				}
+				// Something else: never written over. The item and the rest of its package wait for a person.
+				$changed[ $package ][] = array( $item, $expected, $current );
+				continue;
 			}
 			$payload = null;
 			$target  = $item->plan_string( $undo ? 'checkpoint_fingerprint' : 'source_fingerprint' );
@@ -575,6 +602,55 @@ final class PackageChanges {
 				'item'    => $item,
 				'payload' => $payload,
 			);
+		}
+		foreach ( $changed as $package => $found ) {
+			foreach ( $found as list( $item, $expected, $current ) ) {
+				// The executor's rules for a destination changed after the check (Executor::write(), Executor::delete()).
+				$type                = Action::DELETE === $item->action && empty( $item->plan['forced'] ) ? ConflictType::DELETE_VS_MODIFY : ConflictType::DESTINATION_CHANGED_AFTER_REVIEW;
+				$item->status        = ItemStatus::CONFLICT;
+				$item->conflict_type = $type;
+				$item->conflict_data = array(
+					'late'     => true,
+					'expected' => $expected,
+					'found'    => $current,
+				);
+				$jobs->save_item( $item );
+			}
+			// A package is never switched partially: its other changes are held with it, as the planner holds a group.
+			foreach ( $changes[ $package ] ?? array() as $change ) {
+				$item                = $change['item'];
+				$item->conflict_data = array(
+					'group'       => $package,
+					'held_action' => $item->action,
+					'late'        => true,
+				);
+				$item->action        = Action::CONFLICT;
+				$item->status        = ItemStatus::CONFLICT;
+				$item->conflict_type = ConflictType::GROUP_HELD;
+				$jobs->save_item( $item );
+			}
+			unset( $changes[ $package ] );
+		}
+		if ( array() !== $changed ) {
+			// Its activation or theme switch is held too: no version nobody reviewed is switched on.
+			foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE, 0, array( PluginStateAdapter::TYPE, ThemeStateAdapter::TYPE ) ) as $item ) {
+				if ( ! in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::MERGE, Action::DELETE ), true ) ) {
+					continue;
+				}
+				$package = self::state_package( $item );
+				if ( '' === $package || ! isset( $changed[ $package ] ) ) {
+					continue;
+				}
+				$item->conflict_data = array(
+					'group'       => $package,
+					'held_action' => $item->action,
+					'late'        => true,
+				);
+				$item->action        = Action::CONFLICT;
+				$item->status        = ItemStatus::CONFLICT;
+				$item->conflict_type = ConflictType::GROUP_HELD;
+				$jobs->save_item( $item );
+			}
 		}
 		foreach ( $jobs->items( $job->id ) as $item ) {
 			if ( FileAdapter::TYPE !== $item->type || ! in_array( $item->status, array( ItemStatus::CONFLICT, ItemStatus::FAILED, ItemStatus::SKIPPED ), true ) ) {
@@ -614,6 +690,20 @@ final class PackageChanges {
 			);
 		}
 		return $state;
+	}
+
+	/**
+	 * Plugin or theme folder a plugin activation or theme switch belongs to, empty when none.
+	 *
+	 * @param JobItem $item Plugin or theme state item.
+	 */
+	private static function state_package( JobItem $item ): string {
+		if ( PluginStateAdapter::TYPE === $item->type ) {
+			$plugin = (string) ( $item->plan_string( 'source_key' ) ?? $item->plan_string( 'destination_key' ) ?? '' );
+			return PluginStateAdapter::valid( $plugin ) ? PluginStateAdapter::package( $plugin ) : '';
+		}
+		// The theme that becomes active, set when planning finished.
+		return (string) $item->plan_string( 'package' );
 	}
 
 	/**
@@ -867,7 +957,9 @@ final class PackageChanges {
 			if ( null === $path || ! in_array( Packages::of( $path ), array_column( $state['renames'], 'target' ), true ) ) {
 				continue;
 			}
-			if ( $this->adapter->fingerprint( FileAdapter::key_for( $path ) ) !== $item->plan_string( $undo ? 'current_fingerprint' : 'destination_fingerprint' ) ) {
+			$now = $this->adapter->fingerprint( FileAdapter::key_for( $path ) );
+			// A file plan() found already at the reviewed source version stays runnable for the executor to commit as the same.
+			if ( $now !== $item->plan_string( $undo ? 'current_fingerprint' : 'destination_fingerprint' ) && ( $undo || $now !== $item->plan_string( 'source_fingerprint' ) ) ) {
 				throw new SourceChanged( 'The destination package changed after review.' );
 			}
 		}

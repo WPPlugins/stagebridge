@@ -1900,6 +1900,11 @@ body.sb-drawer-on {
 	margin: 8px 0 16px;
 }
 
+/* The form's own display: flex would otherwise beat the hidden attribute. */
+.stagebridge .sb-reconnect[hidden] {
+	display: none;
+}
+
 .stagebridge .sb-reconnect-result {
 	margin: 12px 0;
 }
