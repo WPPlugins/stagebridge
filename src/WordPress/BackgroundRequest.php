@@ -213,7 +213,8 @@ final class BackgroundRequest {
 		$uri  = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only tells requests apart, compared with a fixed path.
 		$path = (string) wp_parse_url( $uri, PHP_URL_PATH );
 		$home = untrailingslashit( (string) wp_parse_url( home_url(), PHP_URL_PATH ) );
-		if ( 0 !== strpos( $path, $home ) ) {
+		// An empty home path (a site at the domain root) matches every path. PHP 7.4 warns on an empty needle.
+		if ( '' !== $home && 0 !== strpos( $path, $home ) ) {
 			return false;
 		}
 		$path = substr( $path, strlen( $home ) );

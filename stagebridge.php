@@ -3,7 +3,7 @@
  * Plugin Name:       StageBridge
  * Plugin URI:        https://emunot.com/stagebridge/
  * Description:       Same host staging, push and pull with confirmed deletions, conflict review and undo.
- * Version:           2.2.0
+ * Version:           2.2.1
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Author:            Daniel Emunot
@@ -24,7 +24,7 @@ if ( defined( 'STAGEBRIDGE_VERSION' ) ) {
 	return;
 }
 
-define( 'STAGEBRIDGE_VERSION', '2.2.0' );
+define( 'STAGEBRIDGE_VERSION', '2.2.1' );
 define( 'STAGEBRIDGE_FILE', __FILE__ );
 define( 'STAGEBRIDGE_DIR', __DIR__ );
 

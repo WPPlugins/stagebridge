@@ -4,7 +4,7 @@ Tags: staging, clone, backup, rollback, deployment
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.2.0
+Stable tag: 2.2.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -229,6 +229,11 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 
 == Changelog ==
 
+= 2.2.1 =
+* Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
+* Fix: on PHP 7.4, on a site at the root of its domain, StageBridge now recognises its own requests. Before, it raised a PHP warning on every page load and could count a change a plugin made by itself during a pull as a change of yours. PHP 8 and sites in a subfolder were not affected.
+* Create staging and Reconnect staging now refuse a site whose database tables have no table prefix, with a clear message, instead of judging which tables belong to staging without one.
+
 = 2.2.0 =
 * Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
 * Fix: when a plugin or theme was updated on live to the staging version after the check, for example by an automatic update tool, the pull now counts it as already the same instead of reporting "1 change failed".
@@ -281,6 +286,9 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Reconnect staging finds staging again after your site moves to another server.
 
 == Upgrade Notice ==
+
+= 2.2.1 =
+Fixes for PHP 7.4 sites at the root of their domain. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 
 = 2.2.0 =
 Pull fixes: a file or setting added on live during the review is never written over. Support for StageBridge Pro 1.1. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.

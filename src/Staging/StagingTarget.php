@@ -309,10 +309,14 @@ final class StagingTarget {
 	 * @param string $live_prefix Live table prefix.
 	 */
 	public function owns_table( string $table, string $live_prefix ): bool {
-		if ( 0 !== strpos( $table, $this->prefix() ) ) {
+		if ( '' === $this->prefix() || 0 !== strpos( $table, $this->prefix() ) ) {
 			return false;
 		}
 		if ( $this->shares_live_database() ) {
+			// Live tables without a prefix cannot be told apart from staging's in one database.
+			if ( '' === $live_prefix ) {
+				return false;
+			}
 			return 0 !== strpos( $table, $live_prefix ) && 0 !== strpos( $live_prefix, $this->prefix() );
 		}
 		return true;

@@ -186,7 +186,8 @@ final class DatabaseDetector {
 		$this->skipped = array();
 		$live_prefix   = $this->live->table_prefix();
 		foreach ( self::SHARED_PREFIXES as $prefix ) {
-			if ( 0 === strpos( $prefix, $live_prefix ) || 0 === strpos( $live_prefix, $prefix ) ) {
+			// An empty live prefix is refused by the preflight. Never compare with it here.
+			if ( '' !== $live_prefix && ( 0 === strpos( $prefix, $live_prefix ) || 0 === strpos( $live_prefix, $prefix ) ) ) {
 				continue;
 			}
 			if ( ! self::free( $this->wpdb, $busy, $this->live->db_host(), $this->live->db_name(), $prefix ) ) {

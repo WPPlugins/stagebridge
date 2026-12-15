@@ -2,14 +2,14 @@
 # This file is distributed under the GPL-2.0-or-later.
 msgid ""
 msgstr ""
-"Project-Id-Version: StageBridge 2.2.0\n"
+"Project-Id-Version: StageBridge 2.2.1\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/stagebridge\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"POT-Creation-Date: 2026-12-14T15:25:25+00:00\n"
+"POT-Creation-Date: 2026-12-14T20:03:09+00:00\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "X-Generator: WP-CLI 2.12.0\n"
 "X-Domain: stagebridge\n"
@@ -531,19 +531,19 @@ msgstr ""
 
 #: src/Admin/Admin.php:348
 #: src/Admin/HomeScreen.php:204
-#: src/Staging/Reconnect/Reconnect.php:271
+#: src/Staging/Reconnect/Reconnect.php:274
 msgid "Database host"
 msgstr ""
 
 #: src/Admin/Admin.php:349
 #: src/Admin/HomeScreen.php:203
-#: src/Staging/Reconnect/Reconnect.php:272
+#: src/Staging/Reconnect/Reconnect.php:275
 msgid "Database name"
 msgstr ""
 
 #: src/Admin/Admin.php:350
 #: src/Admin/HomeScreen.php:205
-#: src/Staging/Reconnect/Reconnect.php:273
+#: src/Staging/Reconnect/Reconnect.php:276
 msgid "Database user"
 msgstr ""
 
@@ -553,7 +553,7 @@ msgid "Database password"
 msgstr ""
 
 #: src/Admin/Admin.php:352
-#: src/Staging/Reconnect/Reconnect.php:274
+#: src/Staging/Reconnect/Reconnect.php:277
 msgid "Table prefix"
 msgstr ""
 
@@ -2976,7 +2976,7 @@ msgid "Use this when your site moved to a new server and StageBridge cannot reac
 msgstr ""
 
 #: src/Admin/SettingsScreen.php:189
-#: src/Staging/Reconnect/Reconnect.php:293
+#: src/Staging/Reconnect/Reconnect.php:296
 msgid "Staging folder"
 msgstr ""
 
@@ -5615,44 +5615,50 @@ msgstr ""
 msgid "%1$s of %2$s"
 msgstr ""
 
+#: src/Staging/Cloning/DatabaseCloner.php:171
+#: src/Staging/Preflight/Preflight.php:167
+#: src/Staging/Reconnect/Reconnect.php:224
+msgid "Your site's database tables have no prefix. StageBridge needs a table prefix (for example wp_) to keep staging apart from your live site."
+msgstr ""
+
 #. translators: %s: table name.
-#: src/Staging/Cloning/DatabaseCloner.php:291
+#: src/Staging/Cloning/DatabaseCloner.php:295
 #, php-format
 msgid "A row of the table %s could not be copied within the memory or time this server allows one request. Ask your host to raise memory_limit or max_execution_time, then clean up and create staging again."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:372
+#: src/Staging/Cloning/DatabaseCloner.php:376
 msgid "A live table definition could not be read."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:382
+#: src/Staging/Cloning/DatabaseCloner.php:386
 msgid "A staging table could not be created."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:415
+#: src/Staging/Cloning/DatabaseCloner.php:419
 msgid "A live table definition has an unexpected form."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:519
+#: src/Staging/Cloning/DatabaseCloner.php:523
 msgid "Rows of a live table could not be read."
 msgstr ""
 
 #. translators: 1: table name, 2: size such as "1 MB".
-#: src/Staging/Cloning/DatabaseCloner.php:559
+#: src/Staging/Cloning/DatabaseCloner.php:563
 #, php-format
 msgid "A row of the table %1$s is too large for the database server, which accepts at most %2$s in one statement (max_allowed_packet). Ask your host to raise max_allowed_packet, then clean up and create staging again."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:698
+#: src/Staging/Cloning/DatabaseCloner.php:702
 msgid "Rows could not be written to the staging database."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:711
+#: src/Staging/Cloning/DatabaseCloner.php:715
 msgid "The copy position could not be read, so StageBridge stopped before copying any row twice."
 msgstr ""
 
 #. translators: 1: table name, 2: database error such as "MySQL 1153: Got a packet bigger than 'max_allowed_packet' bytes".
-#: src/Staging/Cloning/DatabaseCloner.php:724
+#: src/Staging/Cloning/DatabaseCloner.php:728
 #: src/Staging/Remover.php:388
 #, php-format
 msgid "Table %1$s: %2$s"
@@ -5928,11 +5934,11 @@ msgstr ""
 msgid "Staging will use this database with the table prefix %s because your hosting does not allow creating a database. This is safe: StageBridge only ever changes tables with that prefix and checks this before every change."
 msgstr ""
 
-#: src/Staging/Database/DatabaseDetector.php:318
+#: src/Staging/Database/DatabaseDetector.php:319
 msgid "StageBridge refused to create a staging database with this name."
 msgstr ""
 
-#: src/Staging/Database/DatabaseDetector.php:332
+#: src/Staging/Database/DatabaseDetector.php:333
 msgid "Your hosting refused to create the staging database. Open “Change where and how staging is made”, then “Choose the database yourself”, and pick “This database with its own tables”. Or create the database in your hosting panel and enter it there."
 msgstr ""
 
@@ -5993,286 +5999,294 @@ msgstr ""
 msgid "StageBridge could not check whether this site was restored from a backup, so it planned nothing. Try again in a moment."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:93
+#: src/Staging/Preflight/Preflight.php:94
 msgid "Free disk space is checked once the files to copy have been measured."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:97
+#: src/Staging/Preflight/Preflight.php:98
 msgid "Another staging site or an unfinished staging job already uses this folder or these database tables."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:100
+#: src/Staging/Preflight/Preflight.php:101
 msgid "Another staging site in this database uses a table prefix that starts with this prefix, or this prefix starts with its prefix. Choose a different table prefix."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:102
+#: src/Staging/Preflight/Preflight.php:103
 msgid "No other staging job uses this folder or these tables."
 msgstr ""
 
 #. translators: %s: size such as "120 MB".
-#: src/Staging/Preflight/Preflight.php:118
+#: src/Staging/Preflight/Preflight.php:119
 #, php-format
 msgid "The staging files need about %s."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:121
+#: src/Staging/Preflight/Preflight.php:122
 msgid "The free disk space could not be read, so make sure there is enough."
 msgstr ""
 
 #. translators: %s: size such as "120 MB".
-#: src/Staging/Preflight/Preflight.php:128
+#: src/Staging/Preflight/Preflight.php:129
 #, php-format
 msgid "Only %s is free."
 msgstr ""
 
 #. translators: %s: size such as "120 MB".
-#: src/Staging/Preflight/Preflight.php:131
+#: src/Staging/Preflight/Preflight.php:132
 #, php-format
 msgid "%s is free."
 msgstr ""
 
 #. translators: 1: PHP version in use, 2: required version.
-#: src/Staging/Preflight/Preflight.php:142
+#: src/Staging/Preflight/Preflight.php:143
 #, php-format
 msgid "PHP %1$s is too old. StageBridge needs PHP %2$s or newer."
 msgstr ""
 
 #. translators: %s: PHP extension name.
-#: src/Staging/Preflight/Preflight.php:148
+#: src/Staging/Preflight/Preflight.php:149
 #, php-format
 msgid "The PHP extension %s is missing."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:153
+#: src/Staging/Preflight/Preflight.php:154
 msgid "PHP cannot encrypt the stored staging credentials (sodium is missing)."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:156
+#: src/Staging/Preflight/Preflight.php:157
 msgid "PHP is compatible."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:168
-msgid "Staging sites for multisite networks are not supported."
-msgstr ""
-
-#: src/Staging/Preflight/Preflight.php:168
-msgid "This is a single site."
-msgstr ""
-
-#: src/Staging/Preflight/Preflight.php:173
-msgid "This site is itself a StageBridge staging site. Create staging sites from the live site."
-msgstr ""
-
-#: src/Staging/Preflight/Preflight.php:173
-msgid "This is not a staging site."
-msgstr ""
-
-#: src/Staging/Preflight/Preflight.php:178
-msgid "WordPress is installed in its own folder (the WordPress address differs from the site address). Automatic staging does not support this layout yet."
-msgstr ""
-
-#: src/Staging/Preflight/Preflight.php:180
-msgid "The plugin, theme or must use plugin folder was moved out of the content folder. Automatic staging does not support this layout."
+#: src/Staging/Preflight/Preflight.php:170
+msgid "The live database tables have a prefix."
 msgstr ""
 
 #: src/Staging/Preflight/Preflight.php:182
+msgid "Staging sites for multisite networks are not supported."
+msgstr ""
+
+#: src/Staging/Preflight/Preflight.php:182
+msgid "This is a single site."
+msgstr ""
+
+#: src/Staging/Preflight/Preflight.php:187
+msgid "This site is itself a StageBridge staging site. Create staging sites from the live site."
+msgstr ""
+
+#: src/Staging/Preflight/Preflight.php:187
+msgid "This is not a staging site."
+msgstr ""
+
+#: src/Staging/Preflight/Preflight.php:192
+msgid "WordPress is installed in its own folder (the WordPress address differs from the site address). Automatic staging does not support this layout yet."
+msgstr ""
+
+#: src/Staging/Preflight/Preflight.php:194
+msgid "The plugin, theme or must use plugin folder was moved out of the content folder. Automatic staging does not support this layout."
+msgstr ""
+
+#: src/Staging/Preflight/Preflight.php:196
 msgid "The WordPress folder layout is supported."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:201
+#: src/Staging/Preflight/Preflight.php:215
 msgid "The staging URL must use another host name than the live site."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:207
+#: src/Staging/Preflight/Preflight.php:221
 msgid "The staging folder must not be the live folder, contain it, or sit in or around wp-admin, wp-includes or the content folder."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:213
+#: src/Staging/Preflight/Preflight.php:227
 msgid "Live has a page with the same address as the staging folder. Visitors to that address will see the staging site."
 msgstr ""
 
 #. translators: %s: staging URL.
-#: src/Staging/Preflight/Preflight.php:216
+#: src/Staging/Preflight/Preflight.php:230
 #, php-format
 msgid "The staging site will be at %s."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:220
+#: src/Staging/Preflight/Preflight.php:234
 msgid "The live site uses HTTPS, so the staging site must use HTTPS too."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:222
+#: src/Staging/Preflight/Preflight.php:236
 msgid "Make sure the HTTPS certificate covers the staging subdomain."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:224
+#: src/Staging/Preflight/Preflight.php:238
 msgid "The staging URL uses the same scheme as live."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:228
+#: src/Staging/Preflight/Preflight.php:242
 msgid "A subfolder needs no domain setup."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:230
+#: src/Staging/Preflight/Preflight.php:244
 msgid "The staging subdomain resolves."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:232
+#: src/Staging/Preflight/Preflight.php:246
 msgid "The staging subdomain does not resolve yet. Add it in your hosting panel and point it at the staging folder."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:249
+#: src/Staging/Preflight/Preflight.php:263
 msgid "The staging folder does not exist yet and will be created."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:251
+#: src/Staging/Preflight/Preflight.php:265
 msgid "Something other than a folder already exists at the staging path."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:253
+#: src/Staging/Preflight/Preflight.php:267
 msgid "The staging folder already exists and is not empty."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:255
+#: src/Staging/Preflight/Preflight.php:269
 msgid "The staging folder exists and is empty."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:264
+#: src/Staging/Preflight/Preflight.php:278
 msgid "The folder that holds the staging folder has a wp-config.php file of its own. The staging site gets its own wp-config.php before anything is copied, so it never reads that file."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:267
+#: src/Staging/Preflight/Preflight.php:281
 msgid "The folder that should hold the staging folder does not exist."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:269
+#: src/Staging/Preflight/Preflight.php:283
 msgid "The host does not let PHP reach the staging folder (open_basedir)."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:271
+#: src/Staging/Preflight/Preflight.php:285
 msgid "PHP cannot write to the staging folder."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:273
+#: src/Staging/Preflight/Preflight.php:287
 msgid "PHP can write the staging folder."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:277
+#: src/Staging/Preflight/Preflight.php:291
 msgid "File changes are switched off on this site (DISALLOW_FILE_MODS)."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:279
+#: src/Staging/Preflight/Preflight.php:293
 msgid "WordPress needs FTP or SSH credentials to write there. StageBridge only writes where WordPress can write directly."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:281
+#: src/Staging/Preflight/Preflight.php:295
 msgid "WordPress can write files directly."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:302
+#: src/Staging/Preflight/Preflight.php:322
 msgid "StageBridge cannot connect to the staging database with these settings."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:308
+#: src/Staging/Preflight/Preflight.php:328
 msgid "The staging database can be reached."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:314
+#: src/Staging/Preflight/Preflight.php:334
 msgid "StageBridge cannot tell whether the staging database is the live database."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:316
-#: src/Staging/Preflight/Preflight.php:391
+#: src/Staging/Preflight/Preflight.php:336
+#: src/Staging/Preflight/Preflight.php:415
 msgid "The separate database is the live database. Choose another database, or use a table prefix instead."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:318
+#: src/Staging/Preflight/Preflight.php:338
 msgid "The staging table prefix must differ from the live table prefix."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:320
+#: src/Staging/Preflight/Preflight.php:340
 msgid "The staging table prefix must not start with the live prefix, or the other way round, so live and staging tables can never be confused."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:322
-#: src/Staging/Preflight/Preflight.php:393
+#: src/Staging/Preflight/Preflight.php:342
+#: src/Staging/Preflight/Preflight.php:417
 msgid "Staging tables are kept apart from live tables."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:326
+#: src/Staging/Preflight/Preflight.php:346
 msgid "Staging shares this database and only uses tables with its own prefix."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:328
+#: src/Staging/Preflight/Preflight.php:348
 msgid "The staging database already holds tables that do not belong to StageBridge. Choose an empty database."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:330
+#: src/Staging/Preflight/Preflight.php:350
 msgid "The staging database is empty or holds only StageBridge staging sites."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:335
+#: src/Staging/Preflight/Preflight.php:355
 msgid "Tables with the staging prefix already exist in the staging database."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:337
-#: src/Staging/Preflight/Preflight.php:396
+#: src/Staging/Preflight/Preflight.php:357
+#: src/Staging/Preflight/Preflight.php:420
 msgid "No tables use the staging prefix yet."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:341
+#: src/Staging/Preflight/Preflight.php:361
 msgid "Privileges are checked once the database problems are fixed."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:350
+#: src/Staging/Preflight/Preflight.php:370
 msgid "The staging database user can create, change and drop tables."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:352
+#: src/Staging/Preflight/Preflight.php:372
 msgid "The staging database user cannot create, change and drop tables."
 msgstr ""
 
+#: src/Staging/Preflight/Preflight.php:392
+msgid "Checked once the live table prefix is fixed."
+msgstr ""
+
 #. translators: %s: table prefix such as stg_.
-#: src/Staging/Preflight/Preflight.php:373
+#: src/Staging/Preflight/Preflight.php:397
 #, php-format
 msgid "This site already has settings or user data named with the staging prefix %s, probably left by an earlier staging tool. StageBridge leaves those rows out of staging, so staging gets the live roles. Leave the prefix empty to let StageBridge choose a free one."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:376
+#: src/Staging/Preflight/Preflight.php:400
 msgid "No live settings or user data use the staging prefix."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:389
+#: src/Staging/Preflight/Preflight.php:413
 msgid "The staging database does not exist yet. StageBridge creates it when you create the staging site."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:395
+#: src/Staging/Preflight/Preflight.php:419
 msgid "A new database is empty."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:397
+#: src/Staging/Preflight/Preflight.php:421
 msgid "Privileges are checked once the staging database has been created."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:407
+#: src/Staging/Preflight/Preflight.php:431
 msgid "Checked once the staging database can be reached."
 msgstr ""
 
 #. translators: %d: seconds.
-#: src/Staging/Preflight/Preflight.php:457
+#: src/Staging/Preflight/Preflight.php:481
 #, php-format
 msgid "Requests may only run for %d seconds, so provisioning takes more steps."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:461
+#: src/Staging/Preflight/Preflight.php:485
 msgid "PHP has less than 128 MB of memory, so provisioning takes more steps."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:464
+#: src/Staging/Preflight/Preflight.php:488
 msgid "nginx ignores .htaccess files: add a location rule that sends the staging folder to its own index.php."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:468
+#: src/Staging/Preflight/Preflight.php:492
 msgid "The host limits suit provisioning."
 msgstr ""
 
@@ -6337,74 +6351,74 @@ msgstr ""
 msgid "A pull, push, update, undo, backup or restore is in progress. Wait until it has finished, or cancel it, then reconnect staging."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:347
+#: src/Staging/Reconnect/Reconnect.php:350
 msgid "Enter the full path of the staging folder, starting with a slash."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:351
+#: src/Staging/Reconnect/Reconnect.php:354
 msgid "There is no folder at that path, or the host does not let PHP reach it."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:357
+#: src/Staging/Reconnect/Reconnect.php:360
 msgid "That is the folder of this live site, not the staging site."
 msgstr ""
 
 #. translators: %s: file name.
-#: src/Staging/Reconnect/Reconnect.php:365
+#: src/Staging/Reconnect/Reconnect.php:368
 #, php-format
 msgid "That folder has no %s of its own, so it is not a WordPress site."
 msgstr ""
 
 #. translators: %s: folder name.
-#: src/Staging/Reconnect/Reconnect.php:379
+#: src/Staging/Reconnect/Reconnect.php:382
 #, php-format
 msgid "This staging site is a subfolder of the live site. Its folder must be a folder named %s directly inside the live site folder."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:385
+#: src/Staging/Reconnect/Reconnect.php:388
 msgid "Another staging site already uses that folder."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:390
+#: src/Staging/Reconnect/Reconnect.php:393
 msgid "That folder belongs to another staging site."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:397
+#: src/Staging/Reconnect/Reconnect.php:400
 msgid "That folder has no StageBridge marker for this pair, so it is not trusted as its staging site."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:401
+#: src/Staging/Reconnect/Reconnect.php:404
 msgid "PHP cannot write to that folder, so StageBridge could not push to it or pull from it. On the new server, give PHP's user write access to the staging folder first."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:432
+#: src/Staging/Reconnect/Reconnect.php:435
 msgid "The database host, name and user must be filled in, with no control characters."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:436
+#: src/Staging/Reconnect/Reconnect.php:439
 msgid "The database name is too long."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:439
+#: src/Staging/Reconnect/Reconnect.php:442
 msgid "The table prefix must be 1 to 32 letters, digits or underscores and start with a letter."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:442
+#: src/Staging/Reconnect/Reconnect.php:445
 msgid "The database password is missing or has characters that are not allowed."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:462
-#: src/Staging/Reconnect/Reconnect.php:478
-#: src/Staging/Reconnect/Reconnect.php:485
+#: src/Staging/Reconnect/Reconnect.php:465
+#: src/Staging/Reconnect/Reconnect.php:481
+#: src/Staging/Reconnect/Reconnect.php:488
 msgid "This folder is not this pair's staging site."
 msgstr ""
 
-#: src/Staging/Reconnect/Reconnect.php:474
+#: src/Staging/Reconnect/Reconnect.php:477
 msgid "Those tables belong to the live site, not to a staging site."
 msgstr ""
 
 #. translators: 1: address the staging site has now, 2: address StageBridge has stored.
-#: src/Staging/Reconnect/Reconnect.php:496
+#: src/Staging/Reconnect/Reconnect.php:499
 #, php-format
 msgid "The staging site there has the address %1$s, but StageBridge has stored %2$s. Changing the address of staging is not part of Reconnect."
 msgstr ""

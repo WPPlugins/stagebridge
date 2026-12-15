@@ -164,8 +164,12 @@ final class DatabaseCloner {
 	 * @param \wpdb         $staging      Staging database.
 	 * @param StagingTarget $target       Staging site.
 	 * @param Replacements  $replacements URL and path rewriting.
+	 * @throws StagingFailure When the live table prefix is empty.
 	 */
 	public function __construct( \wpdb $live, string $live_prefix, \wpdb $staging, StagingTarget $target, Replacements $replacements ) {
+		if ( '' === $live_prefix ) {
+			throw new StagingFailure( __( 'Your site\'s database tables have no prefix. StageBridge needs a table prefix (for example wp_) to keep staging apart from your live site.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
 		$this->live         = $live;
 		$this->live_prefix  = $live_prefix;
 		$this->staging      = $staging;

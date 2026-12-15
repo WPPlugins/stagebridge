@@ -86,6 +86,7 @@ final class Preflight {
 
 		$this->php( $report );
 		$this->site( $report );
+		$this->live_prefix( $report );
 		$this->target( $report, $target );
 		$this->folder( $report, $target );
 		$this->database( $report, $target, $busy );
@@ -154,6 +155,19 @@ final class Preflight {
 			return;
 		}
 		$report->add( 'php', Check::PASS, __( 'PHP is compatible.', 'stagebridge' ) );
+	}
+
+	/**
+	 * The live table prefix. An empty one cannot be told apart from any staging prefix.
+	 *
+	 * @param PreflightReport $report Report.
+	 */
+	private function live_prefix( PreflightReport $report ): void {
+		if ( '' === $this->live->table_prefix() ) {
+			$report->add( 'live_prefix', Check::FAIL, __( 'Your site\'s database tables have no prefix. StageBridge needs a table prefix (for example wp_) to keep staging apart from your live site.', 'stagebridge' ) );
+			return;
+		}
+		$report->add( 'live_prefix', Check::PASS, __( 'The live database tables have a prefix.', 'stagebridge' ) );
 	}
 
 	/**
@@ -293,6 +307,12 @@ final class Preflight {
 		$live_prefix = $this->live->table_prefix();
 		$prefix      = $target->prefix();
 
+		if ( '' === $live_prefix ) {
+			// Reported by the live_prefix check. No comparison may run on an empty prefix.
+			$this->skip_database( $report );
+			return;
+		}
+
 		$db = StagingDb::connect( $target->db_host(), $target->db_name(), $target->db_user(), $target->db_password() );
 		if ( null === $db && $target->creates_database() ) {
 			$this->database_to_create( $report, $target );
@@ -368,6 +388,10 @@ final class Preflight {
 	 * @param StagingTarget   $target Staging site.
 	 */
 	private function prefix_names( PreflightReport $report, StagingTarget $target ): void {
+		if ( '' === $this->live->table_prefix() ) {
+			$report->add( 'prefix_names', Check::PENDING, __( 'Checked once the live table prefix is fixed.', 'stagebridge' ) );
+			return;
+		}
 		if ( DatabaseDetector::live_names_use( $this->wpdb, $this->live->table_prefix(), $target->prefix() ) ) {
 			/* translators: %s: table prefix such as stg_. */
 			$report->add( 'prefix_names', Check::WARN, sprintf( __( 'This site already has settings or user data named with the staging prefix %s, probably left by an earlier staging tool. StageBridge leaves those rows out of staging, so staging gets the live roles. Leave the prefix empty to let StageBridge choose a free one.', 'stagebridge' ), $target->prefix() ) );

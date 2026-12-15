@@ -220,6 +220,9 @@ final class Reconnect {
 	 * @throws Refusal When the details are not this pair's staging site.
 	 */
 	private function prove( Pair $pair, array $input ): array {
+		if ( '' === $this->staging->live_table_prefix() ) {
+			throw new Refusal( __( 'Your site\'s database tables have no prefix. StageBridge needs a table prefix (for example wp_) to keep staging apart from your live site.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
 		$stored  = (array) $pair->security_meta['target'];
 		$old_dir = (string) ( $stored['root'] ?? '' );
 		$given   = isset( $input['path'] ) && is_string( $input['path'] ) ? trim( $input['path'] ) : '';
@@ -467,7 +470,7 @@ final class Reconnect {
 			$live       = $this->staging->live_table_prefix();
 			$identity   = StagingDb::identity_of( $db );
 			$shares     = '' !== $identity && StagingDb::identity_of( $live_db ) === $identity;
-			$collides   = 0 === strpos( $prefix, $live ) || 0 === strpos( $live, $prefix );
+			$collides   = '' === $live || 0 === strpos( $prefix, $live ) || 0 === strpos( $live, $prefix );
 			$wp_schema  = new Schema( $prefix, '' );
 			$pairs_name = $wp_schema->table( 'pairs' );
 			if ( $shares && $collides ) {
