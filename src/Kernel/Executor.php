@@ -79,6 +79,11 @@ final class Executor {
 	public const RECOVERY_MATERIAL = '_recovery';
 
 	/**
+	 * Item result key a create at a place its payload names (ReadsCreateTarget) sets right after its own write.
+	 */
+	private const CREATE_WRITTEN = 'create_written';
+
+	/**
 	 * The item ran to a result: committed, conflict, failed or skipped.
 	 */
 	public const RAN = 'ran';
@@ -478,8 +483,11 @@ final class Executor {
 			);
 			$found       = $destination->create_target( $source_read['payload'] );
 			if ( null !== $found && $found['fingerprint'] === $target ) {
-				if ( ItemStatus::APPLYING !== $item->status ) {
+				if ( ItemStatus::APPLYING !== $item->status || empty( $item->result[ self::CREATE_WRITTEN ] ) ) {
 					// Already the reviewed content, put there by something else: written by nobody here, so Undo leaves it.
+					// A started item counts it as its own only with the mark its write left: a request that died after the
+					// start but before the write did not put it there, and a person may have saved the same value since.
+					// One that died between its write and the mark leaves its own value behind on Undo, never a person's.
 					$item->result[ CheckpointEntry::ALREADY_SAME ] = true;
 					$this->commit_write( $job, $item, $context, $source, $found['key'], null );
 					return;
@@ -606,6 +614,11 @@ final class Executor {
 			return;
 		}
 
+		if ( null === $key_before && Action::CREATE === $item->action && $destination instanceof Contracts\ReadsCreateTarget ) {
+			// Saved at once, so a retry tells its own create from the same value saved by someone else (D2).
+			$item->result[ self::CREATE_WRITTEN ] = true;
+			$this->jobs->save_item( $item );
+		}
 		$this->map_written( $context, $item, $destination_key, null === $current && $key_before !== $destination_key, $destination );
 		$item->result['local_key'] = $destination_key;
 

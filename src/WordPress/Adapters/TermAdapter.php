@@ -11,6 +11,7 @@ use StageBridge\Kernel\Contracts\LinksGroupMembers;
 use StageBridge\Kernel\Contracts\UserFacingFailure;
 use StageBridge\WordPress\ContentLanguages;
 use StageBridge\WordPress\References;
+use StageBridge\WordPress\RemovedPosts;
 use StageBridge\WordPress\Unresolved;
 
 defined( 'ABSPATH' ) || exit;
@@ -187,15 +188,80 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 	/**
 	 * Delete the term.
 	 *
+	 * Deleting a term also takes it off every post filed under it, moves its
+	 * child terms to its parent and deletes menu items that link to it. Writes
+	 * run before deletions and a removed child or post goes before its term, so
+	 * whatever still uses the term here is this site's own or a change left
+	 * unticked: the term stays and the item fails for review, as for menus.
+	 * Posts StageBridge moved to the trash do not hold it back.
+	 *
 	 * @param \WP_Term $term Term.
-	 * @throws \RuntimeException When WordPress refuses, for example for the default category.
+	 * @throws \RuntimeException When the term is still in use here or WordPress refuses, for example for the default category.
 	 */
 	protected function delete( \WP_Term $term ): void {
+		if ( self::in_use( $term ) ) {
+			throw new \RuntimeException( 'The term is still used by posts, child terms or menu items on this site. It was not deleted.' );
+		}
+
 		$result = wp_delete_term( $term->term_id, $term->taxonomy );
 		self::check( $result );
 		if ( true !== $result ) {
 			throw new \RuntimeException( 'WordPress did not delete the term.' );
 		}
+	}
+
+	/**
+	 * Whether a post, a child term or a published menu item still uses the term here.
+	 *
+	 * Read from the tables, in every language and without loading the posts: rows left behind for posts
+	 * that no longer exist, and menu items WordPress keeps as drafts, use nothing. A post in the trash
+	 * keeps its identity and uses the term, unless StageBridge trashed it: gone on the source
+	 * (RemovedPosts) or put back to before a pull by Undo (PostRecords::UNDONE_META).
+	 *
+	 * @param \WP_Term $term Term.
+	 */
+	private static function in_use( \WP_Term $term ): bool {
+		global $wpdb;
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read right before the delete, never cached.
+		$child = $wpdb->get_var( $wpdb->prepare( 'SELECT term_id FROM %i WHERE taxonomy = %s AND parent = %d LIMIT 1', $wpdb->term_taxonomy, $term->taxonomy, $term->term_id ) );
+		if ( null !== $child ) {
+			return true;
+		}
+		$post = $wpdb->get_var(
+			$wpdb->prepare(
+				'SELECT p.ID FROM %i r INNER JOIN %i p ON p.ID = r.object_id LEFT JOIN %i m ON m.post_id = p.ID AND m.meta_key IN ( %s, %s ) WHERE r.term_taxonomy_id = %d AND p.post_status <> %s AND ( p.post_status <> %s OR m.meta_id IS NULL ) LIMIT 1',
+				$wpdb->term_relationships,
+				$wpdb->posts,
+				$wpdb->postmeta,
+				RemovedPosts::META,
+				PostRecords::UNDONE_META,
+				$term->term_taxonomy_id,
+				'auto-draft',
+				'trash'
+			)
+		);
+		if ( null !== $post ) {
+			return true;
+		}
+		$item = $wpdb->get_var(
+			$wpdb->prepare(
+				'SELECT p.ID FROM %i p INNER JOIN %i t ON t.post_id = p.ID AND t.meta_key = %s AND t.meta_value = %s INNER JOIN %i o ON o.post_id = p.ID AND o.meta_key = %s AND o.meta_value = %s INNER JOIN %i i ON i.post_id = p.ID AND i.meta_key = %s AND i.meta_value = %s WHERE p.post_type = %s AND p.post_status = %s LIMIT 1',
+				$wpdb->posts,
+				$wpdb->postmeta,
+				'_menu_item_type',
+				'taxonomy',
+				$wpdb->postmeta,
+				'_menu_item_object',
+				$term->taxonomy,
+				$wpdb->postmeta,
+				'_menu_item_object_id',
+				(string) $term->term_id,
+				'nav_menu_item',
+				'publish'
+			)
+		);
+		// phpcs:enable
+		return null !== $item;
 	}
 
 	/**

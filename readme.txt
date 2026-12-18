@@ -4,7 +4,7 @@ Tags: staging, clone, backup, rollback, deployment
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.2.1
+Stable tag: 2.2.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -189,6 +189,7 @@ Sites with Polylang work. Posts, pages, categories, tags, menus and the front pa
 * Translated media arrive in Polylang's default language without their translation links. Polylang Pro's synchronized posts feature is not paused while StageBridge writes.
 * Undo of a pull or push that removed the first category of a translation group, or that brought back translated posts from the trash, can leave those translations unlinked. Nothing is lost, and the next pull links them again or you relink them in Polylang.
 * Undo puts a post back in the trash with its original trash date. WordPress empties posts from the trash once they have been there for its set period, so a post that was already in the trash for a long time can be emptied soon after, as it would have been without the pull.
+* A pull or Undo keeps a category or tag that a post, child category or menu item on live still uses. It then ends as partly done, with that category or tag shown as a failed item. The message does not say that it was kept because it is still in use.
 * Data of Elementor Pro and other page builders is left untouched and listed in the review.
 * Reconnect staging needs a Unix-style folder path. Windows drive paths are not supported.
 * Content that plugins keep in their own fields, such as form plugin forms, ACF fields and event dates and venues, is not copied yet.
@@ -228,6 +229,14 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 8. StageBridge follows your system's dark or light mode.
 
 == Changelog ==
+
+= 2.2.2 =
+* Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
+* Fix: a pull or Undo that removes a category or tag no longer takes it off posts that exist only on live, moves live's own child categories or deletes live's own menu items that link to it. Such a category or tag is kept, and the pull or Undo shows it as a failed item.
+* Fix: on a site with the trash switched off, a pull that removes a post now moves it to the trash with its comments instead of deleting it for good, so Undo brings the comments back. WordPress's daily trash clean up leaves such a post for as long as Keep undo for is set.
+* Fix: Undo never removes a setting you saved yourself after StageBridge's own request to create the same setting stopped part way.
+* Fix: Remove staging deletes database tables only after confirming that the database still holds this staging site, so another WordPress install that later took the same table prefix keeps its tables.
+* Fix: Remove staging keeps a second staging site placed inside the first one's folder, and Create staging refuses a folder inside or around another staging site.
 
 = 2.2.1 =
 * Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
@@ -286,6 +295,9 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Reconnect staging finds staging again after your site moves to another server.
 
 == Upgrade Notice ==
+
+= 2.2.2 =
+Data safety fixes for pulls that remove categories, tags or posts, and for Remove staging. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 
 = 2.2.1 =
 Fixes for PHP 7.4 sites at the root of their domain. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.

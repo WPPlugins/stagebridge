@@ -94,7 +94,7 @@ final class Preflight {
 		$report->add( 'disk_space', Check::PENDING, __( 'Free disk space is checked once the files to copy have been measured.', 'stagebridge' ) );
 		$this->limits( $report, $target );
 
-		if ( in_array( $target->root(), $busy, true ) || in_array( $target->tables_key(), $busy, true ) ) {
+		if ( in_array( $target->root(), $busy, true ) || in_array( $target->tables_key(), $busy, true ) || self::nests( $target->root(), $busy ) ) {
 			$report->add( 'concurrent', Check::FAIL, __( 'Another staging site or an unfinished staging job already uses this folder or these database tables.', 'stagebridge' ) );
 		} elseif ( array() !== DatabaseDetector::overlapping_prefixes( $busy, $target->db_host(), $target->db_name(), $target->prefix() ) ) {
 			// Removing one of the two staging sites must never be able to take the other one's tables.
@@ -104,6 +104,28 @@ final class Preflight {
 		}
 
 		return $report;
+	}
+
+	/**
+	 * Whether a folder is inside, or holds, the folder of another staging site or unfinished
+	 * staging job. Removing one of them would empty the other.
+	 *
+	 * @param string   $root Staging folder.
+	 * @param string[] $busy Folders and table keys of other staging sites and unfinished provisions.
+	 */
+	private static function nests( string $root, array $busy ): bool {
+		$root = rtrim( str_replace( '\\', '/', $root ), '/' );
+		foreach ( $busy as $entry ) {
+			$entry = rtrim( str_replace( '\\', '/', (string) $entry ), '/' );
+			// Folders are absolute paths, table keys start with a database host.
+			if ( '' === $entry || '' === $root || ( '/' !== $entry[0] && 1 !== preg_match( '#^[A-Za-z]:/#', $entry ) ) ) {
+				continue;
+			}
+			if ( 0 === strpos( $root . '/', $entry . '/' ) || 0 === strpos( $entry . '/', $root . '/' ) ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**

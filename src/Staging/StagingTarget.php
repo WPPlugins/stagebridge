@@ -317,7 +317,8 @@ final class StagingTarget {
 			if ( '' === $live_prefix ) {
 				return false;
 			}
-			return 0 !== strpos( $table, $live_prefix ) && 0 !== strpos( $live_prefix, $this->prefix() );
+			// Without regard to case: on a server with lower_case_table_names, WP_ and wp_ name the same tables.
+			return 0 !== stripos( $table, $live_prefix ) && 0 !== stripos( $live_prefix, $this->prefix() );
 		}
 		return true;
 	}

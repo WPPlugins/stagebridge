@@ -209,7 +209,8 @@ final class Remover {
 				return true;
 			}
 			try {
-				$outcome = $this->ask_staging( $target, $db );
+				// Never write a ticket into a database that no longer holds this staging site.
+				$outcome = $this->holds_this_staging( $job, $target, $db ) ? $this->ask_staging( $target, $db ) : 'no_pair';
 			} catch ( \Throwable $e ) {
 				$outcome = 'failed';
 			}
@@ -364,6 +365,28 @@ final class Remover {
 		}
 
 		$db = $target->connect();
+		if ( empty( $job->cursor['proven'] ) && ! $this->holds_this_staging( $job, $target, $db ) ) {
+			// Someone else's tables may carry the staging prefix now: none is dropped.
+			$left = $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $target->prefix() ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+			$db->close();
+			if ( null === $left ) {
+				// Nothing with the prefix is left, for example after a request that dropped the last table died.
+				$budget->done();
+				return true;
+			}
+			$warnings   = array_values( array_map( 'strval', (array) ( $job->metrics['warnings'] ?? array() ) ) );
+			$warnings[] = sprintf(
+				/* translators: 1: database name, 2: table prefix such as "stg_". */
+				__( 'The database %1$s no longer holds this staging site, so StageBridge deleted no tables there. Tables whose names start with %2$s were kept.', 'stagebridge' ),
+				$target->db_name(),
+				$target->prefix()
+			);
+			$job->metrics['warnings'] = $warnings;
+			$budget->done();
+			return true;
+		}
+		// Proven once, so a removal that stopped half way finishes even after its own pairs table went.
+		$job->cursor['proven'] = true;
 		// Staging tables can point at each other through foreign keys, and
 		// SHOW TABLES lists a referenced table before the tables pointing at
 		// it. Checks are switched off on this staging connection only, so
@@ -374,6 +397,14 @@ final class Remover {
 		try {
 			$db->query( 'SET SESSION foreign_key_checks = 0' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging session setting, put back below.
 			$tables = array_map( 'strval', (array) $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $target->prefix() ) . '%' ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+			// Staging's own pairs table goes last: it is what proves this database holds this staging site.
+			$pairs_table = ( new Schema( $target->prefix(), '' ) )->table( 'pairs' );
+			usort(
+				$tables,
+				static function ( string $a, string $b ) use ( $pairs_table ): int {
+					return (int) ( 0 === strcasecmp( $a, $pairs_table ) ) - (int) ( 0 === strcasecmp( $b, $pairs_table ) );
+				}
+			);
 			$others = $this->others( $target, $tables );
 			foreach ( $tables as $table ) {
 				if ( ! $target->owns_table( $table, $this->live->table_prefix() ) || self::under( $table, $others ) ) {
@@ -401,6 +432,64 @@ final class Remover {
 			$db->close();
 		}
 		$budget->done();
+		return true;
+	}
+
+	/**
+	 * Whether the staging database still holds this pair's staging site.
+	 *
+	 * Staging's own StageBridge pairs table names this pair as staging, with live as its peer
+	 * when live still has the pair, as Reconnect proves it. Without that table (StageBridge was
+	 * deleted on staging) the site's home and siteurl must be the stored staging address. Tables of a staging site whose
+	 * creation stopped before that row was written are dropped by its clean up, which runs
+	 * for that unfinished creation only.
+	 *
+	 * @param Job           $job    Job.
+	 * @param StagingTarget $target Staging site.
+	 * @param \wpdb         $db     Staging database.
+	 */
+	private function holds_this_staging( Job $job, StagingTarget $target, \wpdb $db ): bool {
+		if ( (int) ( $job->scope['provision_job_id'] ?? 0 ) > 0 ) {
+			return true;
+		}
+		$schema = new Schema( $target->prefix(), '' );
+		if ( null === $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $schema->table( 'pairs' ) ) ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Looks for staging's own pairs table.
+			// StageBridge was deleted on staging, which drops its own tables: the site's address proves it instead.
+			return self::at_staging_address( $target, $db );
+		}
+		$mirror = ( new PairStore( $db, $schema, $this->clock ) )->find_by_uuid( $target->pair_uuid() );
+		if ( null === $mirror || Pair::ROLE_STAGING !== $mirror->role ) {
+			return false;
+		}
+		$pair = $this->pairs->find_by_uuid( $target->pair_uuid() );
+		return null === $pair || ( $mirror->peer_site_uuid === $pair->local_site_uuid && $mirror->local_site_uuid === $pair->peer_site_uuid );
+	}
+
+	/**
+	 * Whether the tables with the staging prefix are a WordPress site at the staging site's stored address.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 * @param \wpdb         $db     Staging database.
+	 */
+	private static function at_staging_address( StagingTarget $target, \wpdb $db ): bool {
+		$stored = wp_parse_url( $target->url() );
+		if ( ! is_array( $stored ) || ! isset( $stored['host'] ) ) {
+			return false;
+		}
+		$norm  = static function ( array $parts ): string {
+			return strtolower( ( $parts['scheme'] ?? '' ) . '://' . ( $parts['host'] ?? '' ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' ) ) . rtrim( $parts['path'] ?? '', '/' );
+		};
+		$table = $target->prefix() . 'options';
+		if ( null === $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $table ) ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Looks for staging's options table.
+			return false;
+		}
+		foreach ( array( 'home', 'siteurl' ) as $option ) {
+			$address = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $table, $option ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the staging site's own address.
+			$parts   = is_string( $address ) ? wp_parse_url( $address ) : false;
+			if ( ! is_array( $parts ) || ! isset( $parts['host'] ) || $norm( $parts ) !== $norm( $stored ) ) {
+				return false;
+			}
+		}
 		return true;
 	}
 

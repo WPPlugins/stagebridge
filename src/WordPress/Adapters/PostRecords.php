@@ -84,7 +84,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	/**
 	 * What WordPress clears when it untrashes a post, with StageBridge's Undo marker and the comments Undo kept aside.
 	 */
-	private const UNTRASH_META = array( '_wp_trash_meta_status', '_wp_trash_meta_time', '_wp_desired_post_slug', self::UNDONE_META, self::COMMENTS_SINCE_META );
+	private const UNTRASH_META = array( '_wp_trash_meta_status', '_wp_trash_meta_time', '_wp_desired_post_slug', self::UNDONE_META, self::COMMENTS_SINCE_META, \StageBridge\WordPress\RemovedPosts::META );
 
 	/**
 	 * The site.
@@ -192,7 +192,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			add_filter( 'wp_insert_post_data', $keep, PHP_INT_MAX, 2 );
 		}
 		try {
-			$trashed = wp_trash_post( $id );
+			$trashed = defined( 'EMPTY_TRASH_DAYS' ) && ! EMPTY_TRASH_DAYS ? self::trash_kept( $post ) : wp_trash_post( $id );
 		} finally {
 			if ( null !== $keep ) {
 				remove_filter( 'wp_insert_post_data', $keep, PHP_INT_MAX );
@@ -201,6 +201,48 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		if ( ! $trashed instanceof \WP_Post ) {
 			throw new \RuntimeException( 'WordPress did not move the post to the trash.' );
 		}
+		\StageBridge\WordPress\RemovedPosts::mark( $id );
+	}
+
+	/**
+	 * Move a post to the trash on a site whose trash is switched off (EMPTY_TRASH_DAYS of 0).
+	 *
+	 * There wp_trash_post() deletes the post for good with its comments and revisions,
+	 * which the recovery copy does not hold, so Undo could not bring them back. The post
+	 * goes to the trash the way wp_trash_post() does it with the trash on, hooks and
+	 * comments included, and Undo restores it whole. WordPress's daily clean up empties
+	 * that trash, as it does for media StageBridge removes (AttachmentAdapter::deactivate()).
+	 *
+	 * @param \WP_Post $post Post.
+	 * @return \WP_Post|false|null The post, or what the pre_trash_post filter returned.
+	 */
+	private static function trash_kept( \WP_Post $post ) {
+		$id       = (int) $post->ID;
+		$previous = $post->post_status;
+		if ( 'trash' === $previous ) {
+			return false;
+		}
+		$check = apply_filters( 'pre_trash_post', null, $post, $previous ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress's own hook, fired as wp_trash_post() fires it.
+		if ( null !== $check ) {
+			return $check;
+		}
+		do_action( 'wp_trash_post', $id, $previous ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress's own hook.
+		add_post_meta( $id, '_wp_trash_meta_status', $previous );
+		add_post_meta( $id, '_wp_trash_meta_time', time() );
+		$updated = wp_update_post(
+			array(
+				'ID'          => $id,
+				'post_status' => 'trash',
+			)
+		);
+		if ( ! $updated ) {
+			delete_post_meta( $id, '_wp_trash_meta_status' );
+			delete_post_meta( $id, '_wp_trash_meta_time' );
+			return false;
+		}
+		wp_trash_post_comments( $id );
+		do_action( 'trashed_post', $id, $previous ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress's own hook.
+		return get_post( $id );
 	}
 
 	/**

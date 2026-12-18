@@ -2,20 +2,20 @@
 # This file is distributed under the GPL-2.0-or-later.
 msgid ""
 msgstr ""
-"Project-Id-Version: StageBridge 2.2.1\n"
-"Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/stagebridge\n"
-"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
-"Language-Team: LANGUAGE <LL@li.org>\n"
-"MIME-Version: 1.0\n"
-"Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"POT-Creation-Date: 2026-12-14T20:03:09+00:00\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language-Team: LANGUAGE <LL@li.org>\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"MIME-Version: 1.0\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
-"X-Generator: WP-CLI 2.12.0\n"
+"POT-Creation-Date: 2026-12-17T06:03:17+00:00\n"
+"Project-Id-Version: StageBridge 2.2.2\n"
+"Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/stagebridge\n"
 "X-Domain: stagebridge\n"
+"X-Generator: WP-CLI 3.0.1\n"
 
 #. Plugin Name of the plugin
-#: stagebridge.php
+#: stagebridge.php:3
 #: src/Admin/Admin.php:159
 #: src/Admin/Admin.php:163
 #: src/Admin/Admin.php:410
@@ -25,22 +25,22 @@ msgid "StageBridge"
 msgstr ""
 
 #. Plugin URI of the plugin
-#: stagebridge.php
+#: stagebridge.php:4
 msgid "https://emunot.com/stagebridge/"
 msgstr ""
 
 #. Description of the plugin
-#: stagebridge.php
+#: stagebridge.php:5
 msgid "Same host staging, push and pull with confirmed deletions, conflict review and undo."
 msgstr ""
 
 #. Author of the plugin
-#: stagebridge.php
+#: stagebridge.php:9
 msgid "Daniel Emunot"
 msgstr ""
 
 #. Author URI of the plugin
-#: stagebridge.php
+#: stagebridge.php:10
 msgid "https://profiles.wordpress.org/emunot/"
 msgstr ""
 
@@ -699,7 +699,6 @@ msgid_plural "%s notes about this pull"
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of notes.
 #: src/Admin/Admin.php:620
 #, php-format
 msgid "%s note about this push"
@@ -731,7 +730,6 @@ msgstr ""
 msgid "Pushed changes to staging"
 msgstr ""
 
-#. translators: %s: number of changes.
 #: src/Admin/Admin.php:649
 #, php-format
 msgid "Pulled %s change from staging"
@@ -739,7 +737,6 @@ msgid_plural "Pulled %s changes from staging"
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of changes.
 #: src/Admin/Admin.php:651
 #, php-format
 msgid "Pushed %s change to staging"
@@ -771,7 +768,6 @@ msgstr ""
 msgid "Updated on staging: %1$s %2$s to %3$s"
 msgstr ""
 
-#. translators: %s: number of choices.
 #: src/Admin/Admin.php:710
 #, php-format
 msgid "Pull from staging recorded %s choice and changed nothing."
@@ -779,7 +775,6 @@ msgid_plural "Pull from staging recorded %s choices and changed nothing."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of choices.
 #: src/Admin/Admin.php:712
 #, php-format
 msgid "Push to staging recorded %s choice and changed nothing."
@@ -806,13 +801,11 @@ msgstr[1] ""
 msgid ", "
 msgstr ""
 
-#. translators: %s: what was copied, such as "Home and About".
 #: src/Admin/Admin.php:745
 #, php-format
 msgid "%s pulled from staging"
 msgstr ""
 
-#. translators: %s: what was copied, such as "Home and About".
 #: src/Admin/Admin.php:747
 #, php-format
 msgid "%s pushed to staging"
@@ -834,7 +827,6 @@ msgid_plural "%s changes were not applied because staging changed after the chec
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of changes.
 #: src/Admin/Admin.php:771
 #, php-format
 msgid "%s change was not applied because live changed after the check."
@@ -1199,7 +1191,6 @@ msgstr ""
 msgid "Undo put back %1$s and left %2$s."
 msgstr ""
 
-#. translators: 1: items put back, 2: items left as they are.
 #: src/Admin/HistoryScreen.php:645
 #, php-format
 msgid "%s item"
@@ -1207,7 +1198,6 @@ msgid_plural "%s items"
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: 1: items put back, 2: items left as they are.
 #: src/Admin/HistoryScreen.php:645
 #, php-format
 msgid "%s item as it is"
@@ -1249,7 +1239,6 @@ msgid_plural "Undo finished: %s items put back."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of items.
 #: src/Admin/HistoryScreen.php:785
 #, php-format
 msgid "Undo %s item"
@@ -1280,13 +1269,11 @@ msgctxt "part of a backup and its size"
 msgid "%1$s %2$s"
 msgstr ""
 
-#. translators: %s: size of the site data a backup holds.
 #: src/Admin/HistoryScreen.php:909
 #, php-format
 msgid "Site data %s."
 msgstr ""
 
-#. translators: 1: size of the site data a backup holds, 2: comma separated sizes of its parts.
 #: src/Admin/HistoryScreen.php:911
 #, php-format
 msgid "Site data %1$s: %2$s."
@@ -1391,13 +1378,11 @@ msgstr ""
 msgid "Plugins screen"
 msgstr ""
 
-#. translators: 1: size of all backups, 2: size of everything StageBridge keeps, 3: limit.
 #: src/Admin/HistoryScreen.php:1015
 #, php-format
 msgid "All backups together use %1$s of real space. With undo copies and work in progress StageBridge keeps %2$s. The storage limit is %3$s. Data shared between backups is stored once. A new backup is refused if it would go over this limit. No backups are removed to make room."
 msgstr ""
 
-#. translators: 1: size of all backups, 2: size of everything StageBridge keeps.
 #: src/Admin/HistoryScreen.php:1017
 #, php-format
 msgid "All backups together use %1$s of real space. With undo copies and work in progress StageBridge keeps %2$s. Data shared between backups is stored once. There is no limit."
@@ -1808,7 +1793,6 @@ msgstr ""
 msgid "Nothing new on live to push."
 msgstr ""
 
-#. translators: %s: number of changes.
 #: src/Admin/HomeScreen.php:438
 #, php-format
 msgid "%s change on staging"
@@ -1816,7 +1800,6 @@ msgid_plural "%s changes on staging"
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of changes.
 #: src/Admin/HomeScreen.php:440
 #, php-format
 msgid "%s change on live"
@@ -1879,7 +1862,6 @@ msgstr ""
 msgid "or pull from staging"
 msgstr ""
 
-#. translators: %s: number of changes.
 #: src/Admin/HomeScreen.php:497
 #, php-format
 msgid "Pull %s change"
@@ -1887,7 +1869,6 @@ msgid_plural "Pull %s changes"
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of changes.
 #: src/Admin/HomeScreen.php:499
 #, php-format
 msgid "Push %s change"
@@ -1911,13 +1892,11 @@ msgstr ""
 msgid "Not reachable"
 msgstr ""
 
-#. translators: %s: plugin or theme name.
 #: src/Admin/HomeScreen.php:595
 #, php-format
 msgid "%s changed its own files."
 msgstr ""
 
-#. translators: %s: number of plugins and themes.
 #: src/Admin/HomeScreen.php:597
 #, php-format
 msgid "%s plugin or theme changed its own files."
@@ -1931,7 +1910,6 @@ msgstr[1] ""
 msgid "Review them"
 msgstr ""
 
-#. translators: %s: number of items.
 #: src/Admin/HomeScreen.php:628
 #, php-format
 msgid "%s item deleted on live can be brought back from staging."
@@ -1939,7 +1917,6 @@ msgid_plural "%s items deleted on live can be brought back from staging."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of items.
 #: src/Admin/HomeScreen.php:630
 #, php-format
 msgid "%s item deleted on staging can be brought back from live."
@@ -1955,7 +1932,6 @@ msgstr ""
 msgid "A push of live to staging is waiting for review, with any choices made in it. Checking staging instead discards that review."
 msgstr ""
 
-#. translators: %s: number of items.
 #: src/Admin/HomeScreen.php:658
 #, php-format
 msgid "%s item removed on staging waits for your choice."
@@ -1963,7 +1939,6 @@ msgid_plural "%s items removed on staging wait for your choice."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of items.
 #: src/Admin/HomeScreen.php:660
 #, php-format
 msgid "%s item removed on live waits for your choice."
@@ -2136,7 +2111,6 @@ msgstr ""
 msgid "These files are in a plugin’s own uploads folder and are not in the Media Library, so they are left out unless you tick them."
 msgstr ""
 
-#. translators: %s: number of items.
 #: src/Admin/HomeScreen.php:993
 #, php-format
 msgid "%s item exists only on live. It is kept as it is."
@@ -2144,7 +2118,6 @@ msgid_plural "%s items exist only on live. They are kept as they are."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of items.
 #: src/Admin/HomeScreen.php:995
 #, php-format
 msgid "%s item exists only on staging. It is kept as it is."
@@ -2181,7 +2154,7 @@ msgstr[1] ""
 #. translators: %s: number of changes.
 #: src/Admin/HomeScreen.php:1081
 #: assets/js/admin.js:36
-#, php-format,js-format
+#, js-format,php-format
 msgid "Pull %s change into live"
 msgid_plural "Pull %s changes into live"
 msgstr[0] ""
@@ -2190,7 +2163,7 @@ msgstr[1] ""
 #. translators: %s: number of changes.
 #: src/Admin/HomeScreen.php:1083
 #: assets/js/admin.js:45
-#, php-format,js-format
+#, js-format,php-format
 msgid "Push %s change to staging"
 msgid_plural "Push %s changes to staging"
 msgstr[0] ""
@@ -2199,7 +2172,7 @@ msgstr[1] ""
 #. translators: %s: number of items removed.
 #: src/Admin/HomeScreen.php:1091
 #: assets/js/admin.js:39
-#, php-format,js-format
+#, js-format,php-format
 msgid "removing %s item"
 msgid_plural "removing %s items"
 msgstr[0] ""
@@ -2208,7 +2181,7 @@ msgstr[1] ""
 #. translators: 1: what the button pulls or pushes, such as "Pull 3 changes into live", 2: how many items it removes, such as "removing 1 item".
 #: src/Admin/HomeScreen.php:1093
 #: assets/js/admin.js:67
-#, php-format,js-format
+#, js-format,php-format
 msgctxt "pull or push button with removals"
 msgid "%1$s, %2$s"
 msgstr ""
@@ -2235,7 +2208,6 @@ msgstr ""
 msgid "Deleted on live: %s"
 msgstr ""
 
-#. translators: %s: item name.
 #: src/Admin/HomeScreen.php:1116
 #, php-format
 msgid "Deleted on staging: %s"
@@ -2255,7 +2227,6 @@ msgstr ""
 msgid "%s stays with its current translation on live."
 msgstr ""
 
-#. translators: %s: title of a translation.
 #: src/Admin/HomeScreen.php:1135
 #, php-format
 msgid "%s stays with its current translation on staging."
@@ -2362,37 +2333,31 @@ msgstr ""
 msgid "becomes the active theme"
 msgstr ""
 
-#. translators: 1: version on live, 2: version on staging.
 #: src/Admin/HomeScreen.php:1327
 #, php-format
 msgid "Live has version %1$s and staging has version %2$s."
 msgstr ""
 
-#. translators: 1: version on staging, 2: version on live.
 #: src/Admin/HomeScreen.php:1329
 #, php-format
 msgid "Staging has version %1$s and live has version %2$s."
 msgstr ""
 
-#. translators: %s: version on staging.
 #: src/Admin/HomeScreen.php:1332
 #, php-format
 msgid "Nothing is copied unless you choose Use staging, which would put version %s on live."
 msgstr ""
 
-#. translators: %s: version on live.
 #: src/Admin/HomeScreen.php:1334
 #, php-format
 msgid "Nothing is copied unless you choose Use live, which would put version %s on staging."
 msgstr ""
 
-#. translators: %s: name of the other menu on live.
 #: src/Admin/HomeScreen.php:1350
 #, php-format
 msgid "Live already has another menu named %s that was not copied from staging. Putting this one on live would make a second menu, so it is not offered. Keep live leaves live as it is. To copy it anyway, rename or remove one of the two menus and check again."
 msgstr ""
 
-#. translators: %s: name of the other menu on staging.
 #: src/Admin/HomeScreen.php:1352
 #, php-format
 msgid "Staging already has another menu named %s that was not copied from live. Putting this one on staging would make a second menu, so it is not offered. Keep staging leaves staging as it is. To copy it anyway, rename or remove one of the two menus and check again."
@@ -2449,7 +2414,6 @@ msgstr ""
 msgid "Held back because another file of the same plugin or theme needs a decision."
 msgstr ""
 
-#. translators: %s: number of choices.
 #: src/Admin/HomeScreen.php:1440
 #, php-format
 msgid "%s choice recorded. Live was not changed."
@@ -2457,7 +2421,6 @@ msgid_plural "%s choices recorded. Live was not changed."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of choices.
 #: src/Admin/HomeScreen.php:1442
 #, php-format
 msgid "%s choice recorded. Staging was not changed."
@@ -2465,7 +2428,6 @@ msgid_plural "%s choices recorded. Staging was not changed."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of changes.
 #: src/Admin/HomeScreen.php:1448
 #, php-format
 msgid "%s change pulled into live."
@@ -2473,7 +2435,6 @@ msgid_plural "%s changes pulled into live."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of changes.
 #: src/Admin/HomeScreen.php:1450
 #, php-format
 msgid "%s change pushed to staging."
@@ -2481,7 +2442,6 @@ msgid_plural "%s changes pushed to staging."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of choices.
 #: src/Admin/HomeScreen.php:1454
 #, php-format
 msgid "%s choice kept live as it was."
@@ -2489,7 +2449,6 @@ msgid_plural "%s choices kept live as it was."
 msgstr[0] ""
 msgstr[1] ""
 
-#. translators: %s: number of choices.
 #: src/Admin/HomeScreen.php:1456
 #, php-format
 msgid "%s choice kept staging as it was."
@@ -2614,13 +2573,11 @@ msgstr ""
 msgid "SKU %s"
 msgstr ""
 
-#. translators: %s: the item's ID number on the staging site.
 #: src/Admin/HomeScreen.php:1842
 #, php-format
 msgid "ID %s on staging"
 msgstr ""
 
-#. translators: %s: the item's ID number on the live site.
 #: src/Admin/HomeScreen.php:1844
 #, php-format
 msgid "ID %s on live"
@@ -3002,7 +2959,6 @@ msgstr ""
 msgid "Version %s on both sites"
 msgstr ""
 
-#. translators: 1: version on the source site, 2: version on the destination site.
 #: src/Admin/SettingsScreen.php:253
 #, php-format
 msgid "Versions %1$s and %2$s"
@@ -3154,13 +3110,11 @@ msgstr ""
 msgid "Astra layout of “%1$s”: %2$s has a value StageBridge does not recognise on one of the sites, so it stays as it is on both sites. Choose it again in the editor to sync it."
 msgstr ""
 
-#. translators: 1: page or post title, 2: setting name, 3: Astra version on that site.
 #: src/Astra/LayoutAdapter.php:502
 #, php-format
 msgid "Astra layout of “%1$s”: %2$s stays as it is on both sites, because it was added in Astra 4.2 and one of the sites has Astra %3$s. Update Astra there, then plan again."
 msgstr ""
 
-#. translators: 1: page or post title, 2: setting name.
 #: src/Astra/LayoutAdapter.php:504
 #, php-format
 msgid "Astra layout of “%1$s”: %2$s stays as it is on both sites, because Astra still reads this page’s container from its storage from before Astra 4.2 on one of the sites. Open the page there in the WordPress editor and update it so Astra moves it, then plan again."
@@ -3568,13 +3522,11 @@ msgstr ""
 msgid "StageBridge stopped because a plugin table could not be copied. Nothing else was changed."
 msgstr ""
 
-#. translators: 1: Live or Staging, 2: name of the backup, 3: date and time of the restore.
 #: src/Deploy/DeploymentService.php:2989
 #, php-format
 msgid "%1$s was restored from the backup \"%2$s\" on %3$s, so every difference since is shown as a choice and nothing is deleted without one."
 msgstr ""
 
-#. translators: 1: Live or Staging, 2: date and time of the restore.
 #: src/Deploy/DeploymentService.php:2991
 #, php-format
 msgid "%1$s was restored from a backup on %2$s, so every difference since is shown as a choice and nothing is deleted without one."
@@ -3602,37 +3554,31 @@ msgstr ""
 msgid "must-use plugins"
 msgstr ""
 
-#. translators: %s: the restored parts of the site, such as "themes" or "database and uploads".
 #: src/Deploy/DeploymentService.php:3011
 #, php-format
 msgid "Live's %s"
 msgstr ""
 
-#. translators: %s: the restored parts of the site, such as "themes" or "database and uploads".
 #: src/Deploy/DeploymentService.php:3013
 #, php-format
 msgid "Staging's %s"
 msgstr ""
 
-#. translators: 1: the restored part of a site, such as "Live's database", 2: name of the backup, 3: date and time of the restore.
 #: src/Deploy/DeploymentService.php:3017
 #, php-format
 msgid "%1$s was restored from the backup \"%2$s\" on %3$s, so every difference in it since is shown as a choice and nothing in it is deleted without one."
 msgstr ""
 
-#. translators: 1: the restored part of a site, such as "Live's database", 2: date and time of the restore.
 #: src/Deploy/DeploymentService.php:3019
 #, php-format
 msgid "%1$s was restored from a backup on %2$s, so every difference in it since is shown as a choice and nothing in it is deleted without one."
 msgstr ""
 
-#. translators: 1: the restored parts of a site, such as "Live's themes", 2: name of the backup, 3: date and time of the restore.
 #: src/Deploy/DeploymentService.php:3023
 #, php-format
 msgid "%1$s were restored from the backup \"%2$s\" on %3$s, so every difference in them since is shown as a choice and nothing in them is deleted without one."
 msgstr ""
 
-#. translators: 1: the restored parts of a site, such as "Live's themes", 2: date and time of the restore.
 #: src/Deploy/DeploymentService.php:3025
 #, php-format
 msgid "%1$s were restored from a backup on %2$s, so every difference in them since is shown as a choice and nothing in them is deleted without one."
@@ -4054,13 +4000,11 @@ msgstr ""
 msgid "staging"
 msgstr ""
 
-#. translators: 1: live or staging, 2: name of the backup, 3: date and time of the restore.
 #: src/Deploy/RestoreRemovals.php:87
 #, php-format
 msgid "Removed on %1$s by the restore of \"%2$s\" on %3$s."
 msgstr ""
 
-#. translators: 1: live or staging, 2: date and time of the restore.
 #: src/Deploy/RestoreRemovals.php:89
 #, php-format
 msgid "Removed on %1$s by a restore from a backup on %2$s."
@@ -4404,19 +4348,19 @@ msgstr ""
 msgid "You cannot recover package switches."
 msgstr ""
 
-#: src/Kernel/Executor.php:1174
+#: src/Kernel/Executor.php:1187
 msgid "The plugin data could not be verified. Retry this item before continuing."
 msgstr ""
 
-#: src/Kernel/Executor.php:1422
+#: src/Kernel/Executor.php:1435
 msgid "Nothing was changed. This item on live is in a state StageBridge does not read, for example a custom status or the trash of a plugin's own type. Change it there and check again."
 msgstr ""
 
-#: src/Kernel/Executor.php:1425
+#: src/Kernel/Executor.php:1438
 msgid "Nothing was changed. This item on staging is in a state StageBridge does not read, for example a custom status or the trash of a plugin's own type. Change it there and check again."
 msgstr ""
 
-#: src/Kernel/Executor.php:1428
+#: src/Kernel/Executor.php:1441
 msgid "Nothing was changed. This item is in a state StageBridge does not read on the site it would be copied to, for example a custom status or the trash of a plugin's own type. Change it there and check again."
 msgstr ""
 
@@ -4454,12 +4398,12 @@ msgid "StageBridge could not complete this job. Please try again."
 msgstr ""
 
 #. translators: %s: name of the menu this job removes.
-#: src/Kernel/Planner.php:830
+#: src/Kernel/Planner.php:838
 #, php-format
 msgid "Added at the next check. The other menu named %s is removed first, because two menus cannot share a name."
 msgstr ""
 
-#: src/Kernel/Planner.php:1046
+#: src/Kernel/Planner.php:1054
 msgid "Kept: these settings are only removed together with the page, post or product they belong to."
 msgstr ""
 
@@ -4473,7 +4417,6 @@ msgstr ""
 msgid "This staging site was created before StageBridge could match %1$s on both sites. Remove and recreate staging to sync %2$s."
 msgstr ""
 
-#. translators: 1: adapter resource name, 2: resource noun, such as products.
 #: src/Kernel/PluginRequirements.php:74
 msgid "this data"
 msgstr ""
@@ -4534,7 +4477,7 @@ msgid "A packed job must be saved under its current request guard."
 msgstr ""
 
 #. translators: 1: module ID, 2: error code.
-#: src/Plugin.php:571
+#: src/Plugin.php:573
 #, php-format
 msgid "StageBridge module \"%1$s\" was not registered (%2$s)."
 msgstr ""
@@ -5282,7 +5225,6 @@ msgstr ""
 msgid "A full backup"
 msgstr ""
 
-#. translators: %s: name of the backup.
 #: src/Recovery/RecoveryService.php:3410
 #, php-format
 msgid "The full backup \"%s\""
@@ -5293,7 +5235,6 @@ msgstr ""
 msgid "A full restore"
 msgstr ""
 
-#. translators: %s: name of the backup.
 #: src/Recovery/RecoveryService.php:3413
 #, php-format
 msgid "The full restore of \"%s\""
@@ -5603,7 +5544,6 @@ msgstr ""
 msgid "Forgetting the staging site"
 msgstr ""
 
-#. translators: 1: number done, 2: number in total.
 #: src/Rest/JobProgress.php:386
 #, php-format
 msgid "%1$s of %2$s files"
@@ -5616,7 +5556,7 @@ msgid "%1$s of %2$s"
 msgstr ""
 
 #: src/Staging/Cloning/DatabaseCloner.php:171
-#: src/Staging/Preflight/Preflight.php:167
+#: src/Staging/Preflight/Preflight.php:189
 #: src/Staging/Reconnect/Reconnect.php:224
 msgid "Your site's database tables have no prefix. StageBridge needs a table prefix (for example wp_) to keep staging apart from your live site."
 msgstr ""
@@ -5659,7 +5599,7 @@ msgstr ""
 
 #. translators: 1: table name, 2: database error such as "MySQL 1153: Got a packet bigger than 'max_allowed_packet' bytes".
 #: src/Staging/Cloning/DatabaseCloner.php:728
-#: src/Staging/Remover.php:388
+#: src/Staging/Remover.php:419
 #, php-format
 msgid "Table %1$s: %2$s"
 msgstr ""
@@ -5693,7 +5633,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #: src/Staging/Configure/SafetyRefresher.php:227
-#: src/Staging/Remover.php:338
+#: src/Staging/Remover.php:339
 msgid "The staging folder does not carry this staging site's marker, so StageBridge left it alone."
 msgstr ""
 
@@ -6016,277 +5956,277 @@ msgid "No other staging job uses this folder or these tables."
 msgstr ""
 
 #. translators: %s: size such as "120 MB".
-#: src/Staging/Preflight/Preflight.php:119
+#: src/Staging/Preflight/Preflight.php:141
 #, php-format
 msgid "The staging files need about %s."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:122
+#: src/Staging/Preflight/Preflight.php:144
 msgid "The free disk space could not be read, so make sure there is enough."
 msgstr ""
 
 #. translators: %s: size such as "120 MB".
-#: src/Staging/Preflight/Preflight.php:129
+#: src/Staging/Preflight/Preflight.php:151
 #, php-format
 msgid "Only %s is free."
 msgstr ""
 
 #. translators: %s: size such as "120 MB".
-#: src/Staging/Preflight/Preflight.php:132
+#: src/Staging/Preflight/Preflight.php:154
 #, php-format
 msgid "%s is free."
 msgstr ""
 
 #. translators: 1: PHP version in use, 2: required version.
-#: src/Staging/Preflight/Preflight.php:143
+#: src/Staging/Preflight/Preflight.php:165
 #, php-format
 msgid "PHP %1$s is too old. StageBridge needs PHP %2$s or newer."
 msgstr ""
 
 #. translators: %s: PHP extension name.
-#: src/Staging/Preflight/Preflight.php:149
+#: src/Staging/Preflight/Preflight.php:171
 #, php-format
 msgid "The PHP extension %s is missing."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:154
+#: src/Staging/Preflight/Preflight.php:176
 msgid "PHP cannot encrypt the stored staging credentials (sodium is missing)."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:157
+#: src/Staging/Preflight/Preflight.php:179
 msgid "PHP is compatible."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:170
+#: src/Staging/Preflight/Preflight.php:192
 msgid "The live database tables have a prefix."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:182
+#: src/Staging/Preflight/Preflight.php:204
 msgid "Staging sites for multisite networks are not supported."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:182
+#: src/Staging/Preflight/Preflight.php:204
 msgid "This is a single site."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:187
+#: src/Staging/Preflight/Preflight.php:209
 msgid "This site is itself a StageBridge staging site. Create staging sites from the live site."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:187
+#: src/Staging/Preflight/Preflight.php:209
 msgid "This is not a staging site."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:192
+#: src/Staging/Preflight/Preflight.php:214
 msgid "WordPress is installed in its own folder (the WordPress address differs from the site address). Automatic staging does not support this layout yet."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:194
+#: src/Staging/Preflight/Preflight.php:216
 msgid "The plugin, theme or must use plugin folder was moved out of the content folder. Automatic staging does not support this layout."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:196
+#: src/Staging/Preflight/Preflight.php:218
 msgid "The WordPress folder layout is supported."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:215
+#: src/Staging/Preflight/Preflight.php:237
 msgid "The staging URL must use another host name than the live site."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:221
+#: src/Staging/Preflight/Preflight.php:243
 msgid "The staging folder must not be the live folder, contain it, or sit in or around wp-admin, wp-includes or the content folder."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:227
+#: src/Staging/Preflight/Preflight.php:249
 msgid "Live has a page with the same address as the staging folder. Visitors to that address will see the staging site."
 msgstr ""
 
 #. translators: %s: staging URL.
-#: src/Staging/Preflight/Preflight.php:230
+#: src/Staging/Preflight/Preflight.php:252
 #, php-format
 msgid "The staging site will be at %s."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:234
+#: src/Staging/Preflight/Preflight.php:256
 msgid "The live site uses HTTPS, so the staging site must use HTTPS too."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:236
+#: src/Staging/Preflight/Preflight.php:258
 msgid "Make sure the HTTPS certificate covers the staging subdomain."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:238
+#: src/Staging/Preflight/Preflight.php:260
 msgid "The staging URL uses the same scheme as live."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:242
+#: src/Staging/Preflight/Preflight.php:264
 msgid "A subfolder needs no domain setup."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:244
+#: src/Staging/Preflight/Preflight.php:266
 msgid "The staging subdomain resolves."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:246
+#: src/Staging/Preflight/Preflight.php:268
 msgid "The staging subdomain does not resolve yet. Add it in your hosting panel and point it at the staging folder."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:263
+#: src/Staging/Preflight/Preflight.php:285
 msgid "The staging folder does not exist yet and will be created."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:265
+#: src/Staging/Preflight/Preflight.php:287
 msgid "Something other than a folder already exists at the staging path."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:267
+#: src/Staging/Preflight/Preflight.php:289
 msgid "The staging folder already exists and is not empty."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:269
+#: src/Staging/Preflight/Preflight.php:291
 msgid "The staging folder exists and is empty."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:278
+#: src/Staging/Preflight/Preflight.php:300
 msgid "The folder that holds the staging folder has a wp-config.php file of its own. The staging site gets its own wp-config.php before anything is copied, so it never reads that file."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:281
+#: src/Staging/Preflight/Preflight.php:303
 msgid "The folder that should hold the staging folder does not exist."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:283
+#: src/Staging/Preflight/Preflight.php:305
 msgid "The host does not let PHP reach the staging folder (open_basedir)."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:285
+#: src/Staging/Preflight/Preflight.php:307
 msgid "PHP cannot write to the staging folder."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:287
+#: src/Staging/Preflight/Preflight.php:309
 msgid "PHP can write the staging folder."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:291
+#: src/Staging/Preflight/Preflight.php:313
 msgid "File changes are switched off on this site (DISALLOW_FILE_MODS)."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:293
+#: src/Staging/Preflight/Preflight.php:315
 msgid "WordPress needs FTP or SSH credentials to write there. StageBridge only writes where WordPress can write directly."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:295
+#: src/Staging/Preflight/Preflight.php:317
 msgid "WordPress can write files directly."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:322
+#: src/Staging/Preflight/Preflight.php:344
 msgid "StageBridge cannot connect to the staging database with these settings."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:328
+#: src/Staging/Preflight/Preflight.php:350
 msgid "The staging database can be reached."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:334
+#: src/Staging/Preflight/Preflight.php:356
 msgid "StageBridge cannot tell whether the staging database is the live database."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:336
-#: src/Staging/Preflight/Preflight.php:415
+#: src/Staging/Preflight/Preflight.php:358
+#: src/Staging/Preflight/Preflight.php:437
 msgid "The separate database is the live database. Choose another database, or use a table prefix instead."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:338
+#: src/Staging/Preflight/Preflight.php:360
 msgid "The staging table prefix must differ from the live table prefix."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:340
+#: src/Staging/Preflight/Preflight.php:362
 msgid "The staging table prefix must not start with the live prefix, or the other way round, so live and staging tables can never be confused."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:342
-#: src/Staging/Preflight/Preflight.php:417
+#: src/Staging/Preflight/Preflight.php:364
+#: src/Staging/Preflight/Preflight.php:439
 msgid "Staging tables are kept apart from live tables."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:346
+#: src/Staging/Preflight/Preflight.php:368
 msgid "Staging shares this database and only uses tables with its own prefix."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:348
+#: src/Staging/Preflight/Preflight.php:370
 msgid "The staging database already holds tables that do not belong to StageBridge. Choose an empty database."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:350
+#: src/Staging/Preflight/Preflight.php:372
 msgid "The staging database is empty or holds only StageBridge staging sites."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:355
+#: src/Staging/Preflight/Preflight.php:377
 msgid "Tables with the staging prefix already exist in the staging database."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:357
-#: src/Staging/Preflight/Preflight.php:420
+#: src/Staging/Preflight/Preflight.php:379
+#: src/Staging/Preflight/Preflight.php:442
 msgid "No tables use the staging prefix yet."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:361
+#: src/Staging/Preflight/Preflight.php:383
 msgid "Privileges are checked once the database problems are fixed."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:370
+#: src/Staging/Preflight/Preflight.php:392
 msgid "The staging database user can create, change and drop tables."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:372
+#: src/Staging/Preflight/Preflight.php:394
 msgid "The staging database user cannot create, change and drop tables."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:392
+#: src/Staging/Preflight/Preflight.php:414
 msgid "Checked once the live table prefix is fixed."
 msgstr ""
 
 #. translators: %s: table prefix such as stg_.
-#: src/Staging/Preflight/Preflight.php:397
+#: src/Staging/Preflight/Preflight.php:419
 #, php-format
 msgid "This site already has settings or user data named with the staging prefix %s, probably left by an earlier staging tool. StageBridge leaves those rows out of staging, so staging gets the live roles. Leave the prefix empty to let StageBridge choose a free one."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:400
+#: src/Staging/Preflight/Preflight.php:422
 msgid "No live settings or user data use the staging prefix."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:413
+#: src/Staging/Preflight/Preflight.php:435
 msgid "The staging database does not exist yet. StageBridge creates it when you create the staging site."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:419
+#: src/Staging/Preflight/Preflight.php:441
 msgid "A new database is empty."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:421
+#: src/Staging/Preflight/Preflight.php:443
 msgid "Privileges are checked once the staging database has been created."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:431
+#: src/Staging/Preflight/Preflight.php:453
 msgid "Checked once the staging database can be reached."
 msgstr ""
 
 #. translators: %d: seconds.
-#: src/Staging/Preflight/Preflight.php:481
+#: src/Staging/Preflight/Preflight.php:503
 #, php-format
 msgid "Requests may only run for %d seconds, so provisioning takes more steps."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:485
+#: src/Staging/Preflight/Preflight.php:507
 msgid "PHP has less than 128 MB of memory, so provisioning takes more steps."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:488
+#: src/Staging/Preflight/Preflight.php:510
 msgid "nginx ignores .htaccess files: add a location rule that sends the staging folder to its own index.php."
 msgstr ""
 
-#: src/Staging/Preflight/Preflight.php:492
+#: src/Staging/Preflight/Preflight.php:514
 msgid "The host limits suit provisioning."
 msgstr ""
 
@@ -6427,7 +6367,13 @@ msgstr ""
 msgid "The removal job is in an unknown state."
 msgstr ""
 
-#: src/Staging/Remover.php:390
+#. translators: 1: database name, 2: table prefix such as "stg_".
+#: src/Staging/Remover.php:380
+#, php-format
+msgid "The database %1$s no longer holds this staging site, so StageBridge deleted no tables there. Tables whose names start with %2$s were kept."
+msgstr ""
+
+#: src/Staging/Remover.php:421
 msgid "A staging table could not be deleted."
 msgstr ""
 
@@ -6936,7 +6882,6 @@ msgstr ""
 msgid "Products are not copied: WooCommerce must be active on both sites. Source: %1$s; destination: %2$s. Complete activation separately and plan again."
 msgstr ""
 
-#. translators: 1: source WooCommerce version, 2: destination WooCommerce version.
 #: src/WooCommerce/ProductAdapter.php:370
 msgid "not active"
 msgstr ""

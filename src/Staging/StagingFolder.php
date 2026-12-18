@@ -226,6 +226,7 @@ final class StagingFolder {
 
 	/**
 	 * Delete everything in a folder, depth first. The root marker and the guard go last.
+	 * A folder below that holds a staging marker is another staging site's and is kept.
 	 *
 	 * @param string     $dir    Folder.
 	 * @param StepBudget $budget Budget.
@@ -242,6 +243,11 @@ final class StagingFolder {
 			$path = $dir . '/' . $name;
 			$stat = $this->fs->stat( $path );
 			if ( null === $stat ) {
+				continue;
+			}
+			if ( $stat->is_dir() && ! $stat->is_link() && null !== $this->fs->stat( $path . '/' . self::MARKER ) ) {
+				// Another staging site's folder inside this one: it is kept, and so is the folder holding it.
+				$budget->done();
 				continue;
 			}
 			if ( $stat->is_dir() && ! $stat->is_link() ) {

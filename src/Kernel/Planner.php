@@ -643,6 +643,14 @@ final class Planner {
 			}
 		}
 
+		foreach ( $deletes as $type => $of_type ) {
+			if ( count( $of_type ) > 1 && $context->destination()->adapter( (string) $type ) instanceof \StageBridge\WordPress\Adapters\TermRecords ) {
+				// Terms are discovered parents first. Deleted children first, so a parent removed with its
+				// children finds none left (TermAdapter::delete() keeps a term a child still uses).
+				$deletes[ $type ] = array_reverse( $of_type );
+			}
+		}
+
 		$this->follow_parents( $context, $types, $items );
 		$this->check_offers( $context, $items );
 		$ordered = $this->follow_owners( $context, array_merge( array(), ...array_values( $writes ), ...array_reverse( array_values( $deletes ) ) ) );
