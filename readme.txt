@@ -4,7 +4,7 @@ Tags: staging, clone, backup, rollback, deployment
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.2.2
+Stable tag: 2.2.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -230,6 +230,10 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 
 == Changelog ==
 
+= 2.2.3 =
+* Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
+* Fix: a post that Undo moved to the trash, that you then restored with WordPress's Restore and later moved to the trash yourself, now keeps its categories and tags when a pull or Undo removes one of them.
+
 = 2.2.2 =
 * Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
 * Fix: a pull or Undo that removes a category or tag no longer takes it off posts that exist only on live, moves live's own child categories or deletes live's own menu items that link to it. Such a category or tag is kept, and the pull or Undo shows it as a failed item.
@@ -295,6 +299,9 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Reconnect staging finds staging again after your site moves to another server.
 
 == Upgrade Notice ==
+
+= 2.2.3 =
+A data safety fix for categories and tags of posts in the trash. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 
 = 2.2.2 =
 Data safety fixes for pulls that remove categories, tags or posts, and for Remove staging. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.

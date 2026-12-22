@@ -293,7 +293,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		if ( null === $post ) {
 			return null;
 		}
-		return $this->removed_payload( $post, $this->trash_details( (int) $post->ID ) );
+		return $this->removed_payload( $post, self::trash_details( (int) $post->ID ) );
 	}
 
 	/**
@@ -333,7 +333,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * @param int $id Post ID.
 	 * @return array{0: array<string, list<mixed>>, 1: array<int, mixed>}
 	 */
-	private function trash_details( int $id ): array {
+	private static function trash_details( int $id ): array {
 		$details = array();
 		foreach ( self::REMOVED_META as $key ) {
 			$values          = get_post_meta( $id, $key, false );
@@ -632,7 +632,20 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		if ( ! $this->kept_removed( $local_key ) ) {
 			return null;
 		}
-		return self::state_of( $this->trash_details( (int) $local_key )[0] );
+		return self::state_of( self::trash_details( (int) $local_key )[0] );
+	}
+
+	/**
+	 * Whether a trashed post still carries an Undo mark that holds: the trash details the mark recorded are
+	 * still the post's. A post a person restored and trashed again, in any way, no longer matches. A mark
+	 * from before marks recorded the trash details (rc.21) never holds here.
+	 *
+	 * @param int $id Post ID.
+	 */
+	public static function undone_mark_holds( int $id ): bool {
+		$mark  = get_post_meta( $id, self::UNDONE_META, true );
+		$parts = is_string( $mark ) ? explode( ' ', $mark ) : array();
+		return 2 === count( $parts ) && 'trash' === get_post_status( $id ) && self::state_of( self::trash_details( $id )[0] ) === $parts[1];
 	}
 
 	/**
@@ -658,7 +671,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		if ( null === $post ) {
 			return null;
 		}
-		$details = $this->trash_details( (int) $post->ID );
+		$details = self::trash_details( (int) $post->ID );
 		$payload = $this->removed_payload( $post, $details );
 		unset( $payload[ self::REMOVED_FIELD ][ self::UNDONE_META ], $payload[ KeepsRemoved::LOCAL_FIELD ] );
 		if ( $this instanceof \StageBridge\Kernel\Contracts\LinksGroupMembers && '' !== $this->group_field() ) {

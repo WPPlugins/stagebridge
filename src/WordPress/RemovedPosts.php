@@ -46,12 +46,34 @@ final class RemovedPosts {
 	}
 
 	/**
-	 * Forget the mark of a post that left the trash.
+	 * Forget the marks of a post that left the trash: this one, and Undo's (PostRecords::UNDONE_META), which
+	 * WordPress's own Restore would leave behind. A post a person trashes later is then their own trashed
+	 * post, and keeps its categories and tags when a pull or push removes a term.
 	 *
 	 * @param int $post_id Post ID.
 	 */
 	public static function forget( $post_id ): void {
 		delete_post_meta( (int) $post_id, self::META );
+		delete_post_meta( (int) $post_id, \StageBridge\WordPress\Adapters\PostRecords::UNDONE_META );
+	}
+
+	/**
+	 * Whether a trashed post is still in the trash StageBridge put it in: a removal's mark no older than the
+	 * newest time WordPress recorded for the trash, or an Undo mark that still holds. With no trash time
+	 * the post counts as a person's: the term it uses is kept, and nothing is lost.
+	 * A post that left the trash in any way and was trashed again later is a person's, also when a mark was
+	 * left behind: WordPress adds a newer trash time. StageBridge marks again after each trash of its own.
+	 * TermAdapter::in_use() reads the same rule in SQL.
+	 *
+	 * @param int $post_id Post ID.
+	 */
+	public static function still_stagebridge_s( int $post_id ): bool {
+		$marked = (int) get_post_meta( $post_id, self::META, true );
+		$times  = array_map( 'intval', (array) get_post_meta( $post_id, '_wp_trash_meta_time', false ) );
+		if ( $marked > 0 && array() !== $times && max( $times ) > 0 && max( $times ) <= $marked ) {
+			return true;
+		}
+		return \StageBridge\WordPress\Adapters\PostRecords::undone_mark_holds( $post_id );
 	}
 
 	/**

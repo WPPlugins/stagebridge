@@ -215,8 +215,9 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 	 *
 	 * Read from the tables, in every language and without loading the posts: rows left behind for posts
 	 * that no longer exist, and menu items WordPress keeps as drafts, use nothing. A post in the trash
-	 * keeps its identity and uses the term, unless StageBridge trashed it: gone on the source
-	 * (RemovedPosts) or put back to before a pull by Undo (PostRecords::UNDONE_META).
+	 * keeps its identity and uses the term, unless it is still in the trash StageBridge put it in: gone on
+	 * the source (RemovedPosts) or put back to before a pull by Undo (PostRecords::UNDONE_META), with a mark
+	 * that still holds (RemovedPosts::still_stagebridge_s()).
 	 *
 	 * @param \WP_Term $term Term.
 	 */
@@ -227,21 +228,38 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 		if ( null !== $child ) {
 			return true;
 		}
-		$post = $wpdb->get_var(
-			$wpdb->prepare(
-				'SELECT p.ID FROM %i r INNER JOIN %i p ON p.ID = r.object_id LEFT JOIN %i m ON m.post_id = p.ID AND m.meta_key IN ( %s, %s ) WHERE r.term_taxonomy_id = %d AND p.post_status <> %s AND ( p.post_status <> %s OR m.meta_id IS NULL ) LIMIT 1',
-				$wpdb->term_relationships,
-				$wpdb->posts,
-				$wpdb->postmeta,
-				RemovedPosts::META,
-				PostRecords::UNDONE_META,
-				$term->term_taxonomy_id,
-				'auto-draft',
-				'trash'
-			)
-		);
+		$post = $wpdb->get_var( $wpdb->prepare( 'SELECT p.ID FROM %i r INNER JOIN %i p ON p.ID = r.object_id WHERE r.term_taxonomy_id = %d AND p.post_status NOT IN ( %s, %s ) LIMIT 1', $wpdb->term_relationships, $wpdb->posts, $term->term_taxonomy_id, 'auto-draft', 'trash' ) );
 		if ( null !== $post ) {
 			return true;
+		}
+		// A post in the trash keeps the term unless it is still in the trash StageBridge put it in. Posts a
+		// removal marked no earlier than WordPress's newest trash time are let through here, in one read, by
+		// the rule of RemovedPosts::still_stagebridge_s(). The rest
+		// are checked one by one (an Undo mark), and past a hundred of them the term is kept: reading each
+		// would cost too much, and keeping it loses nothing.
+		$trashed = array_map(
+			'intval',
+			(array) $wpdb->get_col(
+				$wpdb->prepare(
+					'SELECT p.ID FROM %i r INNER JOIN %i p ON p.ID = r.object_id LEFT JOIN %i m ON m.post_id = p.ID AND m.meta_key = %s WHERE r.term_taxonomy_id = %d AND p.post_status = %s AND NOT ( CAST( COALESCE( m.meta_value, 0 ) AS UNSIGNED ) > 0 AND COALESCE( ( SELECT MAX( CAST( t.meta_value AS UNSIGNED ) ) FROM %i t WHERE t.post_id = p.ID AND t.meta_key = %s ), 0 ) BETWEEN 1 AND CAST( COALESCE( m.meta_value, 0 ) AS UNSIGNED ) ) LIMIT 101',
+					$wpdb->term_relationships,
+					$wpdb->posts,
+					$wpdb->postmeta,
+					RemovedPosts::META,
+					$term->term_taxonomy_id,
+					'trash',
+					$wpdb->postmeta,
+					'_wp_trash_meta_time'
+				)
+			)
+		);
+		if ( count( $trashed ) > 100 ) {
+			return true;
+		}
+		foreach ( $trashed as $id ) {
+			if ( ! RemovedPosts::still_stagebridge_s( $id ) ) {
+				return true;
+			}
 		}
 		$item = $wpdb->get_var(
 			$wpdb->prepare(
