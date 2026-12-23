@@ -377,6 +377,16 @@ final class Provisioner {
 			// The settings first: write_files() lifts the guard last, once everything else is in place.
 			$configurator->configure_database( SafetyProfile::settings( $target, $this->live->home() ) );
 			$configurator->write_files();
+			// Kept once each, since configure can run again after a request that died.
+			$warnings = array_values( array_map( 'strval', (array) ( $job->metrics['warnings'] ?? array() ) ) );
+			foreach ( $configurator->warnings() as $warning ) {
+				if ( ! in_array( $warning, $warnings, true ) ) {
+					$warnings[] = $warning;
+				}
+			}
+			if ( array() !== $warnings ) {
+				$job->metrics['warnings'] = $warnings;
+			}
 		} finally {
 			$db->close();
 		}

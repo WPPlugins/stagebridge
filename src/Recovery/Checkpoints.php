@@ -359,7 +359,8 @@ final class Checkpoints {
 				continue;
 			}
 			try {
-				$cancelled = $rollback->cancel( $job->id, __( 'Cancelled because its undo expired', 'stagebridge' ) );
+				// Waits for a planning request, which may still be reading the copies clean up removes next.
+				$cancelled = $rollback->cancel( $job->id, __( 'Cancelled because its undo expired', 'stagebridge' ), true );
 				$closed    = JobStatus::CANCELLED === $cancelled->status && $closed;
 			} catch ( \LogicException $e ) {
 				// A planning request owns the lease, or approval won the race.
@@ -397,14 +398,21 @@ final class Checkpoints {
 	/**
 	 * Checkpoints that have not expired, newest first.
 	 *
-	 * @param int $limit Most checkpoints.
+	 * @param int $limit   Most checkpoints.
+	 * @param int $pair_id Only this staging site's checkpoints, or 0 for every staging site.
 	 * @return list<array{job_id: int, pair_id: int, created_at: int, expires_at: int}>
 	 */
-	public function all( int $limit = 50 ): array {
+	public function all( int $limit = 50, int $pair_id = 0 ): array {
 		$seconds = RecoverySettings::retention();
 		$wpdb    = $this->wpdb;
-		$rows    = $wpdb->get_results( $wpdb->prepare( 'SELECT id, job_id, pair_id, created_at, manifest, LEAST(expires_at, DATE_ADD(created_at, INTERVAL %d SECOND)) AS expires_at FROM %i WHERE snapshot_type = %s AND status = %s AND LEAST(expires_at, DATE_ADD(created_at, INTERVAL %d SECOND)) > %s ORDER BY id DESC LIMIT %d', $seconds, $this->table, self::SNAPSHOT_TYPE, CheckpointOwner::STATUS_SEALED, $seconds, UtcDatetime::format( (int) $this->clock->now() ), $limit ), ARRAY_A );
-		$out     = array();
+		$now     = UtcDatetime::format( (int) $this->clock->now() );
+		if ( $pair_id > 0 ) {
+			// One staging site's rows, so the limit counts only its own.
+			$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT id, job_id, pair_id, created_at, manifest, LEAST(expires_at, DATE_ADD(created_at, INTERVAL %d SECOND)) AS expires_at FROM %i WHERE snapshot_type = %s AND status = %s AND pair_id = %d AND LEAST(expires_at, DATE_ADD(created_at, INTERVAL %d SECOND)) > %s ORDER BY id DESC LIMIT %d', $seconds, $this->table, self::SNAPSHOT_TYPE, CheckpointOwner::STATUS_SEALED, $pair_id, $seconds, $now, $limit ), ARRAY_A );
+		} else {
+			$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT id, job_id, pair_id, created_at, manifest, LEAST(expires_at, DATE_ADD(created_at, INTERVAL %d SECOND)) AS expires_at FROM %i WHERE snapshot_type = %s AND status = %s AND LEAST(expires_at, DATE_ADD(created_at, INTERVAL %d SECOND)) > %s ORDER BY id DESC LIMIT %d', $seconds, $this->table, self::SNAPSHOT_TYPE, CheckpointOwner::STATUS_SEALED, $seconds, $now, $limit ), ARRAY_A );
+		}
+		$out = array();
 		foreach ( (array) $rows as $row ) {
 			if ( self::public_undo( (array) $row ) ) {
 				$out[] = self::decode( (array) $row );

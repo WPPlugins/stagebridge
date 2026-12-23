@@ -51,12 +51,16 @@ final class Installer {
 		\StageBridge\Deploy\BackgroundCheck::MATCH_OPTION,
 		\StageBridge\Deploy\BackgroundCheck::PERMIT_OPTION,
 		\StageBridge\Deploy\BackgroundCheck::CHAIN_OPTION,
+		\StageBridge\Deploy\BackgroundCheck::HOME_PAIRS_OPTION,
+		\StageBridge\Deploy\BackgroundCheck::HOME_SHOWN_OPTION,
+		\StageBridge\Deploy\BackgroundCheck::TURN_OPTION,
 		\StageBridge\Files\SwitchRecovery::OPTION,
 		\StageBridge\Files\SwitchRecovery::ATTENTION,
 		\StageBridge\Files\SwitchRecovery::RETIREMENT,
 		\StageBridge\Files\SwitchRecovery::ORPHANS,
 		\StageBridge\Files\SwitchRecovery::ORPHANS_DISMISSED,
 		RecoverySettings::OPTION,
+		TableSpace::REBUILT_OPTION,
 		// Left by the old format if its reset never ran; the reset deletes it first.
 		\StageBridge\Recovery\CheckpointReset::LEGACY_CAPS,
 		// The format gate shared by the checkpoint and restore families (CheckpointReset::OPTION).
@@ -78,6 +82,7 @@ final class Installer {
 		SafetyRefresher::PLUGIN_OPTION,
 		\StageBridge\Staging\Configure\StagingCompanions::OPTION,
 		ChangeSignal::OPTION,
+		ChangeSignal::LIVE_OPTION,
 		PluginOwnership::LEDGER_OPTION,
 		PluginStateAdapter::ACTIVATING_OPTION,
 		PersonChanges::OPTION,
@@ -90,6 +95,8 @@ final class Installer {
 		\StageBridge\Staging\Reconnect\ReconnectLog::OPTION,
 		// Set while any job may run in the background with the tab closed.
 		\StageBridge\Contracts\BackgroundJobs::ANY_OPTION,
+		// The job whose cached pages are still being cleared.
+		\StageBridge\Deploy\LiveCache::CLEARING_OPTION,
 	);
 
 	/**
@@ -103,19 +110,25 @@ final class Installer {
 	 * longer than option_name that the database cut short, maybe ending in spaces.
 	 */
 	public const DYNAMIC_OPTIONS = array(
-		PersonChanges::SAVING_PREFIX                     => '[0-9a-f]{12}',
+		PersonChanges::SAVING_PREFIX                       => '[0-9a-f]{12}',
 		\StageBridge\Deploy\BackgroundCheck::REPLACED_PREFIX => '[0-9]+',
+		\StageBridge\Deploy\BackgroundCheck::HOME_PREFIX   => '[0-9]+',
+		\StageBridge\Deploy\BackgroundCheck::PERMIT_PREFIX => '[0-9]+',
 		\StageBridge\WordPress\AdapterRuntimeController::PREFIX => '[0-9a-f]{64}',
 		\StageBridge\WooCommerce\ProductAdapter::CREATION_PREFIX => '[0-9a-f]{64}',
 		\StageBridge\WooCommerce\AttributeAdapter::INTENT_PREFIX => '[0-9a-f]{64}',
 		\StageBridge\WooCommerce\AttributeTermAdapter::INTENT_PREFIX => '[0-9a-f]{64}',
-		\StageBridge\Staging\StagingLogin::OPTION_PREFIX => '[0-9a-f]{32}',
+		\StageBridge\Staging\StagingLogin::OPTION_PREFIX   => '[0-9a-f]{32}',
 		'_transient_' . \StageBridge\Staging\StagingLogin::RATE_TRANSIENT => '[0-9]+',
 		'_transient_timeout_' . \StageBridge\Staging\StagingLogin::RATE_TRANSIENT => '[0-9]+',
 		'_transient_' . \StageBridge\Staging\StagingService::PROBE_PREFIX => '[0-9]+_[0-9a-f]{16}',
 		'_transient_timeout_' . \StageBridge\Staging\StagingService::PROBE_PREFIX => '[0-9]+_[0-9a-f]{16}',
+		'_transient_' . \StageBridge\Recovery\RecoveryService::KEPT_TRANSIENT => '[0-9]+',
+		'_transient_timeout_' . \StageBridge\Recovery\RecoveryService::KEPT_TRANSIENT => '[0-9]+',
+		'_transient_' . \StageBridge\Admin\LiveVersionNotice::RATE_TRANSIENT => '[0-9]+',
+		'_transient_timeout_' . \StageBridge\Admin\LiveVersionNotice::RATE_TRANSIENT => '[0-9]+',
 		// A person's permission for one job to run in the background, by job ID, before schema version 10.
-		\StageBridge\Deploy\GrantGuard::PREFIX           => '[0-9]+',
+		\StageBridge\Deploy\GrantGuard::PREFIX             => '[0-9]+',
 	);
 
 	/**
@@ -273,7 +286,8 @@ final class Installer {
 		}
 		wp_clear_scheduled_hook( Plugin::CLEANUP_HOOK );
 		wp_clear_scheduled_hook( \StageBridge\Deploy\BackgroundCheck::HOOK );
-		wp_clear_scheduled_hook( \StageBridge\Deploy\BackgroundCheck::NOW_HOOK );
+		// Every run Home asked for, whichever staging site it names.
+		wp_unschedule_hook( \StageBridge\Deploy\BackgroundCheck::NOW_HOOK );
 	}
 
 	/**

@@ -450,7 +450,7 @@ final class LinkedFiles implements ChecksLinkedFiles {
 			if ( '' === $kind || ! is_string( $ref ) || '' === trim( $ref ) ) {
 				continue;
 			}
-			$url = $this->local( \WP_Http::make_absolute_url( trim( $ref ), $base ) );
+			$url = $this->local( self::absolute( trim( $ref ), $base ) );
 			if ( null !== $url && ! isset( $found[ $url ] ) ) {
 				$found[ $url ] = $kind;
 			}
@@ -475,12 +475,50 @@ final class LinkedFiles implements ChecksLinkedFiles {
 			if ( '' === $ref || 0 === stripos( $ref, 'data:' ) || '#' === $ref[0] ) {
 				continue;
 			}
-			$url = $this->local( \WP_Http::make_absolute_url( $ref, $base ) );
+			// Only Internet Explorer ever loaded .eot fonts: plugins have stopped shipping them while style sheets still name them.
+			if ( 'eot' === strtolower( pathinfo( (string) wp_parse_url( $ref, PHP_URL_PATH ), PATHINFO_EXTENSION ) ) ) {
+				continue;
+			}
+			$url = $this->local( self::absolute( $ref, $base ) );
 			if ( null !== $url && ! isset( $found[ $url ] ) ) {
 				$found[ $url ] = self::kind( $url );
 			}
 		}
 		return $found;
+	}
+
+	/**
+	 * A link made absolute against the page or style sheet it is in, as a browser does.
+	 *
+	 * WordPress's make_absolute_url() drops only some of the ../ segments of a deep relative link, so a
+	 * theme's style sheet that links another plugin's file was read as a file of the theme. A relative
+	 * path is joined to the base folder and its dot segments removed first (RFC 3986, section 5.2.4).
+	 *
+	 * @param string $ref  Link as written.
+	 * @param string $base URL of the page or style sheet.
+	 */
+	private static function absolute( string $ref, string $base ): string {
+		if ( '' === $ref || '/' === $ref[0] || '?' === $ref[0] || '#' === $ref[0] || preg_match( '#^[a-z][a-z0-9+.-]*:#i', $ref ) ) {
+			return \WP_Http::make_absolute_url( $ref, $base );
+		}
+		$rest = '';
+		$cut  = strcspn( $ref, '?#' );
+		if ( $cut < strlen( $ref ) ) {
+			$rest = substr( $ref, $cut );
+			$ref  = substr( $ref, 0, $cut );
+		}
+		$folder = (string) wp_parse_url( $base, PHP_URL_PATH );
+		$folder = substr( $folder, 0, (int) strrpos( '/' . $folder, '/' ) );
+		$out    = array();
+		foreach ( explode( '/', $folder . '/' . $ref ) as $segment ) {
+			if ( '..' === $segment ) {
+				array_pop( $out );
+			} elseif ( '.' !== $segment && '' !== $segment ) {
+				$out[] = $segment;
+			}
+		}
+		$path = '/' . implode( '/', $out ) . ( '' !== $ref && in_array( substr( $ref, -1 ), array( '/' ), true ) ? '/' : '' );
+		return \WP_Http::make_absolute_url( $path . $rest, $base );
 	}
 
 	/**

@@ -89,6 +89,11 @@ final class Executor {
 	public const RAN = 'ran';
 
 	/**
+	 * Result field of a file create: the copy it was about to move into place (FileAdapter::before_move()).
+	 */
+	public const OWN_MOVE = 'own_move';
+
+	/**
 	 * Another request holds the resource lease. Nothing was done.
 	 */
 	public const BUSY = 'busy';
@@ -434,9 +439,20 @@ final class Executor {
 				$this->late_conflict( $item, ConflictType::DESTINATION_CHANGED_AFTER_REVIEW, $planned_destination, $found['fingerprint'] );
 				return;
 			}
-			if ( null !== $found && ItemStatus::APPLYING !== $item->status ) {
+			$started = ItemStatus::APPLYING === $item->status && $destination instanceof \StageBridge\Files\FileAdapter;
+			if ( null !== $found && ( ! $started || ! $destination->moved_here( $found['path'], $item->result[ self::OWN_MOVE ] ?? null ) ) ) {
 				// Already the reviewed content, put there by something else: StageBridge writes nothing, so Undo leaves it
-				// (CheckpointEntry::of()). An item this job already started wrote it itself and goes on below as its own.
+				// (CheckpointEntry::of()). A started item goes on below as its own only when the file there is the very
+				// copy it moved into place (FileAdapter::before_move()). A request that died before that move, or a large
+				// copy paused part way, finds someone else's file: what its copy left next to it is removed.
+				if ( $started ) {
+					try {
+						$destination->discard_transfer( $found['path'], $item->operation_id );
+					} catch ( \RuntimeException $e ) {
+						unset( $e ); // A hidden partial file left behind decides nothing: the person's file is what counts.
+					}
+				}
+				unset( $item->result[ self::OWN_MOVE ] );
 				$item->result[ CheckpointEntry::ALREADY_SAME ] = true;
 				$this->commit_write( $job, $item, $context, $source, $found['key'], null );
 				return;
@@ -521,6 +537,8 @@ final class Executor {
 				$item->plan['follows_parent']   = $parent;
 				$item->plan['parent_state']     = ParentFollowers::MISSING;
 				$item->plan['held_with_parent'] = true;
+				// Ticked and left when the job came to it, unlike one the planner held.
+				$item->plan['late'] = true;
 				$this->jobs->save_item( $item );
 				return;
 			}
@@ -582,7 +600,8 @@ final class Executor {
 			$item->result['target_fingerprint'] = $target;
 			$this->jobs->save_item( $item );
 		}
-		$kept = null === $destination_key || null === $current ? null : KeptLinks::prepare( $destination, $destination_key, $payload );
+		// Also onto one in the destination's trash: what its adapter keeps of it is there too.
+		$kept = null === $destination_key ? null : KeptLinks::prepare( $destination, $destination_key, $payload );
 		if ( null !== $kept ) {
 			// Written as it is, it would take the resource out of the group it holds together on the destination (KeptLinks).
 			$payload                            = $kept['payload'];
@@ -602,6 +621,17 @@ final class Executor {
 		}
 
 		$key_before = $destination_key;
+		$watched    = null === $key_before && Action::CREATE === $item->action && $destination instanceof \StageBridge\Files\FileAdapter;
+		if ( $watched ) {
+			// Saved before the move, so a retry after a lost request knows the file at the path is the one it moved (D1).
+			$jobs = $this->jobs;
+			$destination->before_move(
+				static function ( array $mark ) use ( $item, $jobs ): void {
+					$item->result[ self::OWN_MOVE ] = $mark;
+					$jobs->save_item( $item );
+				}
+			);
+		}
 		try {
 			$destination_key = $destination->apply( $item->uuid, $destination_key, $payload, $item->operation_id );
 		} catch ( IncompleteWork $e ) {
@@ -612,6 +642,10 @@ final class Executor {
 			}
 			$this->fail( $item, self::ERROR_APPLY, $e->getMessage(), $e );
 			return;
+		} finally {
+			if ( $watched ) {
+				$destination->before_move( null );
+			}
 		}
 
 		if ( null === $key_before && Action::CREATE === $item->action && $destination instanceof Contracts\ReadsCreateTarget ) {
@@ -667,7 +701,7 @@ final class Executor {
 	 * @param JobItem         $item        Create item.
 	 * @param ResourceAdapter $source      Source adapter.
 	 * @param ResourceAdapter $destination Destination adapter.
-	 * @return array{key: string, fingerprint: string}|null
+	 * @return array{path: string, key: string, fingerprint: string}|null
 	 * @throws IncompleteWork When hashing a large file needs another request.
 	 */
 	private function file_at_create( Job $job, JobItem $item, ResourceAdapter $source, ResourceAdapter $destination ): ?array {
@@ -684,6 +718,7 @@ final class Executor {
 		}
 		$found = $destination->fingerprint_at( $path );
 		return null === $found ? null : array(
+			'path'        => $path,
 			'key'         => \StageBridge\Files\FileAdapter::key_for( $path ),
 			'fingerprint' => $found,
 		);
@@ -706,6 +741,32 @@ final class Executor {
 		}
 		$key = $destination_key ?? $item->plan_string( 'source_key' );
 		return null !== $key && ! $destination->person_changed( $key, (int) $job->created_at );
+	}
+
+	/**
+	 * Whether what the destination stores is still what the check noted, however it reads now: another item of the
+	 * job, such as a field group, can make it read differently (ReadsAsStored).
+	 *
+	 * @param ResourceAdapter $destination Destination adapter.
+	 * @param string|null     $key         Destination local key.
+	 * @param JobItem         $item        Item.
+	 */
+	private static function as_stored( ResourceAdapter $destination, ?string $key, JobItem $item ): bool {
+		$stored = $item->plan_string( 'destination_stored' );
+		return null !== $stored && null !== $key && $destination instanceof Contracts\ReadsAsStored && $destination->stored_state( $key ) === $stored;
+	}
+
+	/**
+	 * Note the state a recovery copy is taken of where the resource reads differently now than the check read it
+	 * (as_stored()): Undo checks the copy against it (CheckpointEntry::checkpoint_fingerprint()).
+	 *
+	 * @param JobItem $item    Item about to be removed.
+	 * @param string  $current Fingerprint now.
+	 */
+	private static function copied_as_read( JobItem $item, string $current ): void {
+		if ( $current !== $item->plan_string( 'destination_fingerprint' ) && ! isset( $item->result['checkpoint_fingerprint'] ) ) {
+			$item->result['checkpoint_fingerprint'] = $current;
+		}
 	}
 
 	/**
@@ -968,11 +1029,25 @@ final class Executor {
 		$current             = null === $destination_key ? null : $destination->fingerprint( $destination_key );
 
 		if ( null !== $current ) {
-			if ( $current !== $planned_destination ) {
+			if ( $current !== $planned_destination && ! self::as_stored( $destination, $destination_key, $item ) ) {
 				// Only a person can confirm deleting a modified resource, and only the version they reviewed.
 				$type = empty( $item->plan['forced'] ) ? ConflictType::DELETE_VS_MODIFY : ConflictType::DESTINATION_CHANGED_AFTER_REVIEW;
 				$this->late_conflict( $item, $type, $planned_destination, $current );
 				return;
+			}
+
+			if ( isset( $item->plan['newest_comment'] ) && $destination instanceof \StageBridge\Kernel\Contracts\HoldsVisitorComments ) {
+				// A visitor commented after the review, or an older comment was approved since: the person decided on the post without that comment,
+				// which this removal would take with it once the trash is emptied (Daniel, 2026-12-21).
+				$comments = $destination->visitor_comments( (string) $destination_key );
+				if ( $comments['newest'] > (int) $item->plan['newest_comment'] || $comments['count'] > (int) ( $item->plan['visitor_comments'] ?? 0 ) ) {
+					$type = empty( $item->plan['forced'] ) ? ConflictType::DELETE_VS_MODIFY : ConflictType::DESTINATION_CHANGED_AFTER_REVIEW;
+					$this->late_conflict( $item, $type, $planned_destination, $current );
+					$item->plan['visitor_comments'] = $comments['count'];
+					$item->plan['newest_comment']   = $comments['newest'];
+					$this->jobs->save_item( $item );
+					return;
+				}
 			}
 
 			if ( $this->source_reappeared( $item, $context ) ) {
@@ -986,6 +1061,7 @@ final class Executor {
 			// Saved with the copy's reference below, before the resource is removed.
 			$this->start( $item, false );
 
+			self::copied_as_read( $item, $current );
 			if ( ! $this->capture( $item, $destination, (string) $destination_key, $destination->export( (string) $destination_key ) ) ) {
 				return;
 			}
@@ -1037,10 +1113,13 @@ final class Executor {
 			$key     = $this->destination_key( $follower, $context );
 			$planned = $follower->plan_string( 'destination_fingerprint' );
 			$current = null === $key ? null : $adapter->fingerprint( $key );
-			if ( $current !== $planned ) {
+			if ( $current !== $planned && ( null === $current || ! self::as_stored( $adapter, $key, $follower ) ) ) {
 				$this->late_conflict( $follower, ConflictType::DESTINATION_CHANGED_AFTER_REVIEW, $planned, $current );
 				$this->late_conflict( $item, ConflictType::DELETE_VS_MODIFY, $item->plan_string( 'destination_fingerprint' ), $item->plan_string( 'destination_fingerprint' ) );
 				return false;
+			}
+			if ( null !== $current && ! isset( $follower->result['recovery_ref'] ) ) {
+				self::copied_as_read( $follower, $current );
 			}
 			if ( null !== $key && null !== $current && ! isset( $follower->result['recovery_ref'] ) && ! $this->capture( $follower, $adapter, $key, $adapter->export( $key ) ) ) {
 				$this->fail( $item, self::ERROR_RECOVERY_CAPTURE, 'A recovery copy of settings attached to this resource could not be made.' );
@@ -1536,7 +1615,7 @@ final class Executor {
 	 * @param SyncContext $context Sites and baseline.
 	 */
 	public function record_blocked( Job $job, SyncContext $context ): void {
-		foreach ( $this->jobs->items( $job->id, array( ItemStatus::SKIPPED ) ) as $item ) {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $this->jobs, $job->id, array( ItemStatus::SKIPPED ) ) as $item ) {
 			$adopt = (array) ( $item->plan['adopt_fields'] ?? array() );
 			if ( ( empty( $item->plan['blocked_only'] ) && array() === $adopt ) || ! empty( $item->result['blocked_recorded'] ) ) {
 				continue;
@@ -1756,10 +1835,11 @@ final class Executor {
 		$selected_now    = Fingerprint::of( FieldSelection::values( $current_payload, $fields ) );
 		$retry           = ItemStatus::APPLYING === $item->status && $selected_now === $target;
 		if ( ! $retry ) {
+			$same     = self::as_stored( $destination, $key, $item );
 			$now      = null === $key ? array() : $destination->field_fingerprints( $key );
 			$was      = (array) $item->plan['destination_fields'];
 			$authored = null === $key ? array() : $destination->authored_fields( $key, (int) $job->created_at );
-			foreach ( $fields as $field ) {
+			foreach ( $same ? array() : $fields as $field ) {
 				if ( ( $now[ $field ] ?? null ) !== ( $was[ $field ] ?? null ) && in_array( $field, $authored, true ) ) {
 					$this->late_conflict( $item, ConflictType::DESTINATION_CHANGED_AFTER_REVIEW, $item->plan_string( 'destination_fingerprint' ), $current );
 					return;

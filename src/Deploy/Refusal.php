@@ -85,4 +85,26 @@ final class Refusal extends \RuntimeException {
 	public function selection(): ?int {
 		return $this->selection;
 	}
+
+	/**
+	 * Whether the refused review is out of date, so the page should offer Check again.
+	 *
+	 * @var bool
+	 */
+	private $check_again = false;
+
+	/**
+	 * The same refusal, for a review that is out of date: the page offers Check again at once.
+	 */
+	public function needing_check(): self {
+		$refusal              = new self( $this->getMessage(), $this->status, $this->unchanged );
+		$refusal->selection   = $this->selection;
+		$refusal->check_again = true;
+		return $refusal;
+	}
+
+	/** Whether the review needs a new check. */
+	public function check_again(): bool {
+		return $this->check_again;
+	}
 }

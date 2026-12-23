@@ -47,9 +47,11 @@ final class ModuleRegistry {
 	 * 1.5 adds Contracts\BackgroundJobs (service background_jobs): a job a person approved may keep running with the
 	 * tab closed, through the stagebridge_background_runner filter and the stagebridge_job_approved and
 	 * stagebridge_background_changed actions (Daniel, 2026-12-08).
-	 * Modules written against 1.0, 1.1, 1.2, 1.3 or 1.4 are still accepted.
+	 * 1.6 adds Contracts\StagingSites (service staging_sites) and the Home, History, Settings, admin screen and
+	 * background check pair hooks, for a live site with up to five staging sites (Daniel, 2026-12-15).
+	 * Modules written against 1.0, 1.1, 1.2, 1.3, 1.4 or 1.5 are still accepted.
 	 */
-	public const CONTRACT_VERSION = '1.5.0';
+	public const CONTRACT_VERSION = '1.6.0';
 
 	public const ERROR_INVALID_ID            = 'invalid_id';
 	public const ERROR_DUPLICATE_ID          = 'duplicate_id';

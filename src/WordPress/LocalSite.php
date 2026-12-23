@@ -84,6 +84,13 @@ final class LocalSite {
 	private $own_urls;
 
 	/**
+	 * Says whether Events Manager is active on the other site of the pair, null for no.
+	 *
+	 * @var (callable(): bool)|null
+	 */
+	private $partner_has_events_manager;
+
+	/**
 	 * Languages of posts and terms, when a multilingual module handed them over.
 	 *
 	 * @var ContentLanguages|null
@@ -91,17 +98,27 @@ final class LocalSite {
 	private $languages = null;
 
 	/**
+	 * Fields modules add to posts, by post type.
+	 *
+	 * @var array<string, CarriesPostFields>
+	 */
+	private $post_fields = array();
+
+	/**
 	 * Constructor.
 	 *
-	 * @param IdentityMap          $identities   Identity map of this site and pair.
-	 * @param array<string,string> $partner_urls The other site's "home" and "siteurl", for a pair.
-	 * @param array<string,string> $own_urls     This site's own "home" and "siteurl"; read from the running site when empty.
+	 * @param IdentityMap             $identities   Identity map of this site and pair.
+	 * @param array<string,string>    $partner_urls The other site's "home" and "siteurl", for a pair.
+	 * @param array<string,string>    $own_urls     This site's own "home" and "siteurl"; read from the running site when empty.
+	 * @param (callable(): bool)|null $partner_has_events_manager Says whether Events Manager is active on the other site of the pair (EventPosts), asked only when post types are read.
 	 */
-	public function __construct( IdentityMap $identities, array $partner_urls = array(), array $own_urls = array() ) {
-		$this->identities   = $identities;
-		$this->partner_urls = $partner_urls;
-		$this->own_urls     = $own_urls;
-		$this->pending      = new PendingReferences();
+	public function __construct( IdentityMap $identities, array $partner_urls = array(), array $own_urls = array(), ?callable $partner_has_events_manager = null ) {
+		$this->partner_has_events_manager = $partner_has_events_manager;
+		$this->identities                 = $identities;
+		$this->partner_urls               = $partner_urls;
+		$this->own_urls                   = $own_urls;
+		// Waiting references hold the UUIDs of this site's pair: another pair's records are not its own.
+		$this->pending = new PendingReferences( $identities instanceof \StageBridge\Kernel\Storage\WpdbResourceTable ? $identities->pair_id() : 0 );
 	}
 
 	/**
@@ -109,7 +126,7 @@ final class LocalSite {
 	 */
 	public function policy(): ContentPolicy {
 		if ( null === $this->policy ) {
-			$this->policy = new ContentPolicy();
+			$this->policy = new ContentPolicy( $this->partner_has_events_manager );
 		}
 		return $this->policy;
 	}
@@ -152,6 +169,26 @@ final class LocalSite {
 	}
 
 	/**
+	 * Fields a module adds to the posts of a type, or null.
+	 *
+	 * @param string $post_type Post type.
+	 */
+	public function post_fields( string $post_type ): ?CarriesPostFields {
+		return $this->post_fields[ $post_type ] ?? null;
+	}
+
+	/**
+	 * Carry fields of a plugin with the posts of its public type. Set while the site's adapters are
+	 * registered, before any of them reads or writes.
+	 *
+	 * @param string            $post_type Post type.
+	 * @param CarriesPostFields $fields    Fields.
+	 */
+	public function use_post_fields( string $post_type, CarriesPostFields $fields ): void {
+		$this->post_fields[ $post_type ] = $fields;
+	}
+
+	/**
 	 * Waiting references.
 	 */
 	public function pending(): PendingReferences {
@@ -163,7 +200,10 @@ final class LocalSite {
 	 */
 	public function tokens(): UrlTokens {
 		if ( null === $this->tokens ) {
-			$this->tokens = UrlTokens::for_current_site();
+			// The other site's address counts as this site's own when comparing; see UrlTokens.
+			$this->tokens = isset( $this->own_urls['home'] )
+				? new UrlTokens( $this->own_urls['home'], $this->own_urls['siteurl'] ?? $this->own_urls['home'], $this->partner_urls )
+				: UrlTokens::for_current_site( $this->partner_urls );
 		}
 		return $this->tokens;
 	}

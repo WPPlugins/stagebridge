@@ -8,6 +8,7 @@
 namespace StageBridge\Elementor;
 
 use StageBridge\WordPress\BlockReferences;
+use StageBridge\WordPress\OlderForm;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\Unresolved;
 
@@ -133,6 +134,7 @@ final class ElementorTree {
 	private const WIDGETS = array(
 		'template'              => array( 'template_id' => self::KIND_POST ),
 		'text-editor'           => array( 'editor' => self::KIND_HTML ),
+		'shortcode'             => array( 'shortcode' => self::KIND_HTML ),
 		'wp-widget-nav_menu'    => array( 'wp.nav_menu' => self::KIND_TERM ),
 		'wp-widget-media_image' => array( 'wp.attachment_id' => self::KIND_POST ),
 		'wp-widget-text'        => array( 'wp.text' => self::KIND_HTML ),
@@ -508,7 +510,7 @@ final class ElementorTree {
 				$uuid = $here ? $this->references->term_uuid( $id ) : null;
 			} else {
 				$here = get_post( $id ) instanceof \WP_Post;
-				$uuid = $here ? $this->references->post_uuid( $id ) : null;
+				$uuid = ( $here ? $this->references->post_uuid( $id ) : null ) ?? $this->references->removed_record_uuid( $id, BlockReferences::named_type( $kind ) );
 			}
 			if ( null !== $uuid ) {
 				return self::marker( $uuid, $string );
@@ -530,7 +532,7 @@ final class ElementorTree {
 			if ( ! is_string( $value ) || 1 !== preg_match( '/^stagebridge-ref(str)?-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/', $value, $found ) ) {
 				return $value;
 			}
-			$local = self::KIND_TERM === $kind || self::KIND_TERM_TAXONOMY === $kind ? $this->references->local_term( $found[2] ) : $this->references->local_post( $found[2] );
+			$local = self::KIND_TERM === $kind || self::KIND_TERM_TAXONOMY === $kind ? $this->references->local_term( $found[2] ) : ( $this->references->local_post( $found[2] ) ?? $this->references->trashed_record( $found[2], BlockReferences::named_type( $kind ) ) );
 			if ( null !== $local && self::KIND_TERM_TAXONOMY === $kind ) {
 				$term  = get_term( $local );
 				$local = $term instanceof \WP_Term ? (int) $term->term_taxonomy_id : null;
@@ -558,7 +560,8 @@ final class ElementorTree {
 			}
 			if ( isset( $element['settings'] ) && is_array( $element['settings'] ) ) {
 				$widget = isset( $element['widgetType'] ) && is_string( $element['widgetType'] ) ? $element['widgetType'] : '';
-				foreach ( $this->widgets()[ $widget ] ?? array() as $path => $kind ) {
+				$paths  = OlderForm::is_on() && in_array( $widget, OlderForm::WIDGETS, true ) ? array() : $this->widgets()[ $widget ] ?? array();
+				foreach ( $paths as $path => $kind ) {
 					$element['settings'] = $this->walk( $element['settings'], explode( '.', $path ), $kind, $value, $html );
 				}
 				$element['settings'] = $this->media( $element['settings'], $value );
@@ -644,7 +647,8 @@ final class ElementorTree {
 		 * Keys are widget types. Values map a settings path to "post" (any
 		 * post, template or attachment), "term" (a term or menu by its term
 		 * ID), "term_taxonomy" (a term by its term_taxonomy_id, since module
-		 * contract 1.4) or "html" (markup with wp-image classes). Path segments are separated by
+		 * contract 1.4) or "html" (markup with wp-image classes).
+		 * "post:" and a post type names a plugin's own record, such as a form. Path segments are separated by
 		 * dots and "*" matches every element of a list or object. Media
 		 * controls (objects with "url" and "id") are translated anyway.
 		 *
@@ -663,7 +667,7 @@ final class ElementorTree {
 		$clean = array();
 		foreach ( is_array( $filtered ) ? $filtered : array() as $widget => $paths ) {
 			foreach ( is_array( $paths ) ? $paths : array() as $path => $kind ) {
-				if ( in_array( $kind, array( self::KIND_POST, self::KIND_TERM, self::KIND_TERM_TAXONOMY, self::KIND_HTML ), true ) && '' !== (string) $path ) {
+				if ( ( in_array( $kind, array( self::KIND_POST, self::KIND_TERM, self::KIND_TERM_TAXONOMY, self::KIND_HTML ), true ) || ( is_string( $kind ) && 1 === preg_match( '/^post:./', $kind ) ) ) && '' !== (string) $path ) {
 					$clean[ (string) $widget ][ (string) $path ] = $kind;
 				}
 			}

@@ -51,45 +51,69 @@ final class UrlTokens {
 	/**
 	 * Constructor.
 	 *
-	 * @param string $home    Home URL.
-	 * @param string $siteurl WordPress address.
+	 * @param string               $home    Home URL.
+	 * @param string               $siteurl WordPress address.
+	 * @param array<string,string> $partner The other site's "home" and "siteurl", empty outside a pair.
 	 */
-	public function __construct( string $home, string $siteurl ) {
+	public function __construct( string $home, string $siteurl, array $partner = array() ) {
 		$home    = rtrim( $home, '/' );
 		$siteurl = rtrim( $siteurl, '/' );
 
 		$candidates = array(
-			array( $home, self::HOME, self::HOME_JSON ),
+			array( $home, self::HOME, self::HOME_JSON, true, 0 ),
 		);
 		if ( $siteurl !== $home ) {
-			$candidates[] = array( $siteurl, self::SITEURL, self::SITEURL_JSON );
+			$candidates[] = array( $siteurl, self::SITEURL, self::SITEURL_JSON, true, 1 );
 		}
+
+		// The other site's address inside this site's content is read as this site's own
+		// address, so the same content with only the address swapped compares equal.
+		// This only changes what is compared and exported: detokenize still gives back
+		// this site's own address only. The partner's WordPress address is used only
+		// when this site has a separate one too, as PairUrls does.
+		$partner_home    = rtrim( (string) ( $partner['home'] ?? '' ), '/' );
+		$partner_siteurl = rtrim( (string) ( $partner['siteurl'] ?? '' ), '/' );
+		if ( '' !== $partner_home ) {
+			$candidates[] = array( $partner_home, self::HOME, self::HOME_JSON, false, 2 );
+			if ( $siteurl !== $home && '' !== $partner_siteurl && $partner_siteurl !== $partner_home ) {
+				$candidates[] = array( $partner_siteurl, self::SITEURL, self::SITEURL_JSON, false, 3 );
+			}
+		}
+
+		// Longest first, so staging inside live's folder is not read as live's address
+		// followed by a path. On equal length this site's own address comes first.
 		usort(
 			$candidates,
 			static function ( array $a, array $b ): int {
-				return strlen( $b[0] ) <=> strlen( $a[0] );
+				return array( strlen( $b[0] ), $a[4] ) <=> array( strlen( $a[0] ), $b[4] );
 			}
 		);
 
-		foreach ( $candidates as list( $url, $token, $json_token ) ) {
+		$seen = array();
+		foreach ( $candidates as list( $url, $token, $json_token, $own ) ) {
 			$rest = (string) preg_replace( '#^https?://#i', '', $url );
-			if ( '' === $rest || $rest === $url ) {
+			if ( '' === $rest || $rest === $url || isset( $seen[ $rest ] ) ) {
 				continue;
 			}
+			$seen[ $rest ] = true;
 
 			$this->patterns[ '~https?://' . preg_quote( $rest, '~' ) . self::BOUNDARY . '~' ]                                    = $token;
 			$this->patterns[ '~https?:\\\\/\\\\/' . preg_quote( str_replace( '/', '\\/', $rest ), '~' ) . self::BOUNDARY . '~' ] = $json_token;
 
-			$this->urls[ $token ]      = $url;
-			$this->urls[ $json_token ] = str_replace( '/', '\\/', $url );
+			if ( $own ) {
+				$this->urls[ $token ]      = $url;
+				$this->urls[ $json_token ] = str_replace( '/', '\\/', $url );
+			}
 		}
 	}
 
 	/**
 	 * Tokens for the site WordPress is running.
+	 *
+	 * @param array<string,string> $partner The other site's "home" and "siteurl", empty outside a pair.
 	 */
-	public static function for_current_site(): self {
-		return new self( (string) get_option( 'home' ), (string) get_option( 'siteurl' ) );
+	public static function for_current_site( array $partner = array() ): self {
+		return new self( (string) get_option( 'home' ), (string) get_option( 'siteurl' ), $partner );
 	}
 
 	/**

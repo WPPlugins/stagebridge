@@ -36,9 +36,15 @@ final class DatabaseDetector {
 	public const SUFFIX = '_staging';
 
 	/**
-	 * Table prefixes tried, in order, for staging in the live database.
+	 * Start of every table prefix StageBridge chooses by itself for a new staging site.
+	 * Staging sites made before 2.0.1 may carry "stg_", "stg2_" and so on, and keep them.
 	 */
-	private const SHARED_PREFIXES = array( 'stg_', 'stg2_', 'stg3_', 'stg4_', 'stg5_', 'stg6_', 'stg7_', 'stg8_', 'stg9_' );
+	public const PREFIX_START = 'sbs';
+
+	/**
+	 * How many random prefixes are tried before the general fallback decides.
+	 */
+	private const PREFIX_TRIES = 8;
 
 	/**
 	 * Live site.
@@ -62,14 +68,30 @@ final class DatabaseDetector {
 	private $skipped = array();
 
 	/**
+	 * The first thing found using a prefix that was passed over, for the note.
+	 *
+	 * @var array{prefix: string, kind: string, name: string}|array{}
+	 */
+	private $found = array();
+
+	/**
+	 * Gives the four random characters of a prefix, replaced by tests only.
+	 *
+	 * @var (callable(): string)|null
+	 */
+	private $characters;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param LiveEnvironment $live Live site.
-	 * @param \wpdb           $wpdb Live database.
+	 * @param LiveEnvironment           $live       Live site.
+	 * @param \wpdb                     $wpdb       Live database.
+	 * @param (callable(): string)|null $characters Gives four characters from a to z and 0 to 9, for tests.
 	 */
-	public function __construct( LiveEnvironment $live, \wpdb $wpdb ) {
-		$this->live = $live;
-		$this->wpdb = $wpdb;
+	public function __construct( LiveEnvironment $live, \wpdb $wpdb, ?callable $characters = null ) {
+		$this->live       = $live;
+		$this->wpdb       = $wpdb;
+		$this->characters = $characters;
 	}
 
 	/**
@@ -108,7 +130,7 @@ final class DatabaseDetector {
 					return $this->shared( DatabaseChoice::NOT_EMPTY, $name, $busy );
 				}
 				$prefix = $this->separate_prefix( $db, $busy, $this->live->db_host(), $name );
-				return new DatabaseChoice( Topology::DATABASE_SEPARATE, DatabaseChoice::EXISTING, $name, $prefix, $this->skipped );
+				return new DatabaseChoice( Topology::DATABASE_SEPARATE, DatabaseChoice::EXISTING, $name, $prefix, $this->skipped, $this->found );
 			} finally {
 				$db->close();
 			}
@@ -130,18 +152,51 @@ final class DatabaseDetector {
 	 */
 	public function separate_prefix( \wpdb $db, array $busy, string $host, string $name ): string {
 		$this->skipped = array();
+		$this->found   = array();
 		$live_prefix   = $this->live->table_prefix();
-		foreach ( array_merge( array( $live_prefix ), self::SHARED_PREFIXES ) as $prefix ) {
-			if ( ! self::free( $db, $busy, $host, $name, $prefix ) ) {
+		if ( self::free( $db, $busy, $host, $name, $live_prefix ) ) {
+			return $live_prefix;
+		}
+		return $this->distinctive_prefix( $db, $busy, $host, $name, false );
+	}
+
+	/**
+	 * A distinctive random prefix, "sbs" plus four random lowercase letters or digits and an underscore.
+	 *
+	 * Tries a few random prefixes against the same checks as every other choice:
+	 * no table in the target database starts with it, no other staging site or
+	 * unfinished job there has an overlapping one, live names do not use it and,
+	 * in the live database, it never overlaps the live prefix. When every try
+	 * clashes the general random prefix is returned and the preflight decides.
+	 *
+	 * @param \wpdb    $db      Database the staging tables go into.
+	 * @param string[] $busy    Folders and table keys of other staging sites.
+	 * @param string   $host    Database host as staging sites store it.
+	 * @param string   $name    Database name.
+	 * @param bool     $in_live Whether that is the live database.
+	 */
+	private function distinctive_prefix( \wpdb $db, array $busy, string $host, string $name, bool $in_live ): string {
+		$live_prefix = $this->live->table_prefix();
+		for ( $try = 0; $try < self::PREFIX_TRIES; $try++ ) {
+			$prefix = $this->new_prefix();
+			// An empty live prefix is refused by the preflight. Never compare with it here.
+			if ( $in_live && '' !== $live_prefix && ( 0 === strpos( $prefix, $live_prefix ) || 0 === strpos( $live_prefix, $prefix ) ) ) {
 				continue;
 			}
-			if ( $prefix !== $live_prefix && self::live_names_use( $this->wpdb, $live_prefix, $prefix ) ) {
+			$table = '';
+			if ( ! self::free( $db, $busy, $host, $name, $prefix, $table ) ) {
+				$this->note_found( $prefix, 'table', $table );
+				continue;
+			}
+			$named = self::live_name_found( $this->wpdb, $live_prefix, $prefix );
+			if ( array() !== $named ) {
 				$this->skipped[] = $prefix;
+				$this->note_found( $prefix, $named['kind'], $named['name'] );
 				continue;
 			}
 			return $prefix;
 		}
-		return self::random_free( $db, $busy, $host, $name );
+		return self::random_free( $db, $busy, $host, $name, $in_live ? $live_prefix : '' );
 	}
 
 	/**
@@ -151,6 +206,15 @@ final class DatabaseDetector {
 	 */
 	public function skipped_prefixes(): array {
 		return $this->skipped;
+	}
+
+	/**
+	 * The first thing found using a prefix that was passed over: a table, an option row or a user meta key.
+	 *
+	 * @return array{prefix: string, kind: string, name: string}|array{}
+	 */
+	public function found(): array {
+		return $this->found;
 	}
 
 	/**
@@ -167,14 +231,37 @@ final class DatabaseDetector {
 	 * @param string $prefix      Staging table prefix.
 	 */
 	public static function live_names_use( \wpdb $wpdb, string $live_prefix, string $prefix ): bool {
+		return array() !== self::live_name_found( $wpdb, $live_prefix, $prefix );
+	}
+
+	/**
+	 * The first live row named with a staging prefix: the option row, else a user meta key.
+	 *
+	 * @param \wpdb  $wpdb        Live database.
+	 * @param string $live_prefix Live table prefix.
+	 * @param string $prefix      Staging table prefix.
+	 * @return array{kind: string, name: string}|array{} Kind is "option" or "usermeta". Empty when nothing is named with the prefix.
+	 */
+	public static function live_name_found( \wpdb $wpdb, string $live_prefix, string $prefix ): array {
 		if ( $prefix === $live_prefix ) {
-			return false;
+			return array();
 		}
-		$options = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE option_name = %s', $live_prefix . 'options', $prefix . 'user_roles' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read every time.
-		if ( $options > 0 ) {
-			return true;
+		$option = $prefix . 'user_roles';
+		$count  = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE option_name = %s', $live_prefix . 'options', $option ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read every time.
+		if ( $count > 0 ) {
+			return array(
+				'kind' => 'option',
+				'name' => $option,
+			);
 		}
-		return null !== $wpdb->get_var( $wpdb->prepare( 'SELECT umeta_id FROM %i WHERE meta_key LIKE %s LIMIT 1', $live_prefix . 'usermeta', $wpdb->esc_like( $prefix ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Read every time, once per candidate prefix.
+		$key = $wpdb->get_var( $wpdb->prepare( 'SELECT meta_key FROM %i WHERE meta_key LIKE %s LIMIT 1', $live_prefix . 'usermeta', $wpdb->esc_like( $prefix ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Read every time, once per candidate prefix.
+		if ( null === $key ) {
+			return array();
+		}
+		return array(
+			'kind' => 'usermeta',
+			'name' => (string) $key,
+		);
 	}
 
 	/**
@@ -184,22 +271,8 @@ final class DatabaseDetector {
 	 */
 	public function shared_prefix( array $busy ): string {
 		$this->skipped = array();
-		$live_prefix   = $this->live->table_prefix();
-		foreach ( self::SHARED_PREFIXES as $prefix ) {
-			// An empty live prefix is refused by the preflight. Never compare with it here.
-			if ( '' !== $live_prefix && ( 0 === strpos( $prefix, $live_prefix ) || 0 === strpos( $live_prefix, $prefix ) ) ) {
-				continue;
-			}
-			if ( ! self::free( $this->wpdb, $busy, $this->live->db_host(), $this->live->db_name(), $prefix ) ) {
-				continue;
-			}
-			if ( self::live_names_use( $this->wpdb, $live_prefix, $prefix ) ) {
-				$this->skipped[] = $prefix;
-				continue;
-			}
-			return $prefix;
-		}
-		return self::random_free( $this->wpdb, $busy, $this->live->db_host(), $this->live->db_name(), $live_prefix );
+		$this->found   = array();
+		return $this->distinctive_prefix( $this->wpdb, $busy, $this->live->db_host(), $this->live->db_name(), true );
 	}
 
 	/**
@@ -343,7 +416,7 @@ final class DatabaseDetector {
 	 */
 	private function shared( string $reason, string $db_name, array $busy ): DatabaseChoice {
 		$prefix = $this->shared_prefix( $busy );
-		return new DatabaseChoice( Topology::DATABASE_PREFIX, $reason, $db_name, $prefix, $this->skipped );
+		return new DatabaseChoice( Topology::DATABASE_PREFIX, $reason, $db_name, $prefix, $this->skipped, $this->found );
 	}
 
 	/**
@@ -362,15 +435,38 @@ final class DatabaseDetector {
 	 * @param string   $host   Database host as staging sites store it.
 	 * @param string   $name   Database name.
 	 * @param string   $prefix Table prefix.
+	 * @param string   $table  Receives the first table found with the prefix, empty when a staging site holds it.
 	 */
-	private static function free( \wpdb $db, array $busy, string $host, string $name, string $prefix ): bool {
+	private static function free( \wpdb $db, array $busy, string $host, string $name, string $prefix, string &$table = '' ): bool {
 		if ( in_array( strtolower( $host . '/' . $name . '/' ) . $prefix, $busy, true ) ) {
 			return false;
 		}
 		if ( array() !== self::overlapping_prefixes( $busy, $host, $name, $prefix ) ) {
 			return false;
 		}
-		return array() === $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $prefix ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read every time.
+		$tables = $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $prefix ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read every time.
+		if ( array() === $tables ) {
+			return true;
+		}
+		$table = (string) reset( $tables );
+		return false;
+	}
+
+	/**
+	 * Remember the first thing found, so the note can name it. A prefix taken only by a staging site has no name.
+	 *
+	 * @param string $prefix Prefix passed over.
+	 * @param string $kind   "table", "option" or "usermeta".
+	 * @param string $name   Table name, option name or user meta key. Empty when nothing is named.
+	 */
+	private function note_found( string $prefix, string $kind, string $name ): void {
+		if ( array() === $this->found && '' !== $name ) {
+			$this->found = array(
+				'prefix' => $prefix,
+				'kind'   => $kind,
+				'name'   => $name,
+			);
+		}
 	}
 
 	/**
@@ -396,7 +492,22 @@ final class DatabaseDetector {
 	}
 
 	/**
-	 * A random table prefix for the rare case where every usual one is taken.
+	 * One new distinctive prefix: "sbs", four random characters from a to z and 0 to 9, and an underscore.
+	 */
+	private function new_prefix(): string {
+		if ( null !== $this->characters ) {
+			return self::PREFIX_START . ( $this->characters )() . '_';
+		}
+		$chars  = 'abcdefghijklmnopqrstuvwxyz0123456789';
+		$prefix = self::PREFIX_START;
+		for ( $i = 0; $i < 4; $i++ ) {
+			$prefix .= $chars[ random_int( 0, 35 ) ];
+		}
+		return $prefix . '_';
+	}
+
+	/**
+	 * A longer random table prefix for the rare case where every try clashed.
 	 */
 	private static function random_prefix(): string {
 		return 'stg' . bin2hex( random_bytes( 3 ) ) . '_';

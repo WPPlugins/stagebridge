@@ -50,6 +50,37 @@ final class BackgroundCheck {
 	private $continued = 0;
 
 	/**
+	 * Pair of that job, 0 otherwise.
+	 *
+	 * @var int
+	 */
+	private $continued_pair = 0;
+
+	/**
+	 * Whether a cron event of this request already did its work. WP-Cron runs every due event in one request,
+	 * and runs Home asked for each name their staging site, so several can be due at once: only the first reads
+	 * staging sites and plans, and the others wait for the next request, which keeps one request within its
+	 * budget (event()).
+	 *
+	 * @var bool
+	 */
+	private static $planned_in_request = false;
+
+	/**
+	 * Whether this run took the lease, so it may have read staging sites or planned.
+	 *
+	 * @var bool
+	 */
+	private $worked = false;
+
+	/**
+	 * When this run began its work under the lease: reading staging sites counts against its budget too.
+	 *
+	 * @var float
+	 */
+	private $started = 0.0;
+
+	/**
 	 * Cron hook.
 	 */
 	public const HOOK = 'stagebridge_background_check';
@@ -75,6 +106,34 @@ final class BackgroundCheck {
 	public const HOME_OPTION = 'stagebridge_home_opened';
 
 	/**
+	 * Option set once Home has recorded a visit for a staging site (HOME_PREFIX). From then on, a staging site
+	 * without its own record counts as not opened. Until then (a site upgraded from before several staging
+	 * sites) every staging site goes by HOME_OPTION. Not autoloaded.
+	 */
+	public const HOME_PAIRS_OPTION = 'stagebridge_home_opened_pairs';
+
+	/**
+	 * Option with the ID of the staging site Home showed last, also while live had only one. When Home next
+	 * records a visit for another staging site, this one gets the site wide visit as its own record, so a
+	 * staging site that was the only one keeps its visits once a second is made. Autoloaded, written only
+	 * when it changes.
+	 */
+	public const HOME_SHOWN_OPTION = 'stagebridge_home_opened_shown';
+
+	/**
+	 * Start of the option names holding the time Home was last opened for one staging site (the pair ID
+	 * follows), written at most once an hour. One option per staging site, so two tabs never overwrite each
+	 * other's visit. Not autoloaded.
+	 */
+	public const HOME_PREFIX = 'stagebridge_home_opened_pair_';
+
+	/**
+	 * Option with the ID of the staging site the background check planned last. The next run starts after it,
+	 * so staging sites that all keep changing are planned in turns. Not autoloaded.
+	 */
+	public const TURN_OPTION = 'stagebridge_background_turn';
+
+	/**
 	 * Option with the change value of staging at each pair's last completed background check. Not autoloaded.
 	 */
 	public const SEEN_OPTION = 'stagebridge_background_seen';
@@ -93,12 +152,21 @@ final class BackgroundCheck {
 	public const MATCH_OPTION = 'stagebridge_background_match';
 
 	/**
-	 * Option with the one-shot permit to replace one unapproved review: job_id, signal and expires. Not autoloaded.
+	 * Option with the one-shot permit to replace one unapproved review, from before several staging sites:
+	 * job_id, signal and expires. A run Home asked for still reads it once, for the review it names. New
+	 * permits are kept per staging site (PERMIT_PREFIX). Not autoloaded.
 	 */
 	public const PERMIT_OPTION = 'stagebridge_background_permit';
 
 	/**
-	 * Option with the planning check the run chain is continuing and how many steps in a row it was queued for. Not autoloaded.
+	 * Start of the option names holding one staging site's one-shot permit to replace one unapproved review
+	 * (the pair ID follows): job_id, signal and expires. One option per staging site, so two tabs never
+	 * overwrite each other's permit. Not autoloaded.
+	 */
+	public const PERMIT_PREFIX = 'stagebridge_background_permit_';
+
+	/**
+	 * Option with the planning check the run chain is continuing, its pair, and how many steps in a row it was queued for. Not autoloaded.
 	 */
 	public const CHAIN_OPTION = 'stagebridge_background_chain';
 
@@ -335,12 +403,40 @@ final class BackgroundCheck {
 	 * A site left alone for seven days had its five minute event removed (run()), so the visit that is
 	 * written here schedules it again, when the caller says a staging site exists.
 	 *
+	 * With several staging sites Home also names the one it shows, so the background check reads only the
+	 * staging sites someone looked at in the last seven days (HOME_PREFIX). With one, the site wide time is
+	 * all it needs.
+	 *
 	 * @param int|null $now      Time, now when null.
 	 * @param bool     $has_pair Whether a staging site exists.
-	 * @return bool Whether it was written.
+	 * @param int      $pair_id  Staging site shown, when live has several, or 0.
+	 * @param int      $shown    Staging site shown, also when live has one, or 0.
+	 * @return bool Whether the site wide time was written.
 	 */
-	public static function note_home_open( ?int $now = null, bool $has_pair = false ): bool {
-		$now  = $now ?? time();
+	public static function note_home_open( ?int $now = null, bool $has_pair = false, int $pair_id = 0, int $shown = 0 ): bool {
+		$now = $now ?? time();
+		$was = (int) get_option( self::HOME_SHOWN_OPTION, 0 );
+		if ( $pair_id > 0 ) {
+			$seen = (int) get_option( self::HOME_PREFIX . $pair_id, 0 );
+			if ( $now - $seen >= self::HOME_WRITE_EVERY || $now < $seen ) {
+				update_option( self::HOME_PREFIX . $pair_id, $now, false );
+				if ( $was > 0 && $was !== $pair_id ) {
+					// The staging site Home showed last, maybe while it was the only one and named none, keeps the
+					// site wide visit as its own record. That visit was to it or to one shown before it, never later.
+					$before = (int) get_option( self::HOME_OPTION, 0 );
+					if ( $before > (int) get_option( self::HOME_PREFIX . $was, 0 ) ) {
+						update_option( self::HOME_PREFIX . $was, $before, false );
+					}
+				}
+				if ( 0 === $seen && false === get_option( self::HOME_PAIRS_OPTION ) ) {
+					update_option( self::HOME_PAIRS_OPTION, 1, false );
+				}
+			}
+		}
+		if ( $shown > 0 && $was !== $shown ) {
+			// Autoloaded and written only when Home shows another staging site, so a visit costs no query.
+			update_option( self::HOME_SHOWN_OPTION, $shown, true );
+		}
 		$last = (int) get_option( self::HOME_OPTION, 0 );
 		if ( $now - $last < self::HOME_WRITE_EVERY && $now >= $last ) {
 			return false;
@@ -348,6 +444,46 @@ final class BackgroundCheck {
 		update_option( self::HOME_OPTION, $now, false );
 		self::maybe_schedule( $has_pair );
 		return true;
+	}
+
+	/**
+	 * Seconds since Home was opened for a staging site, null when never. With one staging site, or while Home
+	 * has recorded no staging site yet, the site wide time. Otherwise the staging site's own record.
+	 *
+	 * @param int      $pair_id Pair ID.
+	 * @param int|null $now     Time, now when null.
+	 * @param bool     $single  Whether live has only this staging site.
+	 */
+	public static function home_age( int $pair_id, ?int $now = null, bool $single = false ): ?int {
+		$now = $now ?? time();
+		if ( ! $single && false !== get_option( self::HOME_PAIRS_OPTION ) ) {
+			$last = (int) get_option( self::HOME_PREFIX . $pair_id, 0 );
+		} else {
+			$last = (int) get_option( self::HOME_OPTION, 0 );
+		}
+		return $last > 0 ? max( 0, $now - $last ) : null;
+	}
+
+	/**
+	 * Time of the next run Home asked for, of one staging site or of any when null, false when none waits.
+	 *
+	 * An event names its staging site. One without (queued for the next planning step, or left from before
+	 * several staging sites) counts for any.
+	 *
+	 * @param int|null $pair_id Pair ID, or null for any event.
+	 * @return int|false
+	 */
+	public static function next_now( ?int $pair_id = null ) {
+		$next = false;
+		foreach ( (array) _get_cron_array() as $time => $hooks ) {
+			foreach ( (array) ( $hooks[ self::NOW_HOOK ] ?? array() ) as $event ) {
+				$args = $event['args'];
+				if ( null === $pair_id || array() === $args || (int) reset( $args ) === $pair_id ) {
+					$next = false === $next ? (int) $time : min( $next, (int) $time );
+				}
+			}
+		}
+		return $next;
 	}
 
 	/**
@@ -378,7 +514,8 @@ final class BackgroundCheck {
 	 */
 	public static function unschedule(): void {
 		wp_clear_scheduled_hook( self::HOOK );
-		wp_clear_scheduled_hook( self::NOW_HOOK );
+		// Every run Home asked for, whichever staging site it names.
+		wp_unschedule_hook( self::NOW_HOOK );
 	}
 
 	/**
@@ -457,7 +594,7 @@ final class BackgroundCheck {
 	public static function basis( int $pair_id, DeploymentService $deployments ): string {
 		$groups = SyncScope::get();
 		sort( $groups );
-		return implode( ',', $groups ) . '|' . IgnoredSelfChanges::stamp( $pair_id, SyncKernel::DIRECTION_PUSH ) . '|' . $deployments->last_job_id();
+		return implode( ',', $groups ) . '|' . IgnoredSelfChanges::stamp( $pair_id, SyncKernel::DIRECTION_PUSH ) . '|' . $deployments->match_basis_job( $pair_id );
 	}
 
 	/**
@@ -516,8 +653,13 @@ final class BackgroundCheck {
 	 */
 	public function request_now( int $pair_id, int $refresh_job = 0 ): string {
 		$known = false;
-		foreach ( $this->deployments->pairs() as $pair ) {
+		$pairs = $this->deployments->pairs();
+		foreach ( $pairs as $pair ) {
 			$known = $known || $pair->id === $pair_id;
+		}
+		if ( $known && 1 === count( $pairs ) ) {
+			// As on Home: with one staging site, its "both sites match" record goes by the newest job of the site.
+			$this->deployments->note_only_staging_site( $pair_id );
 		}
 		if ( ! $known ) {
 			throw new Refusal( __( 'This staging site does not exist.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
@@ -526,8 +668,7 @@ final class BackgroundCheck {
 			// Off, or cron cannot be relied on: Home falls back to its own check.
 			return self::enabled() && ! defined( 'STAGEBRIDGE_STAGING' ) ? 'unavailable' : 'switched_off';
 		}
-		$last  = (int) get_option( self::HOME_OPTION, 0 );
-		$age   = $last > 0 ? max( 0, (int) $this->clock->now() - $last ) : null;
+		$age   = self::home_age( $pair_id, (int) $this->clock->now(), 1 === count( $pairs ) );
 		$state = $this->deployments->background_state( $pair_id );
 		$check = $state['check'];
 		try {
@@ -545,7 +686,7 @@ final class BackgroundCheck {
 		$permit   = false;
 		if ( 'reviewed' === $decision && $refresh_job > 0 && null !== $check && $check->id === $refresh_job && JobStatus::REVIEW === $check->status && $this->deployments->outdated( $check ) ) {
 			// A review the chosen parts or the ignored plugins made stale is never held back: only staging moving is paused.
-			if ( ! $this->deployments->outdated_by_settings( $check ) && self::cooling( $pair_id ) ) {
+			if ( ! $this->deployments->outdated_unusable( $check ) && self::cooling( $pair_id ) ) {
 				// Replaced a moment ago: the review stays, usable, until the person checks again or the pause ends.
 				return 'cooling';
 			}
@@ -555,16 +696,16 @@ final class BackgroundCheck {
 		if ( 'start' !== $decision && 'continue' !== $decision ) {
 			return $decision;
 		}
-		if ( false !== wp_next_scheduled( self::NOW_HOOK ) ) {
+		if ( false !== wp_next_scheduled( self::NOW_HOOK, array( $pair_id ) ) ) {
 			return 'queued';
 		}
-		if ( $permit && ! $this->deployments->outdated_by_settings( $check ) && ! self::claim_replacement( $pair_id ) ) {
+		if ( $permit && ! $this->deployments->outdated_unusable( $check ) && ! self::claim_replacement( $pair_id ) ) {
 			// Another tab won this moment.
 			return 'cooling';
 		}
 		if ( $permit ) {
 			update_option(
-				self::PERMIT_OPTION,
+				self::PERMIT_PREFIX . $pair_id,
 				array(
 					'job_id'  => $refresh_job,
 					'signal'  => $signal,
@@ -576,11 +717,23 @@ final class BackgroundCheck {
 		if ( $forget ) {
 			$this->forget( $pair_id );
 		}
-		if ( false === wp_schedule_single_event( time(), self::NOW_HOOK ) ) {
+		if ( false === wp_schedule_single_event( time(), self::NOW_HOOK, array( $pair_id ) ) ) {
 			return 'ended';
 		}
 		spawn_cron();
 		return 'scheduled';
+	}
+
+	/**
+	 * The permit of one staging site, or null. A permit stored before several staging sites (PERMIT_OPTION)
+	 * is left out here: only a run Home asked for reads it, once.
+	 *
+	 * @param int $pair_id Pair ID.
+	 * @return array<string, int>|null
+	 */
+	public static function permit( int $pair_id ): ?array {
+		$stored = get_option( self::PERMIT_PREFIX . $pair_id );
+		return is_array( $stored ) ? array_map( 'intval', $stored ) : null;
 	}
 
 	/**
@@ -632,12 +785,19 @@ final class BackgroundCheck {
 	}
 
 	/**
-	 * A staging site is gone: forget its pause. Hooked to stagebridge_pair_deleted.
+	 * A staging site is gone: forget its pause, Home visits and permit. Hooked to stagebridge_pair_deleted.
 	 *
 	 * @param mixed $pair_id Pair ID.
 	 */
 	public static function forget_pair( $pair_id ): void {
-		delete_option( self::REPLACED_PREFIX . (int) $pair_id );
+		$pair_id = (int) $pair_id;
+		delete_option( self::REPLACED_PREFIX . $pair_id );
+		// Its Home visits and its permit go with it. Pair IDs are never used again, so nothing else could read them.
+		delete_option( self::HOME_PREFIX . $pair_id );
+		delete_option( self::PERMIT_PREFIX . $pair_id );
+		if ( (int) get_option( self::HOME_SHOWN_OPTION, 0 ) === $pair_id ) {
+			delete_option( self::HOME_SHOWN_OPTION );
+		}
 	}
 
 	/**
@@ -656,10 +816,11 @@ final class BackgroundCheck {
 	/**
 	 * One cron run.
 	 *
-	 * @param bool $now Whether this is the run Home asked for (NOW_HOOK), the only one a permit counts for.
+	 * @param bool $now     Whether this is the run Home asked for (NOW_HOOK), the only one a permit counts for.
+	 * @param int  $pair_id Staging site the run Home asked for names, 0 for whichever is next in turn.
 	 * @return string What happened: a decide() word, or locked, not_system, staging, busy_step, continued, refused, read_failed or ended.
 	 */
-	public function run( bool $now = false ): string {
+	public function run( bool $now = false, int $pair_id = 0 ): string {
 		if ( defined( 'STAGEBRIDGE_STAGING' ) ) {
 			// A staging site copies live's cron event with its options. It never checks anything.
 			self::unschedule();
@@ -686,15 +847,55 @@ final class BackgroundCheck {
 		if ( ! $this->leases->acquire( self::LEASE, $owner, self::LEASE_TTL ) ) {
 			return 'locked';
 		}
+		$this->worked  = true;
+		$this->started = microtime( true );
 		try {
-			$result = $this->locked( $age, $now );
+			$result = $this->locked( $now, $pair_id );
 		} finally {
 			$this->leases->release( self::LEASE, $owner );
 		}
 		if ( 'continued' === $result ) {
-			$this->queue_next_step( $this->continued );
+			$this->queue_next_step( $this->continued, $this->continued_pair );
 		}
 		return $result;
+	}
+
+	/**
+	 * One cron event: the five minute one, or a run Home asked for. Hooked to HOOK and NOW_HOOK.
+	 *
+	 * Once an event of this request did its work, a later one does nothing: a run Home asked for is put back
+	 * for the next request, and the five minute one waits for its next time.
+	 *
+	 * @param DeploymentService $deployments Deployments.
+	 * @param bool              $now         Whether this is a run Home asked for (NOW_HOOK).
+	 * @param int               $pair_id     Staging site it names, 0 for whichever is next in turn.
+	 * @return string What run() said, or deferred.
+	 */
+	public static function event( DeploymentService $deployments, bool $now, int $pair_id = 0 ): string {
+		if ( self::$planned_in_request ) {
+			if ( $now ) {
+				// The event was taken off the schedule to run: put it back for the next request, and ask for one.
+				wp_schedule_single_event( time(), self::NOW_HOOK, $pair_id > 0 ? array( $pair_id ) : array() );
+				if ( ! has_action( 'shutdown', array( self::class, 'spawn_after_shutdown' ) ) ) {
+					add_action( 'shutdown', array( self::class, 'spawn_after_shutdown' ) );
+				}
+			}
+			return 'deferred';
+		}
+		$check  = self::for_current_site( $deployments );
+		$result = $check->run( $now, $pair_id );
+		if ( $check->worked ) {
+			self::$planned_in_request = true;
+		}
+		return $result;
+	}
+
+	/**
+	 * Forget that an event of this request planned. A request ends with its PHP process: only a process that
+	 * runs several requests, such as the test suite, needs this.
+	 */
+	public static function forget_request(): void {
+		self::$planned_in_request = false;
 	}
 
 	/**
@@ -712,9 +913,11 @@ final class BackgroundCheck {
 	 * nothing, and the next run checks all of those gates again. No second event is queued while one waits, and
 	 * after CHAIN_LIMIT steps in a row the five minute event takes over.
 	 *
-	 * @param int $job_id The planning check that goes on.
+	 * @param int $job_id  The planning check that goes on.
+	 * @param int $pair_id Its pair. The next run takes it first, before the staging site named by any event.
 	 */
-	private function queue_next_step( int $job_id ): void {
+	private function queue_next_step( int $job_id, int $pair_id ): void {
+		// An event Home asked for names its staging site and is not this chain's step: only a step already waiting counts.
 		if ( false !== wp_next_scheduled( self::NOW_HOOK ) ) {
 			return;
 		}
@@ -727,6 +930,7 @@ final class BackgroundCheck {
 			self::CHAIN_OPTION,
 			array(
 				'job'   => $job_id,
+				'pair'  => $pair_id,
 				'steps' => $steps + 1,
 			),
 			false
@@ -741,57 +945,201 @@ final class BackgroundCheck {
 	}
 
 	/**
-	 * The run itself, holding the lease.
+	 * The run itself, holding the lease (Pro 1.2 design, section 4.7).
 	 *
-	 * @param int|null $age Seconds since Home was opened.
-	 * @param bool     $now Whether this is the run Home asked for.
+	 * Nothing is read from any staging site while live is busy. Otherwise the staging sites Home was opened for
+	 * in the last seven days are taken in order: first the one the run Home asked for names, or for the next
+	 * planning step the one whose check the chain continues, then the others in turn after the one planned last.
+	 * Each is read and decided as before, and the first that needs planning is planned: at most one per run.
+	 * One that cannot be read is passed over.
+	 *
+	 * @param bool $now   Whether this is the run Home asked for.
+	 * @param int  $named Staging site that run names, or 0.
 	 */
-	private function locked( ?int $age, bool $now ): string {
+	private function locked( bool $now, int $named ): string {
 		$pairs = $this->deployments->pairs();
 		if ( array() === $pairs ) {
 			self::unschedule();
 			return 'no_pair';
 		}
-		$pair = $pairs[0];
+		// A permit counts only for the run Home asked for, and is used up by it whatever happens: the permit of
+		// the staging site it names, or one from before several staging sites, read once for the review it names.
+		$legacy = array();
+		$permit = null;
+		if ( $now ) {
+			$stored = get_option( self::PERMIT_OPTION );
+			if ( is_array( $stored ) && isset( $stored['job_id'] ) ) {
+				$legacy = $stored;
+				delete_option( self::PERMIT_OPTION );
+			}
+			// Read whether or not an old permit was left: Home may have written this one since the upgrade.
+			if ( $named > 0 ) {
+				$permit = self::permit( $named );
+				if ( null !== $permit ) {
+					delete_option( self::PERMIT_PREFIX . $named );
+				}
+			}
+		}
+		if ( $this->deployments->background_live_busy() ) {
+			return 'busy';
+		}
+
+		$first = '';
+		$time  = (int) $this->clock->now();
+		$chain = get_option( self::CHAIN_OPTION, array() );
+		$chain = is_array( $chain ) ? (int) ( $chain['pair'] ?? 0 ) : 0;
+		// Only the chain's own step (a run Home asked for that names no staging site) takes the chain first.
+		// A run that names one takes that one first, and the five minute run goes by turns alone.
+		$lead = $now && 0 === $named ? $chain : $named;
+		$cap  = self::seconds_cap( (float) RequestBudget::values()['seconds'] );
+		$read = 0;
+		foreach ( $this->order( $pairs, $lead, $time ) as $pair_id => $age ) {
+			$spent = max( microtime( true ) - $this->started, (float) ( $this->clock->now() - $time ) );
+			if ( $read > 0 && $spent >= $cap / 2 ) {
+				// Slow staging sites used half of this run: the rest wait for the next run, which starts after them in turn.
+				$this->take_turn( $read, $lead );
+				break;
+			}
+			$read = $pair_id;
+			if ( $pair_id === $named ) {
+				$held = $permit ?? ( array() !== $legacy ? $legacy : null );
+			} else {
+				$held = array() !== $legacy ? $legacy : null;
+			}
+			$result = $this->one( $pair_id, $age, $held );
+			if ( $pair_id === $chain && 'continue' !== $result['decision'] ) {
+				// Its check is no longer planning (reviewed, approved, cancelled, or planned by Home): it goes first no more.
+				delete_option( self::CHAIN_OPTION );
+			}
+			if ( null === $result['planned'] ) {
+				$first = '' === $first ? $result['decision'] : $first;
+				continue;
+			}
+			$this->take_turn( $pair_id, $lead );
+			return $result['planned'];
+		}
+		return '' === $first ? 'home_idle' : $first;
+	}
+
+	/**
+	 * Remember the staging site this run reached in turn, so the next run starts after it. One read first
+	 * because Home asked for it, or for the chain, was read out of turn and moves nothing.
+	 *
+	 * @param int $pair_id Staging site reached.
+	 * @param int $lead    Staging site this run read first out of turn, or 0.
+	 */
+	private function take_turn( int $pair_id, int $lead ): void {
+		if ( $pair_id !== $lead && (int) get_option( self::TURN_OPTION, 0 ) !== $pair_id ) {
+			update_option( self::TURN_OPTION, $pair_id, false );
+		}
+	}
+
+	/**
+	 * The staging sites this run may read, in the order it reads them, with the seconds since Home was opened for each.
+	 *
+	 * @param \StageBridge\Staging\Pair[] $pairs Staging sites a pull can come from.
+	 * @param int                         $named Staging site that goes first, or 0.
+	 * @param int                         $time  Time now.
+	 * @return array<int, int|null>
+	 */
+	private function order( array $pairs, int $named, int $time ): array {
+		$ids    = array();
+		$age    = array();
+		$single = 1 === count( $pairs );
+		foreach ( $pairs as $pair ) {
+			$age[ $pair->id ] = self::home_age( $pair->id, $time, $single );
+			if ( ! self::home_idle( $age[ $pair->id ] ) ) {
+				$ids[] = $pair->id;
+			}
+		}
+		/**
+		 * Staging sites the background check may read this run. Only staging sites can be taken away here:
+		 * one added that is not in the list given is ignored.
+		 *
+		 * @param list<int> $ids  Pair IDs of the staging sites Home was opened for in the last seven days.
+		 * @param int       $lead The staging site this run takes first because Home asked for it or a check of it
+		 *                        goes on, 0 in the five minute run.
+		 */
+		$kept = array_map( 'intval', (array) apply_filters( 'stagebridge_background_check_pairs', $ids, $named ) );
+		$ids  = array_values( array_intersect( $ids, $kept ) );
+		sort( $ids );
+
+		// In turn: the staging sites after the one planned last, then the rest.
+		$turn  = (int) get_option( self::TURN_OPTION, 0 );
+		$after = array();
+		$rest  = array();
+		foreach ( $ids as $id ) {
+			if ( $id > $turn ) {
+				$after[] = $id;
+			} else {
+				$rest[] = $id;
+			}
+		}
+		$order = array();
+		foreach ( array_merge( array( $named ), $after, $rest ) as $id ) {
+			if ( in_array( $id, $ids, true ) && ! array_key_exists( $id, $order ) ) {
+				$order[ $id ] = $age[ $id ];
+			}
+		}
+		return $order;
+	}
+
+	/**
+	 * Read and decide one staging site, and plan it when it needs planning.
+	 *
+	 * @param int                     $pair_id Pair ID.
+	 * @param int|null                $age     Seconds since Home was opened for it.
+	 * @param array<string, int>|null $permit  The permit this run holds for it, or null.
+	 * @return array{decision: string, planned: ?string} What decide() said, and what planning did, null when nothing was planned.
+	 */
+	private function one( int $pair_id, ?int $age, ?array $permit ): array {
+		// Live is read again for each staging site: a person may approve a job while slow staging sites are read.
+		$state = $this->deployments->background_state( $pair_id );
+		$check = $state['check'];
+		if ( $state['busy'] ) {
+			// Its own push, update or undo is open, or it is being removed: nothing of it is read.
+			return array(
+				'decision' => 'busy',
+				'planned'  => null,
+			);
+		}
 		try {
-			$signal = $this->deployments->staging_changed( $pair->id );
+			$signal = $this->deployments->staging_changed( $pair_id );
 		} catch ( Refusal $e ) {
 			$signal = 0;
 		}
-		$state    = $this->deployments->background_state( $pair->id );
-		$check    = $state['check'];
-		$seen     = $this->seen( $pair->id );
-		$decision = self::decide( true, $age, true, $signal, $seen, $state['busy'], null === $check ? null : $check->status );
+		$decision = self::decide( true, $age, true, $signal, $this->seen( $pair_id ), false, null === $check ? null : $check->status );
 
 		// The five minute run never replaces a review. The run Home asked for may replace the one review its
-		// permit names, once: the permit is used up whatever happens, and must match job, value and time.
+		// permit names, once: the permit must match job, value and time, and the review must still be out of date.
 		$replaces = 0;
-		$permit   = $now ? get_option( self::PERMIT_OPTION ) : false;
-		if ( $now && false !== $permit ) {
-			delete_option( self::PERMIT_OPTION );
-			if ( 'reviewed' === $decision && null !== $check && JobStatus::REVIEW === $check->status && is_array( $permit )
-				&& (int) ( $permit['job_id'] ?? 0 ) === $check->id && (int) ( $permit['signal'] ?? 0 ) === $signal && (int) ( $permit['expires'] ?? 0 ) >= (int) $this->clock->now() ) {
-				$decision = 'start';
-				$replaces = $check->id;
-			}
+		if ( null !== $permit && 'reviewed' === $decision && null !== $check && JobStatus::REVIEW === $check->status
+			&& (int) ( $permit['job_id'] ?? 0 ) === $check->id && (int) ( $permit['signal'] ?? 0 ) === $signal && (int) ( $permit['expires'] ?? 0 ) >= (int) $this->clock->now()
+			&& $this->deployments->outdated( $check ) ) {
+			$decision = 'start';
+			$replaces = $check->id;
 		}
 		if ( 'reviewed' === $decision && null !== $check ) {
-			$this->remember( $pair->id, (int) ( $check->scope['signal'] ?? 0 ) );
-			return $decision;
+			$this->remember( $pair_id, (int) ( $check->scope['signal'] ?? 0 ) );
 		}
 		if ( 'continue' === $decision && null !== $check ) {
-			return $this->plan( $check, $pair->id );
+			return array(
+				'decision' => $decision,
+				'planned'  => $this->plan( $check, $pair_id ),
+			);
 		}
 		if ( 'start' !== $decision ) {
-			return $decision;
+			return array(
+				'decision' => $decision,
+				'planned'  => null,
+			);
 		}
-
 		try {
 			$job = $this->deployments->start(
-				$pair->id,
+				$pair_id,
 				SyncKernel::DIRECTION_PUSH,
 				SyncScope::get(),
-				self::operation_id( $pair->id, $signal, $this->deployments->last_job_id() ),
+				self::operation_id( $pair_id, $signal, $this->deployments->last_job_id() ),
 				$replaces,
 				array(
 					'source'    => 'background',
@@ -799,9 +1147,16 @@ final class BackgroundCheck {
 				)
 			);
 		} catch ( Refusal $e ) {
-			return 'refused';
+			// Refused for this staging site alone: the others are still read.
+			return array(
+				'decision' => 'refused',
+				'planned'  => null,
+			);
 		}
-		return $this->plan( $job, $pair->id );
+		return array(
+			'decision' => $decision,
+			'planned'  => $this->plan( $job, $pair_id ),
+		);
 	}
 
 	/**
@@ -811,7 +1166,7 @@ final class BackgroundCheck {
 	 * @param int $pair_id Pair ID.
 	 */
 	private function plan( Job $job, int $pair_id ): string {
-		$started = microtime( true );
+		$started = $this->started > 0 ? $this->started : microtime( true );
 		$cap     = self::seconds_cap( (float) RequestBudget::values()['seconds'] );
 		$limit   = (int) wp_convert_hr_to_bytes( (string) ini_get( 'memory_limit' ) );
 		// Each step keeps to what is left of this run, whatever the host would allow one request.
@@ -842,7 +1197,8 @@ final class BackgroundCheck {
 					return 'busy_step';
 				}
 				if ( microtime( true ) - $started >= $cap || self::memory_exceeded( memory_get_usage( true ), $limit ) ) {
-					$this->continued = $job->id;
+					$this->continued      = $job->id;
+					$this->continued_pair = $pair_id;
 					return 'continued';
 				}
 			}
@@ -852,6 +1208,11 @@ final class BackgroundCheck {
 
 		// Review, or ended some other way: the same staging state is not checked again until it moves.
 		$this->remember( $pair_id, (int) ( $job->scope['signal'] ?? 0 ) );
+		$chain = get_option( self::CHAIN_OPTION, array() );
+		if ( is_array( $chain ) && (int) ( $chain['job'] ?? 0 ) === $job->id ) {
+			// The chain is over: its staging site no longer goes first.
+			delete_option( self::CHAIN_OPTION );
+		}
 		return JobStatus::REVIEW === $job->status ? 'reviewed' : 'ended';
 	}
 

@@ -123,6 +123,13 @@ final class Pair {
 	public $baseline_at = null;
 
 	/**
+	 * When the pair row was made, Unix time, or 0 before it is stored. Read only: the store sets it.
+	 *
+	 * @var int
+	 */
+	public $created_at = 0;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param string $pair_uuid       Pair UUID.

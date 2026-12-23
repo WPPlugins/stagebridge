@@ -119,6 +119,10 @@ final class Markup {
 				'class' => true,
 				'id'    => true,
 			),
+			'h3'       => array(
+				'class' => true,
+				'id'    => true,
+			),
 			'details'  => array(
 				'class'  => true,
 				'data-*' => true,

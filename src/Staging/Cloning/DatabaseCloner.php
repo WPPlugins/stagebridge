@@ -7,6 +7,7 @@
 
 namespace StageBridge\Staging\Cloning;
 
+use StageBridge\Database\SiteTables;
 use StageBridge\Staging\Database\DbError;
 use StageBridge\Staging\Database\SchemaGuard;
 use StageBridge\Staging\StagingFailure;
@@ -180,18 +181,36 @@ final class DatabaseCloner {
 	/**
 	 * Live tables to copy: base tables with the live prefix, without StageBridge's own.
 	 *
+	 * Tables of another install under a longer prefix with its own options
+	 * table (an old site at wp_sb_1a2b3c_ next to wp_) are left out, by the
+	 * same rule restore points use (see SiteTables).
+	 *
 	 * @return list<string>
 	 */
 	public function live_tables(): array {
-		$live   = $this->live;
-		$rows   = $live->get_results( $live->prepare( 'SHOW FULL TABLES WHERE Table_type = %s', 'BASE TABLE' ), ARRAY_N ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the live schema.
-		$tables = array();
+		return self::tables_to_copy( $this->live, $this->live_prefix, $this->target );
+	}
+
+	/**
+	 * Live tables a staging site gets: the list the copy works through, readable without a staging connection.
+	 *
+	 * @param \wpdb         $live        Live database.
+	 * @param string        $live_prefix Live table prefix.
+	 * @param StagingTarget $target     Staging site.
+	 * @return list<string>
+	 */
+	public static function tables_to_copy( \wpdb $live, string $live_prefix, StagingTarget $target ): array {
+		$rows  = $live->get_results( $live->prepare( 'SHOW FULL TABLES WHERE Table_type = %s', 'BASE TABLE' ), ARRAY_N ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the live schema.
+		$names = array();
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
-			$table = (string) $row[0];
-			if ( 0 !== strpos( $table, $this->live_prefix ) || 0 === strpos( $table, $this->live_prefix . 'stagebridge_' ) ) {
+			$names[] = (string) $row[0];
+		}
+		$tables = array();
+		foreach ( SiteTables::of( $names, $live_prefix ) as $table ) {
+			if ( 0 === strpos( $table, $live_prefix . 'stagebridge_' ) ) {
 				continue;
 			}
-			if ( $this->target->shares_live_database() && 0 === strpos( $table, $this->target->prefix() ) ) {
+			if ( $target->shares_live_database() && 0 === strpos( $table, $target->prefix() ) ) {
 				continue;
 			}
 			$tables[] = $table;

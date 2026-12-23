@@ -173,7 +173,15 @@ final class Admin {
 	 * @param string $hook Hook suffix of the current screen.
 	 */
 	public function enqueue( string $hook ): void {
-		if ( ! in_array( $hook, $this->hooks, true ) || ! Access::can_manage() ) {
+		/**
+		 * Admin screens that load StageBridge's admin.js and admin.css, so another screen can use the same
+		 * create and remove flows. Only adds: Community's own screens always load them.
+		 *
+		 * @param string[] $hooks Page hook names.
+		 */
+		$extra = (array) apply_filters( 'stagebridge_admin_screens', $this->hooks );
+		$hooks = array_merge( $this->hooks, array_filter( $extra, 'is_string' ) );
+		if ( ! in_array( $hook, $hooks, true ) || ! Access::can_manage() ) {
 			return;
 		}
 
@@ -215,7 +223,7 @@ final class Admin {
 			'choiceSeconds' => 45,
 			'strings'       => array(
 				'starting'             => __( 'Starting…', 'stagebridge' ),
-				'backgroundMoved'      => __( 'Staging changed since this check.', 'stagebridge' ),
+				'backgroundMoved'      => __( 'Staging or live changed since this check.', 'stagebridge' ),
 				'backgroundFallback'   => __( 'The background check did not answer, so Home is looking for changes in your browser instead.', 'stagebridge' ),
 				'working'              => __( 'Keep this tab open. If it closes, the job pauses and picks up where it left off.', 'stagebridge' ),
 				// A job a person allowed to run in the background goes on when the tab closes.
@@ -274,6 +282,21 @@ final class Admin {
 				'chooseParts'          => __( 'Choose at least one part of the site.', 'stagebridge' ),
 				'saved'                => __( 'Settings saved.', 'stagebridge' ),
 				'cleanedUp'            => __( 'Clean up finished. Nothing needed removing.', 'stagebridge' ),
+				/* translators: %s: name or address of the staging site. */
+				'cacheTestingOn'       => __( 'Cache testing is on for %s.', 'stagebridge' ),
+				/* translators: %s: name or address of the staging site. */
+				'cacheTestingOff'      => __( 'Cache testing is off for %s. If you used a cache plugin there, clear its cache and deactivate it on staging, or visitors may still see saved pages.', 'stagebridge' ),
+				'tasksRunning'         => __( 'Running the due tasks…', 'stagebridge' ),
+				/* translators: %s: number of tasks. */
+				'tasksRan'             => __( 'Tasks run: %s.', 'stagebridge' ),
+				/* translators: %s: names of the tasks. */
+				'tasksFailed'          => __( 'These tasks failed: %s.', 'stagebridge' ),
+				/* translators: %s: number of tasks. */
+				'tasksLeft'            => __( 'Still due: %s. Run them again to go on.', 'stagebridge' ),
+				'tasksBusy'            => __( 'Scheduled tasks are running already. Try again in a minute.', 'stagebridge' ),
+				'cleaningUp'           => __( 'Cleaning up…', 'stagebridge' ),
+				/* translators: %s: size, such as "152 MB". */
+				'cleanedSpace'         => __( 'Clean up finished. StageBridge now uses %s in the database.', 'stagebridge' ),
 				'cleanUpSkipped'       => __( 'Clean up waits until no pull, push, undo or restore is in progress.', 'stagebridge' ),
 				/* translators: %s: name of the job, such as: The full backup "Before the shop update". */
 				'cleanUpBlocked'       => __( 'Clean up waits until this job has finished or is cancelled: %s.', 'stagebridge' ),
@@ -283,7 +306,9 @@ final class Admin {
 				'stopBackup'           => __( 'Stop the backup', 'stagebridge' ),
 				'keepRunning'          => __( 'Keep it running', 'stagebridge' ),
 				'discardCheck'         => __( 'Not now, discard this check', 'stagebridge' ),
+				'cancelUndo'           => __( 'Cancel this undo', 'stagebridge' ),
 				'saveChoices'          => __( 'Save the choices, change nothing else', 'stagebridge' ),
+				'checkpointMoreFailed' => __( 'Some items of this pull or push could not be read. Reload the page to try again.', 'stagebridge' ),
 				'pullAndRemove'        => __( 'Pull and remove', 'stagebridge' ),
 				/* translators: %s: name of the backup. */
 				'confirmStopPoint'     => __( 'Stop %s? What it saved so far is removed. Your site is not changed.', 'stagebridge' ),
@@ -378,11 +403,12 @@ final class Admin {
 
 		echo '<div class="wrap stagebridge ' . esc_attr( ColorScheme::wrapper_class( ColorScheme::get() ) ) . '">';
 		if ( self::on_staging() ) {
-			( new StagingDashboard( StagingDashboard::live_url( $this->staging() ) ) )->render();
+			( new StagingDashboard( StagingDashboard::live_url( $this->staging() ), StagingDashboard::pair_uuid( $this->staging() ) ) )->render();
 		} else {
 			switch ( $page ) {
 				case self::PAGE_HISTORY:
 					self::header( self::PAGE_HISTORY );
+					$this->clearing();
 					( new HistoryScreen( ( $this->recovery )() ) )->render();
 					break;
 				case self::PAGE_SETTINGS:
@@ -391,10 +417,25 @@ final class Admin {
 					break;
 				default:
 					self::header( self::PAGE_HOME );
+					$this->clearing();
 					( new HomeScreen( $this->staging(), $this->deployments() ) )->render();
 			}
 		}
 		echo '</div>';
+	}
+
+	/**
+	 * A pull, push or Undo that finished while a tab cleared the cached copies of its pages, and the tab closed
+	 * before all were cleared: the screen goes on with it as it opens, so live does not keep stale pages.
+	 */
+	private function clearing(): void {
+		$job = $this->deployments()->clearing();
+		if ( null === $job ) {
+			return;
+		}
+		echo '<p class="sb-muted sb-small sb-clearing">' . esc_html__( 'Clearing the cached copies of the pages the last change touched.', 'stagebridge' ) . ' ';
+		echo wp_kses( '<button type="button" class="sb-btn-link sb-small" data-stagebridge-resume="' . esc_attr( (string) $job->id ) . '" data-stagebridge-auto="1" data-stagebridge-clearing="1">' . esc_html__( 'Resume', 'stagebridge' ) . self::context( __( 'Clearing cached pages', 'stagebridge' ) ) . '</button>', Markup::allowed() );
+		echo '</p>';
 	}
 
 	/**
@@ -441,24 +482,42 @@ final class Admin {
 	}
 
 	/**
+	 * The name of a staging site: the one it was given, or its address.
+	 *
+	 * @param \StageBridge\Staging\Pair $pair Pair.
+	 */
+	public static function pair_name( \StageBridge\Staging\Pair $pair ): string {
+		return '' !== $pair->label ? $pair->label : HomeScreen::host( $pair->peer_url );
+	}
+
+	/**
 	 * The notice for a staging site StageBridge cannot reach, with the way to Reconnect.
 	 *
 	 * Home, History and Settings show it instead of failing. A server move is the usual cause, and
-	 * Reconnect repairs it without losing the baseline.
+	 * Reconnect repairs it without losing the baseline. With several staging sites, each one that
+	 * cannot be reached gets its own notice, with its name and a link to its own Reconnect.
 	 *
-	 * @param string $problem "folder", "database" or "keys", as StagingService::problem_of() says.
-	 * @param bool   $link    Whether to link to Reconnect, which is on the Settings screen.
+	 * @param string                         $problem "folder", "database" or "keys", as StagingService::problem_of() says.
+	 * @param bool                           $link    Whether to link to Reconnect, which is on the Settings screen.
+	 * @param \StageBridge\Staging\Pair|null $pair    The staging site, for the link to its own Reconnect.
+	 * @param bool                           $named   Whether to name it, when live has several.
 	 */
-	public static function unreachable_notice( string $problem, bool $link = true ): void {
+	public static function unreachable_notice( string $problem, bool $link = true, ?\StageBridge\Staging\Pair $pair = null, bool $named = false ): void {
 		$reasons = array(
 			'folder'   => __( 'The staging folder is missing.', 'stagebridge' ),
 			'database' => __( 'The staging database cannot be reached.', 'stagebridge' ),
 			'keys'     => __( 'The saved staging passwords cannot be read, because the site keys in wp-config.php changed.', 'stagebridge' ),
 		);
-		echo '<div class="notice notice-warning inline sb-unreachable" role="status"><p><strong>' . esc_html__( 'StageBridge cannot reach the staging site.', 'stagebridge' ) . '</strong> ' . esc_html( $reasons[ $problem ] ?? $reasons['database'] ) . '</p>';
+		if ( $named && null !== $pair ) {
+			/* translators: %s: name of the staging site. */
+			$headline = sprintf( __( 'StageBridge cannot reach the staging site %s.', 'stagebridge' ), self::pair_name( $pair ) );
+		} else {
+			$headline = __( 'StageBridge cannot reach the staging site.', 'stagebridge' );
+		}
+		echo '<div class="notice notice-warning inline sb-unreachable" role="status"><p><strong>' . esc_html( $headline ) . '</strong> ' . esc_html( $reasons[ $problem ] ?? $reasons['database'] ) . '</p>';
 		echo '<p>' . esc_html__( 'Your site may have moved to a new server. Nothing is lost: the baseline, the history and Undo stay as they are. Reconnect staging points StageBridge at the staging site again.', 'stagebridge' ) . '</p>';
 		if ( $link ) {
-			echo '<p><a class="sb-btn sb-btn-secondary" href="' . esc_url( self::url( self::PAGE_SETTINGS ) . '#stagebridge-reconnect' ) . '">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '</a></p>';
+			echo '<p><a class="sb-btn sb-btn-secondary" href="' . esc_url( self::url( self::PAGE_SETTINGS ) . '#stagebridge-reconnect' . ( null === $pair ? '' : '-' . $pair->id ) ) . '">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '</a></p>';
 		}
 		echo '</div>';
 	}
@@ -839,6 +898,14 @@ final class Admin {
 			'astra_post_settings'        => __( 'Astra page settings', 'stagebridge' ),
 			'yoast_post_seo'             => __( 'Yoast SEO fields', 'stagebridge' ),
 			'rankmath_post_seo'          => __( 'Rank Math SEO fields', 'stagebridge' ),
+			'wpcode_snippet'             => __( 'WPCode snippet', 'stagebridge' ),
+			'content_control_rule'       => __( 'Content Control rule', 'stagebridge' ),
+			'contact_form_7_form'        => __( 'Contact Form 7 form', 'stagebridge' ),
+			'wpforms_form'               => __( 'WPForms form', 'stagebridge' ),
+			'acf_field_group'            => __( 'ACF field group', 'stagebridge' ),
+			'event_venue'                => __( 'Event venue', 'stagebridge' ),
+			'event_organizer'            => __( 'Event organizer', 'stagebridge' ),
+			'acf_values'                 => __( 'ACF field values', 'stagebridge' ),
 			'woocommerce_attribute'      => __( 'Product attribute', 'stagebridge' ),
 			'woocommerce_attribute_term' => __( 'Product attribute value', 'stagebridge' ),
 			'woocommerce_variation'      => __( 'Product variation', 'stagebridge' ),

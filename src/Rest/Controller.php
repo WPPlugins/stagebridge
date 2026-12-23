@@ -8,6 +8,7 @@
 namespace StageBridge\Rest;
 
 use StageBridge\Admin\Access;
+use StageBridge\Admin\Admin;
 use StageBridge\Admin\ColorScheme;
 use StageBridge\Deploy\BackgroundCheck;
 use StageBridge\Deploy\BackgroundJobs;
@@ -16,16 +17,19 @@ use StageBridge\Deploy\IgnoredSelfChanges;
 use StageBridge\Deploy\JobStepper;
 use StageBridge\Deploy\Refusal;
 use StageBridge\Deploy\SyncScope;
-use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\FailureDetails;
+use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Kernel\Recovery\Rollback;
 use StageBridge\Kernel\SystemClock;
 use StageBridge\Kernel\Uuid;
 use StageBridge\Recovery\RecoveryService;
 use StageBridge\Recovery\RestorePoints;
+use StageBridge\Staging\Configure\CacheTesting;
 use StageBridge\Staging\Pair;
 use StageBridge\Staging\Reconnect\Reconnect;
+use StageBridge\Staging\ScheduledTasks;
+use StageBridge\Staging\StagingFailure;
 use StageBridge\Staging\StagingLogin;
 use StageBridge\Staging\StagingProgress;
 use StageBridge\Staging\StagingRequest;
@@ -153,6 +157,20 @@ final class Controller {
 			'minItems' => 1,
 			'required' => true,
 		);
+		// One page of a long list: where it starts (the "next" of the page before) and how many rows it holds.
+		$page = array(
+			'after'    => array(
+				'type'    => 'string',
+				'pattern' => '^([0-9]{1,10}\\.[0-9]{1,19})?$',
+				'default' => '',
+			),
+			'per_page' => array(
+				'type'    => 'integer',
+				'minimum' => 1,
+				'maximum' => 500,
+				'default' => RecoveryService::CHECKPOINT_PAGE,
+			),
+		);
 
 		$routes = array(
 			'/staging'                                     => array(
@@ -180,6 +198,23 @@ final class Controller {
 			),
 			'/staging/(?P<pair_id>\d+)/open'               => array(
 				array( WP_REST_Server::CREATABLE, 'open_staging', array( 'pair_id' => $id ) ),
+			),
+			'/staging/(?P<pair_id>\d+)/cache-testing'      => array(
+				array(
+					WP_REST_Server::CREATABLE,
+					'set_cache_testing',
+					array(
+						'pair_id' => $id,
+						'enabled' => array(
+							'type'     => 'boolean',
+							'required' => true,
+						),
+					),
+				),
+			),
+			// On a staging site: run what its plugins planned with WP-Cron, once.
+			'/scheduled-tasks/run'                         => array(
+				array( WP_REST_Server::CREATABLE, 'run_scheduled_tasks', array() ),
 			),
 			'/staging/(?P<pair_id>\d+)/ignored-self-changes' => array(
 				array(
@@ -370,7 +405,17 @@ final class Controller {
 				array( WP_REST_Server::READABLE, 'recovery', array() ),
 			),
 			'/recovery/checkpoints/(?P<job_id>\d+)'        => array(
-				array( WP_REST_Server::READABLE, 'checkpoint', array( 'job_id' => $id ) ),
+				array(
+					WP_REST_Server::READABLE,
+					'checkpoint',
+					array(
+						'job_id' => $id,
+						'rows'   => array(
+							'type'    => 'boolean',
+							'default' => false,
+						),
+					) + $page,
+				),
 			),
 			'/recovery/rollbacks'                          => array(
 				array(
@@ -389,7 +434,7 @@ final class Controller {
 				),
 			),
 			'/recovery/rollbacks/(?P<job_id>\d+)'          => array(
-				array( WP_REST_Server::READABLE, 'rollback', array( 'job_id' => $id ) ),
+				array( WP_REST_Server::READABLE, 'rollback', array( 'job_id' => $id ) + $page ),
 			),
 			'/recovery/rollbacks/(?P<job_id>\d+)/resolve'  => array(
 				array(
@@ -741,6 +786,43 @@ final class Controller {
 		return $this->guard(
 			function () use ( $request ) {
 				return ( new StagingLogin( $this->staging(), new SystemClock() ) )->issue( (int) $request['pair_id'], wp_get_current_user() );
+			}
+		);
+	}
+
+	/**
+	 * Let a person test page caching on a staging site, or stop it.
+	 *
+	 * @param WP_REST_Request $request Request.
+	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
+	 * @return WP_REST_Response|\WP_Error
+	 */
+	public function set_cache_testing( WP_REST_Request $request ) {
+		return $this->guard(
+			function () use ( $request ) {
+				$pair = $this->live_pair( (int) $request['pair_id'] );
+				try {
+					( new CacheTesting( $this->staging() ) )->set( $pair, (bool) $request['enabled'] );
+				} catch ( StagingFailure $e ) {
+					throw new Refusal( $e->getMessage(), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+				}
+				return array( 'enabled' => CacheTesting::is_on( $pair ) );
+			}
+		);
+	}
+
+	/**
+	 * Run the due scheduled tasks of this staging site once. Refused anywhere else: live runs its own.
+	 *
+	 * @return WP_REST_Response|\WP_Error
+	 */
+	public function run_scheduled_tasks() {
+		return $this->guard(
+			static function () {
+				if ( ! Admin::on_staging() ) {
+					throw new Refusal( __( 'Scheduled tasks can be run by hand on a staging site only.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+				}
+				return ScheduledTasks::run( time() );
 			}
 		);
 	}
@@ -1138,7 +1220,7 @@ final class Controller {
 	}
 
 	/**
-	 * One checkpoint and the state of every resource in it.
+	 * One checkpoint and the state of its resources, a page at a time: `next` says where the next page starts.
 	 *
 	 * @param WP_REST_Request $request Request.
 	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
@@ -1147,7 +1229,14 @@ final class Controller {
 	public function checkpoint( WP_REST_Request $request ) {
 		return $this->guard(
 			function () use ( $request ) {
-				return $this->recovery_service()->checkpoint( (int) $request['job_id'] );
+				// One page at a time: listing every entry of a large pull at once compared thousands of resources in one request.
+				$page = $this->recovery_service()->checkpoint( (int) $request['job_id'], (string) $request['after'], (int) $request['per_page'] );
+				if ( ! empty( $request['rows'] ) ) {
+					// The Undo panel adds the next pages as rows of its form, rendered and filtered as it renders its first page.
+					$job          = $this->deployments()->job( (int) $request['job_id'] );
+					$page['rows'] = wp_kses( \StageBridge\Admin\HistoryScreen::rows( $page['entries'], $job, null !== $job && \StageBridge\Deploy\DeploymentService::STAGING_UPDATE === $job->job_type ? $job : null ), \StageBridge\Admin\Markup::allowed() );
+				}
+				return $page;
 			}
 		);
 	}
@@ -1174,7 +1263,7 @@ final class Controller {
 	}
 
 	/**
-	 * A rollback and its items.
+	 * A rollback and a page of its items: `next` says where the next page starts.
 	 *
 	 * @param WP_REST_Request $request Request.
 	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
@@ -1184,10 +1273,11 @@ final class Controller {
 		return $this->guard(
 			function () use ( $request ) {
 				$recovery = $this->recovery_service();
-				$items    = $recovery->rollback_items( (int) $request['job_id'] );
+				$page     = $recovery->rollback_page( (int) $request['job_id'], (string) $request['after'], (int) $request['per_page'] );
 				return array(
 					'job'   => $this->progress( $this->any_job( (int) $request['job_id'] ), 0, false ),
-					'items' => $items,
+					'items' => $page['items'],
+					'next'  => $page['next'],
 				);
 			}
 		);
@@ -1235,7 +1325,7 @@ final class Controller {
 	public function cancel_rollback( WP_REST_Request $request ) {
 		return $this->guard(
 			function () use ( $request ) {
-				return $this->progress( $this->recovery_service()->cancel_rollback( (int) $request['job_id'] ), 0, false );
+				return $this->progress( $this->recovery_service()->cancel_rollback( (int) $request['job_id'], '', false ), 0, false );
 			}
 		);
 	}
@@ -1544,10 +1634,19 @@ final class Controller {
 	}
 
 	/**
-	 * Remove what retention no longer keeps.
+	 * Remove what retention no longer keeps, and the items of old checks.
+	 *
+	 * While database.more is true the browser asks again: each request removes a part, and the last one gives the space back.
 	 */
 	public function clean_up_recovery(): WP_REST_Response {
-		return new WP_REST_Response( $this->recovery_service()->collect_garbage() );
+		$space = \StageBridge\Database\TableSpace::for_current_site();
+		$done  = $space->prune( 10.0 );
+		if ( $done['more'] ) {
+			return new WP_REST_Response( array( 'database' => $done ) );
+		}
+		$result             = $this->recovery_service()->collect_garbage();
+		$result['database'] = $done + $space->rebuild( true ) + array( 'used' => (string) size_format( $space->usage()['used'], 1 ) );
+		return new WP_REST_Response( $result );
 	}
 
 	/**
@@ -1578,6 +1677,22 @@ final class Controller {
 		// Item counts by resource type and status: one grouped read, also what the progress rows are built from.
 		$by_type = $sync || $rollback ? $this->deployments()->counts_by_type( $job->id ) : array();
 
+		$scope = array();
+		if ( $sync ) {
+			$scope = $job->scope;
+		} elseif ( $rollback ) {
+			// An undo names its push or pull. The resources it chose, and the planning pass of each, stay on the job:
+			// a large undo chose thousands, and no step answer needs them.
+			$scope = array_diff_key(
+				$job->scope,
+				array(
+					'uuids'  => true,
+					'passes' => true,
+					'kept'   => true,
+				)
+			);
+		}
+
 		$progress   = array(
 			'id'                 => $job->id,
 			'kind'               => $job->job_type,
@@ -1585,10 +1700,11 @@ final class Controller {
 			'pair_id'            => $pair_id,
 			'status'             => $job->status,
 			'phase'              => $job->phase,
-			'scope'              => $sync || $rollback ? $job->scope : array(),
+			'scope'              => $scope,
 			'processed'          => $processed,
 			'busy'               => $busy,
-			'done'               => in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::PARTIAL, JobStatus::FAILED, JobStatus::CANCELLED ), true ),
+			// A finished pull or Undo into live is done once the cached copies of its pages are cleared too.
+			'done'               => in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::PARTIAL, JobStatus::FAILED, JobStatus::CANCELLED ), true ) && ! \StageBridge\Deploy\LiveCache::pending( $job ),
 			'failed'             => JobStatus::FAILED === $job->status,
 			'waiting_for_person' => JobStatus::REVIEW === $job->status,
 			'error'              => FailureDetails::error_for_person( $job ),
@@ -1750,6 +1866,10 @@ final class Controller {
 				// A review choice: the version the page shows now, and whether the refusal changed nothing.
 				$data['selection'] = $e->selection();
 				$data['unchanged'] = $e->unchanged();
+			}
+			if ( $e->check_again() ) {
+				// The review is out of date: the page shows its Check again button.
+				$data['check_again'] = true;
 			}
 			return new \WP_Error( 'stagebridge_refused', $e->getMessage(), $data );
 		} catch ( \InvalidArgumentException $e ) {

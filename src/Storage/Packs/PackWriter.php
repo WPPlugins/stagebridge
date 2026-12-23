@@ -15,6 +15,11 @@ defined( 'ABSPATH' ) || exit;
 /** One active descriptor, with no growing list of entries or sealed packs. */
 final class PackWriter {
 	public const CURSOR_KEY = '_packs';
+
+	/**
+	 * Most index batches one seal() call works through, so one request stays bounded on a frozen clock.
+	 */
+	private const SEAL_ROUNDS = 20;
 	/**
 	 * Io.
 	 *
@@ -140,6 +145,11 @@ final class PackWriter {
 			Format::hex( $expected_sha );
 		}
 		Format::check( $length >= 0 && '' !== $source );
+		$active = $this->active();
+		if ( null !== $active && ! in_array( $active['phase'], array( 'writing', 'sealed' ), true ) && null === $this->seal( $budget ) ) {
+			// A full pack being sealed finishes first, a batch of index rows at a time within the budget.
+			return null;
+		}
 		// One bounded call shares one short storage lease for all of its growth.
 		return $this->guard->batch(
 			function () use ( $kind, $id, $length, $source, $read, $unchanged, $budget, $expected_sha ): ?array {
@@ -417,14 +427,23 @@ final class PackWriter {
 	 * @return array<string,mixed>|null Null for yield or an empty writer.
 	 */
 	public function seal( WorkBudget $budget ): ?array {
-		if ( $budget->charged() > 0 && $budget->exhausted() ) {
-			return null;
-		}
-		return $this->guard->batch(
-			function () use ( $budget ): ?array {
-				return $this->seal_batch( $budget );
+		// Each index batch is its own storage batch with a fresh short allocation, as a request
+		// of one batch had. Further batches follow in the same request while the budget allows,
+		// so a large pack no longer takes a request per batch of index rows.
+		for ( $round = 0; $round < self::SEAL_ROUNDS; ++$round ) {
+			if ( $budget->charged() > 0 && $budget->exhausted() ) {
+				return null;
 			}
-		);
+			$pack = $this->guard->batch(
+				function () use ( $budget ): ?array {
+					return $this->seal_batch( $budget );
+				}
+			);
+			if ( null !== $pack || null === $this->active() ) {
+				return $pack;
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -513,7 +532,10 @@ final class PackWriter {
 		}
 		if ( 'cleanup' === $pack['phase'] ) {
 			$this->guard->check();
-			if ( ! $this->index->remove_pending( $pack, Format::PACK_INDEX_BATCH ) ) {
+			$removed = $this->index->remove_pending( $pack, Format::PACK_INDEX_BATCH );
+			// A cleanup batch is request work too, so a small budget still ends the request after it.
+			$budget->charge( 128 );
+			if ( ! $removed ) {
 				return null;
 			}
 			$pack['phase'] = 'sealed';

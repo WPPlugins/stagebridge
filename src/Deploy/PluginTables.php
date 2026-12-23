@@ -71,7 +71,24 @@ final class PluginTables {
 	/**
 	 * Queue entry fields that count rows and passes of a scratch copy.
 	 */
-	private const COUNTS = array( 'orphans', 'refused', 'refused_before', 'pass' );
+	private const COUNTS = array( 'orphans', 'refused', 'refused_before', 'pass', 'secrets' );
+
+	/**
+	 * Column names, lower case, that hold a setting's name in a plugin's own settings table, such as
+	 * Wordfence's wfconfig (name, val). The column must also be unique on its own (settings_columns()):
+	 * a meta table, many rows per key, holds records and is copied whole.
+	 */
+	private const SETTING_NAME_COLUMNS = array( 'name', 'key', 'option_name', 'setting', 'setting_name', 'setting_key', 'option_key', 'config_key', 'config_name', 'meta_key' );
+
+	/**
+	 * Column names, lower case, that hold a setting's value in such a table.
+	 */
+	private const SETTING_VALUE_COLUMNS = array( 'val', 'value', 'option_value', 'setting_value', 'config_value', 'meta_value' );
+
+	/**
+	 * Most setting names read for the review.
+	 */
+	private const SETTING_NAMES_READ = 10000;
 
 	/**
 	 * Start of the name of a temporary copy table, after the site prefix.
@@ -245,6 +262,7 @@ final class PluginTables {
 					throw new \RuntimeException( sprintf( 'Table %s lost its key while it was copied.', $source ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 				}
 				$metadata   = self::column_metadata( $from, $source );
+				$setting    = self::settings_columns( $from, $source );
 				$charsets   = $metadata['results'];
 				$collations = $metadata['collations'];
 				while ( self::COPYING === $queue[ $index ]['state'] && microtime( true ) < $deadline ) {
@@ -253,8 +271,13 @@ final class PluginTables {
 					$batch = self::chunk( $from, $source, $key, $last, $chunk, $charsets, $collations, $metadata['charsets'] );
 					$later = (int) ( $queue[ $index ]['pass'] ?? 1 ) > 1;
 					// A later pass only tries the rows not in the scratch copy yet, and counts none as copied again.
-					$tried                      = $later ? self::not_copied_yet( $to, $temporary, $key, $batch, $charsets, $collations, $metadata['charsets'] ) : $batch;
-					$queue[ $index ]['refused'] = (int) ( $queue[ $index ]['refused'] ?? 0 ) + self::insert_all( $to, $temporary, $tried, $charsets );
+					$tried = $later ? self::not_copied_yet( $to, $temporary, $key, $batch, $charsets, $collations, $metadata['charsets'] ) : $batch;
+					// A settings table's rows that look secret are never copied (standing list item 33).
+					$kept = self::without_secrets( $tried, $setting );
+					if ( ! $later && count( $kept ) < count( $tried ) ) {
+						$queue[ $index ]['secrets'] = (int) ( $queue[ $index ]['secrets'] ?? 0 ) + count( $tried ) - count( $kept );
+					}
+					$queue[ $index ]['refused'] = (int) ( $queue[ $index ]['refused'] ?? 0 ) + self::insert_all( $to, $temporary, $kept, $charsets );
 					$rows                      += $later ? 0 : count( $batch );
 					if ( array() !== $batch ) {
 						$end = $batch[ count( $batch ) - 1 ];
@@ -864,6 +887,118 @@ final class PluginTables {
 	}
 
 	/**
+	 * The name and value columns of a table when it is a plugin's settings table, read from its definition:
+	 * a name column that is a unique key on its own, and a value column. Null for any other table.
+	 *
+	 * @param \wpdb  $db     Database.
+	 * @param string $source Full table name.
+	 * @return array{name: string, value: string}|null
+	 * @throws \RuntimeException When the table cannot be read.
+	 */
+	private static function settings_columns( \wpdb $db, string $source ): ?array {
+		$columns = $db->get_col( $db->prepare( 'SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION', $source ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Source column names.
+		self::check_read( $db, $source );
+		if ( array() === (array) $columns ) {
+			return null;
+		}
+		$keys = $db->get_results( $db->prepare( 'SHOW KEYS FROM %i', $source ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Table definition.
+		self::check_read( $db, $source );
+		$parts = array();
+		foreach ( (array) $keys as $key ) {
+			$key = (array) $key;
+			if ( 0 === (int) ( $key['Non_unique'] ?? 1 ) ) {
+				$parts[ (string) ( $key['Key_name'] ?? '' ) ][] = (string) ( $key['Column_name'] ?? '' );
+			}
+		}
+		$unique = array();
+		foreach ( $parts as $columns_of_key ) {
+			if ( 1 === count( $columns_of_key ) ) {
+				$unique[ $columns_of_key[0] ] = true;
+			}
+		}
+		return self::setting_columns( array_map( 'strval', (array) $columns ), $unique );
+	}
+
+	/**
+	 * The name and value columns of a plugin's settings table, such as Wordfence's wfconfig (name, val), or
+	 * null when the columns are not those of a settings table.
+	 *
+	 * @param string[]            $columns Column names.
+	 * @param array<string, true> $unique  Columns that are a unique key on their own, by name.
+	 * @return array{name: string, value: string}|null
+	 */
+	private static function setting_columns( array $columns, array $unique ): ?array {
+		$name  = null;
+		$value = null;
+		foreach ( $columns as $column ) {
+			$lower = strtolower( (string) $column );
+			if ( null === $name && isset( $unique[ (string) $column ] ) && in_array( $lower, self::SETTING_NAME_COLUMNS, true ) ) {
+				$name = (string) $column;
+			} elseif ( null === $value && in_array( $lower, self::SETTING_VALUE_COLUMNS, true ) ) {
+				$value = (string) $column;
+			}
+		}
+		return null === $name || null === $value ? null : array(
+			'name'  => $name,
+			'value' => $value,
+		);
+	}
+
+	/**
+	 * Rows of a chunk without the settings that look secret, when the chunk is of a settings table.
+	 *
+	 * A row is left out when its setting's name looks like a key, password, token or licence, or its value
+	 * holds one, by the rule for plugin settings (ContentPolicy::is_secret_setting()). Rows of other tables
+	 * are kept as they are.
+	 *
+	 * @param list<array<string, mixed>>              $rows    Rows as read.
+	 * @param array{name: string, value: string}|null $columns The table's setting columns (settings_columns()), null for a table of records.
+	 * @return list<array<string, mixed>>
+	 */
+	private static function without_secrets( array $rows, ?array $columns ): array {
+		if ( array() === $rows || null === $columns ) {
+			return $rows;
+		}
+		$kept = array();
+		foreach ( $rows as $row ) {
+			if ( ! \StageBridge\WordPress\ContentPolicy::is_secret_setting( (string) ( $row[ $columns['name'] ] ?? '' ), $row[ $columns['value'] ] ?? null ) ) {
+				$kept[] = $row;
+			}
+		}
+		return $kept;
+	}
+
+	/**
+	 * Names of the settings of a plugin's settings table whose names look like keys, passwords, tokens or
+	 * licences, for the review, or null when the table is not a settings table. Reads the names only, so a
+	 * setting whose value alone holds a key is found when the table is copied, not here.
+	 *
+	 * @param \wpdb  $db    Source database with its prefix set.
+	 * @param string $table Table name without prefix.
+	 * @return list<string>|null
+	 * @throws \RuntimeException When the table cannot be read.
+	 */
+	public static function secret_setting_names( \wpdb $db, string $table ): ?array {
+		if ( 1 !== preg_match( self::NAME, $table ) ) {
+			return null;
+		}
+		$source = $db->prefix . $table;
+		$found  = self::settings_columns( $db, $source );
+		if ( null === $found || 1 !== preg_match( self::NAME, $found['name'] ) ) {
+			return null;
+		}
+		$names = $db->get_col( $db->prepare( 'SELECT %i FROM %i ORDER BY %i LIMIT %d', $found['name'], $source, $found['name'], self::SETTING_NAMES_READ ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Names only, for the review.
+		self::check_read( $db, $source );
+		$out = array();
+		foreach ( (array) $names as $name ) {
+			if ( is_string( $name ) && \StageBridge\WordPress\ContentPolicy::is_secret_name( $name ) ) {
+				$out[] = $name;
+			}
+		}
+		return $out;
+	}
+
+	/**
 	 * Notes for the person about rows left out, one per table.
 	 *
 	 * @param array<int, array<string, mixed>> $queue Copy queue.
@@ -881,6 +1016,13 @@ final class PluginTables {
 		if ( array() !== $cycles ) {
 			/* translators: %s: comma separated database table names. */
 			$out[] = sprintf( __( 'The tables %s were not copied, because they point at each other in a loop, or at tables that do, which StageBridge cannot copy yet. The plugin may create them again when it is switched on.', 'stagebridge' ), implode( ', ', $cycles ) );
+		}
+		foreach ( $queue as $entry ) {
+			$count = (int) ( $entry['secrets'] ?? 0 );
+			if ( $count > 0 ) {
+				/* translators: 1: number of settings, 2: database table name. */
+				$out[] = sprintf( _n( '%1$s setting in %2$s was not copied, because it looks like a key, password, token or licence. Enter it on this site if the plugin needs it.', '%1$s settings in %2$s were not copied, because they look like keys, passwords, tokens or licences. Enter them on this site if the plugin needs them.', $count, 'stagebridge' ), number_format_i18n( $count ), $to->prefix . (string) $entry['table'] );
+			}
 		}
 		foreach ( $queue as $entry ) {
 			$count = (int) ( $entry['orphans'] ?? 0 );

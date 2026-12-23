@@ -46,7 +46,8 @@ interface AdoptsExistingResources extends ResourceAdapter {
 	 * Match key of every resource of the type on this site, by local key.
 	 *
 	 * Every resource discover() lists, and those this site keeps removed (KeepsRemoved), which keep
-	 * their identity. The key must hold the local key. A list the site cannot read throws, never comes
+	 * their identity. The key must hold the local key, unless the resource has something of its own that
+	 * names it on both sites and a second copy would do harm (PluginPostRecords: the post slug). A list the site cannot read throws, never comes
 	 * back empty: adoption would match nothing, and the resources would be planned as new on one site.
 	 *
 	 * @return array<int|string, string> By local key (PHP keeps numeric keys as integers).

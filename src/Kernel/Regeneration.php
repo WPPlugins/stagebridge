@@ -214,7 +214,7 @@ final class Regeneration {
 			return;
 		}
 		$keys = array();
-		foreach ( $jobs->items( $job->id, array( ItemStatus::COMMITTED ), 0, array_keys( $adapters ) ) as $item ) {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, array( ItemStatus::COMMITTED ), array_keys( $adapters ) ) as $item ) {
 			if ( 'already_restored' === $item->plan_string( 'reason' ) || in_array( $item->action, array( Action::ADOPT, Action::TOMBSTONE, Action::SKIP ), true ) ) {
 				continue;
 			}
@@ -455,7 +455,7 @@ final class Regeneration {
 			return array();
 		}
 		$page = array();
-		foreach ( $jobs->items( $job_id, array( ItemStatus::COMMITTED ), 0, $types ) as $item ) {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job_id, array( ItemStatus::COMMITTED ), $types ) as $item ) {
 			if ( $item->id > $after && in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::MERGE ), true ) ) {
 				$page[] = $item;
 			}

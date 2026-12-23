@@ -37,6 +37,9 @@
 		} else if ( 'removing' === kind ) {
 			/* translators: %s: number of items removed. */
 			template = window.wp.i18n._n( 'removing %s item', 'removing %s items', count, 'stagebridge' );
+		} else if ( 'packageFiles' === kind ) {
+			/* translators: %s: number of files. */
+			template = window.wp.i18n._n( 'Show %s file', 'Show %s files', count, 'stagebridge' );
 		} else if ( 'removeConfirm' === kind ) {
 			/* translators: %s: number of items removed. */
 			template = window.wp.i18n._n( 'This pull removes %s item from live. A safety copy is saved first, so you can undo it. Pull now?', 'This pull removes %s items from live. A safety copy is saved first, so you can undo it. Pull now?', count, 'stagebridge' );
@@ -162,11 +165,18 @@
 
 	/**
 	 * Home's address without the finish card or a review to open: a fresh load shows what is true now.
+	 * The list of what a finished pull or push did stays, so a quiet check never takes it from the person reading it.
 	 */
 	function homeAddress() {
 		var address = new window.URL( window.location.href );
+		var done = address.searchParams.get( 'done' );
+		if ( done ) {
+			address.searchParams.set( 'result', done );
+		}
 		address.searchParams.delete( 'done' );
 		address.searchParams.delete( 'review' );
+		// With a fragment, the same address only scrolls and never loads again.
+		address.hash = '';
 		return address.toString();
 	}
 
@@ -266,10 +276,15 @@
 		var external = {
 			'stagebridge-staging-form': 'stagebridge-create',
 			'stagebridge-settings-form': 'stagebridge-save-settings',
-			'stagebridge-retention-form': 'stagebridge-save-settings',
-			'stagebridge-reconnect-form': 'stagebridge-reconnect-check'
+			'stagebridge-retention-form': 'stagebridge-save-settings'
 		};
-		var button = external[ form.id ] ? document.getElementById( external[ form.id ] ) : form.querySelector( '.sb-btn-primary' );
+		var button;
+		if ( form.classList && form.classList.contains( 'sb-reconnect' ) ) {
+			// Each staging site has its own Reconnect form: Enter checks that one.
+			button = form.querySelector( '[data-stagebridge-reconnect-check]' );
+		} else {
+			button = external[ form.id ] ? document.getElementById( external[ form.id ] ) : form.querySelector( '.sb-btn-primary' );
+		}
 		if ( ! button || button.matches( ':disabled' ) || ! button.getClientRects().length ) {
 			return;
 		}
@@ -513,7 +528,8 @@
 	}
 
 	/**
-	 * A backup that is being made can be cancelled from its progress line, while it runs.
+	 * A backup that is being made can be cancelled from its progress line, while it runs. So can a check
+	 * or an undo that is still comparing, before its review.
 	 *
 	 * @param {HTMLElement} area  Progress area.
 	 * @param {Object}      job   Progress from the server.
@@ -522,7 +538,8 @@
 	function cancelButton( area, job, ended ) {
 		var button = area.querySelector( '.sb-progress-cancel' );
 		var planning = 'sync' === job.kind && 'planning' === job.status && job.id && ! ended;
-		var wanted = planning || ( 'restore_point' === job.kind && job.id && ! ended && ! ( job.scope && job.scope.parent ) && 'cleanup_failed' !== job.phase );
+		var undoPlanning = 'rollback' === job.kind && 'planning' === job.status && job.id && ! ended;
+		var wanted = planning || undoPlanning || ( 'restore_point' === job.kind && job.id && ! ended && ! ( job.scope && job.scope.parent ) && 'cleanup_failed' !== job.phase );
 		if ( ! wanted ) {
 			if ( button && button.parentNode && button.parentNode.parentNode ) {
 				button.parentNode.parentNode.removeChild( button.parentNode );
@@ -533,7 +550,7 @@
 			return;
 		}
 		// The screen may list the same job with its own Cancel button: one is enough.
-		if ( document.querySelector( '.stagebridge [data-stagebridge-cancel-point="' + job.id + '"]:not([hidden]), .stagebridge [data-stagebridge-cancel="' + job.id + '"]:not([hidden])' ) ) {
+		if ( document.querySelector( '.stagebridge [data-stagebridge-cancel-point="' + job.id + '"]:not([hidden]), .stagebridge [data-stagebridge-cancel="' + job.id + '"]:not([hidden]), .stagebridge [data-stagebridge-rollback-cancel="' + job.id + '"]:not([hidden])' ) ) {
 			return;
 		}
 		button = document.createElement( 'button' );
@@ -543,6 +560,10 @@
 			// A check that is still looking can always be discarded, even while a step fails.
 			button.setAttribute( 'data-stagebridge-cancel', String( job.id ) );
 			button.textContent = strings.discardCheck;
+		} else if ( undoPlanning ) {
+			// A large undo compares for many requests before its review: it can be cancelled as its review can.
+			button.setAttribute( 'data-stagebridge-rollback-cancel', String( job.id ) );
+			button.textContent = strings.cancelUndo;
 		} else {
 			button.setAttribute( 'data-stagebridge-cancel-point', String( job.id ) );
 			button.setAttribute( 'data-name', job.scope && job.scope.label ? '"' + String( job.scope.label ) + '"' : strings.thisBackup );
@@ -810,6 +831,10 @@
 			if ( ! opts.quiet ) {
 				hideStarting();
 			}
+			if ( error ) {
+				// Refused before a job was made, so a check may look for the one in its way (joinOpenCheck()).
+				error.notStarted = true;
+			}
 			throw error;
 		} );
 	}
@@ -1050,6 +1075,11 @@
 				window.sessionStorage.setItem( 'stagebridge-css-note', job.metrics.elementor_css_note );
 			}
 		}
+		if ( opts && opts.stay ) {
+			// Only cached pages of an earlier job were cleared: the person stays on the screen they opened.
+			window.location.reload();
+			return;
+		}
 		var target = null;
 		if ( ( 'sync' === job.kind || 'package_install' === job.kind ) && 'cancelled' !== job.status ) {
 			target = config.homeUrl + '&done=' + job.id;
@@ -1057,7 +1087,12 @@
 			// The undo's own page says what was put back and why anything was left.
 			target = config.historyUrl + '&rollback=' + job.id;
 		} else if ( 0 === job.kind.indexOf( 'staging_' ) ) {
-			target = config.homeUrl;
+			// A removal started from another screen (data-return) goes back there.
+			target = 'staging_remove' === job.kind && removeReturn ? removeReturn : config.homeUrl;
+			if ( 'staging_provision' === job.kind && 'completed' === job.status && job.pair_id ) {
+				// A new staging site opens on Home, also when live has others.
+				target = config.homeUrl + '&pair=' + encodeURIComponent( String( job.pair_id ) );
+			}
 		}
 		// The next page shows how a push or pull ended, so it opens at once; otherwise the notice shows briefly.
 		window.setTimeout( function () {
@@ -1355,11 +1390,27 @@
 			notice( strings.chooseItems, 'error' );
 			return;
 		}
-		call( 'POST', 'recovery/rollbacks', {
+		var body = {
 			deployment_id: deploymentId,
 			uuids: uuids,
 			operation_id: uuid()
+		};
+		var planning = false;
+		call( 'POST', 'recovery/rollbacks', body ).then( function ( job ) {
+			if ( 'planning' !== job.status ) {
+				return job;
+			}
+			// A large undo compares its items over several requests. Once it is ready, the same request again
+			// (the same operation ID) answers with the planned undo and whether it may skip its review.
+			planning = true;
+			starting();
+			return planRollback( job ).then( function () {
+				return call( 'POST', 'recovery/rollbacks', body );
+			} );
 		} ).then( function ( job ) {
+			if ( planning ) {
+				setBusy( false );
+			}
 			// Already confirmed, and nothing changed since or is blocked: no review page asks again.
 			if ( confirmed && job.waiting_for_person && true === job.auto_runnable ) {
 				startJob( 'recovery/rollbacks/' + job.id + '/approve' ).catch( fail );
@@ -1367,7 +1418,30 @@
 			}
 			finish( job );
 		}, function ( error ) {
+			if ( planning ) {
+				hideStarting();
+			}
 			notice( error.message, 'error' );
+		} );
+	}
+
+	/**
+	 * Step an undo while it compares its items, until it is ready for review or ended.
+	 *
+	 * @param {Object} job Progress of the undo.
+	 * @return {Promise<Object>} Last progress.
+	 */
+	function planRollback( job ) {
+		if ( 'planning' !== job.status || job.done ) {
+			return Promise.resolve( job );
+		}
+		return retryHost( function () {
+			return call( 'POST', 'jobs/' + job.id + '/step', { owner: owner } );
+		}, true ).then( function ( next ) {
+			progress( next );
+			return ( next.busy ? wait( next.retry_after > 0 ? next.retry_after : config.retrySeconds ) : Promise.resolve() ).then( function () {
+				return planRollback( next );
+			} );
 		} );
 	}
 
@@ -1526,6 +1600,10 @@
 			// The server check is over: the progress line says what happens next.
 			notice( '' );
 			values.operation_id = createOperation;
+			if ( 'auto' === values.database && result.database && result.database.prefix && ! values.prefix ) {
+				// Create uses the table prefix the check showed. The server checks it again and refuses it if it is taken now.
+				values.prefix = result.database.prefix;
+			}
 			return startJob( 'staging', values );
 		} ).catch( function ( error ) {
 			if ( ! preflightPassed ) {
@@ -1998,7 +2076,36 @@
 				opener.hidden = false;
 			}
 			fail( error );
+			if ( error && error.data && true === error.data.check_again ) {
+				offerCheckAgain( opener );
+			}
 		} );
+	}
+
+	/**
+	 * The review was refused because it is out of date: Check again shows at once, with no reload, and its
+	 * Pull button is switched off, since approving it again would only be refused again.
+	 *
+	 * @param {HTMLElement|null} opener The review's Pull button.
+	 */
+	function offerCheckAgain( opener ) {
+		var line = document.getElementById( 'sb-stale' );
+		// Where the line holds only words, Check again is the button beside it, and the notice says why.
+		if ( line && Array.prototype.some.call( line.childNodes, function ( node ) {
+			return 3 !== node.nodeType;
+		} ) ) {
+			// The page notice says why: the line keeps only its Check again button.
+			Array.prototype.forEach.call( line.childNodes, function ( node ) {
+				if ( 3 === node.nodeType ) {
+					node.textContent = '';
+				}
+			} );
+			line.hidden = false;
+			// Only where Check again is offered: elsewhere the button stays, and the notice says what to do.
+			if ( opener ) {
+				opener.disabled = true;
+			}
+		}
 	}
 
 	// Coming from the staging dashboard: the button to press is the one that pulls from staging.
@@ -2081,10 +2188,85 @@
 		return config.homeUrl;
 	}
 
+	/**
+	 * Where a removal started with data-return goes when it ends, or empty for Home.
+	 *
+	 * @type {string}
+	 */
+	var removeReturn = '';
+
+	/**
+	 * An address on this site, or empty for anything else.
+	 *
+	 * @param {string} address Address.
+	 * @return {string} The address, or empty.
+	 */
+	function sameSite( address ) {
+		if ( ! address ) {
+			return '';
+		}
+		try {
+			var url = new URL( address, window.location.href );
+			return url.origin === window.location.origin && ( 'https:' === url.protocol || 'http:' === url.protocol ) ? url.href : '';
+		} catch ( e ) {
+			return '';
+		}
+	}
+
+	Array.prototype.forEach.call( document.querySelectorAll( '.stagebridge-cache-testing' ), function ( toggle ) {
+		toggle.addEventListener( 'change', function () {
+			var wanted = toggle.checked;
+			toggle.disabled = true;
+			call( 'POST', 'staging/' + toggle.getAttribute( 'data-pair' ) + '/cache-testing', { enabled: wanted } ).then( function () {
+				notice( ( wanted ? strings.cacheTestingOn : strings.cacheTestingOff ).replace( '%s', toggle.getAttribute( 'data-name' ) ), 'success' );
+			}, function ( error ) {
+				toggle.checked = ! wanted;
+				notice( error.message, 'error' );
+			} ).then( function () {
+				toggle.disabled = false;
+			} );
+		} );
+	} );
+
+	var runTasks = document.getElementById( 'stagebridge-run-tasks' );
+	if ( runTasks ) {
+		runTasks.addEventListener( 'click', function () {
+			runTasks.disabled = true;
+			notice( strings.tasksRunning, 'info' );
+			call( 'POST', 'scheduled-tasks/run' ).then( function ( result ) {
+				if ( result.busy ) {
+					notice( strings.tasksBusy, 'warning' );
+					runTasks.disabled = false;
+					return;
+				}
+				var text = [ strings.tasksRan.replace( '%s', result.ran ) ];
+				if ( result.failed.length ) {
+					text.push( strings.tasksFailed.replace( '%s', result.failed.join( ', ' ) ) );
+				}
+				if ( result.left > 0 ) {
+					text.push( strings.tasksLeft.replace( '%s', result.left ) );
+				}
+				notice( text.join( ' ' ), result.failed.length ? 'warning' : 'success' );
+				runTasks.disabled = 0 === result.left;
+			}, function ( error ) {
+				notice( error.message, 'error' );
+				runTasks.disabled = false;
+			} );
+		} );
+	}
+
 	var cleanUpNow = document.getElementById( 'stagebridge-clean-up' );
 	if ( cleanUpNow ) {
+		// A large backlog of old checks goes in several requests.
+		var cleanUpRequest = function () {
+			return call( 'POST', 'recovery/clean-up' ).then( function ( result ) {
+				return result.database && result.database.more ? cleanUpRequest() : result;
+			} );
+		};
 		cleanUpNow.addEventListener( 'click', function () {
-			call( 'POST', 'recovery/clean-up' ).then( function ( result ) {
+			cleanUpNow.disabled = true;
+			notice( strings.cleaningUp, 'info' );
+			cleanUpRequest().then( function ( result ) {
 				if ( result.skipped && result.blocking && result.blocking.name ) {
 					notice( strings.cleanUpBlocked.replace( '%s', result.blocking.name ), 'warning' );
 					var box = document.querySelector( '#stagebridge-notice .notice p' );
@@ -2099,10 +2281,14 @@
 					return;
 				}
 				var removed = parseInt( result.restore_points, 10 ) || 0;
-				notice( result.skipped ? strings.cleanUpSkipped : ( removed > 0 ? pluralText( 'cleanedPoints', removed ) : strings.cleanedUp ), result.skipped ? 'warning' : 'success' );
+				var space = result.database && ( result.database.items > 0 || result.database.freed > 0 ) ? strings.cleanedSpace.replace( '%s', result.database.used ) : '';
+				var done = removed > 0 ? pluralText( 'cleanedPoints', removed ) : ( space ? '' : strings.cleanedUp );
+				notice( result.skipped ? strings.cleanUpSkipped : [ done, space ].filter( Boolean ).join( ' ' ), result.skipped ? 'warning' : 'success' );
 				showNotice();
 			}, function ( error ) {
 				notice( error.message, 'error' );
+			} ).then( function () {
+				cleanUpNow.disabled = false;
 			} );
 		} );
 	}
@@ -2204,6 +2390,113 @@
 		} );
 	}
 
+	/**
+	 * The Undo panel of a large pull or push opens with its first page of items. The other pages are read
+	 * here, one at a time, and added to the same form, so everything can be ticked as before. Undo waits
+	 * until every page is there.
+	 *
+	 * @param {HTMLFormElement} form The checkpoint form.
+	 */
+	function loadCheckpointPages( form ) {
+		var fieldset = form.querySelector( 'fieldset' );
+		var more = document.getElementById( 'stagebridge-checkpoint-more' );
+		var button = document.getElementById( 'stagebridge-rollback-selected' );
+		var root = config.root.indexOf( '?' ) === -1 ? '?' : '&';
+		if ( ! fieldset ) {
+			return;
+		}
+		if ( button ) {
+			button.disabled = true;
+		}
+		function page( after ) {
+			return call( 'GET', 'recovery/checkpoints/' + form.dataset.deployment + root + 'rows=1&after=' + encodeURIComponent( after ) ).then( function ( answer ) {
+				var holder = document.createElement( 'div' );
+				holder.innerHTML = String( answer.rows || '' );
+				Array.prototype.slice.call( holder.children ).forEach( function ( row ) {
+					addCheckpointRow( fieldset, row, more );
+				} );
+				if ( answer.next ) {
+					return page( String( answer.next ) );
+				}
+				if ( more && more.parentNode ) {
+					more.parentNode.removeChild( more );
+				}
+				if ( button ) {
+					button.disabled = false;
+				}
+			} );
+		}
+		page( form.dataset.next ).catch( function ( error ) {
+			if ( more ) {
+				more.textContent = strings.checkpointMoreFailed;
+			}
+			notice( error.message, 'error' );
+		} );
+	}
+
+	/**
+	 * Add one row read for the Undo panel. The files of one plugin or theme may come in two pages: they stay one
+	 * row, which puts back every file of it or none, and a file that cannot come back stops the whole row.
+	 *
+	 * @param {HTMLElement}      fieldset The list of the panel.
+	 * @param {HTMLElement}      row      Row, or the list of files of the row before it.
+	 * @param {HTMLElement|null} more     The line that says more items are being read.
+	 */
+	function addCheckpointRow( fieldset, row, more ) {
+		var box = row.querySelector( 'input[data-package]' );
+		var before = more && more.parentNode === fieldset ? more : null;
+		if ( row.classList.contains( 'sb-package-files' ) && fieldset.dataset.mergedFiles ) {
+			// The files of a row merged into an earlier one go to that row's list.
+			var owner = fieldset.querySelector( 'input[data-package="' + window.CSS.escape( fieldset.dataset.mergedFiles ) + '"]' ).closest( '.sb-package-row' );
+			var list = owner.nextElementSibling;
+			delete fieldset.dataset.mergedFiles;
+			if ( list && list.classList.contains( 'sb-package-files' ) ) {
+				Array.prototype.slice.call( row.querySelectorAll( 'li' ) ).forEach( function ( item ) {
+					list.querySelector( 'ul' ).appendChild( item );
+				} );
+				list.querySelector( '.sb-files-count' ).textContent = pluralText( 'packageFiles', list.querySelectorAll( 'li' ).length );
+			} else {
+				owner.parentNode.insertBefore( row, owner.nextSibling );
+			}
+			return;
+		}
+		delete fieldset.dataset.mergedFiles;
+		if ( box ) {
+			var earlier = fieldset.querySelector( 'input[data-package="' + window.CSS.escape( box.getAttribute( 'data-package' ) ) + '"]' );
+			if ( earlier ) {
+				// Only a file that cannot come back stops the row (data-blocked). A page whose files are all
+				// back already adds nothing, and leaves the files of the other pages to choose.
+				if ( box.hasAttribute( 'data-blocked' ) || earlier.hasAttribute( 'data-blocked' ) ) {
+					earlier.disabled = true;
+					earlier.checked = false;
+					earlier.setAttribute( 'data-uuids', '' );
+					if ( box.hasAttribute( 'data-blocked' ) && ! earlier.hasAttribute( 'data-blocked' ) ) {
+						earlier.setAttribute( 'data-blocked', '1' );
+						// It says why the files cannot come back.
+						var label = earlier.closest( '.sb-package-row' ).querySelector( 'label' );
+						label.parentNode.replaceChild( row.querySelector( 'label' ), label );
+					}
+				} else {
+					var uuids = ( earlier.getAttribute( 'data-uuids' ) + ' ' + box.getAttribute( 'data-uuids' ) ).trim();
+					if ( '' !== uuids && earlier.disabled ) {
+						// Every file of the earlier page was back already: this page's files can still be put back.
+						earlier.disabled = false;
+						earlier.checked = true;
+					}
+					earlier.setAttribute( 'data-uuids', uuids );
+				}
+				fieldset.dataset.mergedFiles = box.getAttribute( 'data-package' );
+				return;
+			}
+		}
+		fieldset.insertBefore( row, before );
+	}
+
+	var checkpointForm = document.getElementById( 'stagebridge-checkpoint-form' );
+	if ( checkpointForm && checkpointForm.dataset.next ) {
+		loadCheckpointPages( checkpointForm );
+	}
+
 	var makePoint = document.getElementById( 'stagebridge-make-point' );
 	if ( makePoint ) {
 		var pointOperation = uuid();
@@ -2237,15 +2530,16 @@
 		return node;
 	}
 
-	function reconnectBody() {
+	// Every staging site has its own Reconnect form. Each function works inside the one it is given.
+	function reconnectBody( form ) {
 		var body = {};
-		var path = document.getElementById( 'stagebridge-reconnect-path' );
+		var path = form.querySelector( '.sb-reconnect-path' );
 		var chosen = path ? String( path.value ).trim() : '';
 		// The saved folder is used by the server unless the person typed another one.
 		if ( chosen && chosen !== ( path.getAttribute( 'data-default' ) || '' ) ) {
 			body.path = chosen;
 		}
-		var fields = document.getElementById( 'stagebridge-reconnect-fields' );
+		var fields = form.querySelector( '.sb-reconnect-fields' );
 		Array.prototype.forEach.call( fields ? fields.querySelectorAll( 'input' ) : [], function ( input ) {
 			// A password may be empty on purpose, so an empty password field is sent. Other fields need a value.
 			if ( '' !== input.value || 'db_password' === input.name ) {
@@ -2255,8 +2549,8 @@
 		return body;
 	}
 
-	function reconnectSay( message, failed ) {
-		var area = document.getElementById( 'stagebridge-reconnect-result' );
+	function reconnectSay( form, message, failed ) {
+		var area = form.querySelector( '.sb-reconnect-result' );
 		if ( ! area ) {
 			return;
 		}
@@ -2267,19 +2561,19 @@
 		return area;
 	}
 
-	function reconnectReady( on ) {
-		var save = document.getElementById( 'stagebridge-reconnect-save' );
+	function reconnectReady( form, on ) {
+		var save = form.querySelector( '[data-stagebridge-reconnect-save]' );
 		if ( save ) {
 			save.hidden = ! on;
 		}
 	}
 
-	function reconnectShow( result ) {
-		var path = document.getElementById( 'stagebridge-reconnect-path' );
-		var fields = document.getElementById( 'stagebridge-reconnect-fields' );
-		reconnectReady( false );
+	function reconnectShow( form, result ) {
+		var path = form.querySelector( '.sb-reconnect-path' );
+		var fields = form.querySelector( '.sb-reconnect-fields' );
+		reconnectReady( form, false );
 		if ( 'folder' === result.step ) {
-			var area = reconnectSay( strings.reconnectFolderMissing );
+			var area = reconnectSay( form, strings.reconnectFolderMissing );
 			if ( result.suggested && path && String( path.value ).trim() === ( path.getAttribute( 'data-default' ) || '' ) ) {
 				path.value = result.suggested;
 			}
@@ -2292,14 +2586,14 @@
 			return;
 		}
 		if ( 'values' === result.step ) {
-			reconnectSay( result.unreadable ? strings.reconnectUnreadable : strings.reconnectValues );
+			reconnectSay( form, result.unreadable ? strings.reconnectUnreadable : strings.reconnectValues );
 			var first = null;
 			( result.fields || [] ).forEach( function ( name ) {
 				if ( fields.querySelector( '[name="' + name + '"]' ) ) {
 					return;
 				}
 				var wrap = reconnectElement( 'div', '', 'sb-field' );
-				var id = 'stagebridge-reconnect-' + name.replace( /_/g, '-' );
+				var id = 'stagebridge-reconnect-' + name.replace( /_/g, '-' ) + '-' + form.dataset.pair;
 				var label = reconnectElement( 'label', ( strings.reconnectFields || {} )[ name ] || name, 'sb-field-label' );
 				label.setAttribute( 'for', id );
 				var input = reconnectElement( 'input', '', 'sb-input' );
@@ -2318,7 +2612,7 @@
 			return;
 		}
 		// Ready: the staging site is proven. Show what changes, old against new. The password is never shown.
-		var out = reconnectSay( strings.reconnectReady );
+		var out = reconnectSay( form, strings.reconnectReady );
 		var table = reconnectElement( 'table', '', 'sb-reconnect-table' );
 		var head = reconnectElement( 'tr' );
 		[ strings.reconnectDetail, strings.reconnectSaved, strings.reconnectNew ].forEach( function ( text ) {
@@ -2341,32 +2635,37 @@
 		if ( result.will_drop > 0 ) {
 			out.appendChild( reconnectElement( 'p', strings.reconnectDrops, 'sb-muted sb-small' ) );
 		}
-		reconnectReady( true );
+		reconnectReady( form, true );
 	}
 
 	function reconnect( button, save ) {
+		var form = button.closest( 'form.sb-reconnect' );
+		if ( ! form ) {
+			return;
+		}
 		var pair = parseInt( button.dataset.stagebridgeReconnectCheck || button.dataset.stagebridgeReconnectSave, 10 );
-		var body = reconnectBody();
+		var body = reconnectBody( form );
 		button.disabled = true;
-		reconnectSay( save ? strings.reconnecting : strings.reconnectChecking );
+		reconnectSay( form, save ? strings.reconnecting : strings.reconnectChecking );
 		call( 'POST', 'staging/' + pair + '/reconnect' + ( save ? '' : '/check' ), body ).then( function ( result ) {
 			if ( save ) {
 				window.location.href = config.settingsUrl + ( config.settingsUrl.indexOf( '?' ) === -1 ? '?' : '&' ) + 'reconnected=1';
 				return;
 			}
 			button.disabled = false;
-			reconnectShow( result );
+			reconnectShow( form, result );
 		}, function ( error ) {
 			button.disabled = false;
-			reconnectSay( error.message, true );
-			reconnectReady( false );
+			reconnectSay( form, error.message, true );
+			reconnectReady( form, false );
 		} );
 	}
 
 	// Typing anything after a check means the check no longer covers what would be saved.
 	document.addEventListener( 'input', function ( event ) {
-		if ( event.target && event.target.closest && event.target.closest( '#stagebridge-reconnect-form' ) ) {
-			reconnectReady( false );
+		var changed = event.target && event.target.closest ? event.target.closest( 'form.sb-reconnect' ) : null;
+		if ( changed ) {
+			reconnectReady( changed, false );
 		}
 	} );
 
@@ -2396,12 +2695,13 @@
 				notice( error.message, 'error' );
 			} );
 		} else if ( data.stagebridgeReconnectOpen ) {
-			var reconnectForm = document.getElementById( 'stagebridge-reconnect-form' );
+			// The form this button controls: the one of its own staging site.
+			var reconnectForm = document.getElementById( button.getAttribute( 'aria-controls' ) || '' );
 			if ( reconnectForm ) {
 				reconnectForm.hidden = ! reconnectForm.hidden;
 				button.setAttribute( 'aria-expanded', reconnectForm.hidden ? 'false' : 'true' );
 				if ( ! reconnectForm.hidden ) {
-					var reconnectPath = document.getElementById( 'stagebridge-reconnect-path' );
+					var reconnectPath = reconnectForm.querySelector( '.sb-reconnect-path' );
 					if ( reconnectPath ) {
 						reconnectPath.focus();
 					}
@@ -2443,6 +2743,7 @@
 			openStaging( parseInt( data.stagebridgeOpen, 10 ) );
 		} else if ( data.stagebridgeRemove ) {
 			confirmOnPage( button, strings.confirmRemove.replace( '%s', data.name || '' ) + removeWarning( data ), strings.remove, true, function () {
+				removeReturn = sameSite( data.return || '' );
 				startJob( 'staging/' + data.stagebridgeRemove + '/remove', { operation_id: uuid() } ).catch( fail );
 			} );
 		} else if ( data.stagebridgeCleanUp ) {
@@ -2656,6 +2957,36 @@
 	}
 
 	/**
+	 * What a clicked check does when the server already has a check of this pair open that this page did not know,
+	 * because the background check began it after the page was loaded.
+	 *
+	 * One still looking in the same direction is the check the person asked for: this page follows it with the one
+	 * job runner and opens its review. One already waiting for review in the same direction is replaced, which keeps
+	 * the choices made in it. A check of the other direction is left alone, and the server's own sentence is shown.
+	 *
+	 * @param {Object} body Request of the refused check.
+	 * @return {Promise<boolean>} Whether the check was followed or started.
+	 */
+	function joinOpenCheck( body ) {
+		return call( 'GET', 'deployments/open/' + body.pair_id ).then( function ( answer ) {
+			return answer && answer.open;
+		}, function () {
+			return null;
+		} ).then( function ( open ) {
+			if ( ! open || open.direction !== body.direction || open.id === body.replaces || running[ open.id ] ) {
+				// A check this page already drives is never driven twice.
+				return false;
+			}
+			if ( 'planning' === open.status ) {
+				return run( open.id, { openReview: true, planningOnly: true } ).then( function () { return true; } );
+			}
+			body.replaces = open.id;
+			body.operation_id = uuid();
+			return startJob( 'deployments', body, { openReview: true } ).then( function () { return true; } );
+		} );
+	}
+
+	/**
 	 * Look for changes in one direction.
 	 *
 	 * A check Home prepares by itself runs quietly and leaves the review closed.
@@ -2675,13 +3006,14 @@
 			setBusy( true );
 		}
 		// The check it replaces is cancelled by the same request, which keeps its conflict choices.
-		startJob( 'deployments', {
+		var body = {
 			pair_id: parseInt( data.stagebridgeCheck, 10 ),
 			direction: data.direction,
 			scope: config.scope,
 			operation_id: uuid(),
 			replaces: data.replace ? parseInt( data.replace, 10 ) : 0
-		}, { quiet: quiet, openReview: ! quiet } ).catch( function ( error ) {
+		};
+		startJob( 'deployments', body, { quiet: quiet, openReview: ! quiet } ).catch( function ( error ) {
 			if ( quiet ) {
 				// The server may have started the check in the background just now: that one is shown instead of an error.
 				return ( error && 409 === error.status ? adoptOpenCheck( parseInt( data.stagebridgeCheck, 10 ) ) : Promise.resolve( false ) ).then( function ( adopted ) {
@@ -2696,6 +3028,13 @@
 						stale.hidden = false;
 					}
 				} );
+			}
+			if ( error && error.notStarted && 409 === error.status ) {
+				return joinOpenCheck( body ).then( function ( joined ) {
+					if ( ! joined ) {
+						fail( error );
+					}
+				}, fail );
 			}
 			fail( error );
 		} ).then( function () {
@@ -2716,10 +3055,16 @@
 	if ( auto && auto.dataset.stagebridgeResume ) {
 		// Every open job of the screen runs in turn, and the page reloads once when the last one ends.
 		var queue = Array.prototype.map.call( document.querySelectorAll( '.stagebridge [data-stagebridge-auto][data-stagebridge-resume]' ), function ( button ) {
-			return parseInt( button.dataset.stagebridgeResume, 10 );
+			return { id: parseInt( button.dataset.stagebridgeResume, 10 ), stay: 'stagebridgeClearing' in button.dataset };
 		} );
 		var runQueue = function ( index ) {
-			return run( queue[ index ], index + 1 < queue.length ? { then: function () { return runQueue( index + 1 ); } } : {} );
+			var opts = { stay: queue[ index ].stay };
+			if ( index + 1 < queue.length ) {
+				opts.then = function () {
+					return runQueue( index + 1 );
+				};
+			}
+			return run( queue[ index ].id, opts );
 		};
 		runQueue( 0 ).catch( function () {} );
 	} else {

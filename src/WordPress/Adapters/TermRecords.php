@@ -11,7 +11,6 @@ use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
 use StageBridge\WordPress\LocalSite;
-use StageBridge\WordPress\Multilingual;
 use StageBridge\WordPress\PendingReferences;
 use StageBridge\WordPress\PostCaches;
 use StageBridge\WordPress\RewritesPending;
@@ -424,20 +423,29 @@ abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	/**
 	 * Term an earlier attempt of this operation created, if any.
 	 *
+	 * Read from the term tables, never through get_terms(): a plugin that hides terms in some
+	 * requests (get_terms_args, terms_clauses, get_terms) would hide the term from a retry, which
+	 * then created a second one. It matches what get_terms() matched: a term of any taxonomy, the
+	 * first by name. load() still accepts only a term of this adapter's taxonomies.
+	 *
 	 * @param string $operation_id Operation ID.
+	 * @throws \RuntimeException When the database does not answer: never a second term in its place.
 	 */
 	private function created_by( string $operation_id ): ?\WP_Term {
-		$ids = get_terms(
-			Multilingual::every_language(
-				array(
-					'hide_empty' => false,
-					'fields'     => 'ids',
-					'number'     => 1,
-					'meta_key'   => self::OPERATION_META, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Only runs when a create has no local key yet.
-					'meta_value' => $operation_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- See above.
-				)
+		global $wpdb;
+		$id = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read as stored, past every term query filter; only runs when a create has no local key yet.
+			$wpdb->prepare(
+				'SELECT t.term_id FROM %i AS t INNER JOIN %i AS tt ON tt.term_id = t.term_id INNER JOIN %i AS tm ON tm.term_id = t.term_id WHERE tm.meta_key = %s AND tm.meta_value = %s ORDER BY t.name ASC, t.term_id ASC LIMIT 1',
+				$wpdb->terms,
+				$wpdb->term_taxonomy,
+				$wpdb->termmeta,
+				self::OPERATION_META,
+				$operation_id
 			)
 		);
-		return is_array( $ids ) && array() !== $ids ? $this->load( (string) $ids[0] ) : null;
+		if ( '' !== $wpdb->last_error ) {
+			throw new \RuntimeException( sprintf( 'Could not look for the term of operation %1$s: %2$s', $operation_id, $wpdb->last_error ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+		}
+		return null === $id ? null : $this->load( (string) $id );
 	}
 }

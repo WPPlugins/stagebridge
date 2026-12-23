@@ -242,7 +242,7 @@ final class SafetyRefresher {
 
 		$htaccess = $root . '/.htaccess';
 		$current  = (string) $writer->read( $htaccess );
-		$updated  = StagingConfigurator::with_block( $current );
+		$updated  = StagingConfigurator::with_block( $current, CacheTesting::is_on( $pair ) );
 		if ( $updated !== $current ) {
 			$writer->write( $htaccess, $updated );
 			$changed = true;

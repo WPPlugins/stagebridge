@@ -72,10 +72,14 @@ final class Budget {
 	/**
 	 * Whether the request should stop before the next item.
 	 *
+	 * Every check first drops WordPress's runtime cache when the request grew by a few megabytes
+	 * (MemoryRelief), so what a loop read for earlier items is not counted against the memory left.
+	 *
 	 * @param float $elapsed   Seconds spent.
 	 * @param int   $processed Items processed.
 	 */
 	public function is_exhausted( float $elapsed, int $processed ): bool {
+		MemoryRelief::trim();
 		if ( $elapsed >= $this->seconds ) {
 			return true;
 		}

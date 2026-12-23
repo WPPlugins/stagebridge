@@ -63,6 +63,23 @@ final class FullRestore {
 	public const KEPT_OPTIONS = array( 'active_plugins', 'template', 'stylesheet', 'siteurl', 'home', 'recently_activated' );
 
 	/**
+	 * Options of the site's own options table whose current values a restore keeps, besides StageBridge's own.
+	 *
+	 * KEPT_OPTIONS, and the options other plugins keep out of backups (LocalDatabase::KEPT_OPTIONS_FILTER):
+	 * those named now, and those the backup recorded as left out, so the site keeps its own keys even when
+	 * the plugin that named them is not active during the restore. A row the site no longer has is not
+	 * brought back from a backup that holds it. $also adds more names, such as the options of the site and
+	 * of the restored copy whose name holds a plugin's keys (LocalDatabase::key_options()).
+	 *
+	 * @param array<string, mixed> $manifest Authenticated root of the restore point.
+	 * @param string[]             $also     More option names to keep.
+	 * @return list<string>
+	 */
+	public static function kept_options( array $manifest, array $also = array() ): array {
+		return array_values( array_unique( array_merge( self::KEPT_OPTIONS, LocalDatabase::kept_options(), LocalDatabase::option_names( $manifest['kept_options'] ?? array() ), LocalDatabase::option_names( $also ) ) ) );
+	}
+
+	/**
 	 * Requests that try to give foreign keys back their names before the restore fails.
 	 */
 	public const KEY_ATTEMPTS = 3;
@@ -1255,7 +1272,9 @@ final class FullRestore {
 			if ( in_array( $prefix . 'options', $tables, true ) && $db->exists( $prefix . 'options' ) ) {
 				list( $shadow ) = $db->working_names( $prefix . 'options' );
 				$this->guard->check();
-				$db->keep_rows( $prefix . 'options', $shadow, 'option_name', self::KEPT_OPTIONS, 'stagebridge_', array( 'option_name', 'option_value', 'autoload' ) );
+				// Keys of plugins by name: the site keeps its own, and a key only the backup holds does not come back.
+				$keys = array_merge( $db->key_options( $prefix . 'options' ), $db->key_options( $shadow ) );
+				$db->keep_rows( $prefix . 'options', $shadow, 'option_name', self::kept_options( $this->points->manifest( $id ), $keys ), 'stagebridge_', array( 'option_name', 'option_value', 'autoload' ) );
 			}
 			if ( in_array( $prefix . 'usermeta', $tables, true ) && $db->exists( $prefix . 'usermeta' ) ) {
 				list( $shadow ) = $db->working_names( $prefix . 'usermeta' );

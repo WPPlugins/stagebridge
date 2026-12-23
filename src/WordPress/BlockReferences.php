@@ -20,6 +20,8 @@ defined( 'ABSPATH' ) || exit;
  *   Plugins declare their own blocks with the stagebridge_block_references filter.
  * - The wp-image-{ID} class and data-id attribute of img tags.
  * - The ids and include attributes of gallery shortcodes.
+ * - The attributes of other shortcodes that name one record of a plugin, such as a form. Plugins declare
+ *   theirs with the stagebridge_shortcode_references filter.
  *
  * In a payload a reference reads stagebridge-ref-{UUID}. When the receiving
  * site does not have the target yet, the marker stays in its content and the
@@ -33,8 +35,10 @@ final class BlockReferences {
 	 * Reference kinds of attribute paths.
 	 */
 	public const KIND_POST = 'post';
-	public const KIND_TERM = 'term';
-	public const KIND_LINK = 'link';
+	/** A post whose ID the block keeps as text. */
+	public const KIND_POST_TEXT = 'post-text';
+	public const KIND_TERM      = 'term';
+	public const KIND_LINK      = 'link';
 
 	/**
 	 * Core blocks and the attribute paths that hold IDs. "*" matches every element.
@@ -60,6 +64,9 @@ final class BlockReferences {
 		),
 	);
 
+	/** Digits from which a number under a shortcode's ID may be a code instead, as Contact Form 7's hashes are. */
+	private const CODE_LENGTH = 7;
+
 	/**
 	 * Block comment delimiter, the same expression WP_Block_Parser uses.
 	 */
@@ -78,6 +85,13 @@ final class BlockReferences {
 	 * @var array<string, array<string, string>>|null
 	 */
 	private $definitions = null;
+
+	/**
+	 * Shortcodes that name a record, read on first use: tag, attribute, post type.
+	 *
+	 * @var array<string, array<string, string>>|null
+	 */
+	private $shortcodes = null;
 
 	/**
 	 * Constructor.
@@ -107,7 +121,7 @@ final class BlockReferences {
 			if ( ( ! is_int( $value ) && ! ( is_string( $value ) && ctype_digit( $value ) ) ) || (int) $value <= 0 ) {
 				return $value;
 			}
-			$uuid = self::KIND_TERM === $kind ? $this->references->term_uuid( (int) $value ) : $this->references->post_uuid( (int) $value );
+			$uuid = self::KIND_TERM === $kind ? $this->references->term_uuid( (int) $value ) : ( $this->references->post_uuid( (int) $value ) ?? $this->references->removed_record_uuid( (int) $value, self::named_type( $kind ) ) );
 			return null === $uuid ? null : self::marker( $uuid );
 		};
 
@@ -156,15 +170,25 @@ final class BlockReferences {
 			if ( null === $uuid ) {
 				return $value;
 			}
-			$local = self::KIND_TERM === $kind ? $this->references->local_term( $uuid ) : $this->references->local_post( $uuid );
+			$local = self::KIND_TERM === $kind ? $this->references->local_term( $uuid ) : ( $this->references->local_post( $uuid ) ?? $this->references->trashed_record( $uuid, self::named_type( $kind ) ) );
 			if ( null === $local ) {
 				$unresolved->add( 'content', $uuid );
 				return $value;
 			}
-			return $local;
+			return 0 === strpos( $kind, self::KIND_POST_TEXT ) ? (string) $local : $local;
 		};
 
 		return $this->translate( $content, $to_local );
+	}
+
+	/**
+	 * Post type a kind names, as in "post:wpforms", or ''.
+	 *
+	 * @param string $kind Kind.
+	 */
+	public static function named_type( string $kind ): string {
+		$parts = explode( ':', $kind, 2 );
+		return $parts[1] ?? '';
 	}
 
 	/**
@@ -233,7 +257,71 @@ final class BlockReferences {
 			);
 		}
 
+		return OlderForm::is_on() || false === strpos( $content, '[' ) ? $content : $this->translate_shortcodes( $content, $translate );
+	}
+
+	/**
+	 * Translate the declared shortcode attributes.
+	 *
+	 * @param string                                     $content   Content.
+	 * @param callable(mixed, string): (int|string|null) $translate Translates one value of a kind.
+	 */
+	private function translate_shortcodes( string $content, callable $translate ): string {
+		foreach ( $this->shortcodes() as $tag => $attributes ) {
+			if ( false === strpos( $content, '[' . $tag ) ) {
+				continue;
+			}
+			$content = (string) preg_replace_callback(
+				'/\[' . preg_quote( $tag, '/' ) . '(?=\s)[^\]]*\]/',
+				static function ( array $found ) use ( $attributes, $translate ): string {
+					$text = $found[0];
+					foreach ( $attributes as $name => $post_type ) {
+						// Quoted either way, bare, or with the quotes a block's attributes escape.
+						$text = (string) preg_replace_callback(
+							'/(\s' . preg_quote( $name, '/' ) . '\s*=\s*(?:"|\'|\\\\"|\\\\u0022)?)(\d+|' . self::MARKER_PREFIX . '[0-9a-f-]{36})(?=["\'\\\\\s\]]|$)/',
+							static function ( array $part ) use ( $post_type, $translate ): string {
+								if ( ctype_digit( $part[2] ) && strlen( $part[2] ) >= self::CODE_LENGTH && get_post_type( (int) $part[2] ) !== $post_type ) {
+									return $part[0];
+								}
+								$new = $translate( ctype_digit( $part[2] ) ? (int) $part[2] : $part[2], self::KIND_POST . ':' . $post_type );
+								return $part[1] . ( null === $new ? '0' : (string) $new );
+							},
+							$text
+						);
+					}
+					return $text;
+				},
+				$content
+			);
+		}
 		return $content;
+	}
+
+	/**
+	 * Shortcodes that name one record of a plugin by its number.
+	 *
+	 * @return array<string, array<string, string>>
+	 */
+	private function shortcodes(): array {
+		if ( null === $this->shortcodes ) {
+			/**
+			 * Shortcode attributes that hold the numeric ID of a post.
+			 *
+			 * Keys are shortcode tags. Values map an attribute to the post type its number names.
+			 *
+			 * @param array<string, array<string, string>> $references Shortcode references.
+			 */
+			$filtered         = apply_filters( 'stagebridge_shortcode_references', array() );
+			$this->shortcodes = array();
+			foreach ( (array) $filtered as $tag => $attributes ) {
+				foreach ( (array) $attributes as $name => $post_type ) {
+					if ( '' !== (string) $tag && '' !== (string) $name && '' !== (string) $post_type ) {
+						$this->shortcodes[ (string) $tag ][ (string) $name ] = (string) $post_type;
+					}
+				}
+			}
+		}
+		return $this->shortcodes;
 	}
 
 	/**
@@ -250,7 +338,7 @@ final class BlockReferences {
 
 		$name  = ( '' === ( $found['namespace'] ?? '' ) ? 'core/' : $found['namespace'] ) . $found['name'];
 		$paths = $this->definitions()[ $name ] ?? array();
-		if ( array() === $paths ) {
+		if ( array() === $paths || ( OlderForm::is_on() && in_array( $name, OlderForm::BLOCKS, true ) ) ) {
 			return $found[0];
 		}
 
@@ -327,7 +415,10 @@ final class BlockReferences {
 			 * Block attributes that hold numeric IDs of posts, attachments or terms.
 			 *
 			 * Keys are block names. Values map an attribute path to "post" (any
-			 * post, page or attachment) or "term". Path segments are separated by
+			 * post, page or attachment), "post-text" (one the block keeps as
+			 * text) or "term". "post:" or "post-text:" and a post type names a
+			 * plugin's own record, such as a form, which the page still names
+			 * while it is in the trash. Path segments are separated by
 			 * dots and "*" matches every element of a list or object.
 			 *
 			 * @param array<string, array<string, string>> $references Block references.
@@ -347,7 +438,7 @@ final class BlockReferences {
 		$clean = array();
 		foreach ( $definitions as $block => $paths ) {
 			foreach ( is_array( $paths ) ? $paths : array() as $path => $kind ) {
-				if ( in_array( $kind, array( self::KIND_POST, self::KIND_TERM, self::KIND_LINK ), true ) && '' !== (string) $path ) {
+				if ( ( in_array( $kind, array( self::KIND_POST, self::KIND_POST_TEXT, self::KIND_TERM, self::KIND_LINK ), true ) || ( is_string( $kind ) && 1 === preg_match( '/^post(-text)?:./', $kind ) ) ) && '' !== (string) $path ) {
 					$clean[ (string) $block ][ (string) $path ] = $kind;
 				}
 			}

@@ -70,6 +70,65 @@ final class Packages {
 	 * @return array{name: string, version: string}
 	 */
 	public static function headers( string $package, array $files, callable $read ): array {
+		$data = self::main_header( $package, $files, $read );
+		if ( '' === $data ) {
+			return array(
+				'name'    => '',
+				'version' => '',
+			);
+		}
+		return array(
+			'name'    => self::header( $data, self::name_header( $package ) ),
+			'version' => self::header( $data, 'Version' ),
+		);
+	}
+
+	/**
+	 * Plugins or themes a package needs on the same site, from its header the way WordPress reads it.
+	 *
+	 * A child theme needs the parent theme its Template header names. A plugin
+	 * needs every plugin its Requires Plugins header names by slug; a slug
+	 * names a plugin folder or a single file plugin, so both are listed.
+	 *
+	 * @param string                   $package Package.
+	 * @param array<string, string>    $files   Its files, keyed by portable path.
+	 * @param callable(string): string $read    Reads the start of a file by portable path.
+	 * @return list<string> Packages, for example "themes/parent" or "plugins/woocommerce".
+	 */
+	public static function requires( string $package, array $files, callable $read ): array {
+		$data = self::main_header( $package, $files, $read );
+		if ( '' === $data ) {
+			return array();
+		}
+		if ( self::THEME === self::kind( $package ) ) {
+			$template = self::header( $data, 'Template' );
+			$parent   = Location::THEMES . '/' . $template;
+			return 1 === preg_match( '/^[A-Za-z0-9_-][A-Za-z0-9._-]*$/', $template ) && $parent !== $package ? array( $parent ) : array();
+		}
+		$required = array();
+		// As WP_Plugin_Dependencies::sanitize_dependency_slugs() reads them.
+		foreach ( explode( ',', self::header( $data, 'Requires Plugins' ) ) as $slug ) {
+			$slug = trim( $slug );
+			if ( 1 !== preg_match( '/^[a-z0-9]+(-[a-z0-9]+)*$/', $slug ) ) {
+				continue;
+			}
+			foreach ( array( Location::PLUGINS . '/' . $slug, Location::PLUGINS . '/' . $slug . '.php' ) as $needed ) {
+				if ( $needed !== $package ) {
+					$required[] = $needed;
+				}
+			}
+		}
+		return array_values( array_unique( $required ) );
+	}
+
+	/**
+	 * Start of the file WordPress reads a package's header from, or an empty string when none.
+	 *
+	 * @param string                   $package Package.
+	 * @param array<string, string>    $files   Its files, keyed by portable path.
+	 * @param callable(string): string $read    Reads the start of a file by portable path.
+	 */
+	private static function main_header( string $package, array $files, callable $read ): string {
 		$kind = self::kind( $package );
 
 		$candidates = array();
@@ -83,25 +142,25 @@ final class Packages {
 			}
 		}
 
-		$name_header = self::THEME === $kind ? 'Theme Name' : 'Plugin Name';
 		foreach ( $candidates as $path ) {
 			if ( ! isset( $files[ $path ] ) ) {
 				continue;
 			}
 			$data = substr( $read( $path ), 0, self::HEADER_BYTES );
-			$name = self::header( $data, $name_header );
-			if ( '' !== $name ) {
-				return array(
-					'name'    => $name,
-					'version' => self::header( $data, 'Version' ),
-				);
+			if ( '' !== self::header( $data, self::name_header( $package ) ) ) {
+				return $data;
 			}
 		}
+		return '';
+	}
 
-		return array(
-			'name'    => '',
-			'version' => '',
-		);
+	/**
+	 * Header that names a package: Theme Name for a theme, Plugin Name otherwise.
+	 *
+	 * @param string $package Package.
+	 */
+	private static function name_header( string $package ): string {
+		return self::THEME === self::kind( $package ) ? 'Theme Name' : 'Plugin Name';
 	}
 
 	/**

@@ -235,6 +235,34 @@ final class StagingCompanions {
 	}
 
 	/**
+	 * Set one entry of staging's safety profile and leave the others.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 * @param string        $name   Entry.
+	 * @param bool          $value  Value.
+	 * @throws StagingFailure When the options table is not staging's own, the profile is missing or the write fails.
+	 */
+	public function set_profile_flag( StagingTarget $target, string $name, bool $value ): void {
+		$db    = $target->connect();
+		$table = $target->prefix() . 'options';
+		try {
+			if ( ! $target->owns_table( $table, $this->live->table_prefix() ) ) {
+				throw new StagingFailure( __( 'StageBridge refused to write a table without the staging prefix.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text, escaped where it is shown.
+			}
+			$profile = self::read_array( $db, $table, SafetyProfile::OPTION );
+			if ( array() === $profile ) {
+				throw new StagingFailure( __( 'A setting on the staging site could not be read, so StageBridge left it alone.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text, escaped where it is shown.
+			}
+			if ( ( $profile[ $name ] ?? false ) !== $value ) {
+				$profile[ $name ] = $value;
+				self::write_array( $db, $table, SafetyProfile::OPTION, $profile, 'yes' );
+			}
+		} finally {
+			$db->close();
+		}
+	}
+
+	/**
 	 * An array option of staging, empty when missing or not an array.
 	 *
 	 * @param StagingDb $db     Staging connection.

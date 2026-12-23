@@ -26,12 +26,12 @@ final class ManagedPosts {
 
 	/**
 	 * Resource types whose local key is a post ID: the post itself and the overlays of a post (Yoast, Rank Math,
-	 * Astra layout and Elementor design data). A managed post's items of these types are kept per site.
+	 * Astra layout, Elementor design data and ACF values). A managed post's items of these types are kept per site.
 	 *
 	 * @param string $type Resource type.
 	 */
 	public static function keyed_by_post( string $type ): bool {
-		return in_array( $type, array( References::TYPE_POST, 'yoast_post_seo', 'rankmath_post_seo', 'astra_post_settings', 'elementor_document' ), true );
+		return in_array( $type, array( References::TYPE_POST, 'yoast_post_seo', 'rankmath_post_seo', 'astra_post_settings', 'elementor_document', 'acf_values' ), true );
 	}
 
 	/**

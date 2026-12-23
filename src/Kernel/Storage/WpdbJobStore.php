@@ -29,7 +29,7 @@ defined( 'ABSPATH' ) || exit;
  * Operation IDs are unique keys in both tables, so creating a job or item
  * twice returns the first one instead of a duplicate.
  */
-final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics, JobStore, PagesRunnableItems, \StageBridge\Kernel\Contracts\PagesChangedItems, AddsItems, ResumesPlanning {
+final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics, JobStore, PagesRunnableItems, \StageBridge\Kernel\Contracts\PagesChangedItems, AddsItems, ResumesPlanning, \StageBridge\Kernel\Contracts\ListsItemStatuses, \StageBridge\Kernel\Contracts\IteratesItems {
 
 	/**
 	 * Database.
@@ -254,6 +254,27 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			$wpdb->prepare( 'SELECT id FROM %i' . $where[0] . ' LIMIT 1', ...array_merge( array( $this->jobs_table ), $where[1] ) ) // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- The optional pair and status filters add only placeholders, and every value is a prepare() argument; IN() is kept for the job lookup index, which FIND_IN_SET cannot use.
 		);
 		return null !== $found;
+	}
+
+	/**
+	 * How many jobs of some types (and statuses, and one pair) exist, counted along an index without loading a row.
+	 *
+	 * Not part of the JobStore contract: the same filter as latest().
+	 *
+	 * @param string[] $job_types Job types.
+	 * @param string[] $statuses  Statuses, every status when empty.
+	 * @param int      $pair_id   Pair ID, every pair when 0.
+	 */
+	public function count( array $job_types, array $statuses = array(), int $pair_id = 0 ): int {
+		if ( array() === $job_types ) {
+			return 0;
+		}
+		$wpdb  = $this->wpdb;
+		$where = $this->latest_where( $job_types, $statuses, $pair_id );
+
+		return (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live job state, never cached; the optional pair and status filters add only placeholders, and every value is a prepare() argument; IN() is kept for the job lookup index, which FIND_IN_SET cannot use.
+			$wpdb->prepare( 'SELECT COUNT(*) FROM %i' . $where[0], ...array_merge( array( $this->jobs_table ), $where[1] ) ) // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- The optional pair and status filters add only placeholders, and every value is a prepare() argument; IN() is kept for the job lookup index, which FIND_IN_SET cannot use.
+		);
 	}
 
 	/**
@@ -775,18 +796,18 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 * @return array{count: int, items: list<JobItem>}
 	 */
 	public function real_changes( int $job_id, int $limit ): array {
-		$wpdb         = $this->wpdb;
-		$with_copy    = array_keys( CheckpointEntry::actions( true ) );
-		$without_copy = array_keys( CheckpointEntry::actions( false ) );
-		// item_row() stores compact wp_json_encode() output; only string recovery references qualify.
-		$args  = array_merge( array( $job_id, ItemStatus::COMMITTED ), $without_copy, $with_copy, array( '%' . $wpdb->esc_like( '"recovery_ref":"' ) . '%' ) );
-		$rows  = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live summary.
+		$wpdb = $this->wpdb;
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The condition is built from placeholders only (real_change_condition()).
+		list( $qualifies, $args ) = $this->real_change_condition();
+		$args                     = array_merge( array( $job_id, ItemStatus::COMMITTED ), $args );
+		$rows                     = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live summary. $qualifies holds placeholders only.
 			$wpdb->prepare(
-				'SELECT totals.change_count, sample.* FROM (SELECT COUNT(*) AS change_count FROM %i WHERE job_id = %d AND status = %s AND (item_action IN (' . implode( ', ', array_fill( 0, count( $without_copy ), '%s' ) ) . ') OR (item_action IN (' . implode( ', ', array_fill( 0, count( $with_copy ), '%s' ) ) . ') AND result LIKE %s))) AS totals LEFT JOIN (SELECT * FROM %i WHERE job_id = %d AND status = %s AND (item_action IN (' . implode( ', ', array_fill( 0, count( $without_copy ), '%s' ) ) . ') OR (item_action IN (' . implode( ', ', array_fill( 0, count( $with_copy ), '%s' ) ) . ') AND result LIKE %s)) ORDER BY seq, id LIMIT %d) AS sample ON 1 = 1 ORDER BY sample.seq, sample.id',
+				'SELECT totals.change_count, sample.* FROM (SELECT COUNT(*) AS change_count FROM %i WHERE job_id = %d AND status = %s AND ' . $qualifies . ') AS totals LEFT JOIN (SELECT * FROM %i WHERE job_id = %d AND status = %s AND ' . $qualifies . ' ORDER BY seq, id LIMIT %d) AS sample ON 1 = 1 ORDER BY sample.seq, sample.id',
 				...array_merge( array( $this->items_table ), $args, array( $this->items_table ), $args, array( max( 1, $limit ) ) )
 			),
 			ARRAY_A
 		);
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
 		$items = array();
 		foreach ( $rows as $row ) {
 			if ( null !== $row['id'] ) {
@@ -806,18 +827,42 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 * @param string $folder Folder below the content folder.
 	 */
 	public function real_changes_in( int $job_id, string $folder ): int {
-		$wpdb         = $this->wpdb;
-		$with_copy    = array_keys( CheckpointEntry::actions( true ) );
-		$without_copy = array_keys( CheckpointEntry::actions( false ) );
+		$wpdb = $this->wpdb;
 		// Paths are stored as compact wp_json_encode() output, which escapes the slashes.
 		$under = '%' . $wpdb->esc_like( str_replace( '/', '\\/', $folder . '/' ) ) . '%';
-		$args  = array_merge( array( $this->items_table, $job_id, ItemStatus::COMMITTED ), $without_copy, $with_copy, array( '%' . $wpdb->esc_like( '"recovery_ref":"' ) . '%', $under ) );
-		return (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live summary.
+		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The condition is built from placeholders only (real_change_condition()).
+		list( $qualifies, $args ) = $this->real_change_condition();
+		$args                     = array_merge( array( $this->items_table, $job_id, ItemStatus::COMMITTED ), $args, array( $under ) );
+		return (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live summary. $qualifies holds placeholders only.
 			$wpdb->prepare(
-				'SELECT COUNT(*) FROM %i WHERE job_id = %d AND status = %s AND (item_action IN (' . implode( ', ', array_fill( 0, count( $without_copy ), '%s' ) ) . ') OR (item_action IN (' . implode( ', ', array_fill( 0, count( $with_copy ), '%s' ) ) . ') AND result LIKE %s)) AND plan_data LIKE %s',
+				'SELECT COUNT(*) FROM %i WHERE job_id = %d AND status = %s AND ' . $qualifies . ' AND plan_data LIKE %s',
 				...$args
 			)
 		);
+		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+	}
+
+	/**
+	 * The condition and its arguments that select the items shown to people as real changes.
+	 *
+	 * Mirrors CheckpointEntry::of(). item_row() stores compact wp_json_encode() output: only a string
+	 * recovery reference counts as a copy, and an item without one that is flagged already the same
+	 * (the destination held it, StageBridge wrote nothing) is not a change.
+	 *
+	 * @return array{0: string, 1: list<string>} SQL condition, then its arguments.
+	 */
+	private function real_change_condition(): array {
+		$wpdb         = $this->wpdb;
+		$with_copy    = array_keys( CheckpointEntry::actions( true ) );
+		$without_copy = array_keys( CheckpointEntry::actions( false ) );
+		$condition    = '((item_action IN (' . implode( ', ', array_fill( 0, count( $without_copy ), '%s' ) ) . ') AND result NOT LIKE %s) OR (item_action IN (' . implode( ', ', array_fill( 0, count( $with_copy ), '%s' ) ) . ') AND result LIKE %s))';
+		$args         = array_merge(
+			$without_copy,
+			array( '%' . $wpdb->esc_like( '"' . CheckpointEntry::ALREADY_SAME . '":true' ) . '%' ),
+			$with_copy,
+			array( '%' . $wpdb->esc_like( '"recovery_ref":"' ) . '%' )
+		);
+		return array( $condition, $args );
 	}
 
 	/**
@@ -976,6 +1021,116 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	}
 
 	/**
+	 * Items of a job with these statuses and types in run order, a page at a time along (seq, id).
+	 *
+	 * @param int      $job_id   Job ID.
+	 * @param string[] $statuses Only these statuses, all when empty.
+	 * @param string[] $types    Only these resource types, all when empty.
+	 * @param int      $page     Rows per statement.
+	 * @param bool     $strict   Whether a read that fails throws instead of ending the items there.
+	 * @return \Generator<int, JobItem>
+	 * @throws \StageBridge\Recovery\Packed\DatabaseUnavailable When strict and a read failed.
+	 */
+	public function each_of( int $job_id, array $statuses = array(), array $types = array(), int $page = 500, bool $strict = false ): \Generator {
+		$wpdb  = $this->wpdb;
+		$where = '';
+		$extra = array();
+		foreach ( array(
+			'status'        => $statuses,
+			'resource_type' => $types,
+		) as $column => $values ) {
+			if ( array() !== $values ) {
+				$where .= ' AND ' . $column . ' IN (' . implode( ', ', array_fill( 0, count( $values ), '%s' ) ) . ')';
+				$extra  = array_merge( $extra, array_map( 'strval', array_values( $values ) ) );
+			}
+		}
+		$seq  = -1;
+		$id   = 0;
+		$page = max( 1, $page );
+		do {
+			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live job state, read in pages; optional status and type filters add only placeholders, and every value is a prepare() argument.
+				$wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND (seq > %d OR (seq = %d AND id > %d))' . $where . ' ORDER BY seq, id LIMIT %d', ...array_merge( array( $this->items_table, $job_id, $seq, $seq, $id ), $extra, array( $page ) ) ), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Optional filters add only fixed text and placeholders, and every value is a prepare() argument.
+				ARRAY_A
+			);
+			if ( $strict && ( ! is_array( $rows ) || '' !== $wpdb->last_error ) ) {
+				throw new \StageBridge\Recovery\Packed\DatabaseUnavailable( 'The items of the job could not be read.' );
+			}
+			$rows  = is_array( $rows ) ? $rows : array();
+			$count = count( $rows );
+			$wpdb->flush();
+			foreach ( $rows as $row ) {
+				$seq = (int) $row['seq'];
+				$id  = (int) $row['id'];
+				yield $this->item( $row );
+			}
+		} while ( $count >= $page );
+	}
+
+	/**
+	 * Items of a job from a position in run order, forward or backward by seq, a page at a time.
+	 *
+	 * @param int      $job_id   Job ID.
+	 * @param int      $seq      Seq of the last item already handled.
+	 * @param int      $id       ID of the last item already handled.
+	 * @param bool     $backward Whether later items come first (items of one seq still by id).
+	 * @param int      $page     Rows per statement.
+	 * @param string[] $uuids    Only items of these resources, all when empty.
+	 * @return \Generator<int, JobItem>
+	 */
+	public function each_from( int $job_id, int $seq, int $id, bool $backward = false, int $page = 500, array $uuids = array() ): \Generator {
+		$wpdb = $this->wpdb;
+		$page = max( 1, $page );
+		// Seq is an unsigned int column: a start beyond it is its largest value.
+		$seq   = min( $seq, 4294967295 );
+		$uuids = array_values( array_unique( array_map( 'strval', $uuids ) ) );
+		// Only some resources: a short IN list that only ever holds placeholders.
+		$only = array() === $uuids ? '' : ' AND resource_uuid IN (' . implode( ', ', array_fill( 0, count( $uuids ), '%s' ) ) . ')';
+		do {
+			if ( $backward ) {
+				$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live job state, read in pages. Only placeholders are added to the statement.
+					$wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND (seq < %d OR (seq = %d AND id > %d))' . $only . ' ORDER BY seq DESC, id ASC LIMIT %d', ...array_merge( array( $this->items_table, $job_id, $seq, $seq, $id ), $uuids, array( $page ) ) ), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are added; arguments match them.
+					ARRAY_A
+				);
+			} else {
+				$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live job state, read in pages. Only placeholders are added to the statement.
+					$wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND (seq > %d OR (seq = %d AND id > %d))' . $only . ' ORDER BY seq, id LIMIT %d', ...array_merge( array( $this->items_table, $job_id, $seq, $seq, $id ), $uuids, array( $page ) ) ), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are added; arguments match them.
+					ARRAY_A
+				);
+			}
+			$rows  = is_array( $rows ) ? $rows : array();
+			$count = count( $rows );
+			$wpdb->flush();
+			foreach ( $rows as $row ) {
+				$seq = (int) $row['seq'];
+				$id  = (int) $row['id'];
+				yield $this->item( $row );
+			}
+		} while ( $count >= $page );
+	}
+
+	/**
+	 * Status of the items of a job for some resources, two short columns each, in one statement for each 500.
+	 *
+	 * @param int      $job_id Job ID.
+	 * @param string[] $uuids  Resource UUIDs.
+	 * @return array<string, string> Status by resource UUID.
+	 */
+	public function statuses_of( int $job_id, array $uuids ): array {
+		$wpdb = $this->wpdb;
+		$out  = array();
+		foreach ( array_chunk( array_values( array_unique( array_map( 'strval', $uuids ) ) ), 500 ) as $chunk ) {
+			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Live job state.
+				$wpdb->prepare( 'SELECT resource_uuid, status FROM %i WHERE job_id = %d AND resource_uuid IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%s' ) ) . ')', ...array_merge( array( $this->items_table, $job_id ), $chunk ) ), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are added; arguments match them.
+				ARRAY_A
+			);
+			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+				$out[ (string) $row['resource_uuid'] ] = (string) $row['status'];
+			}
+		}
+		return $out;
+	}
+
+	/**
 	 * Items of a job by resource UUID, in one statement for each 500.
 	 *
 	 * @param int      $job_id Job ID.
@@ -993,6 +1148,25 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 				$out[ (string) $row['resource_uuid'] ] = $this->item( $row );
 			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Status of each item of a job, two short columns per item.
+	 *
+	 * @param int $job_id Job ID.
+	 * @return array<string, string> Status by resource UUID.
+	 */
+	public function item_statuses( int $job_id ): array {
+		$wpdb = $this->wpdb;
+		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state, never cached.
+			$wpdb->prepare( 'SELECT resource_uuid, status FROM %i WHERE job_id = %d', $this->items_table, $job_id ),
+			ARRAY_A
+		);
+		$out  = array();
+		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+			$out[ (string) $row['resource_uuid'] ] = (string) $row['status'];
 		}
 		return $out;
 	}

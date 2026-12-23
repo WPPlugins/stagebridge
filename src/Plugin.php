@@ -39,7 +39,7 @@ final class Plugin {
 	/**
 	 * Plugin version. Keep in sync with the stagebridge.php header.
 	 */
-	public const VERSION = '2.2.3';
+	public const VERSION = '2.3.0';
 
 	/**
 	 * Daily recovery retention event.
@@ -222,13 +222,23 @@ final class Plugin {
 		$modules->register( new \StageBridge\Astra\Module() );
 		$modules->register( new \StageBridge\Yoast\Module() );
 		$modules->register( new \StageBridge\ContactForm7\Module() );
+		// WPForms forms, never their entries.
+		$modules->register( new \StageBridge\WPForms\Module() );
+		// Dates, venues and organizers of The Events Calendar's events.
+		$modules->register( new \StageBridge\EventsCalendar\Module() );
 		$modules->register( new \StageBridge\RankMath\Module() );
 		// Declares what the Elementor adapters (built with the core adapters) carry, for the change signal.
 		$modules->register( new \StageBridge\Elementor\Module() );
 		// The mail counters WP Mail SMTP keeps on each site.
 		$modules->register( new \StageBridge\WpMailSmtp\Module() );
+		// WPCode snippets, whole, and never its cache of them.
+		$modules->register( new \StageBridge\WPCode\Module() );
+		// Content Control's rules on who sees what.
+		$modules->register( new \StageBridge\ContentControl\Module() );
 		// Languages and translation groups of posts and terms, where Polylang runs.
 		$modules->register( new \StageBridge\Polylang\Module() );
+		// ACF field groups, and the values people fill in on posts. Last, because a value can name a resource of any other module.
+		$modules->register( new \StageBridge\Acf\Module() );
 
 		/**
 		 * Register StageBridge modules.
@@ -424,6 +434,27 @@ final class Plugin {
 				return \StageBridge\Files\IncomingPackageStore::for_current_site( new \StageBridge\Staging\StagingInstalledPackages( $this->staging() ), $leases, $clock );
 			}
 		);
+		// Contract 1.6: the staging sites of this live site, for a screen that lists them.
+		$this->container->set(
+			'staging_sites',
+			function ( Container $container ): \StageBridge\Contracts\StagingSites {
+				$jobs = $container->get( 'kernel.job_store' );
+				if ( ! $jobs instanceof WpdbJobStore ) {
+					throw new \LogicException( 'The staging_sites service needs kernel.job_store.' );
+				}
+				return new \StageBridge\Staging\StagingSites(
+					$this->staging(),
+					$jobs,
+					static function () use ( $container ): DeploymentService {
+						$deployments = $container->get( 'deployments' );
+						if ( ! $deployments instanceof DeploymentService ) {
+							throw new \LogicException( 'The deployments service must be a DeploymentService.' );
+						}
+						return $deployments;
+					}
+				);
+			}
+		);
 		// Contract 1.5: a job a person approved may keep running with the tab closed.
 		$this->container->set(
 			'background_jobs',
@@ -492,11 +523,42 @@ final class Plugin {
 		// The shared destination runtime of adapter modules belongs to core, not to any module.
 		add_action( 'rest_api_init', array( \StageBridge\WordPress\AdapterRuntimeController::class, 'register' ) );
 
+		// Opening a page in staging's editor asks live whether it changed there (Daniel, 2026-12-22).
+		$link = static function () use ( $staging ): \StageBridge\Contracts\PairLink {
+			return $staging()->pair_link();
+		};
+		if ( defined( 'STAGEBRIDGE_STAGING' ) ) {
+			( new \StageBridge\Admin\LiveVersionNotice(
+				$link,
+				static function () use ( $staging ): ?\StageBridge\Kernel\Contracts\IdentityMap {
+					return $staging()->own_identities();
+				}
+			) )->register();
+		} else {
+			$route = new \StageBridge\Rest\LiveVersionRoute(
+				$link,
+				static function () use ( $staging ): \StageBridge\Staging\LiveVersion {
+					return $staging()->live_version();
+				},
+				false
+			);
+			add_action( 'rest_api_init', array( $route, 'register' ) );
+		}
+
 		// Retention runs once a day as well as from the Recovery screen. It skips itself while a job is open.
 		add_action(
 			self::CLEANUP_HOOK,
 			static function () use ( $recovery ): void {
+				$space = \StageBridge\Database\TableSpace::for_current_site();
+				$more  = $space->prune()['more'];
+				if ( $more ) {
+					// A large backlog goes in several runs, not one a day. Planned first, in case the server cuts this one off.
+					wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::CLEANUP_HOOK );
+				}
 				$recovery()->collect_garbage();
+				if ( ! $more ) {
+					$space->rebuild();
+				}
 			}
 		);
 		if ( false === wp_next_scheduled( self::CLEANUP_HOOK ) ) {
@@ -511,14 +573,17 @@ final class Plugin {
 		add_action(
 			BackgroundCheck::HOOK,
 			static function () use ( $deployments ): void {
-				BackgroundCheck::for_current_site( $deployments() )->run();
+				BackgroundCheck::event( $deployments(), false );
 			}
 		);
 		add_action(
 			BackgroundCheck::NOW_HOOK,
-			static function () use ( $deployments ): void {
-				BackgroundCheck::for_current_site( $deployments() )->run( true );
-			}
+			static function ( $pair_id = 0 ) use ( $deployments ): void {
+				// The staging site Home asked for. An event without one (an older one, or the next planning step) takes the next in turn.
+				BackgroundCheck::event( $deployments(), true, is_numeric( $pair_id ) ? (int) $pair_id : 0 );
+			},
+			10,
+			1
 		);
 		add_action(
 			'stagebridge_pair_stored',

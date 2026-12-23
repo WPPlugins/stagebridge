@@ -151,6 +151,12 @@ final class PluginRequirements {
 		foreach ( array( $context->source(), $context->destination() ) as $site ) {
 			$adapter = $site->adapter( $item->type );
 			$key     = $site->identities()->local_key_for( $item->uuid );
+			if ( $adapter instanceof \StageBridge\Kernel\Contracts\ItemGuard && null !== $key ) {
+				$requirement = $adapter->item_requirement( $key );
+				if ( null !== $requirement ) {
+					return $requirement;
+				}
+			}
 			if ( $adapter instanceof \StageBridge\Kernel\Contracts\ResourceGuard && null !== $key && null !== $adapter->fingerprint( $key ) ) {
 				$requirement = $adapter->resource_requirement( $key, Action::DELETE === $item->action && $site === $context->destination() );
 				if ( null !== $requirement ) {

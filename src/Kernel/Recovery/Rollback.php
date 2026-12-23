@@ -14,6 +14,7 @@ use StageBridge\Kernel\Compare\Action;
 use StageBridge\Kernel\Compare\ConflictType;
 use StageBridge\Kernel\Contracts\Clock;
 use StageBridge\Kernel\Contracts\JobStore;
+use StageBridge\Kernel\Contracts\IteratesItems;
 use StageBridge\Kernel\Contracts\KeepsRemoved;
 use StageBridge\Kernel\Contracts\PreservesRecoveryMaterial;
 use StageBridge\Kernel\Contracts\RecoveryStore;
@@ -41,6 +42,7 @@ use StageBridge\Kernel\Regeneration;
 use StageBridge\Kernel\Resources\BaselineEntry;
 use StageBridge\Kernel\SyncContext;
 use StageBridge\Kernel\Uuid;
+use StageBridge\WordPress\OlderForm;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -106,9 +108,32 @@ final class Rollback {
 	public const ERROR_CORRUPT = 'corrupt_checkpoint';
 
 	/**
+	 * Codes of a refused cancel: another request holds the lease of an undo in review, the undo was approved,
+	 * or it has finished.
+	 */
+	public const CANCEL_BUSY     = 1;
+	public const CANCEL_APPROVED = 2;
+	public const CANCEL_FINISHED = 3;
+
+	/**
 	 * Job metric: the last item whose Undo mark was recorded again (refresh_undone()), -1 once all were.
 	 */
 	private const UNDONE_REFRESHED = 'undone_refreshed';
+
+	/**
+	 * Job metric: where planning stopped (Rollback::cursor()). Gone once the undo waits for review.
+	 */
+	private const PLAN_CURSOR = 'plan_cursor';
+
+	/**
+	 * Deployment items a planning request reads at a time.
+	 */
+	private const PLAN_PAGE = 200;
+
+	/**
+	 * Largest choice for one pass that planning reads by its resources only, instead of every deployment item.
+	 */
+	private const PLAN_FILTER = 500;
 
 	/**
 	 * Job store.
@@ -153,6 +178,13 @@ final class Rollback {
 	private $buckets_reset = array();
 
 	/**
+	 * What the undo being planned leaves with a product that stays, read from its scope once.
+	 *
+	 * @var array{job: int, uuids: array<string, true>}|null
+	 */
+	private $kept = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param JobStore      $jobs     Job store.
@@ -176,7 +208,9 @@ final class Rollback {
 	 */
 	public function entries( Job $deployment ): array {
 		$entries = array();
-		foreach ( $this->jobs->items( $deployment->id, array( ItemStatus::COMMITTED ) ) as $item ) {
+		// Read a page at a time where the store can: only the entries stay in memory, not every item twice.
+		$items = $this->jobs instanceof IteratesItems ? $this->jobs->each_item( $deployment->id ) : $this->jobs->items( $deployment->id, array( ItemStatus::COMMITTED ) );
+		foreach ( $items as $item ) {
 			$entry = CheckpointEntry::of( $item );
 			if ( null !== $entry ) {
 				$entries[] = $entry;
@@ -194,9 +228,14 @@ final class Rollback {
 	 * @param Job         $deployment   Finished deployment.
 	 * @param string[]    $uuids        Resources to roll back.
 	 * @param string      $operation_id Operation ID chosen by the caller.
+	 * @param Budget|null $budget       Limits of this request. Once at least one new item was compared and the
+	 *                                  budget is spent, the job stays in planning and the next call goes on.
+	 *                                  Null plans every item in this call.
 	 * @throws \InvalidArgumentException When a value is invalid or a resource is not in the checkpoint.
 	 */
-	public function plan( SyncContext $context, Job $deployment, array $uuids, string $operation_id ): Job {
+	public function plan( SyncContext $context, Job $deployment, array $uuids, string $operation_id, ?Budget $budget = null ): Job {
+		// The request's clock starts here, before anything is read: a planning request is held to its budget as a whole.
+		$started = microtime( true );
 		$this->requirements->forget();
 		if ( ! Uuid::is_valid( $operation_id ) ) {
 			throw new \InvalidArgumentException( 'Operation IDs must be UUIDs.' );
@@ -215,118 +254,119 @@ final class Rollback {
 			throw new \InvalidArgumentException( 'Only a finished deployment can be rolled back.' );
 		}
 
-		if ( null !== $existing ) {
-			$uuids = array_map( 'strval', (array) $existing->scope['uuids'] );
-		}
-
-		$chosen   = array_fill_keys( array_map( 'strval', $uuids ), true );
-		$all      = $this->entries( $deployment );
-		$packages = array();
-		$files    = $context->destination()->adapters()->get( 'file' );
-		if ( $files instanceof \StageBridge\Files\FileAdapter ) {
-			foreach ( $all as $entry ) {
-				$key  = $entry->destination_key();
-				$path = null === $key ? null : $files->path_of( $key );
-				if ( 'file' === $entry->type() && self::REOPEN !== $entry->action() && null !== $path && isset( $chosen[ $entry->uuid() ] ) ) {
-					$package = \StageBridge\Files\Packages::of( $path );
-					if ( in_array( \StageBridge\Files\Packages::kind( $package ), array( 'plugin', 'theme' ), true ) ) {
-						$packages[ $package ] = true;
-					}
-				}
-			}
-			foreach ( $all as $entry ) {
-				$key  = $entry->destination_key();
-				$path = null === $key ? null : $files->path_of( $key );
-				if ( 'file' === $entry->type() && self::REOPEN !== $entry->action() && null !== $path && isset( $packages[ \StageBridge\Files\Packages::of( $path ) ] ) ) {
-					$chosen[ $entry->uuid() ] = true;
-				}
-			}
-		}
-		// An overlay removed with its owner comes back only with its owner, and the owner brings it back.
-		$owners = array();
-		foreach ( $all as $entry ) {
-			if ( null !== $entry->follows_owner() ) {
-				$owners[ $entry->uuid() ] = $entry->follows_owner();
-			}
-		}
-		foreach ( $owners as $overlay => $owner ) {
-			if ( isset( $chosen[ $overlay ] ) || isset( $chosen[ $owner ] ) ) {
-				$chosen[ $overlay ] = true;
-				$chosen[ $owner ]   = true;
-			}
-		}
-		$entries = array();
-		foreach ( $all as $entry ) {
-			if ( isset( $chosen[ $entry->uuid() ] ) ) {
-				$entries[ $entry->uuid() ] = $entry;
-			}
-		}
-		if ( array() === $entries || count( $entries ) !== count( $chosen ) ) {
-			throw new \InvalidArgumentException( 'Choose resources from the checkpoint of this deployment.' );
-		}
-
 		$job = $existing;
 		if ( null === $job ) {
+			// What the person chose, with what must go with it, is worked out once, when the undo is created.
 			$job           = new Job( $operation_id, $deployment->pair_id, $deployment->direction, $this->now() );
 			$job->job_type = self::JOB_TYPE;
 			$job->phase    = 'plan';
+			$choice        = $this->chosen( $context, $deployment, $uuids );
 			$job->scope    = array(
 				'deployment' => $deployment->id,
-				'uuids'      => array_keys( $entries ),
+				'uuids'      => array_keys( $choice ),
+				// The pass of each, in the same order: fixed now, so an adapter that comes or goes during a long
+				// comparison cannot move an entry into a pass that is already done.
+				'passes'     => implode( '', $choice ),
+				// What stays with a product that stays (KeptByUndo), worked out before anything is removed.
+				'kept'       => array_keys( array_intersect_key( KeptByUndo::of( $this->jobs, $context, $deployment ), $choice ) ),
 			);
 			$job           = $this->jobs->create( $job );
 		}
+		// The scope holds the whole choice already: every later request reads it, not the deployment's items.
+		$chosen = self::passes( $job );
+		$total  = count( $chosen );
 
 		// Restores in deployment order, overlays after their owners, those that depend on others last,
-		// then removals of created resources in reverse order.
-		$restores  = array();
-		$overlays  = array();
-		$dependent = array();
-		$removals  = array();
-		$adapters  = $context->destination()->adapters();
-		foreach ( $entries as $entry ) {
-			if ( self::REMOVE === $entry->action() ) {
-				$removals[] = $entry;
-			} elseif ( $adapters->get( $entry->type() ) instanceof RestoredLast ) {
-				$dependent[] = $entry;
-			} elseif ( null !== $entry->follows_owner() || $adapters->get( $entry->type() ) instanceof \StageBridge\Kernel\Contracts\OverlayAdapter ) {
-				$overlays[] = $entry;
-			} else {
-				$restores[] = $entry;
-			}
-		}
-		$restores = array_merge( $restores, $overlays, $dependent );
-		usort( $removals, array( self::class, 'later_first' ) );
-
-		$seq     = 0;
-		$planned = array();
-		foreach ( array_merge( $restores, $removals ) as $entry ) {
-			++$seq;
-			// Keep completed comparisons across requests, including a retry after an interrupted save.
-			$item = $this->jobs->find_item( $job->id, $entry->uuid() );
-			if ( null === $item ) {
-				try {
-					$item = $this->in_rollback_mode(
-						$context,
-						$entry->type(),
-						function () use ( $context, $deployment, $job, $entry, $seq ): JobItem {
-							return $this->plan_item( $context, $deployment, $job, $entry, $seq );
-						}
-					);
-				} catch ( IncompleteWork $e ) {
-					$job->metrics['planning'] = $e->progress();
-					$job->metrics['planned']  = $planned;
-					if ( ! $this->jobs->save_if_status( $job, JobStatus::PLANNING ) ) {
-						return $this->job( $job->id );
-					}
-					return $job;
+		// then removals of created resources in reverse order, and what describes others at the very end:
+		// five passes over the deployment's items.
+		// The cursor keeps the pass, the last deployment item handled and the last order number given, so
+		// a later request reads on from there instead of reading every item again.
+		$cursor   = self::cursor( $job );
+		$planned  = isset( $job->metrics[ self::PLAN_CURSOR ] ) ? array_map( 'intval', (array) ( $job->metrics['planned'] ?? array() ) ) : array();
+		$fresh    = 0;
+		$read     = 0;
+		$adapters = $context->destination()->adapters();
+		for ( ; $cursor['pass'] < 5; $cursor = self::next_pass( $cursor ) ) {
+			$in_pass = array();
+			foreach ( $chosen as $uuid => $pass ) {
+				if ( $pass < 0 || $pass === $cursor['pass'] ) {
+					$in_pass[] = (string) $uuid;
 				}
-				$this->jobs->add_item( $item );
 			}
-			$planned[ $item->status ] = ( $planned[ $item->status ] ?? 0 ) + 1;
+			if ( array() === $in_pass ) {
+				// Nothing chosen is planned in this pass: its items are not read at all.
+				continue;
+			}
+			$backward = 3 === $cursor['pass'];
+			$page     = array();
+			// A short choice is read by its resources only, so undoing one post of a large pull reads one item a pass.
+			$walk = $this->walk( $deployment->id, $cursor['seq'], $cursor['id'], $backward, count( $in_pass ) <= self::PLAN_FILTER ? $in_pass : array() );
+			while ( true ) {
+				if ( array() === $page ) {
+					if ( null !== $budget && ( $fresh > 0 || $read > 0 ) && $walk->valid() && $budget->is_exhausted( microtime( true ) - $started, $fresh ) ) {
+						// Checked before every page, whatever its items are, and the place is kept: a request never
+						// reads on past its budget, and the next one starts where it stopped.
+						return $this->pause(
+							$job,
+							$cursor,
+							$planned,
+							array(
+								'stage' => 'comparing',
+								'done'  => $cursor['n'],
+								'total' => $total,
+							)
+						);
+					}
+					// The next page of this pass, with what earlier requests already planned of it read in one query.
+					$page = $this->next_page( $walk, $chosen, $cursor['pass'], $adapters, $job->id );
+					if ( array() === $page ) {
+						break;
+					}
+					$read += count( $page );
+				}
+				$next   = array_shift( $page );
+				$item   = $next['item'];
+				$entry  = $next['entry'];
+				$status = $next['status'];
+				if ( null !== $entry ) {
+					$seq = $cursor['n'] + 1;
+					if ( null === $status && null !== $budget && $fresh > 0 && $budget->is_exhausted( microtime( true ) - $started, $fresh ) ) {
+						// This request's share is done: the next request goes on from here.
+						return $this->pause(
+							$job,
+							$cursor,
+							$planned,
+							array(
+								'stage' => 'comparing',
+								'done'  => $seq - 1,
+								'total' => $total,
+							)
+						);
+					}
+					if ( null === $status ) {
+						try {
+							$planned_item = $this->in_rollback_mode(
+								$context,
+								$entry->type(),
+								function () use ( $context, $deployment, $job, $entry, $seq ): JobItem {
+									return $this->plan_in_form( $context, $deployment, $job, $entry, $seq );
+								}
+							);
+						} catch ( IncompleteWork $e ) {
+							return $this->pause( $job, $cursor, $planned, $e->progress() );
+						}
+						$status = $this->jobs->add_item( $planned_item )->status;
+						++$fresh;
+					}
+					$planned[ $status ] = ( $planned[ $status ] ?? 0 ) + 1;
+					$cursor['n']        = $seq;
+				}
+				$cursor['seq'] = $item->seq;
+				$cursor['id']  = $item->id;
+			}
 		}
 
-		unset( $job->metrics['planning'] );
+		unset( $job->metrics['planning'], $job->metrics[ self::PLAN_CURSOR ] );
 		$job->metrics['planned'] = $planned;
 		$job->status             = JobStatus::REVIEW;
 		$job->phase              = 'review';
@@ -334,6 +374,305 @@ final class Rollback {
 			return $this->job( $job->id );
 		}
 
+		return $job;
+	}
+
+	/**
+	 * The resources an undo rolls back: those chosen, every file of a plugin or theme one of them belongs to,
+	 * and an overlay with its owner. Read in one pass over the deployment's items, which only keeps UUIDs.
+	 *
+	 * @param SyncContext $context    Sites of the deployment, in its direction.
+	 * @param Job         $deployment Deployment.
+	 * @param string[]    $uuids      Resources the person chose.
+	 * @return array<string, int> Planning pass by resource, in the order of the deployment.
+	 * @throws \InvalidArgumentException When nothing or something not in the checkpoint was chosen.
+	 */
+	private function chosen( SyncContext $context, Job $deployment, array $uuids ): array {
+		$chosen   = array_fill_keys( array_map( 'strval', $uuids ), true );
+		$adapters = $context->destination()->adapters();
+		$files    = $adapters->get( 'file' );
+		$order    = array();
+		$packages = array();
+		$in       = array();
+		$owners   = array();
+		foreach ( $this->deployment_items( $deployment ) as $item ) {
+			$entry = CheckpointEntry::of( $item );
+			if ( null === $entry ) {
+				continue;
+			}
+			$uuid           = $entry->uuid();
+			$order[ $uuid ] = self::pass_of( $entry, $adapters );
+			if ( null !== $entry->follows_owner() ) {
+				$owners[ $uuid ] = $entry->follows_owner();
+			}
+			if ( ! $files instanceof \StageBridge\Files\FileAdapter || 'file' !== $entry->type() || self::REOPEN === $entry->action() ) {
+				continue;
+			}
+			$key  = $entry->destination_key();
+			$path = null === $key ? null : $files->path_of( $key );
+			if ( null === $path ) {
+				continue;
+			}
+			$package = \StageBridge\Files\Packages::of( $path );
+			if ( in_array( \StageBridge\Files\Packages::kind( $package ), array( 'plugin', 'theme' ), true ) ) {
+				// Undo puts back a whole plugin or theme or none of it.
+				$in[ $package ][] = $uuid;
+				if ( isset( $chosen[ $uuid ] ) ) {
+					$packages[ $package ] = true;
+				}
+			}
+		}
+		foreach ( array_keys( $packages ) as $package ) {
+			foreach ( $in[ $package ] as $uuid ) {
+				$chosen[ $uuid ] = true;
+			}
+		}
+		// An overlay removed with its owner comes back only with its owner, and the owner brings it back.
+		foreach ( $owners as $overlay => $owner ) {
+			if ( isset( $chosen[ $overlay ] ) || isset( $chosen[ $owner ] ) ) {
+				$chosen[ $overlay ] = true;
+				$chosen[ $owner ]   = true;
+			}
+		}
+		$out = array();
+		foreach ( $order as $uuid => $pass ) {
+			if ( isset( $chosen[ $uuid ] ) ) {
+				$out[ (string) $uuid ] = $pass;
+			}
+		}
+		if ( array() === $out || count( $out ) !== count( $chosen ) ) {
+			throw new \InvalidArgumentException( 'Choose resources from the checkpoint of this deployment.' );
+		}
+		return $out;
+	}
+
+	/**
+	 * Whether the undo leaves a resource because a product that stays uses it. An undo created before this was
+	 * recorded keeps none.
+	 *
+	 * @param Job    $job  Undo job.
+	 * @param string $uuid Resource.
+	 */
+	private function stays( Job $job, string $uuid ): bool {
+		if ( null === $this->kept || $this->kept['job'] !== $job->id ) {
+			$this->kept = array(
+				'job'   => $job->id,
+				'uuids' => array_fill_keys( array_map( 'strval', (array) ( $job->scope['kept'] ?? array() ) ), true ),
+			);
+		}
+		return isset( $this->kept['uuids'][ $uuid ] );
+	}
+
+	/**
+	 * Every item of a deployment in run order, a page at a time where the store can.
+	 *
+	 * @param Job $deployment Deployment.
+	 * @return iterable<JobItem>
+	 */
+	private function deployment_items( Job $deployment ): iterable {
+		return $this->jobs instanceof IteratesItems ? $this->jobs->each_item( $deployment->id ) : $this->jobs->items( $deployment->id, array( ItemStatus::COMMITTED ) );
+	}
+
+	/**
+	 * The deployment's items from a position, forward in run order or backward by seq.
+	 *
+	 * @param int      $deployment_id Deployment.
+	 * @param int      $seq           Seq of the last item handled.
+	 * @param int      $id            ID of the last item handled.
+	 * @param bool     $backward      Later items first.
+	 * @param string[] $uuids         Only items of these resources, all when empty.
+	 * @return \Iterator<int, JobItem>
+	 */
+	private function walk( int $deployment_id, int $seq, int $id, bool $backward, array $uuids = array() ): \Iterator {
+		if ( $this->jobs instanceof IteratesItems ) {
+			return $this->jobs->each_from( $deployment_id, $seq, $id, $backward, self::PLAN_PAGE, $uuids );
+		}
+		$only  = array_fill_keys( $uuids, true );
+		$items = array();
+		foreach ( $this->jobs->items( $deployment_id ) as $item ) {
+			if ( array() !== $only && ! isset( $only[ $item->uuid ] ) ) {
+				continue;
+			}
+			if ( $backward ? ( $item->seq < $seq || ( $item->seq === $seq && $item->id > $id ) ) : ( $item->seq > $seq || ( $item->seq === $seq && $item->id > $id ) ) ) {
+				$items[] = $item;
+			}
+		}
+		if ( $backward ) {
+			usort(
+				$items,
+				static function ( JobItem $a, JobItem $b ): int {
+					return array( $b->seq, $a->id ) <=> array( $a->seq, $b->id );
+				}
+			);
+		}
+		return new \ArrayIterator( $items );
+	}
+
+	/**
+	 * The next deployment items of one planning pass, each with its checkpoint entry when it belongs to the
+	 * pass and was chosen, and the status of its undo item when an earlier request planned it.
+	 *
+	 * @param \Iterator                                     $walk     Deployment items from the cursor.
+	 * @phpstan-param \Iterator<int, JobItem>      $walk
+	 * @param array<string, int>                            $chosen   Chosen resources with their pass, -1 when not stored.
+	 * @param int                                           $pass     0 restores, 1 overlays, 2 resources restored last, 3 removals, 4 what describes others.
+	 * @param \StageBridge\Kernel\Resources\AdapterRegistry $adapters Destination adapters.
+	 * @param int                                           $job_id   Undo job.
+	 * @return list<array{item: JobItem, entry: CheckpointEntry|null, status: string|null}>
+	 */
+	private function next_page( \Iterator $walk, array $chosen, int $pass, \StageBridge\Kernel\Resources\AdapterRegistry $adapters, int $job_id ): array {
+		$page  = array();
+		$uuids = array();
+		$read  = 0;
+		while ( $read < self::PLAN_PAGE && $walk->valid() ) {
+			++$read;
+			$item  = $walk->current();
+			$entry = CheckpointEntry::of( $item );
+			if ( null !== $entry && ( ! isset( $chosen[ $entry->uuid() ] ) || ( $chosen[ $entry->uuid() ] < 0 ? self::pass_of( $entry, $adapters ) : $chosen[ $entry->uuid() ] ) !== $pass ) ) {
+				$entry = null;
+			}
+			if ( null !== $entry ) {
+				$uuids[] = $entry->uuid();
+			}
+			$page[] = array(
+				'item'   => $item,
+				'entry'  => $entry,
+				'status' => null,
+			);
+			$walk->next();
+		}
+		if ( array() === $uuids ) {
+			return $page;
+		}
+		// Keep completed comparisons across requests, including a retry after an interrupted save.
+		$known = $this->statuses( $job_id, $uuids );
+		foreach ( $page as $index => $row ) {
+			if ( null !== $row['entry'] ) {
+				$page[ $index ]['status'] = $known[ $row['entry']->uuid() ] ?? null;
+			}
+		}
+		return $page;
+	}
+
+	/**
+	 * Status of the undo items already planned for some resources.
+	 *
+	 * @param int      $job_id Undo job.
+	 * @param string[] $uuids  Resources.
+	 * @return array<string, string>
+	 */
+	private function statuses( int $job_id, array $uuids ): array {
+		if ( $this->jobs instanceof IteratesItems ) {
+			return $this->jobs->statuses_of( $job_id, $uuids );
+		}
+		$out = array();
+		foreach ( $uuids as $uuid ) {
+			$found = $this->jobs->find_item( $job_id, $uuid );
+			if ( null !== $found ) {
+				$out[ $uuid ] = $found->status;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * The chosen resources with the pass each was given when the undo was created. An undo created before
+	 * passes were stored has -1 for each, and its passes are read from the adapters as before.
+	 *
+	 * @param Job $job Undo job.
+	 * @return array<string, int>
+	 */
+	private static function passes( Job $job ): array {
+		$uuids  = array_map( 'strval', (array) ( $job->scope['uuids'] ?? array() ) );
+		$passes = (string) ( $job->scope['passes'] ?? '' );
+		$fixed  = strlen( $passes ) === count( $uuids ) && 1 === preg_match( '/^[0-4]*$/', $passes );
+		$out    = array();
+		foreach ( $uuids as $index => $uuid ) {
+			$out[ $uuid ] = $fixed ? (int) $passes[ $index ] : -1;
+		}
+		return $out;
+	}
+
+	/**
+	 * Which planning pass an entry belongs to: 0 restores, 1 overlays after their owners, 2 resources that
+	 * depend on others, 3 removals of created resources, 4 what describes others (DescribesOthers).
+	 *
+	 * @param CheckpointEntry                               $entry    Entry.
+	 * @param \StageBridge\Kernel\Resources\AdapterRegistry $adapters Destination adapters.
+	 */
+	private static function pass_of( CheckpointEntry $entry, \StageBridge\Kernel\Resources\AdapterRegistry $adapters ): int {
+		if ( self::REMOVE === $entry->action() ) {
+			return 3;
+		}
+		$adapter = $adapters->get( $entry->type() );
+		if ( null !== $entry->deployed_fingerprint() && $adapter instanceof \StageBridge\Kernel\Contracts\DescribesOthers ) {
+			// After everything it describes, which is still read as it was deployed until then.
+			return 4;
+		}
+		if ( $adapter instanceof RestoredLast ) {
+			return 2;
+		}
+		if ( null !== $entry->follows_owner() || $adapter instanceof \StageBridge\Kernel\Contracts\OverlayAdapter ) {
+			return 1;
+		}
+		return 0;
+	}
+
+	/**
+	 * Where planning stopped, or the start.
+	 *
+	 * @param Job $job Undo job.
+	 * @return array{pass: int, seq: int, id: int, n: int}
+	 */
+	private static function cursor( Job $job ): array {
+		$saved = $job->metrics[ self::PLAN_CURSOR ] ?? null;
+		if ( ! is_array( $saved ) ) {
+			return array(
+				'pass' => 0,
+				'seq'  => -1,
+				'id'   => 0,
+				'n'    => 0,
+			);
+		}
+		return array(
+			'pass' => max( 0, min( 5, (int) ( $saved['pass'] ?? 0 ) ) ),
+			'seq'  => (int) ( $saved['seq'] ?? -1 ),
+			'id'   => (int) ( $saved['id'] ?? 0 ),
+			'n'    => max( 0, (int) ( $saved['n'] ?? 0 ) ),
+		);
+	}
+
+	/**
+	 * The start of the pass after the cursor's: forward from the first item, or backward from the last for removals.
+	 *
+	 * @param array{pass: int, seq: int, id: int, n: int} $cursor Cursor at the end of a pass.
+	 * @return array{pass: int, seq: int, id: int, n: int}
+	 */
+	private static function next_pass( array $cursor ): array {
+		$pass = $cursor['pass'] + 1;
+		return array(
+			'pass' => $pass,
+			'seq'  => 3 === $pass ? PHP_INT_MAX : -1,
+			'id'   => 0,
+			'n'    => $cursor['n'],
+		);
+	}
+
+	/**
+	 * Keep where planning stopped and what it counted, so the next request goes on from there.
+	 *
+	 * @param Job                                         $job      Undo job.
+	 * @param array{pass: int, seq: int, id: int, n: int} $cursor   Position after the last item handled.
+	 * @param array<string, int>                          $planned  Counts by status so far.
+	 * @param array<string, mixed>                        $planning What progress shows.
+	 */
+	private function pause( Job $job, array $cursor, array $planned, array $planning ): Job {
+		$job->metrics['planning']          = $planning;
+		$job->metrics['planned']           = $planned;
+		$job->metrics[ self::PLAN_CURSOR ] = $cursor;
+		if ( ! $this->jobs->save_if_status( $job, JobStatus::PLANNING ) ) {
+			return $this->job( $job->id );
+		}
 		return $job;
 	}
 
@@ -391,15 +730,44 @@ final class Rollback {
 	/**
 	 * Cancel a rollback that has not been approved. Nothing was changed.
 	 *
-	 * @param int    $job_id Rollback job ID.
-	 * @param string $reason Optional translated cancellation reason.
-	 * @throws \LogicException When approved already or another request holds the lease.
+	 * When a person cancels an undo that is still comparing ($wait_for_lease false), it is cancelled without
+	 * its lease, as SyncKernel::cancel() cancels a check: every planning request holds the lease for its whole
+	 * budget and the browser sends the next one at once, and planning saves only while the undo is still in
+	 * planning, so it stops by itself. An undo in review always waits for the lease, so a planning request
+	 * that is just finishing is not overtaken.
+	 *
+	 * What StageBridge cancels by itself waits for the lease in planning too: clean up of expired undos
+	 * removes the kept copies next, and a change that starts must not run beside a comparison.
+	 *
+	 * @param int    $job_id         Rollback job ID.
+	 * @param string $reason         Optional translated cancellation reason.
+	 * @param bool   $wait_for_lease Whether an undo in planning also waits for the lease. False only for a person's cancel.
+	 * @throws \LogicException When approved or finished already (CANCEL_APPROVED, CANCEL_FINISHED), or another
+	 *                         request holds the lease (CANCEL_BUSY).
 	 */
-	public function cancel( int $job_id, string $reason = '' ): Job {
+	public function cancel( int $job_id, string $reason = '', bool $wait_for_lease = true ): Job {
+		for ( $attempt = 0; ! $wait_for_lease && $attempt < 2; $attempt++ ) {
+			$job = $this->job( $job_id );
+			if ( JobStatus::PLANNING !== $job->status ) {
+				break;
+			}
+			$cancelled = $this->cancelled( $job, $reason );
+			if ( null !== $cancelled ) {
+				return $cancelled;
+			}
+			// Planning finished in between: the undo waits for review now.
+		}
+		$job = $this->job( $job_id );
+		if ( JobStatus::CANCELLED === $job->status ) {
+			return $job;
+		}
+		if ( JobStatus::PLANNING !== $job->status && JobStatus::REVIEW !== $job->status ) {
+			self::refuse_cancel( $job );
+		}
 		$lease = 'job:' . $job_id;
 		$owner = Uuid::v4();
 		if ( ! $this->leases->acquire( $lease, $owner, \StageBridge\Kernel\SyncKernel::JOB_LEASE_TTL, $job_id ) ) {
-			throw new \LogicException( 'Another request is running this rollback.' );
+			throw new \LogicException( 'Another request is running this rollback.', self::CANCEL_BUSY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 		try {
 			$job = $this->job( $job_id );
@@ -407,20 +775,50 @@ final class Rollback {
 				return $job;
 			}
 			if ( JobStatus::PLANNING !== $job->status && JobStatus::REVIEW !== $job->status ) {
-				throw new \LogicException( 'Only a rollback in review can be cancelled.' );
+				self::refuse_cancel( $job );
 			}
-			$status           = $job->status;
-			$job->status      = JobStatus::CANCELLED;
-			$job->phase       = 'done';
-			$job->finished_at = $this->now();
-			$job->error       = $reason;
-			if ( ! $this->jobs->save_if_status( $job, $status ) ) {
-				return $this->job( $job_id );
+			$cancelled = $this->cancelled( $job, $reason );
+			if ( null !== $cancelled ) {
+				return $cancelled;
+			}
+			// Approved or cancelled by another request in between.
+			$job = $this->job( $job_id );
+			if ( JobStatus::CANCELLED !== $job->status ) {
+				self::refuse_cancel( $job );
 			}
 			return $job;
 		} finally {
 			$this->leases->release( $lease, $owner );
 		}
+	}
+
+	/**
+	 * Mark an undo cancelled if its status is still the one read.
+	 *
+	 * @param Job    $job    Undo in planning or review.
+	 * @param string $reason Cancellation reason.
+	 * @return Job|null The cancelled undo, or null when its status moved first.
+	 */
+	private function cancelled( Job $job, string $reason ): ?Job {
+		$status           = $job->status;
+		$job->status      = JobStatus::CANCELLED;
+		$job->phase       = 'done';
+		$job->finished_at = $this->now();
+		$job->error       = $reason;
+		return $this->jobs->save_if_status( $job, $status ) ? $job : null;
+	}
+
+	/**
+	 * Refuse to cancel an undo that was approved or has finished.
+	 *
+	 * @param Job $job Undo.
+	 * @throws \LogicException Always.
+	 */
+	private static function refuse_cancel( Job $job ): void {
+		if ( JobStatus::READY === $job->status || JobStatus::RUNNING === $job->status ) {
+			throw new \LogicException( 'An approved rollback cannot be cancelled.', self::CANCEL_APPROVED ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+		}
+		throw new \LogicException( 'A finished rollback cannot be cancelled.', self::CANCEL_FINISHED ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 	}
 
 	/**
@@ -511,6 +909,9 @@ final class Rollback {
 				++$processed;
 				$job->cursor = array( 'seq' => $next[0]->seq );
 				if ( Executor::PAUSED === $outcome ) {
+					// How far it got, also for an item still pending whose late change check hashes a large file:
+					// each chunk moves the job, so a background run of it is progress (JobStepper::signature()).
+					$job->cursor['progress'] = $next[0]->result['progress'] ?? null;
 					break;
 				}
 			}
@@ -571,6 +972,50 @@ final class Rollback {
 			return null;
 		}
 		return $fingerprint;
+	}
+
+	/**
+	 * Plan one resource. One that no longer reads as it was deployed may have been deployed by an earlier
+	 * version, whose fingerprints are of an older form of the content (OlderForm): it is read in that form too,
+	 * and when that settles it, undone in that form.
+	 *
+	 * @param SyncContext     $context    Context.
+	 * @param Job             $deployment Deployment.
+	 * @param Job             $job        Rollback job.
+	 * @param CheckpointEntry $entry      Checkpoint entry.
+	 * @param int             $seq        Order.
+	 */
+	private function plan_in_form( SyncContext $context, Job $deployment, Job $job, CheckpointEntry $entry, int $seq ): JobItem {
+		$item = $this->plan_item( $context, $deployment, $job, $entry, $seq );
+		if ( ItemStatus::CONFLICT !== $item->status || ConflictType::CHANGED_AFTER_DEPLOYMENT !== $item->conflict_type || null === $item->plan_string( 'current_fingerprint' ) ) {
+			return $item;
+		}
+		$older = OlderForm::run(
+			function () use ( $context, $deployment, $job, $entry, $seq ): JobItem {
+				return $this->plan_item( $context, $deployment, $job, $entry, $seq );
+			}
+		);
+		if ( ItemStatus::CONFLICT === $older->status ) {
+			return $item;
+		}
+		$older->plan['older_form'] = true;
+		return $older;
+	}
+
+	/**
+	 * Whether a resource holds what the checkpoint of an earlier version holds, read in that version's form.
+	 *
+	 * @param \StageBridge\Kernel\Contracts\ResourceAdapter $adapter Adapter.
+	 * @param string                                        $key     Local key.
+	 * @param string[]|null                                 $fields  Selected fields, null for the whole resource.
+	 * @param string|null                                   $target  Fingerprint of the checkpoint.
+	 */
+	private static function restored_in_older_form( \StageBridge\Kernel\Contracts\ResourceAdapter $adapter, string $key, ?array $fields, ?string $target ): bool {
+		return null !== $target && OlderForm::run(
+			static function () use ( $adapter, $key, $fields ): ?string {
+				return null === $fields ? $adapter->fingerprint( $key ) : Fingerprint::of( FieldSelection::values( $adapter->export( $key ), $fields ) );
+			}
+		) === $target;
 	}
 
 	/**
@@ -699,6 +1144,19 @@ final class Rollback {
 		if ( '' !== $conflict ) {
 			$status = ItemStatus::CONFLICT;
 		}
+		// Undo of a resource the deployment created removes it. Comments people left on it here since are this
+		// site's own and go with it once the trash is emptied, so Undo asks first, as a pull does before such a
+		// removal (Daniel, 2026-12-21). Recorded on every such removal, so one that arrives after the review stops it.
+		$comments       = null;
+		$comments_alone = false;
+		if ( self::REMOVE === $entry->action() && null !== $key && null !== $current && ! $trashed && $adapter instanceof \StageBridge\Kernel\Contracts\HoldsVisitorComments ) {
+			$comments = $adapter->visitor_comments( $key );
+			if ( $comments['count'] > 0 && '' === $conflict && ItemStatus::PENDING === $status ) {
+				$conflict       = ConflictType::CHANGED_AFTER_DEPLOYMENT;
+				$status         = ItemStatus::CONFLICT;
+				$comments_alone = true;
+			}
+		}
 
 		$item = new JobItem(
 			$job->id,
@@ -733,8 +1191,20 @@ final class Rollback {
 		if ( $entry->link_moved() ) {
 			$item->plan['link_moved'] = true;
 		}
+		if ( null !== $comments ) {
+			$item->plan['visitor_comments'] = $comments['count'];
+			$item->plan['newest_comment']   = $comments['newest'];
+			if ( $comments_alone ) {
+				// Asked because of the comments alone (HistoryScreen words it so).
+				$item->plan['comments_conflict'] = true;
+			}
+		}
 		if ( $entry->removed() ) {
 			$item->plan['removed'] = true;
+		}
+		if ( null !== $key && null !== $current && KeptByUndo::brought( $entry ) && $this->stays( $job, $entry->uuid() ) ) {
+			PluginRequirements::block( $item, KeptByUndo::note() );
+			return $item;
 		}
 		if ( self::REMOVE === $entry->action() && null !== $key && null !== $current && $adapter instanceof \StageBridge\Kernel\Contracts\ResourceGuard ) {
 			$requirement = $adapter->resource_requirement( $key, true );
@@ -844,7 +1314,10 @@ final class Rollback {
 					$context,
 					$item->type,
 					function () use ( $job, $item, $context ): void {
-						$this->restore( $job, $item, $context );
+						$restore = function () use ( $job, $item, $context ): void {
+							$this->restore( $job, $item, $context );
+						};
+						empty( $item->plan['older_form'] ) ? $restore() : OlderForm::run( $restore );
 					}
 				);
 			} catch ( IncompleteWork $e ) {
@@ -941,6 +1414,10 @@ final class Rollback {
 		// Already restored, by an earlier attempt or by hand. An earlier attempt may have linked it through the group the destination keeps (KeptLinks).
 		$kept_target = is_array( $item->result['kept_links'] ?? null ) && is_string( $item->result['kept_target'] ?? null ) ? $item->result['kept_target'] : null;
 		$link_target = is_string( $item->result['link_target'] ?? null ) ? $item->result['link_target'] : null;
+		if ( null !== $key && null !== $current && null !== $target && ! $removed && null === $item->plan_string( 'current_fingerprint' ) && ItemStatus::APPLYING === $item->status && self::restored_in_older_form( $adapter, $key, $fields, $target ) ) {
+			// An earlier attempt put back a copy an earlier version made.
+			$current = $target;
+		}
 		if ( $current === $target || ( null !== $kept_target && $current === $kept_target ) || ( null !== $link_target && $current === $link_target ) ) {
 			if ( null !== $fields && null !== $key && $adapter instanceof SelectedFields && ! $adapter->verify_fields( $key, FieldSelection::values( $adapter->export( $key ), $fields ), $fields ) ) {
 				$this->fail( $item, Executor::ERROR_VERIFICATION, 'Selected recovery fields did not verify.' );
@@ -988,6 +1465,26 @@ final class Rollback {
 			);
 			$this->jobs->save_item( $item );
 			return;
+		}
+
+		if ( null === $target && null !== $key && null !== $current && isset( $item->plan['newest_comment'] ) && $adapter instanceof \StageBridge\Kernel\Contracts\HoldsVisitorComments ) {
+			// A comment arrived, or an older one was approved, after the review: the person agreed to remove the
+			// post without it (Daniel, 2026-12-21).
+			$comments = $adapter->visitor_comments( $key );
+			if ( $comments['newest'] > (int) $item->plan['newest_comment'] || $comments['count'] > (int) ( $item->plan['visitor_comments'] ?? 0 ) ) {
+				$item->status                    = ItemStatus::CONFLICT;
+				$item->conflict_type             = ConflictType::DESTINATION_CHANGED_AFTER_REVIEW;
+				$item->conflict_data             = array(
+					'late'     => true,
+					'expected' => $item->plan_string( 'current_fingerprint' ),
+					'found'    => $current,
+				);
+				$item->plan['visitor_comments']  = $comments['count'];
+				$item->plan['newest_comment']    = $comments['newest'];
+				$item->plan['comments_conflict'] = true;
+				$this->jobs->save_item( $item );
+				return;
+			}
 		}
 
 		// Read and verify the checkpoint, and any field recovery material, before anything changes.
@@ -1084,7 +1581,11 @@ final class Rollback {
 				$item->result['link_target'] = $target;
 				$this->jobs->save_item( $item );
 			}
-			$kept = null === $key || null === $current ? null : KeptLinks::prepare( $adapter, $key, $payload );
+			// Also for one in the trash here: what its adapter keeps of it is there too. Reviewed as the deployment left it,
+			// a field the copy has no value for is one the deployment gave it, so this Undo takes it back. Read from the
+			// review: another member undone before it can have moved its link since.
+			$deployed = null !== $current && $item->plan_string( 'current_fingerprint' ) === $item->plan_string( 'deployed_fingerprint' );
+			$kept     = null === $key ? null : KeptLinks::prepare( $adapter, $key, $payload, ! $deployed );
 			if ( null !== $kept ) {
 				// Put back as it is, it would take the resource out of the group it holds together here (KeptLinks).
 				$payload = $kept['payload'];
@@ -1103,6 +1604,10 @@ final class Rollback {
 			$written = KeptRemoved::fingerprint_at( $adapter, $key );
 		} else {
 			$written = null !== $fields ? Fingerprint::of( FieldSelection::values( $adapter->export( $key ), $fields ) ) : $adapter->fingerprint( $key );
+		}
+		if ( ! $removed && $written !== $target && self::restored_in_older_form( $adapter, $key, $fields, $target ) ) {
+			// A copy an earlier version made of what it removed: what was put back is what it holds.
+			$written = $target;
 		}
 		if ( $written !== $target || ( null !== $fields && $adapter instanceof SelectedFields && ! $adapter->verify_fields( $key, FieldSelection::values( $payload, $fields ), $fields ) ) ) {
 			$this->fail( $item, Executor::ERROR_VERIFICATION, sprintf( 'Expected %1$s, found %2$s.', (string) $target, (string) $written ) );
@@ -1232,16 +1737,21 @@ final class Rollback {
 			return true;
 		}
 		$count = 0;
-		$items = $this->jobs->items( $job->id, array( ItemStatus::COMMITTED ) );
-		usort(
-			$items,
-			static function ( JobItem $a, JobItem $b ): int {
-				return $a->seq <=> $b->seq;
-			}
-		);
+		if ( $this->jobs instanceof IteratesItems ) {
+			// In run order a page at a time: a large undo never holds all its items for this.
+			$items = $this->jobs->each_item( $job->id );
+		} else {
+			$items = $this->jobs->items( $job->id, array( ItemStatus::COMMITTED ) );
+			usort(
+				$items,
+				static function ( JobItem $a, JobItem $b ): int {
+					return $a->seq <=> $b->seq;
+				}
+			);
+		}
 		foreach ( $items as $item ) {
 			$key = $item->result['undone_key'] ?? null;
-			if ( $item->seq <= $done || ! is_string( $key ) || '' === $key ) {
+			if ( ItemStatus::COMMITTED !== $item->status || $item->seq <= $done || ! is_string( $key ) || '' === $key ) {
 				continue;
 			}
 			if ( $count > 0 && ! $more( $count ) ) {
@@ -1388,16 +1898,6 @@ final class Rollback {
 				return Action::ADOPT;
 		}
 		return Action::UPDATE;
-	}
-
-	/**
-	 * Sort: later deployment items first.
-	 *
-	 * @param CheckpointEntry $a First.
-	 * @param CheckpointEntry $b Second.
-	 */
-	private static function later_first( CheckpointEntry $a, CheckpointEntry $b ): int {
-		return $b->seq() <=> $a->seq();
 	}
 
 	/**

@@ -29,6 +29,7 @@ use StageBridge\Kernel\Contracts\PagesBaseline;
 use StageBridge\Kernel\Contracts\PagesDiscovery;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Contracts\WeighsDiscoveryKeys;
+use StageBridge\WordPress\OlderForm;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobItem;
@@ -652,6 +653,7 @@ final class Planner {
 		}
 
 		$this->follow_parents( $context, $types, $items );
+		$this->check_new_names( $context, $types, $items );
 		$this->check_offers( $context, $items );
 		$ordered = $this->follow_owners( $context, array_merge( array(), ...array_values( $writes ), ...array_reverse( array_values( $deletes ) ) ) );
 		// A group member's relinking is one choice with the removal or bring back it depends on, and runs after it.
@@ -721,6 +723,103 @@ final class Planner {
 				$this->hold_children( $context, (string) $parent_type, (string) $parent_uuid, $parents[ $parent_uuid ] ?? null, $kids, $items );
 			}
 		}
+	}
+
+	/**
+	 * Ask before creating a resource whose name another one on the destination only has (HasNaturalKey).
+	 *
+	 * Both were made by hand, one on each site, so creating it would add a second one: a second copy of a
+	 * PHP snippet can stop a site. It becomes a conflict that names the other one, as a menu does
+	 * (hold_children()), and is never offered as a create. One whose namesake this job removes waits for the
+	 * next check, because a person can untick the removal or it can fail. One gone on the destination and
+	 * changed on the source is not offered from the source either while another one has its name.
+	 * Types that hold children are asked there.
+	 * Reads the destination only for creates of those types.
+	 *
+	 * @param SyncContext $context Sites.
+	 * @param string[]    $types   Types in registration order.
+	 * @param JobItem[]   $items   Every item, with plan data for the types with a natural key.
+	 */
+	private function check_new_names( SyncContext $context, array $types, array $items ): void {
+		$parents = ParentFollowers::links( $context, $types );
+		foreach ( $items as $item ) {
+			$creates = Action::CREATE === $item->action && ItemStatus::PENDING === $item->status;
+			if ( ( ! $creates && ItemStatus::CONFLICT !== $item->status ) || in_array( $item->type, $parents, true ) || null === $item->plan_string( 'source_key' )
+				|| null !== $item->plan_string( 'destination_fingerprint' ) || null === ParentFollowers::natural( $context, $item->type ) ) {
+				continue;
+			}
+			if ( ! $creates ) {
+				// One this job removes counts too: a person can untick the removal.
+				list( $twin, $removed ) = $this->twin( $context, $item, $items );
+				$twin                   = $twin ?? $removed;
+				if ( null !== $twin ) {
+					self::name_twin( $item, $twin, null !== $removed );
+				}
+				continue;
+			}
+			if ( self::held_alike( $item, $items ) ) {
+				// Made by hand on both sites, and alike: there is nothing to copy and nothing to ask until one changes.
+				$item->action         = Action::SKIP;
+				$item->status         = ItemStatus::SKIPPED;
+				$item->plan['reason'] = \StageBridge\Kernel\Compare\Reason::CONVERGED;
+				continue;
+			}
+			list( $twin, $removed ) = $this->twin( $context, $item, $items );
+			if ( null === $twin ) {
+				if ( null !== $removed ) {
+					PluginRequirements::block(
+						$item,
+						sprintf(
+							/* translators: %s: title of the item this job removes. */
+							__( 'Added at the next check. The other one named %s is removed first, so there are never two of them.', 'stagebridge' ),
+							$removed
+						)
+					);
+					$item->plan['waits_for_removal'] = $removed;
+				}
+				continue;
+			}
+			$item->action        = Action::CONFLICT;
+			$item->status        = ItemStatus::CONFLICT;
+			$item->conflict_type = ConflictType::UNKNOWN_CHANGED_ON_BOTH;
+			$item->plan['twin']  = $twin;
+			$item->conflict_data = array(
+				'fields' => array(),
+				'twin'   => $twin,
+			);
+		}
+	}
+
+	/**
+	 * Note on a conflict which other resource on the destination has its name, so "use the source" is not offered.
+	 *
+	 * @param JobItem $item    Conflict.
+	 * @param string  $twin    Its title.
+	 * @param bool    $removed Whether this job removes the other one.
+	 */
+	private static function name_twin( JobItem $item, string $twin, bool $removed ): void {
+		$item->plan['twin']          = $twin;
+		$item->conflict_data['twin'] = $twin;
+		if ( $removed ) {
+			$item->plan['twin_removed'] = true;
+		}
+	}
+
+	/**
+	 * Whether the destination only has a resource with exactly the content an item would create.
+	 *
+	 * @param JobItem   $item  Create.
+	 * @param JobItem[] $items Every item.
+	 */
+	private static function held_alike( JobItem $item, array $items ): bool {
+		$fingerprint = $item->plan_string( 'source_fingerprint' );
+		foreach ( $items as $other ) {
+			if ( null !== $fingerprint && $item->type === $other->type && $item->uuid !== $other->uuid && Action::DELETE !== $other->action
+				&& null === $other->plan_string( 'source_key' ) && $fingerprint === $other->plan_string( 'destination_fingerprint' ) ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -854,9 +953,11 @@ final class Planner {
 				$parent_item->conflict_type = ConflictType::UNKNOWN_CHANGED_ON_BOTH;
 				$parent_item->conflict_data = array( 'fields' => array() );
 			}
+			// "Use the source" would write it before the other one is removed, so it is not offered either (check_new_names()).
+			$waits = null === $twin && ! $creates ? $removed : null;
+			$twin  = $twin ?? $waits;
 			if ( null !== $twin ) {
-				$parent_item->plan['twin']          = $twin;
-				$parent_item->conflict_data['twin'] = $twin;
+				self::name_twin( $parent_item, $twin, null !== $waits );
 			} else {
 				unset( $parent_item->plan['twin'], $parent_item->conflict_data['twin'] );
 			}
@@ -1314,15 +1415,21 @@ final class Planner {
 			|| ! $context->advances_baseline() || $context->replaces_folders() ) {
 			return null;
 		}
+		$off = false;
 		foreach ( array( $source_adapter, $destination_adapter ) as $adapter ) {
 			if ( $adapter instanceof SourceActivity && ! $adapter->source_active() ) {
-				return null;
+				$off = true;
 			}
 		}
-		$work = function () use ( $context, $type, $source_adapter, $destination_adapter, $keep_identities ): bool {
+		if ( $off && ( ! $source_adapter instanceof Contracts\PairsWhileOff || ! $source_adapter->pairs_while_off() ) ) {
+			return null;
+		}
+		$work    = function () use ( $context, $type, $source_adapter, $destination_adapter, $keep_identities ): bool {
 			return $this->pair_identities( $context, $type, $source_adapter, $destination_adapter, $keep_identities );
 		};
-		return null === $this->adoption_guard ? $work() : (bool) ( $this->adoption_guard )( $job, $type, $work );
+		$adopted = null === $this->adoption_guard ? $work() : (bool) ( $this->adoption_guard )( $job, $type, $work );
+		// Off on a site, only the identities are matched (PairsWhileOff): the type waits as before.
+		return $off ? null : $adopted;
 	}
 
 	/**
@@ -2606,6 +2713,10 @@ final class Planner {
 				$entry = BaselineEntry::active( $uuid, $type, $fingerprint, array_merge( $fields, array_diff_key( $entry->stored_fields(), $entry->fields() ) ), $entry->job_id() );
 			}
 
+			if ( ! $converged && null !== $entry && ! $entry->is_tombstoned() ) {
+				$entry = self::in_todays_form( $entry, array( array( $source_adapter, $source_state ), array( $destination_adapter, $destination_state ) ) );
+			}
+
 			$selection = null;
 			if ( $source_adapter instanceof SelectedFields && $destination_adapter instanceof SelectedFields && null !== $source_state ) {
 				$since             = null === $entry ? 0 : ( $this->times[ $uuid ]['*'] ?? 0 );
@@ -2697,6 +2808,19 @@ final class Planner {
 					: self::after_restore( $decision, $source_state, $destination_state );
 			}
 
+			// A post deleted on staging that visitors commented on live: removing it removes their comments once
+			// the trash is emptied, and staging never had them. Live counts as changed, so it is a choice in the
+			// review, never a removal to tick with the rest (Daniel, 2026-12-21). Recorded on every removal, so a
+			// comment that arrives after the review stops it (Executor::delete()).
+			$comments = null;
+			if ( null !== $destination_state && $destination_adapter instanceof \StageBridge\Kernel\Contracts\HoldsVisitorComments
+				&& ( Action::DELETE === $decision->action() || ( $decision->is_conflict() && ConflictType::DELETE_VS_MODIFY === $decision->conflict_type() ) ) ) {
+				$comments = $destination_adapter->visitor_comments( $destination_state->local_key() );
+				if ( $comments['count'] > 0 && Action::DELETE === $decision->action() && \StageBridge\Kernel\Compare\Reason::CONFIRMED_DELETION === $decision->reason() ) {
+					$decision = \StageBridge\Kernel\Compare\Decision::conflict( ConflictType::DELETE_VS_MODIFY );
+				}
+			}
+
 			$learned = false;
 			if ( Action::NONE === $decision->action() ) {
 				if ( ! empty( $selection['blocked_fields'] ) ) {
@@ -2754,6 +2878,10 @@ final class Planner {
 				)
 			);
 
+			if ( null !== $comments ) {
+				$item->plan['visitor_comments'] = $comments['count'];
+				$item->plan['newest_comment']   = $comments['newest'];
+			}
 			if ( array() !== $held ) {
 				$item->plan['held_fields'] = $held;
 			}
@@ -2792,6 +2920,10 @@ final class Planner {
 				$item->plan['baseline_fingerprint'] = $aside[ $uuid ]->fingerprint();
 				$item->plan['baseline_state']       = $aside[ $uuid ]->state();
 				$item->plan['baseline_job_id']      = $aside[ $uuid ]->job_id();
+			}
+
+			if ( isset( $destination[ $uuid ] ) && $destination_adapter instanceof Contracts\ReadsAsStored && Action::SKIP !== $item->action ) {
+				$item->plan['destination_stored'] = $destination_adapter->stored_state( $destination[ $uuid ]->local_key() );
 			}
 
 			if ( null !== $selection ) {
@@ -3115,6 +3247,54 @@ final class Planner {
 		ksort( $fields, SORT_STRING );
 		ksort( $base, SORT_STRING );
 		return array( $fields === $base ? new SideState( $state->local_key(), $entry->fingerprint() ) : $state, $fields );
+	}
+
+	/**
+	 * A baseline an earlier version recorded, with today's fingerprints of what a site still holds as it was then
+	 * (OlderForm). Otherwise a page with a form that a person edited on one site only looked edited on both.
+	 *
+	 * Read only when neither site reads as the baseline, which is seldom so. A part the baseline knows nothing
+	 * of, such as the dates of an event, stays unknown to it: where the sites differ in it, a person is asked.
+	 *
+	 * @param BaselineEntry                                      $entry Baseline.
+	 * @param list<array{0: ResourceAdapter, 1: SideState|null}> $sides Adapter and state of each site.
+	 */
+	private static function in_todays_form( BaselineEntry $entry, array $sides ): BaselineEntry {
+		foreach ( $sides as list( $adapter, $state ) ) {
+			if ( $adapter instanceof BucketedAdapter || ( null !== $state && $state->fingerprint() === $entry->fingerprint() ) ) {
+				return $entry;
+			}
+		}
+		$recorded    = $entry->fields();
+		$fields      = $recorded;
+		$fingerprint = $entry->fingerprint();
+		foreach ( $sides as list( $adapter, $state ) ) {
+			if ( null === $state ) {
+				continue;
+			}
+			$key   = $state->local_key();
+			$merge = ResourceAdapter::MERGE_FIELDS === $adapter->get_merge_strategy();
+			$older = OlderForm::run(
+				static function () use ( $adapter, $key, $merge ): array {
+					return array( $adapter->fingerprint( $key ), $merge ? $adapter->field_fingerprints( $key ) : array() );
+				}
+			);
+			if ( $adapter->fingerprint( $key ) === $older[0] ) {
+				// Nothing it holds reads differently.
+				continue;
+			}
+			$now = $merge ? $adapter->field_fingerprints( $key ) : array();
+			foreach ( $older[1] as $field => $hash ) {
+				if ( isset( $now[ $field ] ) && ( $recorded[ $field ] ?? null ) === $hash ) {
+					$fields[ $field ] = $now[ $field ];
+				}
+			}
+			if ( $older[0] === $entry->fingerprint() && array() === array_diff_key( $now, $older[1] ) ) {
+				$fingerprint = $state->fingerprint();
+			}
+		}
+		return $fields === $recorded && $fingerprint === $entry->fingerprint() ? $entry
+			: BaselineEntry::active( $entry->uuid(), $entry->type(), $fingerprint, array_merge( $fields, array_diff_key( $entry->stored_fields(), $recorded ) ), $entry->job_id() );
 	}
 
 	/**

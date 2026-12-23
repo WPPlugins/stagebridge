@@ -15,8 +15,8 @@ defined( 'ABSPATH' ) || exit;
  * Runs after a staging site is created and after it is removed, so a copy
  * cached at that address before (for example the live site's 404 page, or
  * an old staging page) is not served. Only a purge of one URL is ever asked
- * for, and only when the cache plugin offers one: StageBridge never purges
- * live's cache wholesale.
+ * for, and only when the cache plugin offers one: this never purges live's
+ * cache wholesale. A pull does, see StageBridge\Deploy\SiteCache.
  */
 final class CachePurger {
 

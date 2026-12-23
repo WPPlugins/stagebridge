@@ -2,7 +2,7 @@
 /**
  * Plugin Name: StageBridge staging safety
  * Description: Keeps this StageBridge staging site from being indexed, cached, sending email, taking payments, calling webhooks or running live cron jobs.
- * Version:     2.2.3
+ * Version:     2.3.0
  * Author:      StageBridge
  * License:     GPL-2.0-or-later
  * Text Domain: stagebridge
@@ -227,22 +227,45 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		 * Load the settings, ask for HTTP authentication when set, and register every hook.
 		 */
 		public static function boot(): void {
-			// Before anything else runs: no page cache may keep a copy of staging.
-			self::no_page_cache();
+			$settings = self::settings();
+			$testing  = self::cache_testing( $settings );
+
+			// Before anything else runs: no page cache may keep a copy of staging, unless a person tests caching here.
+			if ( ! $testing ) {
+				self::no_page_cache();
+			}
 			if ( ! headers_sent() ) {
-				foreach ( self::cache_headers() as $name => $value ) {
+				foreach ( self::cache_headers( $testing ) as $name => $value ) {
 					header( $name . ': ' . $value );
 				}
 			}
-
-			$settings = get_option( self::OPTION );
-			$settings = is_array( $settings ) ? $settings : array();
 
 			if ( ! self::is_cli() && ! self::authorized( $settings, $_SERVER ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Credentials are compared, never stored or printed.
 				self::challenge();
 			}
 
 			self::register( $settings );
+		}
+
+		/**
+		 * The settings as they are in the database.
+		 *
+		 * Live writes the row directly, so an object cache on staging can still hold an older copy: it is dropped.
+		 *
+		 * @return array<string, mixed>
+		 */
+		public static function settings(): array {
+			global $wpdb;
+			$settings = get_option( self::OPTION );
+			if ( wp_using_ext_object_cache() ) {
+				$raw = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, self::OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read past the object cache on purpose.
+				if ( is_string( $raw ) && maybe_serialize( $settings ) !== $raw ) {
+					wp_cache_delete( self::OPTION, 'options' );
+					wp_cache_delete( 'alloptions', 'options' );
+					$settings = get_option( self::OPTION );
+				}
+			}
+			return is_array( $settings ) ? $settings : array();
 		}
 
 		/**
@@ -266,10 +289,14 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 			);
 
 			// Discourage indexing, and never cache a page, so a cached copy cannot lose the noindex header.
+			// While caching is tested the noindex tag inside each page still goes with the copy.
+			$testing = self::cache_testing( self::$settings );
 			self::hook( 'pre_option_blog_public', array( __CLASS__, 'not_public' ) );
-			self::hook( 'plugins_loaded', array( __CLASS__, 'no_page_cache' ), 0 );
-			self::hook( 'init', array( __CLASS__, 'no_page_cache' ), 0 );
-			self::hook( 'send_headers', array( __CLASS__, 'no_page_cache' ), 0 );
+			if ( ! $testing ) {
+				self::hook( 'plugins_loaded', array( __CLASS__, 'no_page_cache' ), 0 );
+				self::hook( 'init', array( __CLASS__, 'no_page_cache' ), 0 );
+				self::hook( 'send_headers', array( __CLASS__, 'no_page_cache' ), 0 );
+			}
 			self::hook( 'wp_robots', 'wp_robots_no_robots' );
 			self::hook( 'robots_txt', array( __CLASS__, 'robots_txt' ), 99 );
 			self::hook( 'wp_headers', array( __CLASS__, 'headers' ) );
@@ -294,8 +321,13 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 			self::hook( 'woocommerce_before_checkout_form', array( __CLASS__, 'checkout_notice' ), 5 );
 			self::hook( 'render_block', array( __CLASS__, 'checkout_block_notice' ), 10 );
 
-			// Cron.
-			self::hook( 'pre_get_ready_cron_jobs', array( __CLASS__, 'no_cron_jobs' ), 99 );
+			// Cron. Cache plugins clean up and preload with it, so it runs while caching is tested.
+			if ( ! $testing ) {
+				self::hook( 'pre_get_ready_cron_jobs', array( __CLASS__, 'no_cron_jobs' ), 99 );
+			}
+
+			// WordPress, plugins and themes never update themselves here: staging would drift from live without anyone asking.
+			self::hook( 'automatic_updater_disabled', '__return_true', 99 );
 
 			// Analytics and payment scripts.
 			self::hook( 'script_loader_tag', array( __CLASS__, 'filter_script' ), 99 );
@@ -383,15 +415,30 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		 * @return array<string, string>
 		 */
 		public static function headers( $headers ): array {
-			return array_merge( (array) $headers, self::cache_headers() );
+			return array_merge( (array) $headers, self::cache_headers( self::cache_testing( self::$settings ) ) );
+		}
+
+		/**
+		 * Whether a person switched on cache testing for this staging site, in StageBridge's Settings on live.
+		 *
+		 * Never with a password: a page cache answers before this plugin runs, so it would show pages without asking for it.
+		 *
+		 * @param array<string, mixed> $settings Settings.
+		 */
+		public static function cache_testing( array $settings ): bool {
+			return ! empty( $settings['cache_testing'] ) && empty( $settings['http_auth_user'] ) && empty( $settings['http_auth_hash'] );
 		}
 
 		/**
 		 * Headers every staging response carries: noindex, and no copy in any page or browser cache.
 		 *
+		 * @param bool $testing Whether caching is being tested here, so only noindex is sent.
 		 * @return array<string, string>
 		 */
-		public static function cache_headers(): array {
+		public static function cache_headers( bool $testing = false ): array {
+			if ( $testing ) {
+				return array( 'X-Robots-Tag' => 'noindex, nofollow' );
+			}
 			return array(
 				'X-Robots-Tag'              => 'noindex, nofollow',
 				'X-LiteSpeed-Cache-Control' => 'no-cache',
@@ -667,7 +714,8 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		 * "https://api.stripe.com:x.staging.example.net:443/" PHP reads a
 		 * subdomain of staging and Requests connects to api.stripe.com, and
 		 * "https://%61pi.stripe.com/" is api.stripe.com to Requests only. Both
-		 * read alike a host of letters, digits, dots and hyphens, where a letter
+		 * read alike a host of letters, digits, dots, hyphens and underscores (bucket
+		 * and service names use them), where a letter
 		 * may be Unicode (Requests sends that name in punycode), or an IPv6
 		 * address in brackets, with at most a port of digits after it. The
 		 * authority is found as Requests finds it, and its host and port follow
@@ -681,7 +729,7 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 			}
 			$at       = strrpos( $authority[1], '@' );
 			$hostport = false === $at ? $authority[1] : substr( $authority[1], $at + 1 );
-			if ( 1 !== preg_match( '/^([a-z0-9.\-\p{L}\p{M}\p{N}]+|\[[0-9a-f:.]+\])(?::[0-9]*)?$/iDu', $hostport, $parts ) ) {
+			if ( 1 !== preg_match( '/^([a-z0-9._\-\p{L}\p{M}\p{N}]+|\[[0-9a-f:.]+\])(?::[0-9]*)?$/iDu', $hostport, $parts ) ) {
 				return false;
 			}
 			// Requests cannot read an address in brackets that is no IPv6 address, and fails without a WordPress error.

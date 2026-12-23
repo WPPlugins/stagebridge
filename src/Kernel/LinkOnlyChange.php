@@ -194,7 +194,7 @@ final class LinkOnlyChange {
 			if ( null === $found || ! self::committed_at( $found, $type, $member ) ) {
 				if ( null === $scanned ) {
 					$scanned = array();
-					foreach ( $jobs->items( $job_id, array( ItemStatus::COMMITTED ), 0, array( $type ) ) as $item ) {
+					foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job_id, array( ItemStatus::COMMITTED ), array( $type ) ) as $item ) {
 						$at = self::item_key( $item );
 						if ( null !== $at ) {
 							$scanned[ $at ] = $item;

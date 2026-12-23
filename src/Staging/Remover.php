@@ -332,6 +332,14 @@ final class Remover {
 			}
 		}
 
+		// Another staging site, or one still being made, inside this folder: refuse before anything is
+		// deleted. StagingFolder also keeps a folder with an inner marker that nobody recorded.
+		foreach ( ( $this->busy )() as $other ) {
+			if ( StagingFolder::strictly_inside( $other, $target->root() ) ) {
+				throw new StagingFailure( StagingFolder::nested_message() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+			}
+		}
+
 		try {
 			$folder = new StagingFolder( $target->root(), $this->live, new WpFilesystem( array( $target->root() ) ) );
 			$done   = $folder->remove( $target->pair_uuid(), $budget );

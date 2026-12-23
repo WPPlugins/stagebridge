@@ -103,7 +103,8 @@ final class ParentFollowers {
 	}
 
 	/**
-	 * Child and parent types among some types: their items are planned with their plan data.
+	 * Child and parent types among some types, and those with a natural key (HasNaturalKey, Planner::check_new_names()):
+	 * their items are planned with their plan data.
 	 *
 	 * @param SyncContext $context Sites.
 	 * @param string[]    $types   Types.
@@ -114,6 +115,11 @@ final class ParentFollowers {
 		foreach ( self::links( $context, $types ) as $child => $parent_item ) {
 			$related[ $child ]       = true;
 			$related[ $parent_item ] = true;
+		}
+		foreach ( $types as $type ) {
+			if ( null !== self::natural( $context, (string) $type ) ) {
+				$related[ (string) $type ] = true;
+			}
 		}
 		return $related;
 	}

@@ -116,6 +116,34 @@ final class WpConfig {
 	}
 
 	/**
+	 * A staging wp-config.php with page caching and WP-Cron switched on or off. Nothing else in it changes.
+	 *
+	 * A cache plugin may have written its own WP_CACHE line, so every plain define of the two constants
+	 * gets the value, in whatever spacing and quotes it has. It may also have removed the line: no line
+	 * means no page cache. Switching off never fails on a file someone changed since, because staging's
+	 * safety plugin holds the cache and the tasks back without it.
+	 *
+	 * @param string $contents Current file.
+	 * @param bool   $on       Whether caching may be tested.
+	 * @return string|null Null when switching on cannot work, because a line in the file keeps a constant at another value.
+	 */
+	public static function with_cache_testing( string $contents, bool $on ): ?string {
+		$values = array(
+			'WP_CACHE'        => $on ? 'true' : 'false',
+			'DISABLE_WP_CRON' => $on ? 'false' : 'true',
+		);
+		foreach ( $values as $name => $value ) {
+			$count   = 0;
+			$changed = preg_replace( '/^([ \t]*define[ \t]*\([ \t]*([\'"])' . $name . '\2[ \t]*,[ \t]*)(?:true|false|[01]|\'[01]?\'|"[01]?")([ \t]*\)[ \t]*;)/mi', '${1}' . $value . '${3}', $contents, -1, $count );
+			if ( $on && $count < 1 && 1 === preg_match( '/^[^\/#*\r\n]*define[^\r\n]*[\'"]' . $name . '[\'"]/mi', $contents ) ) {
+				return null;
+			}
+			$contents = (string) ( $changed ?? $contents );
+		}
+		return $contents;
+	}
+
+	/**
 	 * A 64 character key of printable characters that need no escaping.
 	 */
 	private static function random_key(): string {

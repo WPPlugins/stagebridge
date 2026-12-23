@@ -10,7 +10,9 @@ namespace StageBridge\Admin;
 use StageBridge\Deploy\BackgroundCheck;
 use StageBridge\Deploy\DeploymentService;
 use StageBridge\Deploy\Refusal;
+use StageBridge\Deploy\ResultRows;
 use StageBridge\Kernel\BringBack;
+use StageBridge\Kernel\Compare\ConflictType;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\FailureDetails;
 use StageBridge\Kernel\Jobs\JobStatus;
@@ -44,6 +46,11 @@ final class HomeScreen {
 	public const PREPARED_TTL = 1800;
 
 	/**
+	 * Option names named under a plugin row that removes settings, before the rest are only counted.
+	 */
+	private const REMOVING_SHOWN = 10;
+
+	/**
 	 * Staging service.
 	 *
 	 * @var StagingService
@@ -65,14 +72,37 @@ final class HomeScreen {
 	private $open_checks = array();
 
 	/**
+	 * Whether live has more than one staging site, for this render.
+	 *
+	 * @var bool
+	 */
+	private $several = false;
+
+	/**
+	 * The staging site shown, once Home has one.
+	 *
+	 * @var Pair|null
+	 */
+	private $shown = null;
+
+	/**
+	 * The address recommended when live uses Elementor Pro.
+	 *
+	 * @var ElementorAddress|null
+	 */
+	private $elementor;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param StagingService    $staging     Staging service.
-	 * @param DeploymentService $deployments Deployment service.
+	 * @param StagingService        $staging     Staging service.
+	 * @param DeploymentService     $deployments Deployment service.
+	 * @param ElementorAddress|null $elementor   The address recommended for Elementor Pro, read from WordPress when null.
 	 */
-	public function __construct( StagingService $staging, DeploymentService $deployments ) {
+	public function __construct( StagingService $staging, DeploymentService $deployments, ?ElementorAddress $elementor = null ) {
 		$this->staging     = $staging;
 		$this->deployments = $deployments;
+		$this->elementor   = $elementor;
 	}
 
 	/**
@@ -89,8 +119,13 @@ final class HomeScreen {
 			echo '<div class="sb-admin-notice sb-admin-notice-' . esc_attr( $refreshed['type'] ) . '"><p>' . esc_html( $refreshed['message'] ) . '</p></div>';
 		}
 
-		$pairs  = $this->live_pairs();
-		$pair   = $this->chosen_pair( $pairs );
+		$pairs         = $this->live_pairs();
+		$pair          = $this->chosen_pair( $pairs );
+		$this->several = count( $pairs ) > 1;
+		if ( null !== $pair && 1 === count( $pairs ) ) {
+			// No other staging site to make a review stale: Home asks the database nothing more for it.
+			$this->deployments->note_only_staging_site( $pair->id );
+		}
 		$jobs   = $this->staging->unfinished_jobs( 10 );
 		$making = null;
 		$broken = null;
@@ -115,9 +150,28 @@ final class HomeScreen {
 		} elseif ( null === $pair ) {
 			$this->first_visit( $broken );
 		} else {
+			/**
+			 * Above the staging site Home shows, for example a way to switch to another one.
+			 *
+			 * @param Pair   $pair  Staging site shown.
+			 * @param Pair[] $pairs Every staging site Home can show.
+			 */
+			do_action( 'stagebridge_home_sites', $pair, $pairs );
 			$this->ready( $pair );
-			if ( count( $pairs ) > 1 ) {
+			/**
+			 * Whether Home lists the other staging sites as plain links, for a plugin that shows its own list.
+			 *
+			 * @param bool   $show  Whether to list them.
+			 * @param Pair[] $pairs Every staging site Home can show.
+			 */
+			if ( count( $pairs ) > 1 && false !== apply_filters( 'stagebridge_home_other_pairs', true, $pairs ) ) {
 				$this->other_pairs( $pairs, $pair );
+			}
+			if ( null !== $making ) {
+				// Another staging site is still being made: the way back to it, run only when pressed so the
+				// check of the staging site shown is not held up.
+				echo '<div class="sb-panel sb-making"><p>' . esc_html__( 'Another staging site is being made.', 'stagebridge' ) . '</p>';
+				echo wp_kses( '<div class="sb-actions"><button type="button" class="sb-btn sb-btn-secondary sb-btn-small" data-stagebridge-resume="' . esc_attr( (string) $making->id ) . '">' . esc_html__( 'Continue', 'stagebridge' ) . Admin::context( __( 'Making staging', 'stagebridge' ) ) . '</button></div></div>', Markup::allowed() );
 			}
 			if ( null !== $broken ) {
 				// Another staging site that could not be finished still holds files and tables.
@@ -166,59 +220,20 @@ final class HomeScreen {
 		echo '</div>';
 
 		if ( null === $broken ) {
-			$this->options_form();
+			$live      = $this->staging->live_database();
+			$elementor = $this->elementor ?? new ElementorAddress();
+			$where     = \StageBridge\Staging\StagingLocation::recall();
+			$note      = $elementor->note( $where );
+			if ( '' !== $note ) {
+				echo '<p class="sb-muted sb-elementor-address">' . esc_html( $note ) . '</p>';
+			}
+			StagingForm::render(
+				$elementor->fill( $where ) + array(
+					'db_host' => $live['host'],
+					'db_user' => $live['user'],
+				)
+			);
 		}
-	}
-
-	/**
-	 * The setup options, folded away: where staging goes, its database and email.
-	 */
-	private function options_form(): void {
-		$live   = $this->staging->live_database();
-		$where  = \StageBridge\Staging\StagingLocation::recall();
-		$domain = 'subdomain' === $where['topology'];
-		$base   = 'separate' === $where['database'] || 'prefix' === $where['database'] ? $where['database'] : 'auto';
-
-		echo '<details class="sb-options"><summary>' . esc_html__( 'Change where and how staging is made', 'stagebridge' ) . '</summary>';
-		echo '<form id="stagebridge-staging-form" class="sb-form" novalidate autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other">';
-
-		echo '<fieldset><legend>' . esc_html__( 'Where', 'stagebridge' ) . '</legend>';
-		echo '<label class="sb-choice"><input type="radio" name="topology" value="subfolder"' . checked( ! $domain, true, false ) . '> ' . esc_html__( 'A subfolder of this site', 'stagebridge' ) . '</label>';
-		echo '<label class="sb-choice"><input type="radio" name="topology" value="subdomain"' . checked( $domain, true, false ) . '> ' . esc_html__( 'A subdomain with its own folder', 'stagebridge' ) . '</label>';
-		echo '</fieldset>';
-
-		self::field( 'slug', __( 'Subfolder name', 'stagebridge' ), 'text', '' !== $where['slug'] ? $where['slug'] : 'staging', __( 'Lowercase letters, digits, hyphens and underscores.', 'stagebridge' ) );
-		self::field( 'url', __( 'Subdomain address', 'stagebridge' ), 'url', $where['url'], __( 'For example https://staging.example.com. The subdomain must already point at this server.', 'stagebridge' ) );
-		self::field( 'path', __( 'Subdomain folder', 'stagebridge' ), 'text', $where['path'], __( 'The absolute folder the subdomain serves.', 'stagebridge' ) );
-
-		echo '<div class="sb-field"><span class="sb-field-label">' . esc_html__( 'Database', 'stagebridge' ) . '</span>';
-		echo '<p id="stagebridge-database-choice" class="sb-muted" role="status" aria-live="polite">' . esc_html__( 'Chosen for you: a separate database when your hosting allows it, otherwise this database with its own tables.', 'stagebridge' ) . '</p>';
-		echo '<details class="stagebridge-advanced"><summary>' . esc_html__( 'Choose the database yourself', 'stagebridge' ) . '</summary>';
-		echo '<fieldset><legend>' . esc_html__( 'Staging database', 'stagebridge' ) . '</legend>';
-		echo '<label class="sb-choice"><input type="radio" name="database" value="auto"' . checked( 'auto' === $base, true, false ) . '> ' . esc_html__( 'Choose automatically (recommended)', 'stagebridge' ) . '</label>';
-		echo '<label class="sb-choice"><input type="radio" name="database" value="separate"' . checked( 'separate' === $base, true, false ) . '> ' . esc_html__( 'A separate database I created in my hosting panel', 'stagebridge' ) . '</label>';
-		echo '<label class="sb-choice"><input type="radio" name="database" value="prefix"' . checked( 'prefix' === $base, true, false ) . '> ' . esc_html__( 'This database with its own tables', 'stagebridge' ) . '</label>';
-		echo '</fieldset>';
-		echo '<p class="sb-muted sb-small stagebridge-field-db_note">' . esc_html__( 'Create the database and its user in your hosting panel first, then enter them here.', 'stagebridge' ) . '</p>';
-		self::field( 'db_name', __( 'Database name', 'stagebridge' ), 'text', '', '', 'db_schema' );
-		self::field( 'db_host', __( 'Database host', 'stagebridge' ), 'text', $live['host'], '', 'db_server' );
-		self::field( 'db_user', __( 'Database user', 'stagebridge' ), 'text', $live['user'], '', 'db_ident' );
-		echo '<fieldset class="stagebridge-field-db_use_live_password"><legend>' . esc_html__( 'Password', 'stagebridge' ) . '</legend><label class="sb-choice"><input type="checkbox" name="db_same_secret" data-rest-key="db_use_live_password" value="1" checked> ' . esc_html__( 'Use the live database password', 'stagebridge' ) . '</label></fieldset>';
-		self::field( 'db_password', __( 'Database password', 'stagebridge' ), 'password', '', '', 'db_secret' );
-		echo '</details></div>';
-
-		self::field( 'label', __( 'Name', 'stagebridge' ), 'text', '', __( 'Optional. Shown on the staging card.', 'stagebridge' ), 'site_label' );
-
-		echo '<fieldset><legend>' . esc_html__( 'Email on staging', 'stagebridge' ) . '</legend>';
-		echo '<label class="sb-choice"><input type="radio" name="outbox" data-rest-key="email" value="suppress" checked> ' . esc_html__( 'Hold every email, send nothing', 'stagebridge' ) . '</label>';
-		echo '<label class="sb-choice"><input type="radio" name="outbox" data-rest-key="email" value="redirect"> ' . esc_html__( 'Send every email to one address', 'stagebridge' ) . '</label>';
-		echo '</fieldset>';
-
-		self::field( 'email_redirect', __( 'Email address', 'stagebridge' ), 'email', '', '', 'outbox_to' );
-		self::field( 'http_auth_user', __( 'Password protection user', 'stagebridge' ), 'text', '', __( 'Optional. Visitors need this user and password to see staging.', 'stagebridge' ), 'gate_ident' );
-		self::field( 'http_auth_password', __( 'Password protection password', 'stagebridge' ), 'password', '', '', 'gate_secret' );
-
-		echo '</form></details>';
 	}
 
 	/**
@@ -294,7 +309,9 @@ final class HomeScreen {
 	 */
 	private function ready( Pair $pair ): void {
 		// Opening Home on live starts a pull: it is the signal that the background check is wanted.
-		BackgroundCheck::note_home_open();
+		// With several staging sites the visit counts for the one shown, so only staging sites someone looks at are read.
+		$this->shown = $pair;
+		BackgroundCheck::note_home_open( null, false, $this->several ? $pair->id : 0, $pair->id );
 		BackgroundCheck::maybe_schedule( true );
 		// A staging site that cannot be reached, for example after a server move, gets a notice and the way to Reconnect.
 		// Nothing below can work without it, so no check, review or button that needs staging is built.
@@ -334,7 +351,7 @@ final class HomeScreen {
 			// The review stays as the last known state. The server replaces it, so its age does not matter, only whether staging moved.
 			$moved = $this->deployments->outdated( $job );
 			// The chosen parts or the ignored plugins changed: such a review waits for its replacement. Only a staging that moved keeps Pull usable.
-			$changed_settings = $moved && $this->deployments->outdated_by_settings( $job );
+			$changed_settings = $moved && $this->deployments->outdated_unusable( $job );
 		} elseif ( null !== $job && ! $install && ( self::is_stale( $job ) || $this->deployments->outdated( $job ) ) ) {
 			$stale = $job->id;
 			$job   = null;
@@ -361,13 +378,16 @@ final class HomeScreen {
 		$now   = null === $review ? array(
 			'ready'    => 0,
 			'removals' => 0,
+			'switches' => 0,
 			'left'     => 0,
 			'choices'  => 0,
 			'offers'   => 0,
 		) : self::now( $review );
 		$count = $now['ready'];
 		// Changes left unticked: nothing is ready, but the sites still differ until the person chooses.
-		$waits = $now['removals'] + $now['left'] + $now['choices'];
+		$waits = $now['removals'] + $now['switches'] + $now['left'] + $now['choices'];
+		// Only items the person set aside differ (Daniel, 2026-12-14): the sites match apart from those.
+		$aside = $now['left'] > 0 && 0 === $now['removals'] && 0 === $now['switches'] && 0 === $now['choices'];
 		// The review also holds what plugins changed by themselves: it still opens from Home when only those are left.
 		$own = null === $review ? array() : self::self_rows_left_out( $review );
 		// Items deleted on the destination that can be brought back, unticked: they too open the review from Home.
@@ -404,20 +424,31 @@ final class HomeScreen {
 			echo '<p class="sb-center"><button type="button" class="sb-btn-link sb-small sb-progress-cancel" data-stagebridge-cancel="' . esc_attr( (string) $job->id ) . '">' . esc_html__( 'Not now, discard this update', 'stagebridge' ) . '</button></p>';
 		} elseif ( $matches ) {
 			self::title( __( 'Both sites match.', 'stagebridge' ), __( 'Nothing new on staging to pull in.', 'stagebridge' ) );
-		} elseif ( $planning || ( $bg && null === $job && BackgroundCheck::seen_value( $pair->id ) === $signal ) ) {
+		} elseif ( $planning || ( $bg && null === $job && ( BackgroundCheck::seen_value( $pair->id ) === $signal || $this->deployments->discarded_at( $pair->id ) === $signal ) ) ) {
 			// Two meanings, one line. Planning: the server's check is running right now. No open check and staging
 			// as the last check saw it: only a pull, push or undo of ours ran since, which dropped the "both sites
 			// match" record, so the server checks again. Neither says staging changed, because it did not. Neither says
 			// "ready" either: a pull, push or undo changed one site, so the two may differ until the check has looked.
+			// The same when the newest job is a check discarded at staging's present value: staging did not change.
 			self::title( __( 'Live and staging may differ.', 'stagebridge' ), __( 'Checking staging in the background.', 'stagebridge' ) );
 		} elseif ( $bg && null === $job ) {
-			self::title( __( 'Staging changed. Checking in the background.', 'stagebridge' ), '' );
+			self::title( __( 'Staging or live changed. Checking in the background.', 'stagebridge' ), '' );
 		} elseif ( null === $job ) {
 			self::title( __( 'Live and staging are ready.', 'stagebridge' ), __( 'Looking for new changes on staging.', 'stagebridge' ) );
 		} elseif ( JobStatus::PLANNING === $job->status ) {
 			self::title( __( 'Looking for changes', 'stagebridge' ), $push ? __( 'Comparing staging with live.', 'stagebridge' ) : __( 'Comparing live with staging.', 'stagebridge' ) );
 			// A check that is still looking can always be discarded, even while its steps fail.
 			echo '<p class="sb-center"><button type="button" class="sb-btn-link sb-small sb-progress-cancel" data-stagebridge-cancel="' . esc_attr( (string) $job->id ) . '">' . esc_html__( 'Not now, discard this check', 'stagebridge' ) . '</button></p>';
+		} elseif ( null !== $review && 0 === $count && $aside ) {
+			self::title(
+				/* translators: %s: number of items the person left unticked in the review. */
+				sprintf( _n( 'Both sites match, apart from %s item you set aside', 'Both sites match, apart from %s items you set aside', $now['left'], 'stagebridge' ), number_format_i18n( $now['left'] ) ),
+				$push ? __( 'Nothing new on staging to pull in.', 'stagebridge' ) : __( 'Nothing new on live to push.', 'stagebridge' )
+			);
+			self::ignored_summary( $review );
+			self::set_aside_line( $job );
+			$this->own_changes_line( $job, $own );
+			self::offers_line( $job, $offers );
 		} elseif ( null !== $review && 0 === $count && $waits > 0 ) {
 			self::title(
 				$push ? __( 'Nothing is ready to pull in.', 'stagebridge' ) : __( 'Nothing is ready to push to staging.', 'stagebridge' ),
@@ -431,6 +462,10 @@ final class HomeScreen {
 			self::ignored_summary( $review );
 			$this->own_changes_line( $job, $own );
 			self::offers_line( $job, $offers );
+			if ( '' !== $review['htaccess'] ) {
+				// Never copied, so the sites still match. Said here too, because no review opens.
+				echo '<p class="sb-muted sb-small sb-htaccess">' . esc_html( $review['htaccess'] ) . '</p>';
+			}
 		} elseif ( null !== $review ) {
 			self::title(
 				$push
@@ -477,7 +512,7 @@ final class HomeScreen {
 			// admin.js turns the line to the right if a push to staging starts instead.
 			self::progress_slot( true, 'left' );
 		} elseif ( null !== $review && 0 === $count ) {
-			if ( 0 === $waits ) {
+			if ( 0 === $waits || $aside ) {
 				echo '<span class="sb-match" aria-hidden="true"></span>';
 			}
 			self::held_note( $review );
@@ -489,6 +524,17 @@ final class HomeScreen {
 				self::check_button( $pair, SyncKernel::DIRECTION_PUSH, __( 'Check again', 'stagebridge' ), $job->id, false, $push ? self::watch( $job ) : array() );
 				// Choices wait in this pull: checking live instead drops them, so it asks first.
 				self::check_button( $pair, SyncKernel::DIRECTION_PULL, __( 'or push live to staging', 'stagebridge' ), $job->id, false, $waits > 0 ? self::drop_confirm( true ) : array() );
+			}
+			if ( $push ) {
+				// Standing list item 27: what waits here, or "both sites match", may be out of date once staging
+				// moved. Said on Home itself, as for a review with changes. Check again is the button just above.
+				echo '<p class="sb-stale sb-small" id="sb-stale" role="status"' . ( $bg && $moved ? ' data-stagebridge-background-moved' : ' hidden' ) . '>';
+				if ( $changed_settings && null !== $this->deployments->outdated_by_other_pair( $job ) ) {
+					echo esc_html__( 'Live changed since this check because another staging site was pulled. A new check is running in the background.', 'stagebridge' );
+				} else {
+					echo esc_html( $changed_settings ? __( 'The settings changed or StageBridge was updated since this check. A new check is running in the background.', 'stagebridge' ) : __( 'Staging or live changed since this check. Check again to see what changed since.', 'stagebridge' ) );
+				}
+				echo '</p>';
 			}
 			self::progress_slot( true, $push ? 'left' : 'right' );
 		} elseif ( null !== $review ) {
@@ -506,10 +552,12 @@ final class HomeScreen {
 				// Hidden until staging changes after this check. While the background check is on, the page shows it
 				// at once when staging moved, and the review stays usable: every item is checked again as it is applied.
 				echo '<p class="sb-stale sb-small" id="sb-stale" role="status"' . ( $bg && $moved ? ' data-stagebridge-background-moved' : ' hidden' ) . '>';
-				if ( $changed_settings ) {
-					echo esc_html__( 'The settings changed since this check. A new check is running in the background.', 'stagebridge' ) . ' ';
+				if ( $changed_settings && null !== $this->deployments->outdated_by_other_pair( $job ) ) {
+					echo esc_html__( 'Live changed since this check because another staging site was pulled. A new check is running in the background.', 'stagebridge' ) . ' ';
+				} elseif ( $changed_settings ) {
+					echo esc_html__( 'The settings changed or StageBridge was updated since this check. A new check is running in the background.', 'stagebridge' ) . ' ';
 				} else {
-					echo esc_html__( 'Staging changed since this check.', 'stagebridge' ) . ' ';
+					echo esc_html__( 'Staging or live changed since this check.', 'stagebridge' ) . ' ';
 					if ( $bg ) {
 						echo esc_html__( 'You can still pull what is listed here. Changes made since are not included.', 'stagebridge' ) . ' ';
 					}
@@ -557,7 +605,7 @@ final class HomeScreen {
 			$this->drawer( $job, $review, self::total_count( $review ) );
 		}
 
-		$this->done_toast();
+		$this->finished();
 		if ( ! $waiting ) {
 			$this->recent( $pair );
 		}
@@ -571,7 +619,7 @@ final class HomeScreen {
 	 */
 	private function unreachable( Pair $pair, string $problem ): void {
 		self::title( __( 'StageBridge cannot reach staging.', 'stagebridge' ), __( 'Your live site is not touched.', 'stagebridge' ) );
-		Admin::unreachable_notice( $problem );
+		Admin::unreachable_notice( $problem, true, $pair, $this->several );
 		echo '<div class="sb-sites">';
 		$this->live_card( '' );
 		echo wp_kses( '<div class="sb-bridge" aria-hidden="true">' . self::line() . '</div>', Markup::allowed() );
@@ -596,6 +644,15 @@ final class HomeScreen {
 			/* translators: %s: number of plugins and themes. */
 			: sprintf( _n( '%s plugin or theme changed its own files.', '%s plugins or themes changed their own files.', count( $own ), 'stagebridge' ), number_format_i18n( count( $own ) ) );
 		echo '<p class="sb-muted sb-small sb-own-changes">' . esc_html( $text ) . ' <button type="button" class="sb-btn-link sb-small" data-stagebridge-review-open="' . esc_attr( (string) $job->id ) . '" aria-controls="sb-drawer" aria-expanded="false">' . esc_html__( 'Review them', 'stagebridge' ) . '</button></p>';
+	}
+
+	/**
+	 * The link under "Both sites match, apart from ..." that opens the review of the items set aside.
+	 *
+	 * @param Job $job Open check.
+	 */
+	private static function set_aside_line( Job $job ): void {
+		echo '<p class="sb-muted sb-small sb-waiting-line"><button type="button" class="sb-btn-link sb-small" data-stagebridge-review-open="' . esc_attr( (string) $job->id ) . '" aria-controls="sb-drawer" aria-expanded="false">' . esc_html__( 'Review them', 'stagebridge' ) . '</button></p>';
 	}
 
 	/**
@@ -645,8 +702,8 @@ final class HomeScreen {
 	 * Quiet lines under the title for changes left unticked (Daniel, 2026-12-06): they do not run if the person
 	 * pulls or pushes now, so they are never called ready, and each line opens the review to tick them.
 	 *
-	 * @param Job                                                                    $job Open check.
-	 * @param array{ready: int, removals: int, left: int, choices: int, offers: int} $now What Home counted (now()).
+	 * @param Job                                                                                   $job Open check.
+	 * @param array{ready: int, removals: int, switches: int, left: int, choices: int, offers: int} $now What Home counted (now()).
 	 */
 	private static function waiting_lines( Job $job, array $now ): void {
 		$push  = SyncKernel::DIRECTION_PUSH === $job->direction;
@@ -660,6 +717,10 @@ final class HomeScreen {
 					: _n( '%s item removed on live waits for your choice.', '%s items removed on live wait for your choice.', $now['removals'], 'stagebridge' ),
 				number_format_i18n( $now['removals'] )
 			);
+		}
+		if ( $now['switches'] > 0 ) {
+			/* translators: %s: number of plugins. */
+			$lines[] = sprintf( _n( '%s plugin switched off on staging waits for your choice.', '%s plugins switched off on staging wait for your choice.', $now['switches'], 'stagebridge' ), number_format_i18n( $now['switches'] ) );
 		}
 		if ( $now['choices'] > 0 ) {
 			/* translators: %s: number of items. */
@@ -698,6 +759,10 @@ final class HomeScreen {
 		echo '<div class="sb-drawer-backdrop"></div>';
 		echo '<div class="sb-drawer-panel" role="dialog" aria-modal="true" aria-labelledby="sb-drawer-title" tabindex="-1">';
 		echo '<div class="sb-drawer-head"><div><h2 id="sb-drawer-title">' . esc_html( Admin::direction( $job ) ) . '</h2>';
+		if ( $this->several && null !== $this->shown && $this->shown->id === $job->pair_id ) {
+			/* translators: %s: name of the staging site. */
+			echo '<p class="sb-small sb-drawer-site">' . esc_html( sprintf( __( 'Staging site: %s', 'stagebridge' ), self::pair_name( $this->shown ) ) ) . '</p>';
+		}
 		$install = DeploymentService::PACKAGE_INSTALL === $job->job_type;
 		if ( $install ) {
 			echo '<p class="sb-muted">' . esc_html(
@@ -714,7 +779,7 @@ final class HomeScreen {
 
 		echo '<div class="sb-drawer-body">';
 		if ( $push ) {
-			echo '<p class="sb-drawer-stale sb-small" id="sb-drawer-stale" role="status" hidden>' . esc_html__( 'Staging changed since you opened this. Close the review to see the new changes.', 'stagebridge' ) . ' ';
+			echo '<p class="sb-drawer-stale sb-small" id="sb-drawer-stale" role="status" hidden>' . esc_html__( 'Staging or live changed since you opened this. Close the review to see the new changes.', 'stagebridge' ) . ' ';
 			// Checking again keeps the choices made here where nothing changed since.
 			echo '<button type="button" class="sb-btn-link sb-small" data-stagebridge-check="' . esc_attr( (string) $job->pair_id ) . '" data-direction="push" data-replace="' . esc_attr( (string) $job->id ) . '">' . esc_html__( 'Check again now', 'stagebridge' ) . '</button></p>';
 		}
@@ -731,6 +796,18 @@ final class HomeScreen {
 				echo '</p>';
 			}
 			echo '</div>';
+		}
+		$versions = (array) ( $review['versions'] ?? array() );
+		if ( isset( $versions['live'], $versions['staging'] ) && '' !== (string) $versions['live'] && '' !== (string) $versions['staging'] ) {
+			// Different WordPress versions (DeploymentService::defer_version_items()): why theme and setting rows start unticked.
+			echo '<p class="notice notice-info inline sb-small sb-version-note" role="status">' . esc_html(
+				sprintf(
+					/* translators: 1: WordPress version live runs, such as 6.9.1. 2: WordPress version staging runs. */
+					__( 'Live runs WordPress %1$s and staging runs WordPress %2$s. Theme and setting items that the newer WordPress made by itself are left unticked.', 'stagebridge' ),
+					(string) $versions['live'],
+					(string) $versions['staging']
+				)
+			) . '</p>';
 		}
 		// Only what stops something from moving is shown up front. Everything else waits, folded, under the list.
 		$notes = array();
@@ -926,6 +1003,9 @@ final class HomeScreen {
 				echo '</span><span class="sb-item-kind">' . esc_html( $generated ? __( 'Plugin files', 'stagebridge' ) : self::kind( $item ) ) . '</span>';
 				if ( $settings ) {
 					self::setting_fields( (array) $item['field_labels'] );
+					if ( ! empty( $item['removing'] ) ) {
+						self::removing_names( (array) $item['removing'], $push );
+					}
 				} elseif ( $fielded ) {
 					$labels = (array) $item['field_labels'];
 					$legend = isset( $item['legend'] ) && is_string( $item['legend'] ) && '' !== $item['legend'] ? $item['legend'] : __( 'Fields to copy', 'stagebridge' );
@@ -952,10 +1032,16 @@ final class HomeScreen {
 				if ( $bundled && ! $own && ! $is_switch && isset( $switches[ (string) $item['key'] ] ) && ! empty( $switches[ (string) $item['key'] ]['removal'] ) ) {
 					// Deleted on staging: its switch follows its removal, one choice for both (Daniel, 2026-12-06).
 					echo '<span class="sb-item-sub sb-muted sb-small">' . esc_html__( 'Switched off on live only if you tick its removal.', 'stagebridge' ) . '</span>';
+					echo wp_kses( self::switch_off_note( $push ), Markup::allowed() );
 				} elseif ( $bundled && ! $own && ! $is_switch && isset( $switches[ (string) $item['key'] ] ) ) {
 					$sub = $switches[ (string) $item['key'] ];
 					$sid = 'sb-include-' . (string) $sub['uuid'];
 					echo '<span class="sb-item-sub"><input type="checkbox" class="sb-include" id="' . esc_attr( $sid ) . '" data-job="' . esc_attr( (string) $job->id ) . '" data-package="' . esc_attr( (string) $sub['key'] ) . '" data-part="activation"' . checked( empty( $sub['deferred'] ), true, false ) . '> <label for="' . esc_attr( $sid ) . '">' . esc_html( self::switch_text( (string) ( $sub['switch'] ?? '' ) ) ) . '</label></span>';
+					if ( 'off' === ( $sub['switch'] ?? '' ) ) {
+						echo wp_kses( self::switch_off_note( $push, true ), Markup::allowed() );
+					}
+				} elseif ( $is_switch && 'off' === ( $item['switch'] ?? '' ) ) {
+					echo wp_kses( self::switch_off_note( $push, true ), Markup::allowed() );
 				}
 				echo '</li>';
 				if ( $generated ) {
@@ -994,6 +1080,9 @@ final class HomeScreen {
 					/* translators: %s: number of items. */
 					: sprintf( _n( '%s item exists only on staging. It is kept as it is.', '%s items exist only on staging. They are kept as they are.', $kept, 'stagebridge' ), number_format_i18n( $kept ) )
 			) . '</p>';
+		}
+		if ( '' !== (string) ( $review['htaccess'] ?? '' ) ) {
+			echo '<p class="sb-muted sb-small sb-htaccess">' . esc_html( (string) $review['htaccess'] ) . '</p>';
 		}
 		self::held_note( $review );
 		$blocked = array_values(
@@ -1177,6 +1266,25 @@ final class HomeScreen {
 	}
 
 	/**
+	 * The settings a plugin's row removes from the destination, by option name: the first ten and a count of the rest.
+	 *
+	 * @param array<int|string, mixed> $names     Exact option names, sorted.
+	 * @param bool                     $into_live Whether the destination is live (a pull), not staging.
+	 */
+	private static function removing_names( array $names, bool $into_live ): void {
+		$names = array_values( array_map( 'strval', $names ) );
+		$shown = array_slice( $names, 0, self::REMOVING_SHOWN );
+		$more  = count( $names ) - count( $shown );
+		echo '<p class="sb-removing-names sb-muted sb-small"><span class="sb-removing-lead">' . esc_html( $into_live ? __( 'Removes from live:', 'stagebridge' ) : __( 'Removes from staging:', 'stagebridge' ) ) . '</span> ';
+		echo esc_html( implode( ', ', $shown ) );
+		if ( $more > 0 ) {
+			/* translators: %s: number of further option names not listed. */
+			echo esc_html( ' ' . sprintf( _n( 'and %s more', 'and %s more', $more, 'stagebridge' ), number_format_i18n( $more ) ) );
+		}
+		echo '</p>';
+	}
+
+	/**
 	 * Whether a conflict's saved choice copies the source version, so it counts as a change.
 	 *
 	 * @param array<string, mixed> $item Conflict row.
@@ -1307,6 +1415,17 @@ final class HomeScreen {
 	}
 
 	/**
+	 * What switching a plugin off on live can do that this review cannot show (cwaj.org, 2026-12: a plugin deleted
+	 * its own page and 22,000 revisions). On staging only the list of active plugins changes, so nothing is said there.
+	 *
+	 * @param bool $push Whether staging is copied to live.
+	 * @param bool $own  Whether the switch has a tick of its own, which starts unticked (Daniel, 2026-12-22).
+	 */
+	private static function switch_off_note( bool $push, bool $own = false ): string {
+		return $push ? '<span class="sb-item-warning sb-small sb-switch-note">' . ( $own ? esc_html__( 'Left out unless you tick it.', 'stagebridge' ) . ' ' : '' ) . esc_html__( 'Switching a plugin off runs its own clean up code on live. That can delete pages or data the plugin made, and this review cannot show it. Undo switches the plugin on again but may not bring those back.', 'stagebridge' ) . '</span>' : '';
+	}
+
+	/**
 	 * The versions of a plugin or theme in conflict, by site, and what choosing the source would do.
 	 *
 	 * Nothing is copied until a person chooses, so it never reads as a change that is planned. This holds after a full restore too,
@@ -1336,13 +1455,51 @@ final class HomeScreen {
 	}
 
 	/**
-	 * Why a menu that holds changed items is a conflict (Planner::follow_parents()), null for any other conflict.
+	 * Why a menu that holds changed items is a conflict (Planner::follow_parents()), or why a held setting or dependant waits, null for any other conflict.
 	 *
 	 * @param array<string, mixed> $item Conflict row.
 	 * @param bool                 $push Whether staging is copied to live.
 	 */
 	public static function parent_conflict_text( array $item, bool $push ): ?string {
+		$held_by = (string) ( $item['held_by'] ?? '' );
+		if ( 'plugin_setting' === ( $item['type'] ?? '' ) && 'group_held' === ( $item['conflict_type'] ?? '' ) ) {
+			// A setting is not a file: it waits for its own plugin or theme (PackageChanges::plan()).
+			return '' === $held_by
+				? __( 'Held back because a file of its plugin or theme needs a decision.', 'stagebridge' )
+				: sprintf(
+					/* translators: %s: name of the parent theme or required plugin. */
+					__( 'Held back because its plugin or theme needs %s, which is held back for a decision.', 'stagebridge' ),
+					$held_by
+				);
+		}
+		if ( '' !== $held_by && 'group_held' === ( $item['conflict_type'] ?? '' ) ) {
+			return sprintf(
+				/* translators: %s: name of the parent theme or required plugin. */
+				__( 'Held back because it needs %s, which is held back for a decision.', 'stagebridge' ),
+				$held_by
+			);
+		}
 		$twin = (string) ( $item['twin'] ?? '' );
+		if ( '' !== $twin && ! empty( $item['twin_removed'] ) ) {
+			return sprintf(
+				$push
+					/* translators: %s: title of the other one on live. */
+					? __( 'Live still has another one named %s, which is removed this time. To put this one on live, choose Decide later here and check again afterwards.', 'stagebridge' )
+					/* translators: %s: title of the other one on staging. */
+					: __( 'Staging still has another one named %s, which is removed this time. To put this one on staging, choose Decide later here and check again afterwards.', 'stagebridge' ),
+				$twin
+			);
+		}
+		if ( '' !== $twin && ! in_array( $item['type'] ?? '', array( '', 'menu' ), true ) ) {
+			return sprintf(
+				$push
+					/* translators: %s: title of the other one on live. */
+					? __( 'Live already has another one named %s that was not copied from staging. Putting this one on live would make a second one, so it is not offered. Keep live leaves live as it is. To copy it anyway, rename or remove one of the two and check again.', 'stagebridge' )
+					/* translators: %s: title of the other one on staging. */
+					: __( 'Staging already has another one named %s that was not copied from live. Putting this one on staging would make a second one, so it is not offered. Keep staging leaves staging as it is. To copy it anyway, rename or remove one of the two and check again.', 'stagebridge' ),
+				$twin
+			);
+		}
 		if ( '' !== $twin ) {
 			return sprintf(
 				$push
@@ -1351,6 +1508,15 @@ final class HomeScreen {
 					/* translators: %s: name of the other menu on staging. */
 					: __( 'Staging already has another menu named %s that was not copied from live. Putting this one on staging would make a second menu, so it is not offered. Keep staging leaves staging as it is. To copy it anyway, rename or remove one of the two menus and check again.', 'stagebridge' ),
 				$twin
+			);
+		}
+		$comments = (int) ( $item['visitor_comments'] ?? 0 );
+		if ( $push && $comments > 0 && 'delete_vs_modify' === ( $item['conflict_type'] ?? '' ) ) {
+			// Only live's adapters count comments (HoldsVisitorComments), so this is only ever a copy into live.
+			return sprintf(
+				/* translators: %d: number of comments. */
+				_n( 'Deleted on staging, but it has %d comment on live, which staging does not have. Use staging moves it to the trash on live with its comments, and they are deleted for good when the trash is emptied. Keep live keeps it with its comments.', 'Deleted on staging, but it has %d comments on live, which staging does not have. Use staging moves it to the trash on live with its comments, and they are deleted for good when the trash is emptied. Keep live keeps it with its comments.', $comments, 'stagebridge' ),
+				$comments
 			);
 		}
 		if ( (int) ( $item['children'] ?? 0 ) > 0 && 'modify_vs_delete' === ( $item['conflict_type'] ?? '' ) ) {
@@ -1383,63 +1549,156 @@ final class HomeScreen {
 	}
 
 	/**
-	 * A short message after a push or pull finished, with undo.
+	 * The finished pull or push the address asks about, or null.
 	 */
-	private function done_toast(): void {
-		$id = isset( $_GET['done'] ) ? absint( wp_unslash( $_GET['done'] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks the message to show.
-		if ( $id <= 0 ) {
+	private function finished_job(): ?Job {
+		// "done" follows a job that just ended. "result" is the same list, kept when Home loads itself again and linked from Recently.
+		$id  = isset( $_GET['done'] ) ? absint( wp_unslash( $_GET['done'] ) ) : ( isset( $_GET['result'] ) ? absint( wp_unslash( $_GET['result'] ) ) : 0 ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks the message to show.
+		$job = $id > 0 ? $this->deployments->job( $id ) : null;
+		return null !== $job && in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::PARTIAL ), true ) ? $job : null;
+	}
+
+	/**
+	 * How a finished push or pull ended: a list that names each item, and right after it ended a short message with undo.
+	 */
+	private function finished(): void {
+		$job = $this->finished_job();
+		if ( null === $job ) {
 			return;
 		}
-		$job = $this->deployments->job( $id );
-		if ( null === $job || ! in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::PARTIAL ), true ) ) {
-			return;
-		}
+		$fresh = isset( $_GET['done'] ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks the message to show.
 		if ( DeploymentService::PACKAGE_INSTALL === $job->job_type ) {
-			$this->install_done_toast( $job );
+			if ( $fresh ) {
+				$this->install_done_toast( $job );
+			}
 			return;
 		}
-		$copied = 0;
-		$later  = 0;
-		$failed = 0;
-		$kept   = 0;
+		if ( DeploymentService::JOB_TYPE !== $job->job_type ) {
+			return;
+		}
 		try {
-			$review = $this->deployments->review( $job->id );
-			$folded = self::folded( $review );
-			foreach ( self::CHANGE_GROUPS as $group ) {
-				foreach ( (array) $review['groups'][ $group ] as $item ) {
-					if ( isset( $folded[ (string) $item['uuid'] ] ) && '' === $item['error'] && 'failed' !== $item['status'] ) {
-						// Removed with its page, post or product: counted on that row, as the button counted it.
-						continue;
-					}
-					if ( '' !== $item['error'] || 'failed' === $item['status'] ) {
-						++$failed;
-					} elseif ( 'committed' === $item['status'] && 'conflicts' === $group && 'keep_source' !== ( $item['resolution'] ?? '' ) ) {
-						// A choice that kept the receiving site as it was: recorded, nothing copied.
-						++$kept;
-					} elseif ( 'committed' === $item['status'] ) {
-						++$copied;
-					} else {
-						++$later;
-					}
-				}
-			}
+			$lists = $this->deployments->results( $job->id );
 		} catch ( Refusal $e ) {
-			$copied = 0;
+			return;
 		}
-		// The button and progress counted what the person approved (metrics shown). A change the
-		// run then left alone, such as a deletion found only on the destination, moves out of the
-		// change groups: count it as left as it was, so the result accounts for every approved change.
-		$shown = (int) ( $job->metrics['shown']['changes'] ?? -1 );
-		if ( $shown >= 0 ) {
-			$later = max( $later, $shown - $copied - $failed );
+		$listed = self::result_list( $job, $lists );
+		if ( $fresh ) {
+			$this->done_toast( $job, $lists, $listed );
 		}
-		$push = SyncKernel::DIRECTION_PUSH === $job->direction;
+	}
+
+	/**
+	 * What happened to each item of a finished push or pull. What failed or was left is open to read at once;
+	 * what went as asked is folded.
+	 *
+	 * @param Job                                                                 $job   Finished push or pull.
+	 * @param array<string, array{count: int, rows: list<array<string, string>>}> $lists Result lists (DeploymentService::results()).
+	 * @return bool Whether anything was listed.
+	 */
+	private static function result_list( Job $job, array $lists ): bool {
+		if ( 0 === array_sum( array_column( $lists, 'count' ) ) ) {
+			return false;
+		}
+		$push   = SyncKernel::DIRECTION_PUSH === $job->direction;
+		$titles = array(
+			/* translators: %s: number of items. */
+			ResultRows::FAILED   => _n( '%s failed', '%s failed', $lists[ ResultRows::FAILED ]['count'], 'stagebridge' ),
+			/* translators: %s: number of items. */
+			ResultRows::LEFT     => _n( '%s was ticked but not finished', '%s were ticked but not finished', $lists[ ResultRows::LEFT ]['count'], 'stagebridge' ),
+			/* translators: %s: number of items. */
+			ResultRows::WAITING  => _n( '%s edited on both sites waits for your choice', '%s edited on both sites wait for your choice', $lists[ ResultRows::WAITING ]['count'], 'stagebridge' ),
+			/* translators: %s: number of items. */
+			ResultRows::UNTICKED => _n( '%s was not ticked and stays as it was', '%s were not ticked and stay as they were', $lists[ ResultRows::UNTICKED ]['count'], 'stagebridge' ),
+			ResultRows::KEPT     => $push
+				/* translators: %s: number of items. */
+				? _n( '%s kept as it is on live, as you chose', '%s kept as they are on live, as you chose', $lists[ ResultRows::KEPT ]['count'], 'stagebridge' )
+				/* translators: %s: number of items. */
+				: _n( '%s kept as it is on staging, as you chose', '%s kept as they are on staging, as you chose', $lists[ ResultRows::KEPT ]['count'], 'stagebridge' ),
+			/* translators: %s: number of items. */
+			ResultRows::SAME     => _n( '%s already matched and needed no change', '%s already matched and needed no change', $lists[ ResultRows::SAME ]['count'], 'stagebridge' ),
+			ResultRows::COPIED   => $push
+				/* translators: %s: number of items. */
+				? _n( '%s pulled into live', '%s pulled into live', $lists[ ResultRows::COPIED ]['count'], 'stagebridge' )
+				/* translators: %s: number of items. */
+				: _n( '%s pushed to staging', '%s pushed to staging', $lists[ ResultRows::COPIED ]['count'], 'stagebridge' ),
+		);
+		echo '<section class="sb-result" aria-labelledby="sb-result"><h2 id="sb-result">' . esc_html( $push ? __( 'What this pull did', 'stagebridge' ) : __( 'What this push did', 'stagebridge' ) ) . '</h2>';
+		foreach ( $titles as $outcome => $title ) {
+			$count = $lists[ $outcome ]['count'];
+			if ( 0 === $count ) {
+				continue;
+			}
+			$heading = sprintf( $title, number_format_i18n( $count ) );
+			$folded  = in_array( $outcome, array( ResultRows::UNTICKED, ResultRows::KEPT, ResultRows::SAME, ResultRows::COPIED ), true );
+			echo $folded ? '<details class="sb-fyi sb-result-' . esc_attr( $outcome ) . '"><summary>' . esc_html( $heading ) . '</summary>' : '<div class="sb-result-' . esc_attr( $outcome ) . '"><h3>' . esc_html( $heading ) . '</h3>';
+			echo '<ul class="sb-items">';
+			foreach ( $lists[ $outcome ]['rows'] as $row ) {
+				self::result_row( $row );
+			}
+			$more = $count - count( $lists[ $outcome ]['rows'] );
+			if ( $more > 0 ) {
+				/* translators: %s: number of items. */
+				echo '<li class="sb-item"><span class="sb-item-name sb-muted">' . esc_html( sprintf( _n( 'and %s more', 'and %s more', $more, 'stagebridge' ), number_format_i18n( $more ) ) ) . '</span></li>';
+			}
+			echo $folded ? '</ul></details>' : '</ul></div>';
+		}
+		echo '</section>';
+		return true;
+	}
+
+	/**
+	 * One item of the result list, with why it failed or was left when that is known.
+	 *
+	 * @param array<string, string> $row Row of ResultRows::lists().
+	 */
+	private static function result_row( array $row ): void {
+		$switches = array(
+			'on'    => __( 'switch on', 'stagebridge' ),
+			'off'   => __( 'switch off', 'stagebridge' ),
+			'theme' => __( 'active theme', 'stagebridge' ),
+		);
+		$note     = $switches[ $row['switch'] ?? '' ] ?? '';
+		echo '<li class="sb-item"><span class="sb-item-name">' . esc_html( $row['label'] );
+		if ( '' !== $note ) {
+			echo ' <span class="sb-muted sb-small">' . esc_html( $note ) . '</span>';
+		}
+		if ( '' !== $row['error'] ) {
+			// In words for people, never the stored error text.
+			echo ' <span class="sb-item-warning sb-small sb-item-failure">' . esc_html( DeploymentService::failure_note( $row['error'] ) ) . '</span>';
+		} elseif ( '' !== $row['late'] ) {
+			$text = 'part' === $row['late']
+				? __( 'Something changed after the check, so only a part of this was copied. Check again to see the rest.', 'stagebridge' )
+				: __( 'Something changed after the check, so this was left as it was. Check again to see it.', 'stagebridge' );
+			echo ' <span class="sb-muted sb-small">' . esc_html( $text ) . '</span>';
+		}
+		echo '</span><span class="sb-item-kind">' . esc_html( 'generated' === $row['type'] ? __( 'Plugin files', 'stagebridge' ) : self::kind( $row ) ) . '</span></li>';
+	}
+
+	/**
+	 * A short message after a push or pull finished, with undo.
+	 *
+	 * @param Job                                                                 $job    Finished push or pull.
+	 * @param array<string, array{count: int, rows: list<array<string, string>>}> $lists  Result lists.
+	 * @param bool                                                                $listed Whether the page lists each item.
+	 */
+	private function done_toast( Job $job, array $lists, bool $listed ): void {
+		$copied   = $lists[ ResultRows::COPIED ]['count'];
+		$later    = $lists[ ResultRows::LEFT ]['count'];
+		$failed   = $lists[ ResultRows::FAILED ]['count'];
+		$kept     = $lists[ ResultRows::KEPT ]['count'];
+		$unticked = $lists[ ResultRows::UNTICKED ]['count'];
+		$waiting  = $lists[ ResultRows::WAITING ]['count'];
+		$same     = $lists[ ResultRows::SAME ]['count'];
+		$push     = SyncKernel::DIRECTION_PUSH === $job->direction;
 		if ( 0 === $copied && $kept > 0 ) {
 			$text = $push
 				/* translators: %s: number of choices. */
 				? sprintf( _n( '%s choice recorded. Live was not changed.', '%s choices recorded. Live was not changed.', $kept, 'stagebridge' ), number_format_i18n( $kept ) )
 				/* translators: %s: number of choices. */
 				: sprintf( _n( '%s choice recorded. Staging was not changed.', '%s choices recorded. Staging was not changed.', $kept, 'stagebridge' ), number_format_i18n( $kept ) );
+		} elseif ( 0 === $copied && $same > 0 ) {
+			// Everything applied was already there: nothing needed changing.
+			$text = Admin::done_title( $job->direction, 0 );
 		} else {
 			$text = '';
 		}
@@ -1461,7 +1720,16 @@ final class HomeScreen {
 		}
 		if ( $failed > 0 ) {
 			/* translators: %s: number of items. */
-			$text .= ' ' . sprintf( _n( '%s failed, see History.', '%s failed, see History.', $failed, 'stagebridge' ), number_format_i18n( $failed ) );
+			$text .= ' ' . sprintf( _n( '%s failed.', '%s failed.', $failed, 'stagebridge' ), number_format_i18n( $failed ) );
+		}
+		if ( $waiting > 0 ) {
+			/* translators: %s: number of items. */
+			$text .= ' ' . sprintf( _n( '%s edited on both sites waits for your choice.', '%s edited on both sites wait for your choice.', $waiting, 'stagebridge' ), number_format_i18n( $waiting ) );
+		}
+		if ( $unticked > 0 ) {
+			// Said apart from what was ticked, so the numbers add up to what the button counted.
+			/* translators: %s: number of items. */
+			$text .= ' ' . sprintf( _n( '%s was not ticked and stays as it was.', '%s were not ticked and stay as they were.', $unticked, 'stagebridge' ), number_format_i18n( $unticked ) );
 		}
 		$meanwhile = $this->deployments->changed_meanwhile( $job );
 		if ( $meanwhile > 0 ) {
@@ -1474,7 +1742,7 @@ final class HomeScreen {
 		if ( ! empty( $job->metrics['elementor_css_note'] ) ) {
 			$text .= ' ' . (string) $job->metrics['elementor_css_note'];
 		}
-		echo '<div class="sb-toast" role="status"><span>' . esc_html( $text ) . '</span>';
+		echo '<div class="sb-toast" role="status"><span>' . esc_html( $text ) . ( $listed ? ' <a class="sb-toast-link" href="#sb-result">' . esc_html__( 'See each item', 'stagebridge' ) . '</a>' : '' ) . '</span>';
 		echo '<a class="sb-btn sb-btn-inverse" href="' . esc_url( Admin::url( Admin::PAGE_HISTORY, array( 'checkpoint' => $job->id ) ) ) . '">' . esc_html__( 'Undo', 'stagebridge' ) . '</a></div>';
 	}
 
@@ -1532,6 +1800,16 @@ final class HomeScreen {
 			if ( '' !== $ran ) {
 				echo '<span class="sb-muted sb-small sb-recent-background">' . esc_html( $ran ) . '</span>';
 			}
+			if ( DeploymentService::JOB_TYPE === $job->job_type ) {
+				$details = Admin::url(
+					Admin::PAGE_HOME,
+					array(
+						'pair'   => $pair->id,
+						'result' => $job->id,
+					)
+				);
+				echo wp_kses( '<a href="' . esc_url( $details . '#sb-result' ) . '">' . esc_html__( 'Details', 'stagebridge' ) . Admin::context( $title . ' ' . $when ) . '</a>', Markup::allowed() );
+			}
 			if ( $this->deployments->fully_undone( $job ) ) {
 				// Everything it changed is back as it was, so there is nothing left to undo.
 				echo '<span class="sb-muted sb-small sb-recent-undone">' . esc_html__( 'Undone', 'stagebridge' ) . '</span></li>';
@@ -1585,7 +1863,7 @@ final class HomeScreen {
 		// A staging site behind password protection would ask for the password inside the preview.
 		$gated = '' !== (string) ( $pair->security_meta['target']['http_auth_user'] ?? '' );
 		echo wp_kses( SitePreview::markup( $gated ? '' : $pair->peer_url, (string) get_bloginfo( 'name' ), 'staging' ), Markup::allowed() );
-		echo '<div class="sb-site-label"><span class="sb-dot sb-dot-staging" aria-hidden="true"></span><h2 id="sb-staging-title">' . esc_html( '' !== $pair->label ? $pair->label : __( 'Staging', 'stagebridge' ) ) . '</h2><span class="sb-muted">' . esc_html__( 'Private', 'stagebridge' ) . '</span></div>';
+		echo '<div class="sb-site-label"><span class="sb-dot sb-dot-staging" aria-hidden="true"></span><h2 id="sb-staging-title">' . esc_html( $this->several ? self::pair_name( $pair ) : ( '' !== $pair->label ? $pair->label : __( 'Staging', 'stagebridge' ) ) ) . '</h2><span class="sb-muted">' . esc_html__( 'Private', 'stagebridge' ) . '</span></div>';
 		echo wp_kses( '<div class="sb-actions"><button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-open="' . esc_attr( (string) $pair->id ) . '">' . esc_html__( 'Open staging', 'stagebridge' ) . self::context_new_tab() . '</button></div>', Markup::allowed() );
 		echo '</section>';
 	}
@@ -1902,7 +2180,7 @@ final class HomeScreen {
 	 * The changes a plugin or theme made by itself that are left out have their own line.
 	 *
 	 * @param array<string, mixed> $review Review data.
-	 * @return array{ready: int, removals: int, left: int, choices: int, offers: int}
+	 * @return array{ready: int, removals: int, switches: int, left: int, choices: int, offers: int}
 	 */
 	public static function now( array $review ): array {
 		$folded  = self::folded( $review );
@@ -1917,6 +2195,7 @@ final class HomeScreen {
 		$counts = array(
 			'ready'    => 0,
 			'removals' => 0,
+			'switches' => 0,
 			'left'     => 0,
 			'choices'  => 0,
 			'offers'   => 0,
@@ -1934,6 +2213,10 @@ final class HomeScreen {
 					++$counts[ self::takes_source( $item ) ? 'ready' : 'choices' ];
 				} elseif ( empty( $item['deferred'] ) ) {
 					++$counts['ready'];
+				} elseif ( ! empty( $item['switch_off'] ) ) {
+					// Left out unless ticked, so it is said even when the rest of its plugin is ready (Daniel, 2026-12-22).
+					// It starts that way, so it waits for a choice: nobody set it aside.
+					++$counts['switches'];
 				} elseif ( ! empty( $item['self_changed'] ) || ( 'package' === ( $item['type'] ?? '' ) && 'activation' === ( $item['part'] ?? '' ) && isset( $parents[ (string) ( $item['key'] ?? '' ) ] ) ) ) {
 					// Said on its own line, or a switch drawn inside its plugin's or theme's row.
 					continue;
@@ -2017,13 +2300,64 @@ final class HomeScreen {
 	 * @param Pair[] $pairs Pairs.
 	 */
 	private function chosen_pair( array $pairs ): ?Pair {
-		$id = isset( $_GET['pair'] ) ? absint( wp_unslash( $_GET['pair'] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks the site to show.
+		$id    = isset( $_GET['pair'] ) ? absint( wp_unslash( $_GET['pair'] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks the site to show.
+		$uuid  = isset( $_GET['staging'] ) ? strtolower( sanitize_text_field( wp_unslash( $_GET['staging'] ) ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks the site to show: the link from a staging site names it by its pair UUID.
+		$named = null;
 		foreach ( $pairs as $pair ) {
-			if ( $pair->id === $id ) {
-				return $pair;
+			if ( ( $id > 0 && $pair->id === $id ) || ( '' !== $uuid && strtolower( $pair->pair_uuid ) === $uuid ) ) {
+				$named = $pair;
+				break;
 			}
 		}
-		return $pairs[0] ?? null;
+		if ( count( $pairs ) < 2 ) {
+			return $named ?? ( $pairs[0] ?? null );
+		}
+		if ( null === $named ) {
+			// Back from a check, a review or a finished job, the address names the job: Home stays on its staging site.
+			$named = $this->pair_of_job( $pairs );
+		}
+		$chosen = $named ?? $pairs[0];
+		/**
+		 * Which staging site Home shows when live has several, for example the one the person chose last.
+		 *
+		 * Only a staging site of the list counts: anything else keeps Community's choice.
+		 *
+		 * @param Pair|null $chosen       The staging site in ?pair or ?staging, else the first.
+		 * @param Pair[]    $pairs        Every staging site Home can show.
+		 * @param bool      $from_address Whether the address named the staging site.
+		 */
+		$filtered = apply_filters( 'stagebridge_home_pair', $chosen, $pairs, null !== $named );
+		if ( $filtered instanceof Pair ) {
+			foreach ( $pairs as $pair ) {
+				if ( $pair->id === $filtered->id ) {
+					return $pair;
+				}
+			}
+		}
+		return $chosen;
+	}
+
+	/**
+	 * The staging site of the job the address names in ?job, ?review, ?done or ?result, or null.
+	 *
+	 * @param Pair[] $pairs Pairs.
+	 */
+	private function pair_of_job( array $pairs ): ?Pair {
+		$id = 0;
+		foreach ( array( 'job', 'review', 'done', 'result' ) as $key ) {
+			if ( 0 === $id && isset( $_GET[ $key ] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks the site to show.
+				$id = absint( wp_unslash( $_GET[ $key ] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks the site to show.
+			}
+		}
+		$job = $id > 0 ? $this->deployments->job( $id ) : null;
+		if ( null !== $job ) {
+			foreach ( $pairs as $pair ) {
+				if ( $pair->id === $job->pair_id ) {
+					return $pair;
+				}
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -2032,7 +2366,7 @@ final class HomeScreen {
 	 * @param Pair $pair Pair.
 	 */
 	private static function pair_name( Pair $pair ): string {
-		return '' !== $pair->label ? $pair->label : self::host( $pair->peer_url );
+		return Admin::pair_name( $pair );
 	}
 
 	/**
@@ -2042,27 +2376,5 @@ final class HomeScreen {
 	 */
 	public static function host( string $url ): string {
 		return untrailingslashit( (string) preg_replace( '#^https?://#i', '', $url ) );
-	}
-
-	/**
-	 * One labelled input.
-	 *
-	 * @param string $name        REST argument it fills.
-	 * @param string $label       Label.
-	 * @param string $type        Input type.
-	 * @param string $value       Default value.
-	 * @param string $description Help text.
-	 * @param string $html_name   Name in the page when it differs, so password managers do not take it for a login field.
-	 */
-	private static function field( string $name, string $label, string $type, string $value, string $description, string $html_name = '' ): void {
-		$html_name    = '' === $html_name ? $name : $html_name;
-		$id           = 'stagebridge-' . str_replace( '_', '-', $html_name );
-		$autocomplete = 'password' === $type ? 'new-password' : 'off';
-		echo '<div class="sb-field ' . esc_attr( 'stagebridge-field-' . $name ) . '"><label class="sb-field-label" for="' . esc_attr( $id ) . '">' . esc_html( $label ) . '</label>';
-		echo '<input class="sb-input" type="' . esc_attr( $type ) . '" id="' . esc_attr( $id ) . '" name="' . esc_attr( $html_name ) . '" data-rest-key="' . esc_attr( $name ) . '" value="' . esc_attr( $value ) . '" autocomplete="' . esc_attr( $autocomplete ) . '" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" spellcheck="false">';
-		if ( '' !== $description ) {
-			echo '<p class="sb-muted sb-small">' . esc_html( $description ) . '</p>';
-		}
-		echo '</div>';
 	}
 }

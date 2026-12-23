@@ -60,6 +60,13 @@ final class SyncKernel {
 	private const OUTLINE_PAGE = 1000;
 
 	/**
+	 * Items of one type kept whole in memory while a request plans it. A type with more is read back
+	 * in outline when planning finishes, like a type an earlier request started: a push to staging of a
+	 * 20,000 post site planned in one request otherwise held every item with its plan data (60 MB).
+	 */
+	public const PLANNED_IN_MEMORY = 2000;
+
+	/**
 	 * Finalization phase of a job whose items are terminal while its recovery storage is sealed.
 	 */
 	public const PHASE_SEAL = 'seal';
@@ -457,8 +464,12 @@ final class SyncKernel {
 				$job->metrics[ GroupFollowers::METRIC ] = true;
 			}
 			++$pages;
-			if ( $index === $first && $resumed ) {
+			if ( ( $index === $first && $resumed ) || isset( $readback[ $type ] ) ) {
 				$readback[ $type ] = true;
+			} elseif ( count( $planned[ $type ] ?? array() ) + count( $page['items'] ) > self::PLANNED_IN_MEMORY ) {
+				// Stored already: read back in outline at the end instead of held whole.
+				$readback[ $type ] = true;
+				unset( $planned[ $type ] );
 			} else {
 				foreach ( $page['items'] as $item ) {
 					$planned[ $type ][] = $item;
@@ -764,6 +775,17 @@ final class SyncKernel {
 	 */
 	public function items( int $job_id ): array {
 		return $this->jobs->items( $job_id );
+	}
+
+	/**
+	 * Every item of a job in execution order, read a page at a time where the store can, so a job with
+	 * thousands of items is never held in memory at once. Saving an item while the loop runs is safe.
+	 *
+	 * @param int $job_id Job ID.
+	 * @return iterable<JobItem>
+	 */
+	public function each_item( int $job_id ): iterable {
+		return $this->jobs instanceof \StageBridge\Kernel\Contracts\IteratesItems ? $this->jobs->each_of( $job_id ) : $this->jobs->items( $job_id );
 	}
 
 	/**
@@ -1188,7 +1210,11 @@ final class SyncKernel {
 				$job->cursor = array( 'seq' => $next[0]->seq );
 
 				if ( Executor::PAUSED === $outcome ) {
-					// The adapter spent this request's budget. The item continues next request.
+					// The adapter spent this request's budget. The item continues next request. How far it got is
+					// kept with the cursor, also for an item still pending, such as a large file the late change
+					// check hashes before anything is written: each chunk moves the job, so a background run of it
+					// is progress and never counts towards a stall (JobStepper::signature()).
+					$job->cursor['progress'] = $next[0]->result['progress'] ?? null;
 					break;
 				}
 			}

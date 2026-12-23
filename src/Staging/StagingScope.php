@@ -217,6 +217,25 @@ final class StagingScope {
 			remove_filter( 'option_siteurl', '_config_wp_siteurl', (int) $this->saved['siteurl_filter'] );
 		}
 		add_filter( 'upload_dir', array( $this, 'upload_dir' ), PHP_INT_MAX );
+		self::switched( true );
+	}
+
+	/**
+	 * Tell modules that the running WordPress now reads and writes the other site.
+	 *
+	 * @param bool $staging Whether staging was entered, or live is back.
+	 */
+	private static function switched( bool $staging ): void {
+		/**
+		 * The site this request reads and writes changed.
+		 *
+		 * A plugin that keeps what it read of one site in its own memory, outside the object cache, would use
+		 * it for the other: its module drops it here. Runs many times in a request, so it must be cheap, must
+		 * read nothing and must not fail.
+		 *
+		 * @param bool $staging Whether staging was entered. False when live is back.
+		 */
+		do_action( 'stagebridge_site_switched', $staging );
 	}
 
 	/**
@@ -278,5 +297,6 @@ final class StagingScope {
 			}
 		}
 		$this->saved = array();
+		self::switched( false );
 	}
 }

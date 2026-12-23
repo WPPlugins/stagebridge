@@ -656,7 +656,9 @@ final class RestorePoints {
 			$this->packed()->report_damage( $entry );
 			throw new CorruptRecoveryCopy( 'A database chunk is inconsistent or contains excluded options. Make a fresh backup.' );
 		}
-		$rows = LocalDatabase::exportable_rows( $entry['table'], $prefix, $data['rows'] );
+		// Only StageBridge's own excluded options mean damage: no backup of this format stored them. Options
+		// another plugin keeps out of backups may be held by a backup made before they were named.
+		$rows = LocalDatabase::exportable_rows( $entry['table'], $prefix, $data['rows'], null );
 		if ( $rows !== $data['rows'] ) {
 			$this->packed()->report_damage( $entry );
 			throw new CorruptRecoveryCopy( 'A database chunk contains excluded options. Make a fresh backup.' );

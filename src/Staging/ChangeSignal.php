@@ -40,10 +40,27 @@ defined( 'ABSPATH' ) || exit;
  * The value is one option, written at most once per request at shutdown.
  * Files changed outside WordPress, such as over FTP, do not move it; the
  * Check again button and the stale check still find those.
+ * Live listens the same way into LIVE_OPTION (standing list item 29), once it
+ * has a staging site: live's value is read together with staging's, so a
+ * person's change on live after a check also marks the pull review out of
+ * date and lets the background check plan again.
  */
 final class ChangeSignal {
 
 	public const OPTION = 'stagebridge_staging_changed';
+
+	/**
+	 * The same value for live's own changes (standing list item 29): a pull check records it with
+	 * staging's, so a person's change on live after the check marks the review out of date too.
+	 */
+	public const LIVE_OPTION = 'stagebridge_live_changed';
+
+	/**
+	 * Option this listener writes: OPTION on a staging site, LIVE_OPTION on live.
+	 *
+	 * @var string
+	 */
+	private $option;
 
 	/**
 	 * Portable content rules, built on the first change.
@@ -98,21 +115,20 @@ final class ChangeSignal {
 	 * Constructor.
 	 *
 	 * @param ModuleRegistry|null $modules Registered modules.
+	 * @param string              $option  Option written: OPTION on staging, LIVE_OPTION on live.
 	 */
-	public function __construct( ?ModuleRegistry $modules = null ) {
+	public function __construct( ?ModuleRegistry $modules = null, string $option = self::OPTION ) {
 		$this->modules = $modules;
+		$this->option  = self::LIVE_OPTION === $option ? self::LIVE_OPTION : self::OPTION;
 	}
 
 	/**
-	 * Listen for changes. Only on a staging site.
+	 * Listen for changes: a staging site into OPTION, live into LIVE_OPTION.
 	 *
 	 * @param ModuleRegistry|null $modules Registered modules.
 	 */
 	public static function register( ?ModuleRegistry $modules = null ): void {
-		if ( ! defined( 'STAGEBRIDGE_STAGING' ) ) {
-			return;
-		}
-		( new self( $modules ) )->listen();
+		( new self( $modules, defined( 'STAGEBRIDGE_STAGING' ) ? self::OPTION : self::LIVE_OPTION ) )->listen();
 	}
 
 	/**
@@ -302,7 +318,7 @@ final class ChangeSignal {
 	 */
 	public function option( $name ): void {
 		$name = (string) $name;
-		if ( self::OPTION !== $name && self::by_person() && $this->policy()->is_portable_option( $name ) ) {
+		if ( self::OPTION !== $name && self::LIVE_OPTION !== $name && self::by_person() && $this->manages( 'manage_options' ) && $this->policy()->is_portable_option( $name ) ) {
 			$this->mark();
 		}
 	}
@@ -317,7 +333,7 @@ final class ChangeSignal {
 	 */
 	public function setting( $name ): void {
 		$name = (string) $name;
-		if ( $this->changed || ! self::by_person() || $this->kept_local( $name ) ) {
+		if ( $this->changed || ! self::by_person() || ! $this->manages( 'manage_options' ) || $this->kept_local( $name ) ) {
 			return;
 		}
 		if ( null === $this->ownership ) {
@@ -348,7 +364,7 @@ final class ChangeSignal {
 	 * Something a pull copies changed. Written once, when the request ends.
 	 */
 	public function mark(): void {
-		if ( $this->changed || ! self::by_person() ) {
+		if ( $this->changed || ! self::by_person() || ! $this->manages( 'edit_posts' ) ) {
 			return;
 		}
 		$this->changed = true;
@@ -356,10 +372,46 @@ final class ChangeSignal {
 	}
 
 	/**
+	 * On live, whether the person may do what the change is: signed in shop customers, members and
+	 * subscribers save their own things on live all day, and none of that is a change to the site.
+	 * A staging site has only the people who build it. WP-CLI counts, as on staging.
+	 *
+	 * @param string $capability Capability the change needs on live.
+	 */
+	private function manages( string $capability ): bool {
+		if ( self::LIVE_OPTION !== $this->option || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+			return true;
+		}
+		return current_user_can( $capability );
+	}
+
+	/**
 	 * Store the time of the change. Public for the shutdown hook only.
 	 */
 	public function save(): void {
-		update_option( self::OPTION, (string) self::now(), false );
+		// Live stores nothing until it has a staging site that a check could compare with: one read, only on a person's save.
+		if ( self::LIVE_OPTION === $this->option && ! self::has_staging_site() ) {
+			return;
+		}
+		update_option( $this->option, (string) self::now(), false );
+	}
+
+	/**
+	 * Whether this live site has an active staging site.
+	 */
+	private static function has_staging_site(): bool {
+		global $wpdb;
+		$table = \StageBridge\Database\Installer::for_wpdb( $wpdb )->schema()->table( 'pairs' );
+		return null !== $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE role = %s AND status = %s LIMIT 1', $table, Pair::ROLE_LIVE, Pair::STATUS_ACTIVE ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table, read once on a person's save.
+	}
+
+	/**
+	 * Live's own value, read fresh, or 0 when nothing was recorded.
+	 */
+	public static function read_live(): int {
+		global $wpdb;
+		$value = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, self::LIVE_OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Written by other requests, read fresh on purpose.
+		return null === $value ? 0 : max( 0, (int) $value );
 	}
 
 	/**

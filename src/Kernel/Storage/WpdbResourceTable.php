@@ -36,6 +36,11 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 	private const OWN_TABLE = 'stagebridge_resources';
 
 	/**
+	 * Most identities kept in each request local cache before it starts again.
+	 */
+	public const IDENTITY_CACHE_LIMIT = 5000;
+
+	/**
 	 * Most entries commit_many() writes with one statement.
 	 */
 	private const COMMIT_ROWS = 200;
@@ -92,7 +97,9 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 	/** Invalidate reads when another store in this request changed a mapping. */
 	private function refresh_identity_cache(): void {
 		$generation = self::$generations[ $this->table . ':' . $this->pair_id ] ?? 0;
-		if ( $this->generation !== $generation ) {
+		// The cache only saves queries: a request that reads every identity of a large site starts it again
+		// instead of holding all of them.
+		if ( $this->generation !== $generation || count( $this->key_cache ) >= self::IDENTITY_CACHE_LIMIT || count( $this->uuid_cache ) >= self::IDENTITY_CACHE_LIMIT || count( $this->type_cache ) >= self::IDENTITY_CACHE_LIMIT ) {
 			$this->uuid_cache = array();
 			$this->key_cache  = array();
 			$this->type_cache = array();
@@ -134,6 +141,13 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 	 */
 	public static function for_schema( \wpdb $wpdb, Schema $schema, int $pair_id, Clock $clock, int $page_size = 500 ): self {
 		return new self( $wpdb, $schema->table( 'resources' ), $pair_id, $clock, $page_size );
+	}
+
+	/**
+	 * The pair whose identities this table holds.
+	 */
+	public function pair_id(): int {
+		return $this->pair_id;
 	}
 
 	/** Request-local identity reads, invalidated by mapping writes.
@@ -179,8 +193,9 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 			foreach ( $locals as $key ) {
 				$page[ $type . ':' . $key ] = null;
 			}
+			// The plain IN keeps the index, the BINARY IN keeps only the exact keys (see uuid_for()).
 			$placeholders = implode( ',', array_fill( 0, count( $locals ), '%s' ) );
-			$query        = $wpdb->prepare( 'SELECT resource_uuid, local_key FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key IN (' . $placeholders . ')', array_merge( array( $this->table, $this->pair_id, $type ), $locals ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only generated placeholders are concatenated.
+			$query        = $wpdb->prepare( 'SELECT resource_uuid, local_key FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key IN (' . $placeholders . ') AND BINARY local_key IN (' . $placeholders . ')', array_merge( array( $this->table, $this->pair_id, $type ), $locals, $locals ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only generated placeholders are concatenated.
 			$rows         = $wpdb->get_results( $query, ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared -- Bounded request-local identity cache.
 			foreach ( $rows as $row ) {
 				$page[ $type . ':' . $row['local_key'] ]             = $row['resource_uuid'];
@@ -238,12 +253,16 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 		if ( array_key_exists( $cache_key, $this->uuid_cache ) ) {
 			return $this->uuid_cache[ $cache_key ];
 		}
+		// Keys compare exactly. The site's collation takes Photo.JPG and photo.jpg, an accent
+		// written two ways, or a name with a trailing space as one key, while the disk and every
+		// other site keep them apart: the plain comparison keeps the index, BINARY keeps the exact key.
 		$uuid = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live sync state, never cached.
 			$wpdb->prepare(
-				'SELECT resource_uuid FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key = %s LIMIT 1',
+				'SELECT resource_uuid FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key = %s AND BINARY local_key = %s LIMIT 1',
 				$this->table,
 				$this->pair_id,
 				$type,
+				$local_key,
 				$local_key
 			)
 		);
@@ -532,8 +551,9 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 		$lost = array();
 		foreach ( $by_type as $type => $keys ) {
 			foreach ( array_chunk( array_values( array_unique( $keys ) ), self::BULK_ROWS * 2 ) as $page ) {
+				// Exact keys only (see uuid_for()): a name that only looks equal is another key with its own winner.
 				$placeholders = implode( ',', array_fill( 0, count( $page ), '%s' ) );
-				$query        = $wpdb->prepare( 'SELECT resource_uuid, local_key FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key IN (' . $placeholders . ') ORDER BY id ASC', array_merge( array( $this->table, $this->pair_id, (string) $type ), $page ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only generated placeholders are concatenated.
+				$query        = $wpdb->prepare( 'SELECT resource_uuid, local_key FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key IN (' . $placeholders . ') AND BINARY local_key IN (' . $placeholders . ') ORDER BY id ASC', array_merge( array( $this->table, $this->pair_id, (string) $type ), $page, $page ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only generated placeholders are concatenated.
 				foreach ( (array) $wpdb->get_results( $query, ARRAY_A ) as $found ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared -- Live sync state, never cached.
 					$slot = $type . ':' . $found['local_key'];
 					if ( ! isset( $won[ $slot ] ) ) {
@@ -621,7 +641,8 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 			if ( '' !== $wpdb->last_error ) {
 				throw new \RuntimeException( 'A table of the site could not be listed.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing.
 			}
-			if ( $objects !== $listed ) {
+			// Without regard to case: with lower_case_table_names=1 MySQL lists WP_posts as wp_posts.
+			if ( ! is_string( $listed ) || 0 !== strcasecmp( $objects, $listed ) ) {
 				return null;
 			}
 			$this->tables_seen[ $objects ] = true;

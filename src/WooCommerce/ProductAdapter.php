@@ -16,6 +16,7 @@ use StageBridge\Kernel\RecoveryMaterial;
 use StageBridge\Kernel\Resources\DiscoveredResource;
 use StageBridge\Kernel\Uuid;
 use StageBridge\WordPress\LocalSite;
+use StageBridge\WordPress\OlderForm;
 use StageBridge\WordPress\PersonChanges;
 use StageBridge\WordPress\Unresolved;
 
@@ -30,7 +31,7 @@ defined( 'ABSPATH' ) || exit;
  * own (Daniel: no all-or-nothing family in 2.0); after each write the parent
  * is synchronised by WooCommerce and its derived storage verified.
  */
-final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, SelectedFields, ResourceGuard, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\InvalidatesCaches, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Contracts\CreatesScopedAdapter, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers {
+final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, SelectedFields, ResourceGuard, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\InvalidatesCaches, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Contracts\CreatesScopedAdapter, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers, \StageBridge\Kernel\Contracts\StaysAfterUndo {
 
 	/**
 	 * Option name prefix of a product creation record, followed by the SHA-256 of the product UUID.
@@ -556,7 +557,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 	 * @phpstan-impure
 	 */
 	public function fingerprint( string $local_key ): ?string {
-		if ( isset( $this->planning['payloads'][ $local_key ] ) ) {
+		if ( ! OlderForm::is_on() && isset( $this->planning['payloads'][ $local_key ] ) ) {
 			return Fingerprint::of( $this->planning['payloads'][ $local_key ] );
 		}
 		return $this->present( get_post( (int) $local_key ) ) ? Fingerprint::of( $this->export( $local_key ) ) : null;
@@ -605,7 +606,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 	 * @return array{payload: array<string,mixed>, unsupported: array<string,string>}
 	 */
 	private function read( string $local_key ): array {
-		if ( isset( $this->planning['payloads'][ $local_key ] ) ) {
+		if ( ! OlderForm::is_on() && isset( $this->planning['payloads'][ $local_key ] ) ) {
 			return array(
 				'payload'     => $this->planning['payloads'][ $local_key ],
 				'unsupported' => $this->planning['unsupported'][ $local_key ] ?? array(),
@@ -623,7 +624,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		$variation = self::VARIATION_TYPE === $this->type;
 		$parent    = $variation ? (int) $post->post_parent : 0;
 		global $wpdb;
-		$cache_key = Catalog::site_key() . ':' . $id . ':' . (int) $this->create_identities;
+		$cache_key = Catalog::site_key() . ':' . $id . ':' . (int) $this->create_identities . ':' . (int) OlderForm::is_on();
 		$global    = $parent > 0 || '' !== get_post_meta( $id, '_product_attributes', true ) || '' !== get_post_meta( $id, '_default_attributes', true );
 		$stamp     = hash( 'sha256', (string) wp_json_encode( array( $post, get_post_meta( $id ), $parent > 0 ? get_post_meta( $parent ) : null, $parent > 0 ? get_the_terms( $parent, 'product_type' ) : null, $global ? AttributeTaxonomies::all() : null, get_the_terms( $id, 'product_type' ), get_the_terms( $id, 'product_cat' ), get_the_terms( $id, 'product_tag' ), get_the_terms( $id, 'product_shipping_class' ), wp_cache_get_last_changed( 'terms' ), wp_cache_get_last_changed( 'posts' ) ) ) );
 		if ( isset( $this->exports[ $cache_key ] ) && $this->exports[ $cache_key ]['stamp'] === $stamp ) {
@@ -801,6 +802,14 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 			}
 		}
 		return $fields;
+	}
+	/** Products stay after Undo, with their variations and what they use. A variation of another product may be removed here.
+	 *
+	 * @param string[] $local_keys Local keys.
+	 * @return array<string,list<string>>
+	 */
+	public function used_by( array $local_keys ): array {
+		return self::TYPE === $this->type ? ProductUses::of( $local_keys ) : array();
 	}
 	/** Product-level admission and removal policy.
 	 *

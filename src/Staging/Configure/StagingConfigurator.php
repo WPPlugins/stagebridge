@@ -27,6 +27,7 @@ defined( 'ABSPATH' ) || exit;
  * Environment transformation and the staging safety profile.
  *
  * Files: a fresh wp-config.php, an .htaccess with the staging rewrite base,
+ * on IIS a web.config with the staging rewrite rule,
  * the safety profile must use plugin, and live's wp-settings.php, which
  * replaces the staging guard's placeholder last (StagingGuard). Database: the staging URLs, no
  * indexing, the default uploads folder inside the staging site, the safety
@@ -44,6 +45,16 @@ final class StagingConfigurator {
 	 * Last line of the StageBridge block of the staging .htaccess.
 	 */
 	public const BLOCK_END = '# END StageBridge staging';
+
+	/**
+	 * Second line of staging's own web.config, which tells it apart from the guard's and from any other.
+	 */
+	public const WEB_CONFIG_SIGNATURE = '<!-- StageBridge staging rules. StageBridge wrote this file when it created this staging site. -->';
+
+	/**
+	 * First line of staging's own web.config.
+	 */
+	private const XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>';
 
 	/**
 	 * Live site.
@@ -81,6 +92,13 @@ final class StagingConfigurator {
 	private $live_db;
 
 	/**
+	 * What needs saying about the last write_files() without stopping the job.
+	 *
+	 * @var list<string>
+	 */
+	private $warnings = array();
+
+	/**
 	 * Constructor.
 	 *
 	 * @param LiveEnvironment $live   Live site.
@@ -98,7 +116,7 @@ final class StagingConfigurator {
 	}
 
 	/**
-	 * Write the safety profile, wp-config.php and .htaccess, then lift the staging guard.
+	 * Write the safety profile, wp-config.php, .htaccess and on IIS web.config, then lift the staging guard.
 	 *
 	 * Runs after configure_database(), so staging's settings are in place too.
 	 * Each file replaces what is there in one rename, so the placeholder
@@ -136,10 +154,74 @@ final class StagingConfigurator {
 		);
 
 		$this->write( $root . '/.htaccess', $this->htaccess() );
-		$guard = new StagingGuard( $root, $this->fs );
+		$guard          = new StagingGuard( $root, $this->fs );
+		$this->warnings = array();
+		if ( self::on_iis() ) {
+			$this->write_web_config( $guard );
+		}
+		// Elsewhere the guard's web.config goes, as before. On IIS staging's own rules replaced it in one rename.
 		$guard->release_deny();
 
 		$this->place_settings();
+	}
+
+	/**
+	 * What needs saying about the last write_files() without stopping the job.
+	 *
+	 * @return list<string>
+	 */
+	public function warnings(): array {
+		return $this->warnings;
+	}
+
+	/**
+	 * Write staging's own web.config in place of the guard's, or of the one
+	 * an earlier try of configure wrote, in one rename.
+	 *
+	 * A web.config that is neither (somebody put it there, or it is a link
+	 * or a folder) is never overwritten or deleted: staging keeps it, and a
+	 * warning says that staging's rewrite rules were not written, like a
+	 * foreign wp-config.php is never touched. Unlike that one it does not
+	 * stop the job: it cannot load WordPress with a database of its own, and
+	 * whoever can write it can write any file in the folder.
+	 *
+	 * @param StagingGuard $guard The guard of the staging folder.
+	 */
+	private function write_web_config( StagingGuard $guard ): void {
+		$file = $this->target->root() . '/web.config';
+		if ( null !== $this->fs->stat( $file ) && ! $guard->is_guard( 'web.config' ) && ! $this->holds_own_web_config( $file ) ) {
+			$this->warnings[] = __( 'The staging folder already held a web.config file that StageBridge did not write, so StageBridge left it as it is and did not add the staging rewrite rules. If staging pages other than the home page answer 404 or show the live site, add the WordPress rewrite rule for the staging folder to that file and start its rules with a clear element.', 'stagebridge' );
+			return;
+		}
+		$this->write( $file, $this->web_config() );
+	}
+
+	/**
+	 * Whether a staging file is a plain file that starts like staging's own web.config.
+	 *
+	 * @param string $file Absolute file.
+	 */
+	private function holds_own_web_config( string $file ): bool {
+		$stat = $this->fs->stat( $file );
+		if ( null === $stat || $stat->is_link() || ! $stat->is_file() || $stat->size() > StagingWriter::MAX_READ ) {
+			return false;
+		}
+		return self::is_own_web_config( $this->fs->read( $file, 0, max( 1, $stat->size() ) ) );
+	}
+
+	/**
+	 * Whether this request runs on IIS 7 or later, as WordPress itself detects it.
+	 */
+	private static function on_iis(): bool {
+		return ! empty( $GLOBALS['is_iis7'] ) || self::iis_rewrites();
+	}
+
+	/**
+	 * Whether IIS has the URL Rewrite module, as WordPress itself decides
+	 * before it writes rewrite rules to live's web.config.
+	 */
+	private static function iis_rewrites(): bool {
+		return function_exists( 'iis7_supports_permalinks' ) && iis7_supports_permalinks();
 	}
 
 	/**
@@ -249,44 +331,144 @@ final class StagingConfigurator {
 	}
 
 	/**
+	 * The staging web.config for this staging site and this server.
+	 */
+	public function web_config(): string {
+		return self::render_web_config( $this->target->url_path(), $this->target->pair_uuid(), self::iis_rewrites() );
+	}
+
+	/**
+	 * Staging's own web.config for IIS: the marker hidden, the noindex
+	 * header on every response, and WordPress's IIS rule
+	 * (WP_Rewrite::iis7_url_rewrite_rules) for the staging path.
+	 *
+	 * A subfolder inherits live's rules, so the rules start with a clear:
+	 * live's WordPress rule never answers staging, and a rule of the same
+	 * name never meets another (IIS answers 500.19 for that). The rule is
+	 * named after the pair, never WordPress's own "WordPress: <home>". The
+	 * marker and the header are removed before they are added for the same
+	 * reason. The rewrite section is left out when IIS has no URL Rewrite
+	 * module, because IIS answers 500.19 for a section it does not know.
+	 * Apache, LiteSpeed and nginx never read this file.
+	 *
+	 * @param string $base      URL path of the staging site, with slashes on both ends.
+	 * @param string $pair_uuid Pair UUID of the staging site.
+	 * @param bool   $rewrite   Whether IIS has the URL Rewrite module.
+	 */
+	public static function render_web_config( string $base, string $pair_uuid, bool $rewrite ): string {
+		$lines = array(
+			self::XML_DECLARATION,
+			self::WEB_CONFIG_SIGNATURE,
+			'<configuration>',
+			"\t<system.webServer>",
+			"\t\t<security>",
+			"\t\t\t<requestFiltering>",
+			"\t\t\t\t<hiddenSegments>",
+			"\t\t\t\t\t<remove segment=\"" . self::xml( StagingFolder::MARKER ) . '" />',
+			"\t\t\t\t\t<add segment=\"" . self::xml( StagingFolder::MARKER ) . '" />',
+			"\t\t\t\t</hiddenSegments>",
+			"\t\t\t</requestFiltering>",
+			"\t\t</security>",
+			"\t\t<httpProtocol>",
+			"\t\t\t<customHeaders>",
+			"\t\t\t\t<remove name=\"X-Robots-Tag\" />",
+			"\t\t\t\t<add name=\"X-Robots-Tag\" value=\"noindex, nofollow\" />",
+			"\t\t\t</customHeaders>",
+			"\t\t</httpProtocol>",
+		);
+		if ( $rewrite ) {
+			$lines = array_merge(
+				$lines,
+				array(
+					"\t\t<rewrite>",
+					"\t\t\t<rules>",
+					"\t\t\t\t<clear />",
+					"\t\t\t\t<rule name=\"" . self::xml( 'StageBridge staging ' . $pair_uuid ) . '" patternSyntax="Wildcard">',
+					"\t\t\t\t\t<match url=\"*\" />",
+					"\t\t\t\t\t<conditions>",
+					"\t\t\t\t\t\t<add input=\"{REQUEST_FILENAME}\" matchType=\"IsFile\" negate=\"true\" />",
+					"\t\t\t\t\t\t<add input=\"{REQUEST_FILENAME}\" matchType=\"IsDirectory\" negate=\"true\" />",
+					"\t\t\t\t\t</conditions>",
+					"\t\t\t\t\t<action type=\"Rewrite\" url=\"" . self::xml( $base . 'index.php' ) . '" />',
+					"\t\t\t\t</rule>",
+					"\t\t\t</rules>",
+					"\t\t</rewrite>",
+				)
+			);
+		}
+		$lines[] = "\t</system.webServer>";
+		$lines[] = '</configuration>';
+		$lines[] = '';
+		return implode( "\n", $lines );
+	}
+
+	/**
+	 * Whether a web.config is staging's own: its first two lines are the ones render_web_config() writes.
+	 *
+	 * @param string $contents Contents of a web.config.
+	 */
+	public static function is_own_web_config( string $contents ): bool {
+		return 0 === strpos( $contents, self::XML_DECLARATION . "\n" . self::WEB_CONFIG_SIGNATURE . "\n" );
+	}
+
+	/**
+	 * Text for an XML attribute.
+	 *
+	 * @param string $text Text.
+	 */
+	private static function xml( string $text ): string {
+		return htmlspecialchars( $text, ENT_QUOTES | ENT_XML1, 'UTF-8' );
+	}
+
+	/**
 	 * Replace the StageBridge block of an .htaccess, or put it first when there is none. Nothing else changes.
 	 *
 	 * @param string $htaccess Current .htaccess.
+	 * @param bool   $caching  Whether caching is being tested on this staging site.
 	 */
-	public static function with_block( string $htaccess ): string {
+	public static function with_block( string $htaccess, bool $caching = false ): string {
 		$start = strpos( $htaccess, self::BLOCK_BEGIN );
 		$end   = false === $start ? false : strpos( $htaccess, self::BLOCK_END, $start );
 		if ( false === $start || false === $end ) {
-			return self::render_block() . "\n" . $htaccess;
+			return self::render_block( $caching ) . "\n" . $htaccess;
 		}
-		return substr( $htaccess, 0, $start ) . self::render_block() . substr( $htaccess, $end + strlen( self::BLOCK_END ) );
+		return substr( $htaccess, 0, $start ) . self::render_block( $caching ) . substr( $htaccess, $end + strlen( self::BLOCK_END ) );
 	}
 
 	/**
 	 * The StageBridge block of the staging .htaccess, from its BEGIN line to its END line.
+	 *
+	 * @param bool $caching Whether caching is being tested, so the server cache is not switched off.
 	 */
-	public static function render_block(): string {
+	public static function render_block( bool $caching = false ): string {
+		// Without these three lines and this header a cache on the server may keep pages.
+		$lookup = $caching ? array() : array( '<IfModule LiteSpeed>', 'CacheLookup off', '</IfModule>' );
+		$header = $caching ? array() : array( 'Header always set X-LiteSpeed-Cache-Control "no-cache"' );
 		return implode(
 			"\n",
-			array(
-				self::BLOCK_BEGIN,
-				'<Files "' . StagingFolder::MARKER . '">',
-				'<IfModule mod_authz_core.c>',
-				"\tRequire all denied",
-				'</IfModule>',
-				'<IfModule !mod_authz_core.c>',
-				"\tOrder deny,allow",
-				"\tDeny from all",
-				'</IfModule>',
-				'</Files>',
-				'<IfModule LiteSpeed>',
-				'CacheLookup off',
-				'</IfModule>',
-				'<IfModule mod_headers.c>',
-				'Header always set X-Robots-Tag "noindex, nofollow"',
-				'Header always set X-LiteSpeed-Cache-Control "no-cache"',
-				'</IfModule>',
-				self::BLOCK_END,
+			array_merge(
+				array(
+					self::BLOCK_BEGIN,
+					'<Files "' . StagingFolder::MARKER . '">',
+					'<IfModule mod_authz_core.c>',
+					"\tRequire all denied",
+					'</IfModule>',
+					'<IfModule !mod_authz_core.c>',
+					"\tOrder deny,allow",
+					"\tDeny from all",
+					'</IfModule>',
+					'</Files>',
+				),
+				$lookup,
+				array(
+					'<IfModule mod_headers.c>',
+					'Header always set X-Robots-Tag "noindex, nofollow"',
+				),
+				$header,
+				array(
+					'</IfModule>',
+					self::BLOCK_END,
+				)
 			)
 		);
 	}

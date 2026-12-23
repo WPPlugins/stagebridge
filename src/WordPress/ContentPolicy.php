@@ -52,6 +52,9 @@ final class ContentPolicy {
 		'wp_font_face',
 		// Elementor's template library and kits: the Elementor adapters own the free types, Pro types stay untouched.
 		'elementor_library',
+		// The Events Calendar's module owns them (EventsCalendar\Module), also where an extension makes them public.
+		'tribe_venue',
+		'tribe_organizer',
 	);
 
 	/**
@@ -354,6 +357,13 @@ final class ContentPolicy {
 	private const UPDATE_CACHE_NAME_PATTERN = '/^elementor_(?:pro_)?remote_info_api_data_/D';
 
 	/**
+	 * Exact names, lowercase, of what binds a site to an outside account but is no service connection entry:
+	 * Elementor's connect site key, the key of each site's own Elementor connection (docs/later-2.1.0.md,
+	 * before listed unticked as a secret looking setting). Never offered in either direction.
+	 */
+	private const SITE_KEY_NAMES = array( 'elementor_connect_site_key' );
+
+	/**
 	 * A queue batch of a WP Background Processing job (the library Elementor and Elementor Pro copy as
 	 * core/base/background-process/wp-background-process.php, and many other plugins ship): the option
 	 * {identifier}_batch_{key}, where generate_key( 64 ) is substr( identifier . '_batch_' . md5( microtime() . wp_rand() ), 0, 64 ).
@@ -380,12 +390,14 @@ final class ContentPolicy {
 	/**
 	 * Whether an option is one each site keeps for itself, never copied in either direction:
 	 * what binds the site to an outside account (ServiceConnections::options(), in both staging modes, compared without regard to case), cached update data
-	 * (UPDATE_CACHE_NAME_PATTERN) and the queue batches of a background process (is_background_batch()).
+	 * (UPDATE_CACHE_NAME_PATTERN), the queue batches of a background process (is_background_batch()) and the
+	 * accounts, licences and API caches a shared licensing SDK writes for any plugin built on it (LicenceSdkOptions),
+	 * and the site keys of SITE_KEY_NAMES.
 	 *
 	 * @param string $name Option name.
 	 */
 	public static function is_kept_per_site( string $name ): bool {
-		return ServiceConnections::is_listed_option( $name ) || 1 === preg_match( self::UPDATE_CACHE_NAME_PATTERN, strtolower( $name ) ) || self::is_background_batch( $name );
+		return ServiceConnections::is_listed_option( $name ) || in_array( strtolower( $name ), self::SITE_KEY_NAMES, true ) || 1 === preg_match( self::UPDATE_CACHE_NAME_PATTERN, strtolower( $name ) ) || self::is_background_batch( $name ) || LicenceSdkOptions::is_listed( $name );
 	}
 
 	/**
@@ -409,8 +421,13 @@ final class ContentPolicy {
 	 * (litespeed.data.upgrading). Bare "before_update" and "upgrading" stay
 	 * eligible: backup_before_update and disable_upgrading are a person's. The update window in BackgroundRequest keeps
 	 * these out on new sites; the names cover staging sites made before it.
+	 * Names ending in "db_version" and the like say which upgrade steps this
+	 * site's own database went through (All-In-One Security's
+	 * aiowpsec_db_version). Carried to the other site, they would make the
+	 * plugin skip those steps there. Bare "version" and
+	 * "plugin_version" stay eligible: recaptcha_version is a person's choice.
 	 */
-	private const BOOKKEEPING_NAME_PATTERN = '/(?:^|_)(?:(?:last_run|last_request|lock|timestamp|checksums?|count|total|sync|cron|queue|nonce|expires|tracker|remote_info|api_data|admin_display_messages|cache_validity|shown_for|tracked_completed)(?:$|_)|(?:plugin_info_before_update|data_upgrading|events_pending|last_update_check|updates_available|cloud_summary|conf_version|msg_pin|rest_ok)$)/i';
+	private const BOOKKEEPING_NAME_PATTERN = '/(?:^|_)(?:(?:last_run|last_request|lock|timestamp|checksums?|count|total|sync|cron|queue|nonce|expires|tracker|remote_info|api_data|admin_display_messages|cache_validity|shown_for|tracked_completed)(?:$|_)|(?:plugin_info_before_update|data_upgrading|events_pending|last_update_check|updates_available|cloud_summary|conf_version|(?:db|database|schema|data)_version|msg_pin|rest_ok)$)/i';
 
 	/**
 	 * When something last happened, at the end of a name: "last" and a past
@@ -495,6 +512,22 @@ final class ContentPolicy {
 	private $cache = array();
 
 	/**
+	 * Says whether Events Manager is active on the other site of the pair (EventPosts), null for no.
+	 *
+	 * @var (callable(): bool)|null
+	 */
+	private $pair_has_events_manager;
+
+	/**
+	 * Constructor.
+	 *
+	 * @param (callable(): bool)|null $pair_has_events_manager Says whether Events Manager is active on the other site of the pair. Asked once, when the post types are first read.
+	 */
+	public function __construct( ?callable $pair_has_events_manager = null ) {
+		$this->pair_has_events_manager = $pair_has_events_manager;
+	}
+
+	/**
 	 * Post types the post adapter synchronizes.
 	 *
 	 * @return list<string>
@@ -514,7 +547,8 @@ final class ContentPolicy {
 			 */
 			$types = (array) apply_filters( 'stagebridge_portable_post_types', array_values( array_unique( $types ) ) );
 
-			$this->cache['post_types'] = $this->clean( $types, self::NEVER_POST_TYPES, 'post_type_exists' );
+			// Event plugin posts stay as they are on each site, whatever a filter returns (EventPosts).
+			$this->cache['post_types'] = $this->clean( $types, array_merge( self::NEVER_POST_TYPES, EventPosts::left_out( null !== $this->pair_has_events_manager && ( $this->pair_has_events_manager )() ) ), 'post_type_exists' );
 		}
 		return $this->cache['post_types'];
 	}
@@ -868,6 +902,29 @@ final class ContentPolicy {
 				return true;
 			}
 			if ( self::holds_secret( $inner, $depth + 1 ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Whether content a person builds, such as a form, holds a credential: a text that clearly is one, or a
+	 * text of some length under a key that names one. Unlike for a setting, an empty entry or an option such as
+	 * "password_strength" is part of the form itself, and "key" alone is the name plugins give an entry's ID.
+	 *
+	 * @param mixed $value Value.
+	 * @param int   $depth Nesting depth.
+	 */
+	public static function carries_credential( $value, int $depth = 0 ): bool {
+		if ( is_string( $value ) ) {
+			return self::is_credential_string( $value );
+		}
+		foreach ( is_array( $value ) && $depth <= 32 ? $value : array() as $key => $inner ) {
+			if ( is_string( $key ) && is_string( $inner ) && 'key' !== $key && strlen( trim( $inner ) ) >= 8 && self::is_secret_field( $key ) ) {
+				return true;
+			}
+			if ( self::carries_credential( $inner, $depth + 1 ) ) {
 				return true;
 			}
 		}

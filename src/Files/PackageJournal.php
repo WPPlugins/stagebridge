@@ -78,10 +78,12 @@ final class PackageJournal {
 	 * @param array<string,mixed>[] $renames Planned renames.
 	 * @phpstan-param list<Rename> $renames
 	 * @param callable|null         $recheck Final validation under the journal lock.
+	 * @param callable|null         $moved   Validation of the old folders once all are moved aside, before anything new is
+	 *                                       put in place. Run only after $recheck ran in this call: a throw rolls back.
 	 */
-	public function start( array $renames, ?callable $recheck = null ): void {
+	public function start( array $renames, ?callable $recheck = null, ?callable $moved = null ): void {
 		$this->locked(
-			function () use ( $renames, $recheck ): void {
+			function () use ( $renames, $recheck, $moved ): void {
 				/**
 				 * State read from protected storage.
 				 *
@@ -100,12 +102,15 @@ final class PackageJournal {
 						'renames' => $renames,
 					);
 					$this->site->storage()->write_json( $this->file, $state );
+				} else {
+					// A switch an earlier request started: what that request's check read is gone with it.
+					$moved = null;
 				}
 				if ( ! self::valid_state( $state ) ) {
 					throw new \RuntimeException( 'The package switch journal is invalid and needs attention.' );
 				}
 				$this->site->announce_switch( $this->file );
-				$this->perform( $state );
+				$this->perform( $state, $moved );
 			}
 		);
 	}
@@ -124,10 +129,11 @@ final class PackageJournal {
 	 *
 	 * @param array<string,mixed> $state Journal.
 	 * @phpstan-param array{phase:string,renames:list<Rename>,completed?:int,installing?:int} $state
+	 * @param callable|null       $moved Validation once every old folder is moved aside (start()).
 	 * @throws \Exception When switching fails, after rollback was attempted.
 	 * @throws \RuntimeException When a required build is missing.
 	 */
-	private function perform( array $state ): void {
+	private function perform( array $state, ?callable $moved = null ): void {
 		if ( ! in_array( $state['phase'], array( 'switching', 'rollback' ), true ) ) {
 			return;
 		}
@@ -151,6 +157,11 @@ final class PackageJournal {
 				if ( $rename['existed'] && null === $fs->stat( $old ) && null !== $fs->stat( $target ) ) {
 					$fs->replace( $target, $old );
 				}
+			}
+			if ( null !== $moved && 0 === ( $state['completed'] ?? 0 ) && ! isset( $state['installing'] ) ) {
+				// A save made on a file between the check and the move went into the folder now moved aside: read once
+				// more while nothing new is in place, so a throw puts the old folders back with that save (rollback).
+				$moved();
 			}
 			// Phase two installs builds. Path evidence covers a crash before a receipt.
 			foreach ( $state['renames'] as $index => $rename ) {

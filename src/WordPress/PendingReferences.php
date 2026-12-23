@@ -37,6 +37,18 @@ final class PendingReferences {
 	public const OPTION   = 'stagebridge_pending_option_refs';
 
 	/**
+	 * Key in a record that names the pair whose UUIDs it holds. It is no payload field: get() leaves it out.
+	 */
+	public const PAIR_KEY = '__pair';
+
+	/**
+	 * Pair whose identities this site uses, or 0 when none is known.
+	 *
+	 * @var int
+	 */
+	private $pair_id;
+
+	/**
 	 * Adapters per kind.
 	 *
 	 * @var array<string, list<RewritesPending>>
@@ -64,6 +76,18 @@ final class PendingReferences {
 	 * @var bool
 	 */
 	private $resolving = false;
+
+	/**
+	 * Constructor.
+	 *
+	 * A live site with several staging sites keeps the UUIDs of one pair in each record (Pro 1.2). Another
+	 * pair cannot resolve them, so for it the record does not exist and the empty value is what live holds.
+	 *
+	 * @param int $pair_id Pair whose identities this site uses, or 0 when none is known.
+	 */
+	public function __construct( int $pair_id = 0 ) {
+		$this->pair_id = $pair_id;
+	}
 
 	/**
 	 * Register an adapter that rewrites waiting resources of a kind.
@@ -103,6 +127,31 @@ final class PendingReferences {
 	 * @return array<string, list<string>> UUIDs per payload field.
 	 */
 	public function get( string $kind, string $key ): array {
+		$refs = $this->stored( $kind, $key );
+		if ( $this->pair_id > 0 && isset( $refs[ self::PAIR_KEY ] ) && (int) $refs[ self::PAIR_KEY ] !== $this->pair_id ) {
+			// Another staging site's record. A record from before 1.2 carries no pair and counts for every one.
+			return array();
+		}
+		$clean = array();
+		foreach ( $refs as $field => $uuids ) {
+			if ( self::PAIR_KEY === $field ) {
+				continue;
+			}
+			if ( is_array( $uuids ) ) {
+				$clean[ (string) $field ] = array_values( array_filter( $uuids, 'is_string' ) );
+			}
+		}
+		return $clean;
+	}
+
+	/**
+	 * The record of one resource as it is stored, with its pair.
+	 *
+	 * @param string $kind Kind.
+	 * @param string $key  Post ID, term ID or option name.
+	 * @return array<mixed>
+	 */
+	private function stored( string $kind, string $key ): array {
 		$meta_key = $this->post_meta_key( $kind );
 		switch ( null === $meta_key ? $kind : self::KIND_POST ) {
 			case self::KIND_POST:
@@ -115,14 +164,7 @@ final class PendingReferences {
 				$all  = get_option( self::OPTION, array() );
 				$refs = is_array( $all ) ? ( $all[ $key ] ?? array() ) : array();
 		}
-
-		$clean = array();
-		foreach ( is_array( $refs ) ? $refs : array() as $field => $uuids ) {
-			if ( is_array( $uuids ) ) {
-				$clean[ (string) $field ] = array_values( array_filter( $uuids, 'is_string' ) );
-			}
-		}
-		return $clean;
+		return is_array( $refs ) ? $refs : array();
 	}
 
 	/**
@@ -133,6 +175,14 @@ final class PendingReferences {
 	 * @param array<string, list<string>> $refs UUIDs per payload field.
 	 */
 	public function set( string $kind, string $key, array $refs ): void {
+		unset( $refs[ self::PAIR_KEY ] );
+		if ( array() !== $refs ) {
+			// A write that knows no pair (a restore) keeps the pair the record already names.
+			$pair = $this->pair_id > 0 ? $this->pair_id : (int) ( $this->stored( $kind, $key )[ self::PAIR_KEY ] ?? 0 );
+			if ( $pair > 0 ) {
+				$refs[ self::PAIR_KEY ] = $pair;
+			}
+		}
 		$meta_key = $this->post_meta_key( $kind );
 		switch ( null === $meta_key ? $kind : self::KIND_POST ) {
 			case self::KIND_POST:

@@ -170,6 +170,9 @@ final class Builder {
 					'prefix'        => $this->database->prefix(),
 					'versions'      => SiteState::versions( $this->database ),
 					'activation'    => SiteState::activation( $this->database ),
+					// Options other plugins keep out of backups and options whose name holds a plugin's keys,
+					// left out of this one: a restore keeps the site's own.
+					'kept_options'  => in_array( 'database', $parts, true ) ? LocalDatabase::option_names( array_merge( LocalDatabase::kept_options(), $this->database->key_options() ) ) : LocalDatabase::kept_options(),
 					'file_count'    => 0,
 					'table_count'   => 0,
 					'database_size' => 0,
@@ -492,6 +495,8 @@ final class Builder {
 			while ( $this->rows->remove( 'database_row', $batch['id'] ) >= Format::PACK_INDEX_BATCH ) {
 				continue;
 			}
+			// The options the backup records as left out, whatever the filter says in a later request.
+			$this->database->leave_out( LocalDatabase::option_names( $cursor['manifest']['kept_options'] ?? array() ) );
 			$found = $this->database->admitted_batch( $table, $definition, $cursor['position'], $limit, $guard, Format::PACK_DATABASE_CHUNK_BYTES, $cursor['range'] ?? null );
 			if ( null !== $found['large'] ) {
 				// The first row is too big to read inline: save its big values in parts first.

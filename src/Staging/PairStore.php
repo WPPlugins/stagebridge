@@ -8,6 +8,7 @@
 namespace StageBridge\Staging;
 
 use StageBridge\Database\Schema;
+use StageBridge\Staging\Database\DbError;
 use StageBridge\Kernel\Contracts\Clock;
 use StageBridge\Kernel\Storage\UtcDatetime;
 
@@ -34,6 +35,14 @@ final class PairStore {
 	private $table;
 
 	/**
+	 * Jobs table. Its rows keep a removed pair's ID for History, and its pair_status key makes
+	 * MAX(pair_id) one index read.
+	 *
+	 * @var string
+	 */
+	private $jobs;
+
+	/**
 	 * Clock.
 	 *
 	 * @var Clock
@@ -50,6 +59,7 @@ final class PairStore {
 	public function __construct( \wpdb $wpdb, Schema $schema, Clock $clock ) {
 		$this->wpdb  = $wpdb;
 		$this->table = $schema->table( 'pairs' );
+		$this->jobs  = $schema->table( 'jobs' );
 		$this->clock = $clock;
 	}
 
@@ -119,25 +129,59 @@ final class PairStore {
 		$row['role']            = $pair->role;
 		$row['created_at']      = $now;
 		$row['updated_at']      = $now;
-		if ( false === $this->wpdb->insert( $this->table, $row ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom table.
+		// The ID is chosen here, never by AUTO_INCREMENT: after a database server restart, MySQL before
+		// 8.0 hands out the ID of a removed pair again, and that pair's History would attach to the new
+		// one. Two inserts at once choose the same ID, so the second one tries the next.
+		for ( $attempt = 0; ; $attempt++ ) {
+			$row['id'] = $this->next_id();
+			if ( false !== $this->wpdb->insert( $this->table, $row ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom table.
+				break;
+			}
 			$existing = $this->find_by_uuid( $pair->pair_uuid );
-			if ( null === $existing ) {
+			if ( null !== $existing ) {
+				return $existing;
+			}
+			if ( $attempt >= 4 ) {
 				throw new \RuntimeException( 'The pair could not be stored.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 			}
-			return $existing;
 		}
-		$pair->id = (int) $this->wpdb->insert_id;
+		$pair->id = (int) $row['id'];
 		do_action( 'stagebridge_pair_stored', $pair );
 		return $pair;
 	}
 
 	/**
-	 * Save a pair's mutable fields.
+	 * One above every pair ID in use or ever used: the pairs table, and the jobs that keep a removed
+	 * pair's ID for History. Both reads are index reads.
+	 *
+	 * @throws \RuntimeException When either cannot be read: a guess could hand out a used ID.
+	 */
+	private function next_id(): int {
+		$wpdb    = $this->wpdb;
+		$highest = 0;
+		foreach ( array(
+			'id'      => $this->table,
+			'pair_id' => $this->jobs,
+		) as $column => $table ) {
+			$wpdb->last_error = '';
+			$value            = $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(%i) FROM %i', $column, $table ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom tables, live state.
+			if ( null === $value && '' !== DbError::of( $wpdb ) ) {
+				throw new \RuntimeException( 'The pair could not be stored.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+			}
+			$highest = max( $highest, (int) $value );
+		}
+		return $highest + 1;
+	}
+
+	/**
+	 * Save a pair's mutable fields, all but its name: only save_label() changes that, so a job that loaded the
+	 * pair before a rename never writes the old name back when it ends.
 	 *
 	 * @param Pair $pair Pair.
 	 */
 	public function save( Pair $pair ): void {
-		$row               = $this->row( $pair );
+		$row = $this->row( $pair );
+		unset( $row['label'] );
 		$row['updated_at'] = UtcDatetime::format( (int) $this->clock->now() );
 		$this->wpdb->update( $this->table, $row, array( 'id' => $pair->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
 		/**
@@ -146,6 +190,28 @@ final class PairStore {
 		 * @param Pair $pair Pair.
 		 */
 		do_action( 'stagebridge_pair_stored', $pair );
+	}
+
+	/**
+	 * Change only the label of a pair row, then say the pair was stored, read again whole.
+	 *
+	 * @param int    $id    Row ID.
+	 * @param string $label New label.
+	 */
+	public function save_label( int $id, string $label ): void {
+		$this->wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
+			$this->table,
+			array(
+				'label'      => $label,
+				'updated_at' => UtcDatetime::format( (int) $this->clock->now() ),
+			),
+			array( 'id' => $id )
+		);
+		$pair = $this->find( $id );
+		if ( null !== $pair ) {
+			/** This action is documented in src/Staging/PairStore.php */
+			do_action( 'stagebridge_pair_stored', $pair );
+		}
 	}
 
 	/**
@@ -200,6 +266,7 @@ final class PairStore {
 		$pair->security_meta   = self::decode( $row['security_meta'] );
 		$pair->baseline_job_id = null === $row['baseline_job_id'] ? null : (int) $row['baseline_job_id'];
 		$pair->baseline_at     = UtcDatetime::parse( isset( $row['baseline_at'] ) ? (string) $row['baseline_at'] : null );
+		$pair->created_at      = (int) UtcDatetime::parse( isset( $row['created_at'] ) ? (string) $row['created_at'] : null );
 		return $pair;
 	}
 

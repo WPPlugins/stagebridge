@@ -49,7 +49,7 @@ final class JobStepper {
 	 * Job metrics that show progress. Diagnostics and notes are left out, so a retry that only notes why it
 	 * failed is not progress.
 	 */
-	private const PROGRESS_METRICS = array( 'planned', 'items', 'measured', 'copied', 'tables', 'skipped_rows', 'seeded', 'waiting', 'restore_point', 'size', 'files', 'files_hashed', 'files_reused', 'rebuild_on_save', 'regeneration_done', 'package_health', 'linked_files' );
+	private const PROGRESS_METRICS = array( 'planned', 'items', 'measured', 'copied', 'tables', 'skipped_rows', 'seeded', 'waiting', 'restore_point', 'size', 'files', 'files_hashed', 'files_reused', 'rebuild_on_save', 'regeneration_done', 'package_health', 'linked_files', 'cache_cursor', 'cache_cleared' );
 
 	/**
 	 * Phases in which a job only seals its checkpoint.
@@ -100,7 +100,8 @@ final class JobStepper {
 	}
 
 	/**
-	 * What a job has done so far, as one hash: its status, phase and cursor, the metrics that count work, its
+	 * What a job has done so far, as one hash: its status, phase and cursor (with how far an item that paused part
+	 * way got, also one still pending whose late change check hashes a large file), the metrics that count work, its
 	 * item counts by status, the resume point of each item that is part way, such as a big file sent in
 	 * chunks, which moves while the counts and the cursor stay, and, while the job seals its checkpoint, where
 	 * the checkpoint writer stands. Two equal signatures around a step mean the

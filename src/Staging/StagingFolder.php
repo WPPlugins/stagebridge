@@ -163,7 +163,68 @@ final class StagingFolder {
 	 * @return array{pair_uuid: string, created_dir: bool}|null
 	 */
 	public function marker(): ?array {
-		$file = $this->root . '/' . self::MARKER;
+		return $this->marker_in( $this->root );
+	}
+
+	/**
+	 * What a person reads when another staging site's folder is inside this one.
+	 */
+	public static function nested_message(): string {
+		return function_exists( '__' ) ? __( 'Another staging site is inside this staging folder, so the removal stopped before deleting it. Remove the inner staging site first.', 'stagebridge' ) : 'Another staging site is inside this staging folder, so the removal stopped before deleting it. Remove the inner staging site first.';
+	}
+
+	/**
+	 * Whether a folder lies inside another one, and is not the same folder.
+	 *
+	 * @param string $path Absolute folder.
+	 * @param string $dir  Absolute folder, or anything else (a table key), which holds nothing.
+	 */
+	public static function strictly_inside( string $path, string $dir ): bool {
+		$path = self::folder_key( $path );
+		$dir  = self::folder_key( $dir );
+		return '' !== $path && '' !== $dir && 0 === strpos( $path, $dir . '/' );
+	}
+
+	/**
+	 * An absolute folder in one form for comparing: forward slashes, no slash at the end, and a Windows drive
+	 * path in lower case, as Windows folders are. Empty for anything that is not an absolute folder.
+	 *
+	 * @param string $path Folder, or anything else (a table key).
+	 */
+	private static function folder_key( string $path ): string {
+		$path = rtrim( str_replace( '\\', '/', $path ), '/' );
+		if ( '' === $path ) {
+			return '';
+		}
+		if ( '/' === $path[0] ) {
+			return $path;
+		}
+		return 1 === preg_match( '#^[A-Za-z]:/#', $path . '/' ) ? strtolower( $path ) : '';
+	}
+
+	/**
+	 * Whether two staging folders are the same, or one is inside the other.
+	 *
+	 * @param string $one   Absolute folder.
+	 * @param string $other Absolute folder, or anything else (a table key), which never overlaps.
+	 */
+	public static function overlaps( string $one, string $other ): bool {
+		$one   = self::folder_key( $one );
+		$other = self::folder_key( $other );
+		if ( '' === $one || '' === $other ) {
+			return false;
+		}
+		return self::within( $one, $other ) || self::within( $other, $one );
+	}
+
+	/**
+	 * The marker of a folder, or null when it is missing or unreadable.
+	 *
+	 * @param string $dir Folder.
+	 * @return array{pair_uuid: string, created_dir: bool}|null
+	 */
+	private function marker_in( string $dir ): ?array {
+		$file = $dir . '/' . self::MARKER;
 		$stat = $this->fs->stat( $file );
 		if ( null === $stat || ! $stat->is_file() || $stat->size() > 4096 ) {
 			return null;
@@ -226,7 +287,9 @@ final class StagingFolder {
 
 	/**
 	 * Delete everything in a folder, depth first. The root marker and the guard go last.
-	 * A folder below that holds a staging marker is another staging site's and is kept.
+	 * A folder below that holds a staging marker is another staging site's and is kept, with the
+	 * folders that hold it (2.2.2). A staging site StageBridge recorded inside this one stops the
+	 * removal before this runs (Remover::files()).
 	 *
 	 * @param string     $dir    Folder.
 	 * @param StepBudget $budget Budget.
@@ -247,7 +310,7 @@ final class StagingFolder {
 			}
 			if ( $stat->is_dir() && ! $stat->is_link() && null !== $this->fs->stat( $path . '/' . self::MARKER ) ) {
 				// Another staging site's folder inside this one: it is kept, and so is the folder holding it.
-				$budget->done();
+				// Skipping it is no work, so a small budget still moves past it.
 				continue;
 			}
 			if ( $stat->is_dir() && ! $stat->is_link() ) {

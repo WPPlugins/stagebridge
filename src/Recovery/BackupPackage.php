@@ -158,7 +158,7 @@ final class BackupPackage {
 				$rows  = 0;
 				$chunk = 0;
 			} else {
-				$data = $this->portable( $entry, $manifest['prefix'] )['data'];
+				$data = $this->portable( $entry, $manifest )['data'];
 				yield ( $chunk > 0 ? ',' : '' ) . Packed\Catalogue::encode(
 					array(
 						'sha256' => hash( 'sha256', Packed\Catalogue::encode( $data ) ),
@@ -181,20 +181,36 @@ final class BackupPackage {
 	 * site, so the archive cell names the value's member, its length and its
 	 * identity under the block rule instead.
 	 *
-	 * @param array<string,mixed> $entry  Catalogue chunk.
-	 * @param string              $prefix Source prefix.
+	 * Options other plugins keep out of backups (LocalDatabase::KEPT_OPTIONS_FILTER) never leave the
+	 * site: a backup made before they were named still holds them, so its download leaves them out,
+	 * with the values they name, after the chunk was checked as stored.
+	 *
+	 * @param array<string,mixed> $entry    Catalogue chunk.
+	 * @param array<string,mixed> $manifest Authenticated root of the restore point.
 	 * @return array{data:array<string,mixed>,values:list<array{path:string,ref:array<string,mixed>}>}
 	 * @throws \StageBridge\Kernel\Recovery\CorruptRecoveryCopy When the chunk is damaged or its references are inconsistent.
 	 */
-	private function portable( array $entry, string $prefix ): array {
+	private function portable( array $entry, array $manifest ): array {
+		$prefix = (string) $manifest['prefix'];
 		$data   = $this->points->database_chunk( $entry, $prefix );
-		$values = array();
-		foreach ( $data['rows'] as $index => $row ) {
-			foreach ( Packed\Chunk::references( (array) $row ) as $column => $ref ) {
+		$stored = 0;
+		foreach ( $data['rows'] as $row ) {
+			foreach ( Packed\Chunk::references( (array) $row ) as $ref ) {
 				if ( ! is_int( $ref['size'] ?? null ) || ! is_string( $ref['sha256'] ?? null ) ) {
 					$this->points->packed()->report_damage( $entry );
 					throw new \StageBridge\Kernel\Recovery\CorruptRecoveryCopy( 'A database value reference is malformed.' );
 				}
+				++$stored;
+			}
+		}
+		if ( (int) ( $entry['large'] ?? 0 ) !== $stored ) {
+			$this->points->packed()->report_damage( $entry );
+			throw new \StageBridge\Kernel\Recovery\CorruptRecoveryCopy( 'A database chunk does not hold the value references its catalogue entry counts.' );
+		}
+		$data['rows'] = LocalDatabase::exportable_rows( (string) $entry['table'], $prefix, $data['rows'], LocalDatabase::option_names( $manifest['kept_options'] ?? array() ) );
+		$values       = array();
+		foreach ( $data['rows'] as $index => $row ) {
+			foreach ( Packed\Chunk::references( (array) $row ) as $column => $ref ) {
 				$path                              = 'database/' . $entry['table'] . '/' . $entry['ordinal'] . '-' . count( $values ) . '.bin';
 				$values[]                          = array(
 					'path' => $path,
@@ -209,10 +225,6 @@ final class BackupPackage {
 					),
 				);
 			}
-		}
-		if ( count( $values ) !== (int) ( $entry['large'] ?? 0 ) ) {
-			$this->points->packed()->report_damage( $entry );
-			throw new \StageBridge\Kernel\Recovery\CorruptRecoveryCopy( 'A database chunk does not hold the value references its catalogue entry counts.' );
 		}
 		return array(
 			'data'   => $data,
@@ -257,7 +269,7 @@ final class BackupPackage {
 			if ( 'chunk' !== $entry['type'] || 0 === (int) ( $entry['large'] ?? 0 ) ) {
 				continue;
 			}
-			foreach ( $this->portable( $entry, $manifest['prefix'] )['values'] as $value ) {
+			foreach ( $this->portable( $entry, $manifest )['values'] as $value ) {
 				yield Packed\Catalogue::encode(
 					array(
 						'path'   => $value['path'],
@@ -329,7 +341,7 @@ final class BackupPackage {
 				if ( 'chunk' !== $entry['type'] ) {
 					continue;
 				}
-				$portable = $this->portable( $entry, $manifest['prefix'] );
+				$portable = $this->portable( $entry, $manifest );
 				$this->entry( $write, 'database/' . $entry['table'] . '/' . $entry['ordinal'] . '.json', Packed\Catalogue::encode( $portable['data'] ) );
 				foreach ( $portable['values'] as $value ) {
 					$this->stream( $write, $value['path'], $value['ref'], $pin );

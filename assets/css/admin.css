@@ -1058,6 +1058,11 @@ body.stagebridge-scheme-dark,
 
 /* Setup options */
 
+.stagebridge .sb-elementor-address {
+	margin-top: 24px;
+	max-width: 640px;
+}
+
 .stagebridge .sb-options {
 	margin-top: 24px;
 	max-width: 640px;
@@ -1149,6 +1154,13 @@ body.stagebridge-scheme-dark,
 	font-weight: 500;
 }
 
+/* With several staging sites, Settings names each one above its rows. */
+.stagebridge .sb-subsection-title {
+	margin: 18px 0 4px;
+	font-size: 14px;
+	font-weight: 600;
+}
+
 .stagebridge .sb-recent ul,
 .stagebridge .sb-events,
 .stagebridge .sb-items,
@@ -1175,6 +1187,46 @@ body.stagebridge-scheme-dark,
 .stagebridge .sb-recent a {
 	font-weight: 600;
 	font-size: 14px;
+}
+
+.stagebridge .sb-result {
+	width: 100%;
+	margin-top: 40px;
+}
+
+.stagebridge .sb-result h2 {
+	scroll-margin-top: 48px;
+	margin: 0 0 6px;
+	color: var(--sb-muted);
+	font-size: 13px;
+	font-weight: 500;
+}
+
+.stagebridge .sb-result h3 {
+	margin: 16px 0 6px;
+	font-size: 14px;
+	font-weight: 600;
+}
+
+.stagebridge .sb-result .sb-items {
+	padding: 0;
+	list-style: none;
+}
+
+.stagebridge .sb-result .sb-item-name {
+	flex: 1;
+	min-width: 0;
+}
+
+.stagebridge .sb-toast .sb-toast-link,
+.stagebridge .sb-toast .sb-toast-link:hover,
+.stagebridge .sb-toast .sb-toast-link:focus {
+	color: inherit;
+	text-decoration: underline;
+}
+
+.stagebridge .sb-switch-note {
+	flex-basis: 100%;
 }
 
 .stagebridge .sb-pairs {

@@ -11,6 +11,8 @@ use StageBridge\Files\Exclusions;
 use StageBridge\Files\NativeFilesystem;
 use StageBridge\Files\UnsafePath;
 use StageBridge\Staging\Cloning\CopyPlan;
+use StageBridge\Staging\Cloning\DatabaseCloner;
+use StageBridge\Staging\Database\DatabaseChoice;
 use StageBridge\Staging\Database\DatabaseDetector;
 use StageBridge\Staging\Database\SchemaGuard;
 use StageBridge\Staging\Database\StagingDb;
@@ -40,6 +42,11 @@ final class Preflight {
 	 * Oldest PHP version StageBridge runs on.
 	 */
 	public const MIN_PHP = '7.4.0';
+
+	/**
+	 * Longest table name the database accepts.
+	 */
+	public const MAX_TABLE_NAME = 64;
 
 	/**
 	 * Live site.
@@ -91,11 +98,15 @@ final class Preflight {
 		$this->folder( $report, $target );
 		$this->database( $report, $target, $busy );
 		$this->prefix_names( $report, $target );
+		$this->table_names( $report, $target );
 		$report->add( 'disk_space', Check::PENDING, __( 'Free disk space is checked once the files to copy have been measured.', 'stagebridge' ) );
 		$this->limits( $report, $target );
 
-		if ( in_array( $target->root(), $busy, true ) || in_array( $target->tables_key(), $busy, true ) || self::nests( $target->root(), $busy ) ) {
+		if ( in_array( $target->root(), $busy, true ) || in_array( $target->tables_key(), $busy, true ) ) {
 			$report->add( 'concurrent', Check::FAIL, __( 'Another staging site or an unfinished staging job already uses this folder or these database tables.', 'stagebridge' ) );
+		} elseif ( self::nested_folder( $target->root(), $busy ) ) {
+			// Removing the outer staging site would empty the inner one.
+			$report->add( 'concurrent', Check::FAIL, __( 'This folder is inside another staging site\'s folder, or holds one. Choose a folder outside every other staging site.', 'stagebridge' ) );
 		} elseif ( array() !== DatabaseDetector::overlapping_prefixes( $busy, $target->db_host(), $target->db_name(), $target->prefix() ) ) {
 			// Removing one of the two staging sites must never be able to take the other one's tables.
 			$report->add( 'concurrent', Check::FAIL, __( 'Another staging site in this database uses a table prefix that starts with this prefix, or this prefix starts with its prefix. Choose a different table prefix.', 'stagebridge' ) );
@@ -104,28 +115,6 @@ final class Preflight {
 		}
 
 		return $report;
-	}
-
-	/**
-	 * Whether a folder is inside, or holds, the folder of another staging site or unfinished
-	 * staging job. Removing one of them would empty the other.
-	 *
-	 * @param string   $root Staging folder.
-	 * @param string[] $busy Folders and table keys of other staging sites and unfinished provisions.
-	 */
-	private static function nests( string $root, array $busy ): bool {
-		$root = rtrim( str_replace( '\\', '/', $root ), '/' );
-		foreach ( $busy as $entry ) {
-			$entry = rtrim( str_replace( '\\', '/', (string) $entry ), '/' );
-			// Folders are absolute paths, table keys start with a database host.
-			if ( '' === $entry || '' === $root || ( '/' !== $entry[0] && 1 !== preg_match( '#^[A-Za-z]:/#', $entry ) ) ) {
-				continue;
-			}
-			if ( 0 === strpos( $root . '/', $entry . '/' ) || 0 === strpos( $entry . '/', $root . '/' ) ) {
-				return true;
-			}
-		}
-		return false;
 	}
 
 	/**
@@ -374,7 +363,8 @@ final class Preflight {
 
 			$existing = $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $prefix ) . '%' ) );
 			if ( array() !== $existing ) {
-				$report->add( 'database_tables', Check::FAIL, __( 'Tables with the staging prefix already exist in the staging database.', 'stagebridge' ) );
+				/* translators: %s: the table found, such as "the table stg_options". */
+				$report->add( 'database_tables', Check::FAIL, sprintf( __( 'Tables with the staging prefix already exist in the staging database, for example %s.', 'stagebridge' ), DatabaseChoice::describe( 'table', (string) reset( $existing ) ) ) );
 			} else {
 				$report->add( 'database_tables', Check::PASS, __( 'No tables use the staging prefix yet.', 'stagebridge' ) );
 			}
@@ -400,6 +390,33 @@ final class Preflight {
 	}
 
 	/**
+	 * No staging table name goes over the database limit of 64 characters.
+	 *
+	 * A staging table is named with the staging prefix and the live name without the live prefix.
+	 *
+	 * @param PreflightReport $report Report.
+	 * @param StagingTarget   $target Staging site.
+	 */
+	private function table_names( PreflightReport $report, StagingTarget $target ): void {
+		$live_prefix = $this->live->table_prefix();
+		$longest     = '';
+		$length      = 0;
+		foreach ( DatabaseCloner::tables_to_copy( $this->wpdb, $live_prefix, $target ) as $table ) {
+			$size = strlen( $target->prefix() ) + strlen( $table ) - strlen( $live_prefix );
+			if ( $size > $length ) {
+				$longest = $target->prefix() . substr( $table, strlen( $live_prefix ) );
+				$length  = $size;
+			}
+		}
+		if ( $length > self::MAX_TABLE_NAME ) {
+			/* translators: 1: staging table name, 2: its length in characters. */
+			$report->add( 'table_names', Check::FAIL, sprintf( __( 'The table name %1$s would be %2$d characters long on staging, over the database limit of 64. Choose a shorter table prefix.', 'stagebridge' ), $longest, $length ) );
+			return;
+		}
+		$report->add( 'table_names', Check::PASS, __( 'Every staging table name fits the database limit of 64 characters.', 'stagebridge' ) );
+	}
+
+	/**
 	 * Live rows already named with the staging prefix.
 	 *
 	 * The copy leaves them out, so the renamed live roles and capabilities
@@ -414,8 +431,15 @@ final class Preflight {
 			$report->add( 'prefix_names', Check::PENDING, __( 'Checked once the live table prefix is fixed.', 'stagebridge' ) );
 			return;
 		}
-		if ( DatabaseDetector::live_names_use( $this->wpdb, $this->live->table_prefix(), $target->prefix() ) ) {
-			/* translators: %s: table prefix such as stg_. */
+		$named = DatabaseDetector::live_name_found( $this->wpdb, $this->live->table_prefix(), $target->prefix() );
+		if ( array() !== $named ) {
+			$label = DatabaseChoice::describe( $named['kind'], $named['name'] );
+			if ( '' !== $label ) {
+				/* translators: 1: table prefix such as sbs4k7q_, 2: what was found, such as "the option row stg_user_roles". */
+				$report->add( 'prefix_names', Check::WARN, sprintf( __( 'This site already has %2$s, named with the staging prefix %1$s, probably left by an earlier staging tool. StageBridge leaves those rows out of staging, so staging gets the live roles. Leave the prefix empty to let StageBridge choose a free one.', 'stagebridge' ), $target->prefix(), $label ) );
+				return;
+			}
+			/* translators: %s: table prefix such as sbs4k7q_. */
 			$report->add( 'prefix_names', Check::WARN, sprintf( __( 'This site already has settings or user data named with the staging prefix %s, probably left by an earlier staging tool. StageBridge leaves those rows out of staging, so staging gets the live roles. Leave the prefix empty to let StageBridge choose a free one.', 'stagebridge' ), $target->prefix() ) );
 			return;
 		}
@@ -530,6 +554,22 @@ final class Preflight {
 		foreach ( explode( PATH_SEPARATOR, $setting ) as $allowed ) {
 			$allowed = rtrim( $allowed, '/' );
 			if ( '' !== $allowed && ( $path === $allowed || 0 === strpos( $path, $allowed . '/' ) ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Whether a staging folder is inside another staging site's folder, or holds one. The exact same
+	 * folder is reported by the check before this one.
+	 *
+	 * @param string   $root Folder of the new staging site.
+	 * @param string[] $busy Folders and table keys of other staging sites and unfinished jobs.
+	 */
+	private static function nested_folder( string $root, array $busy ): bool {
+		foreach ( $busy as $other ) {
+			if ( StagingFolder::overlaps( $root, $other ) ) {
 				return true;
 			}
 		}

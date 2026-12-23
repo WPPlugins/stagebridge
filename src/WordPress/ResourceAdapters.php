@@ -41,16 +41,17 @@ final class ResourceAdapters {
 	 * so a plugin's files and settings are in place before it is switched on,
 	 * and it is switched off before its files are removed.
 	 *
-	 * @param IdentityMap          $identities   Identity map of this site for the pair.
-	 * @param FileAdapter|null     $files        File adapter of this site for the pair, if files are synced.
-	 * @param bool                 $running_site Whether this site is the one WordPress is running, not a staging scope.
-	 * @param PluginOwnership|null $ownership    Which settings belong to which plugin, for a pair.
-	 * @param string               $content_dir  This site's wp-content folder, for a pair.
-	 * @param array<string,string> $partner_urls The other site's "home" and "siteurl", for a pair.
-	 * @param array<string,string> $own_urls     This site's own "home" and "siteurl", for a site that is not running.
+	 * @param IdentityMap             $identities   Identity map of this site for the pair.
+	 * @param FileAdapter|null        $files        File adapter of this site for the pair, if files are synced.
+	 * @param bool                    $running_site Whether this site is the one WordPress is running, not a staging scope.
+	 * @param PluginOwnership|null    $ownership    Which settings belong to which plugin, for a pair.
+	 * @param string                  $content_dir  This site's wp-content folder, for a pair.
+	 * @param array<string,string>    $partner_urls The other site's "home" and "siteurl", for a pair.
+	 * @param array<string,string>    $own_urls     This site's own "home" and "siteurl", for a site that is not running.
+	 * @param (callable(): bool)|null $partner_has_events_manager Says whether Events Manager is active on the other site (EventPosts), asked only when post types are read.
 	 */
-	public function for_site( IdentityMap $identities, ?FileAdapter $files = null, bool $running_site = true, ?PluginOwnership $ownership = null, string $content_dir = '', array $partner_urls = array(), array $own_urls = array() ): AdapterRegistry {
-		$site     = new LocalSite( $identities, $partner_urls, $own_urls );
+	public function for_site( IdentityMap $identities, ?FileAdapter $files = null, bool $running_site = true, ?PluginOwnership $ownership = null, string $content_dir = '', array $partner_urls = array(), array $own_urls = array(), ?callable $partner_has_events_manager = null ): AdapterRegistry {
+		$site     = new LocalSite( $identities, $partner_urls, $own_urls, $partner_has_events_manager );
 		$registry = new AdapterRegistry();
 
 		if ( null !== $files ) {

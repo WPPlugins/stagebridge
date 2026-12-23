@@ -22,6 +22,7 @@ use StageBridge\Kernel\Recovery\CheckpointEntry;
 use StageBridge\Kernel\Recovery\Rollback;
 use StageBridge\Kernel\SyncContext;
 use StageBridge\Storage\ProtectedStorage;
+use StageBridge\WordPress\Adapters\PluginSettingAdapter;
 use StageBridge\WordPress\Adapters\PluginStateAdapter;
 use StageBridge\WordPress\Adapters\ThemeStateAdapter;
 
@@ -128,6 +129,13 @@ final class PackageChanges {
 	 * @var (callable():void)|null
 	 */
 	private $recheck = null;
+
+	/**
+	 * What the final recheck found of each checked file, by portable path, for moved_aside().
+	 *
+	 * @var array<string, array{int, int, int, int}>
+	 */
+	private $rechecked = array();
 
 	/**
 	 * Constructor.
@@ -430,7 +438,7 @@ final class PackageChanges {
 			}
 			$job->error = 'package_preparation_failed';
 			FailureDetails::record( $job, $e, ( function_exists( '__' ) ? __( 'The plugin or theme changes could not be prepared. Please try again.', 'stagebridge' ) : 'The plugin or theme changes could not be prepared. Please try again.' ), $e instanceof \StageBridge\Recovery\DatabaseFailure ? $e->detail() : '' );
-			foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+			foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, ItemStatus::RUNNABLE ) as $item ) {
 				if ( ! in_array( $item->type, array( FileAdapter::TYPE, 'plugin_state', 'theme_state' ), true ) ) {
 					continue;
 				}
@@ -486,7 +494,10 @@ final class PackageChanges {
 			self::$response = ( self::$response_factory )();
 		}
 		try {
-			( new PackageJournal( $this->site, $this->journal ) )->start( $state['renames'], $this->recheck );
+			$moved = null === $this->recheck ? null : function () use ( $state ): void {
+				$this->moved_aside( $state );
+			};
+			( new PackageJournal( $this->site, $this->journal ) )->start( $state['renames'], $this->recheck, $moved );
 		} catch ( IncompleteWork $e ) {
 			// Final destination carries are resumable before the first rename.
 			return;
@@ -539,7 +550,7 @@ final class PackageChanges {
 		$changes = array();
 		$changed = array();
 		$undo    = Rollback::JOB_TYPE === $job->job_type;
-		foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, ItemStatus::RUNNABLE ) as $item ) {
 			if ( FileAdapter::TYPE !== $item->type || ! in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::DELETE ), true ) ) {
 				continue;
 			}
@@ -618,41 +629,62 @@ final class PackageChanges {
 			}
 			// A package is never switched partially: its other changes are held with it, as the planner holds a group.
 			foreach ( $changes[ $package ] ?? array() as $change ) {
-				$item                = $change['item'];
-				$item->conflict_data = array(
-					'group'       => $package,
-					'held_action' => $item->action,
-					'late'        => true,
-				);
-				$item->action        = Action::CONFLICT;
-				$item->status        = ItemStatus::CONFLICT;
-				$item->conflict_type = ConflictType::GROUP_HELD;
-				$jobs->save_item( $item );
+				self::hold( $change['item'], $package );
+				$jobs->save_item( $change['item'] );
 			}
 			unset( $changes[ $package ] );
 		}
 		if ( array() !== $changed ) {
 			// Its activation or theme switch is held too: no version nobody reviewed is switched on.
-			foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE, 0, array( PluginStateAdapter::TYPE, ThemeStateAdapter::TYPE ) ) as $item ) {
-				if ( ! in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::MERGE, Action::DELETE ), true ) ) {
-					continue;
-				}
+			$states = array();
+			foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, ItemStatus::RUNNABLE, array( PluginStateAdapter::TYPE, ThemeStateAdapter::TYPE ) ) as $item ) {
 				$package = self::state_package( $item );
-				if ( '' === $package || ! isset( $changed[ $package ] ) ) {
+				if ( '' !== $package && in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::MERGE, Action::DELETE ), true ) ) {
+					$states[] = array( $item, $package );
+				}
+			}
+			// A child theme of a held theme, or a plugin that requires a held plugin, is held the same way,
+			// so live never runs a new child theme or add-on against the old version it needs.
+			$held  = self::held_with( array_fill_keys( array_keys( $changed ), '' ), array_merge( array_keys( $changes ), array_column( $states, 1 ) ), $context );
+			$names = array();
+			foreach ( $held as $package => $needed ) {
+				if ( '' === $needed || ! isset( $changes[ $package ] ) ) {
 					continue;
 				}
-				$item->conflict_data = array(
-					'group'       => $package,
-					'held_action' => $item->action,
-					'late'        => true,
-				);
-				$item->action        = Action::CONFLICT;
-				$item->status        = ItemStatus::CONFLICT;
-				$item->conflict_type = ConflictType::GROUP_HELD;
+				$names[ $needed ] = $names[ $needed ] ?? $this->package_name( $needed, $context );
+				foreach ( $changes[ $package ] as $change ) {
+					self::hold( $change['item'], $package, $needed, $names[ $needed ] );
+					$jobs->save_item( $change['item'] );
+				}
+				unset( $changes[ $package ] );
+			}
+			foreach ( $states as list( $item, $package ) ) {
+				if ( ! isset( $held[ $package ] ) ) {
+					continue;
+				}
+				$needed = $held[ $package ];
+				if ( '' !== $needed ) {
+					$names[ $needed ] = $names[ $needed ] ?? $this->package_name( $needed, $context );
+				}
+				self::hold( $item, $package, $needed, '' === $needed ? '' : $names[ $needed ] );
+				$jobs->save_item( $item );
+			}
+			// Its settings wait with it, secret looking ones a person ticked included, so live never gets new
+			// settings for the old version it keeps. Nothing of them is written, so Undo has nothing to put back.
+			foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, ItemStatus::RUNNABLE, array( PluginSettingAdapter::TYPE ) ) as $item ) {
+				$package = self::setting_package( $item );
+				if ( '' === $package || ! isset( $held[ $package ] ) || ! in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::MERGE, Action::DELETE ), true ) ) {
+					continue;
+				}
+				$needed = $held[ $package ];
+				if ( '' !== $needed ) {
+					$names[ $needed ] = $names[ $needed ] ?? $this->package_name( $needed, $context );
+				}
+				self::hold( $item, $package, $needed, '' === $needed ? '' : $names[ $needed ] );
 				$jobs->save_item( $item );
 			}
 		}
-		foreach ( $jobs->items( $job->id ) as $item ) {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id ) as $item ) {
 			if ( FileAdapter::TYPE !== $item->type || ! in_array( $item->status, array( ItemStatus::CONFLICT, ItemStatus::FAILED, ItemStatus::SKIPPED ), true ) ) {
 				continue;
 			}
@@ -693,6 +725,91 @@ final class PackageChanges {
 	}
 
 	/**
+	 * Hold a change of a package for a person's decision, as the planner holds a group (Planner::apply_hold()).
+	 *
+	 * Nothing of it is written, removed or switched on, so Undo has nothing of it to put back.
+	 *
+	 * @param JobItem $item    Runnable change.
+	 * @param string  $package Plugin or theme it belongs to.
+	 * @param string  $needed  Held plugin or theme it needs, empty when its own package is held.
+	 * @param string  $name    Name of that plugin or theme, for the review.
+	 */
+	private static function hold( JobItem $item, string $package, string $needed = '', string $name = '' ): void {
+		$item->conflict_data = array(
+			'group'       => $package,
+			'held_action' => $item->action,
+			'late'        => true,
+		);
+		if ( '' !== $needed ) {
+			$item->conflict_data['held_by']      = $needed;
+			$item->conflict_data['held_by_name'] = $name;
+		}
+		$item->action        = Action::CONFLICT;
+		$item->status        = ItemStatus::CONFLICT;
+		$item->conflict_type = ConflictType::GROUP_HELD;
+	}
+
+	/**
+	 * Held packages, with every package of the job that needs one of them, along a chain.
+	 *
+	 * A package needs the parent theme its Template header names, or the
+	 * plugins its Requires Plugins header names (FileAdapter::package_requires()),
+	 * as the source has it, or as the destination has it when the source
+	 * removed it. Headers are read only here, when something is held: late
+	 * (plan()) or while planning, for a folder that keeps changing
+	 * (DeploymentService::held_packages()).
+	 *
+	 * @param array<string, string> $held     Held packages, each valued by the held package it needs, empty when held for its own files.
+	 * @param string[]              $packages Packages the job changes or switches.
+	 * @param SyncContext           $context  Sites.
+	 * @return array<string, string>
+	 */
+	public static function held_with( array $held, array $packages, SyncContext $context ): array {
+		$source      = $context->source()->adapters()->get( FileAdapter::TYPE );
+		$destination = $context->destination()->adapters()->get( FileAdapter::TYPE );
+		$needs       = array();
+		foreach ( array_unique( $packages ) as $package ) {
+			if ( isset( $held[ $package ] ) ) {
+				continue;
+			}
+			if ( $source instanceof FileAdapter && $source->has_package( $package ) ) {
+				$needs[ $package ] = $source->package_requires( $package );
+			} elseif ( $destination instanceof FileAdapter ) {
+				$needs[ $package ] = $destination->package_requires( $package );
+			}
+		}
+		do {
+			$found = false;
+			foreach ( $needs as $package => $required ) {
+				foreach ( $required as $needed ) {
+					if ( isset( $held[ $needed ] ) ) {
+						$held[ $package ] = $needed;
+						unset( $needs[ $package ] );
+						$found = true;
+						continue 2;
+					}
+				}
+			}
+		} while ( $found );
+		return $held;
+	}
+
+	/**
+	 * Name of a plugin or theme from its header, the source's first, else its folder.
+	 *
+	 * @param string      $package Package.
+	 * @param SyncContext $context Sites.
+	 */
+	private function package_name( string $package, SyncContext $context ): string {
+		$source = $context->source()->adapter( FileAdapter::TYPE );
+		$name   = $source instanceof FileAdapter ? $source->package_header( $package )['name'] : '';
+		if ( '' === $name ) {
+			$name = $this->adapter->package_header( $package )['name'];
+		}
+		return '' !== $name ? $name : basename( $package, '.php' );
+	}
+
+	/**
 	 * Plugin or theme folder a plugin activation or theme switch belongs to, empty when none.
 	 *
 	 * @param JobItem $item Plugin or theme state item.
@@ -704,6 +821,18 @@ final class PackageChanges {
 		}
 		// The theme that becomes active, set when planning finished.
 		return (string) $item->plan_string( 'package' );
+	}
+
+	/**
+	 * Plugin or theme folder a setting belongs to, empty when none.
+	 *
+	 * The owner staging recorded, kept on the item when planning finished
+	 * (DeploymentService::summarize()), for a secret looking setting too.
+	 *
+	 * @param JobItem $item Plugin setting item.
+	 */
+	private static function setting_package( JobItem $item ): string {
+		return (string) ( $item->plan_string( 'label_package' ) ?? $item->plan_string( 'package' ) ?? '' );
 	}
 
 	/**
@@ -825,7 +954,7 @@ final class PackageChanges {
 	 */
 	private function capture( array &$state, Job $job, JobStore $jobs, RecoveryStore $recovery ): void {
 		$items = array();
-		foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, ItemStatus::RUNNABLE ) as $item ) {
 			if ( FileAdapter::TYPE === $item->type ) {
 				$key  = $item->plan_string( 'destination_key' ) ?? $item->plan_string( 'source_key' );
 				$path = null === $key ? null : $this->adapter->path_of( $key );
@@ -864,6 +993,7 @@ final class PackageChanges {
 	 * @throws \RuntimeException When credential permissions cannot be preserved.
 	 */
 	private function recheck( array $state, Job $job, JobStore $jobs, SyncContext $context ): void {
+		$this->rechecked = array();
 		foreach ( $state['renames'] as $rename ) {
 			$actual   = $this->check_tree( $rename['target'] );
 			$expected = array_values(
@@ -946,9 +1076,13 @@ final class PackageChanges {
 			if ( $changed ) {
 				throw new SourceChanged( 'The destination package changed during preparation.' );
 			}
+			if ( null === $stat ) {
+				throw new SourceChanged( 'The destination package changed during preparation.' );
+			}
+			$this->rechecked[ $path ] = $stat->signature();
 		}
 		$undo = Rollback::JOB_TYPE === $job->job_type;
-		foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, ItemStatus::RUNNABLE ) as $item ) {
 			if ( FileAdapter::TYPE !== $item->type ) {
 				continue;
 			}
@@ -967,7 +1101,7 @@ final class PackageChanges {
 			return;
 		}
 		$source = $context->source()->adapter( FileAdapter::TYPE );
-		foreach ( $jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, ItemStatus::RUNNABLE ) as $item ) {
 			if ( FileAdapter::TYPE !== $item->type ) {
 				continue;
 			}
@@ -975,6 +1109,59 @@ final class PackageChanges {
 			$now = null === $key ? null : $source->fingerprint( $key );
 			if ( $now !== $item->plan_string( 'source_fingerprint' ) ) {
 				throw new SourceChanged( 'The source package changed during preparation.' );
+			}
+		}
+	}
+
+	/**
+	 * Check the old folders once all are moved aside, before anything new is put in place.
+	 *
+	 * The final recheck() reads each file just before the switch, but a person who saves a file of the folder after that read
+	 * and before the move saves it into the folder the switch moves aside. Left there, the save would only be kept
+	 * in protected storage (PackageCleanup::retire()) while live gets the folder without it, and Undo would put back
+	 * the state from before the save. So the moved aside folders must hold exactly the files recheck() read, each
+	 * unchanged, or the switch is rolled back and the save stays on live. Excluded files are left out as in
+	 * recheck(): logs grow all the time, and secrets are carried by PackageCleanup::retire(). A non-regular file in an
+	 * old folder throws UnsafePath (check_tree()), which rolls back too.
+	 *
+	 * @param array<string,mixed> $state Transaction.
+	 * @phpstan-param State $state
+	 * @throws SourceChanged When a file of an old folder was added, removed or changed since recheck().
+	 */
+	private function moved_aside( array $state ): void {
+		$nonsecret = static function ( string $path ): bool {
+			return Exclusions::SECRET !== Exclusions::defaults()->reason( $path, false );
+		};
+		foreach ( $state['renames'] as $rename ) {
+			if ( ! $rename['existed'] ) {
+				continue;
+			}
+			$target = $rename['target'];
+			$actual = array();
+			foreach ( $this->check_tree( $rename['old'] ) as $path ) {
+				$actual[] = $target . substr( $path, strlen( $rename['old'] ) );
+			}
+			$expected = array_filter(
+				array_keys( $state['before'] ),
+				static function ( string $path ) use ( $target ): bool {
+					return Packages::of( $path ) === $target;
+				}
+			);
+			$actual   = array_values( array_filter( $actual, $nonsecret ) );
+			$expected = array_values( array_filter( $expected, $nonsecret ) );
+			sort( $actual );
+			sort( $expected );
+			if ( $actual !== $expected ) {
+				throw new SourceChanged( 'Files were added to or removed from the destination package while it was switched.' );
+			}
+			foreach ( $this->rechecked as $path => $signature ) {
+				if ( Packages::of( $path ) !== $target ) {
+					continue;
+				}
+				$stat = $this->site->fs()->stat( $this->absolute( $rename['old'] . substr( $path, strlen( $target ) ) ) );
+				if ( null === $stat || $stat->signature() !== $signature ) {
+					throw new SourceChanged( 'The destination package changed while it was switched.' );
+				}
 			}
 		}
 	}

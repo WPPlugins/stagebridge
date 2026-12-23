@@ -170,6 +170,16 @@ final class Languages implements ContentLanguages {
 		);
 		$taken   = $members[ $language ] ?? 0;
 		if ( $taken > 0 && $taken !== $local && $this->present( $taken, $taxonomy ) ) {
+			if ( ! $term && 'attachment' === get_post_type( $taken ) ) {
+				throw new TranslationRefused(
+					sprintf(
+						/* translators: 1: language code, for example "ja", 2: title of the media item already there. */
+						esc_html__( 'This site already has a translation in %1$s of the same media item: %2$s. Keep it and leave this one unticked, or delete the one here in the Media Library and copy again.', 'stagebridge' ),
+						esc_html( $language ),
+						esc_html( $this->label( $taken, false ) )
+					)
+				);
+			}
 			throw new TranslationRefused(
 				sprintf(
 					/* translators: 1: language code, for example "ja", 2: title or name of the translation already there. */
@@ -253,7 +263,10 @@ final class Languages implements ContentLanguages {
 	 *   and post fields to the other members of its group (pll_copy_post_metas,
 	 *   pll_copy_taxonomies and pll_copy_term_metas give nothing to copy, and PLL_Sync's
 	 *   pll_save_post is held back): each member that changed where the change was made has
-	 *   its own item, and one nobody approved is never changed.
+	 *   its own item, and one nobody approved is never changed;
+	 * - without the records Polylang Pro makes of a new image in every other language (its
+	 *   "duplicate media" setting, pll_enable_duplicate_media): the other site's own records
+	 *   arrive as their own items, and Polylang's would come beside them.
 	 *
 	 * @param callable(): int $write Writes the object and returns its ID.
 	 */
@@ -263,6 +276,7 @@ final class Languages implements ContentLanguages {
 		foreach ( array(
 			array( 'set_object_terms', null === $polylang ? null : $polylang->posts, 4 ),
 			array( 'pll_save_post', null === $polylang ? null : $polylang->sync, 3 ),
+			array( 'edit_attachment', null === $polylang ? null : $polylang->sync, 1 ),
 		) as $hook ) {
 			if ( ! is_object( $hook[1] ) ) {
 				continue;
@@ -281,9 +295,11 @@ final class Languages implements ContentLanguages {
 		foreach ( $copies as $filter ) {
 			add_filter( $filter, '__return_empty_array', PHP_INT_MAX );
 		}
+		add_filter( 'pll_enable_duplicate_media', '__return_false', PHP_INT_MAX );
 		try {
 			return $write();
 		} finally {
+			remove_filter( 'pll_enable_duplicate_media', '__return_false', PHP_INT_MAX );
 			foreach ( $copies as $filter ) {
 				remove_filter( $filter, '__return_empty_array', PHP_INT_MAX );
 			}

@@ -7,6 +7,10 @@
 
 namespace StageBridge\WordPress\Adapters;
 
+use StageBridge\Kernel\Contracts\FillsUnsaidFields;
+use StageBridge\Kernel\Contracts\LinksGroupMembers;
+use StageBridge\Kernel\Contracts\UserFacingFailure;
+use StageBridge\WordPress\ContentLanguages;
 use StageBridge\WordPress\Portable;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\Unresolved;
@@ -16,12 +20,16 @@ defined( 'ABSPATH' ) || exit;
 /**
  * The database record of a media item: title, caption, description, alt
  * text, MIME type, the path of the file relative to the uploads directory
- * and the generated metadata.
+ * and the generated metadata, and with a multilingual module (ContentLanguages) its language
+ * and translations when it has them. A site with Polylang's media support keeps one record per
+ * language, all sharing one file.
  *
  * The file itself is a file resource of the file engine. Removing a record
  * moves it to the trash and never deletes files.
  */
-final class AttachmentAdapter extends PostRecords {
+final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, FillsUnsaidFields {
+
+	use LinksTranslations;
 
 	/**
 	 * Resource type.
@@ -100,9 +108,8 @@ final class AttachmentAdapter extends PostRecords {
 	 * @return array<string, mixed>
 	 */
 	protected function read( \WP_Post $post, array $pending ): array {
-		$metadata = get_post_meta( $post->ID, '_wp_attachment_metadata', true );
-
-		return array(
+		$metadata  = get_post_meta( $post->ID, '_wp_attachment_metadata', true );
+		$payload   = array(
 			'status'     => $post->post_status,
 			'title'      => $post->post_title,
 			'content'    => $this->site->blocks()->export( $post->post_content ),
@@ -119,6 +126,36 @@ final class AttachmentAdapter extends PostRecords {
 			'terms'      => $this->read_terms( $post, $pending ),
 			'meta'       => $this->read_meta( $post->ID, $this->site->policy()->post_meta_keys( 'attachment' ) ),
 		);
+		$languages = $this->site->languages();
+		return null === $languages ? $payload : array_merge( $payload, $languages->read_post( $post, $pending ) );
+	}
+
+	/**
+	 * A payload that names no language, with the language and the link of the record here, also one in the trash.
+	 * A recovery copy from before media carried them says nothing about them, and a file uploaded while
+	 * Polylang's media support was off has none on its own site.
+	 *
+	 * @param string               $local_key Local key.
+	 * @param array<string, mixed> $payload   Payload.
+	 * @return array<string, mixed>
+	 */
+	public function fill_unsaid( string $local_key, array $payload ): array {
+		$languages = $this->site->languages();
+		if ( null === $languages || isset( $payload[ ContentLanguages::LANGUAGE ] ) ) {
+			return $payload;
+		}
+		$found = $this->load( $local_key ) ?? ( $this->kept_removed( $local_key ) ? $this->post( $local_key ) : null );
+		if ( null === $found ) {
+			return $payload;
+		}
+		$filled = array_merge( $payload, $languages->read_post( $found, array() ) );
+		try {
+			$languages->check( $filled, false, (int) $found->ID );
+		} catch ( UserFacingFailure $e ) {
+			// The payload's own date makes it the member its group is linked through: it names none, and stays in the group.
+			unset( $filled[ ContentLanguages::TRANSLATIONS ] );
+		}
+		return $filled;
 	}
 
 	/**
@@ -130,8 +167,33 @@ final class AttachmentAdapter extends PostRecords {
 	 * @param string               $operation_id Operation ID.
 	 */
 	protected function write( ?\WP_Post $existing, array $payload, Unresolved $unresolved, string $operation_id ): int {
+		$languages = $this->site->languages();
+		if ( null === $languages ) {
+			return $this->write_record( $existing, $payload, $unresolved, $operation_id, null );
+		}
+		$languages->check( $payload, false, null === $existing ? 0 : (int) $existing->ID );
+		return (int) $languages->exactly(
+			function () use ( $existing, $payload, $unresolved, $operation_id, $languages ): int {
+				return $this->write_record( $existing, $payload, $unresolved, $operation_id, $languages );
+			}
+		);
+	}
+
+	/**
+	 * Write the record, its language before its terms and its translation group last.
+	 *
+	 * @param \WP_Post|null         $existing     Attachment to replace.
+	 * @param array<string, mixed>  $payload      Payload.
+	 * @param Unresolved            $unresolved   Collects references not here yet.
+	 * @param string                $operation_id Operation ID.
+	 * @param ContentLanguages|null $languages    Languages, null without a multilingual module.
+	 */
+	private function write_record( ?\WP_Post $existing, array $payload, Unresolved $unresolved, string $operation_id, ?ContentLanguages $languages ): int {
 		$file     = self::relative_path( (string) ( $payload['file'] ?? '' ) );
 		$metadata = isset( $payload['metadata'] ) && is_array( $payload['metadata'] ) ? self::checked_metadata( $payload['metadata'] ) : null;
+		if ( null !== $languages && null !== $existing ) {
+			$languages->write_post_language( $existing->ID, $payload );
+		}
 
 		$id = $this->save_post(
 			array(
@@ -151,6 +213,11 @@ final class AttachmentAdapter extends PostRecords {
 			$operation_id
 		);
 
+		if ( null !== $languages ) {
+			// A new record has Polylang's default language now: its own comes before its terms.
+			$languages->write_post_language( $id, $payload );
+		}
+
 		self::set_meta( $id, '_wp_attached_file', '' === $file ? null : $file );
 		self::set_meta( $id, '_wp_attachment_metadata', $metadata );
 		$alt = (string) ( $payload['alt'] ?? '' );
@@ -158,6 +225,9 @@ final class AttachmentAdapter extends PostRecords {
 
 		$this->write_terms( $id, 'attachment', $payload['terms'] ?? array(), $unresolved );
 		$this->write_meta( $id, $payload['meta'] ?? array(), $this->site->policy()->post_meta_keys( 'attachment' ) );
+		if ( null !== $languages ) {
+			$languages->write_post_translations( $id, $payload, $unresolved );
+		}
 
 		return $id;
 	}

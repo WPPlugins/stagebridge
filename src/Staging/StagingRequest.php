@@ -253,7 +253,7 @@ final class StagingRequest {
 	/**
 	 * Use the live database with a distinct table prefix. The fallback.
 	 *
-	 * @param string $prefix Table prefix, for example "stg_". Empty to let the preflight choose.
+	 * @param string $prefix Table prefix, for example "sbs4k7q_". Empty to let the preflight choose.
 	 * @throws \InvalidArgumentException When the prefix is unsafe.
 	 */
 	public function with_table_prefix( string $prefix ): self {
@@ -352,6 +352,10 @@ final class StagingRequest {
 		$database = $text( 'database', $values );
 		if ( self::DATABASE_AUTO === $database ) {
 			$request = $request->with_automatic_database();
+			if ( '' !== $text( 'prefix', $values ) ) {
+				// The prefix the preflight showed: Create uses it and the preflight checks it again.
+				$request = $request->with_prefix( $text( 'prefix', $values ) );
+			}
 		} elseif ( Topology::DATABASE_SEPARATE === $database && '1' === $text( 'db_live_password', $values ) ) {
 			$request = $request->with_separate_database_live_password( $text( 'db_host', $values ), $text( 'db_name', $values ), $text( 'db_user', $values ), $text( 'prefix', $values ) );
 		} elseif ( Topology::DATABASE_SEPARATE === $database ) {

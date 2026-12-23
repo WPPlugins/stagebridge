@@ -24,6 +24,7 @@ use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Kernel\Leases\LeaseManager;
 use StageBridge\Kernel\Storage\WpdbJobStore;
 use StageBridge\Kernel\Storage\WpdbLeaseStore;
+use StageBridge\Kernel\Storage\WpdbResourceTable;
 use StageBridge\Kernel\SyncKernel;
 use StageBridge\Kernel\SystemClock;
 use StageBridge\Kernel\Uuid;
@@ -56,6 +57,16 @@ final class StagingService {
 
 	public const JOB_PROVISION = 'staging_provision';
 	public const JOB_REMOVE    = 'staging_remove';
+
+	/**
+	 * Site lease around counting the staging sites and starting a new one.
+	 */
+	private const CREATE_LEASE = 'staging:create';
+
+	/**
+	 * Seconds the create lease lives if a request dies holding it.
+	 */
+	private const CREATE_LEASE_TTL = 60;
 
 	/**
 	 * Seconds problem_of() waits for the server, and how long it keeps its answer.
@@ -192,6 +203,13 @@ final class StagingService {
 	}
 
 	/**
+	 * Live's WordPress folder, where subfolder staging sites go. For a form that suggests a free folder name.
+	 */
+	public function live_root(): string {
+		return $this->live->root();
+	}
+
+	/**
 	 * Host and user of the live database, to prefill a separate database. Never the password.
 	 *
 	 * @return array{host: string, user: string}
@@ -224,7 +242,41 @@ final class StagingService {
 		if ( ! $request->has_database() ) {
 			throw new \InvalidArgumentException( 'Choose a separate database or a table prefix.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
+		// The count and the new job go together under a short site lease, so two tabs cannot both make the fifth.
+		$owner = Uuid::v4();
+		if ( ! $this->leases->acquire( self::CREATE_LEASE, $owner, self::CREATE_LEASE_TTL ) ) {
+			throw new Refusal( __( 'Another staging site is being started right now. Try again in a moment.', 'stagebridge' ), Refusal::RETRY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+		try {
+			$existing = $this->checked_job( $operation_id );
+			if ( null !== $existing ) {
+				return $existing;
+			}
+			if ( $this->staging_site_count() >= \StageBridge\Contracts\StagingSites::LIMIT ) {
+				throw new Refusal( self::limit_message(), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			}
+			$job = $this->create_provision( $request, $operation_id );
+			if ( $this->staging_site_count() > \StageBridge\Contracts\StagingSites::LIMIT ) {
+				// The database check outlived the lease and another request started one meanwhile: this one stands down.
+				$job->status      = JobStatus::CANCELLED;
+				$job->phase       = 'done';
+				$job->finished_at = (int) $this->clock->now();
+				$this->jobs->save( $job );
+				throw new Refusal( self::limit_message(), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			}
+			return $job;
+		} finally {
+			$this->leases->release( self::CREATE_LEASE, $owner );
+		}
+	}
 
+	/**
+	 * The provision job of a new staging site, once the limit was checked.
+	 *
+	 * @param StagingRequest $request      Request.
+	 * @param string         $operation_id Operation ID.
+	 */
+	private function create_provision( StagingRequest $request, string $operation_id ): Job {
 		list( $request, $choice ) = $this->choose_database( $request, $this->busy( 0 ) );
 		$target                   = StagingTarget::resolve( $request, $this->live, Uuid::v4(), $choice->creates_database() );
 
@@ -242,11 +294,48 @@ final class StagingService {
 	}
 
 	/**
+	 * How many staging sites this live site has, counting the ones still being made (Daniel, 2026-12-15:
+	 * at most five). A staging site that could not be finished counts until it is cleaned up, as its
+	 * pair row stays until then.
+	 *
+	 * @phpstan-impure It reads the tables again on every call.
+	 */
+	public function staging_site_count(): int {
+		$ids   = array();
+		$uuids = array();
+		foreach ( $this->pairs() as $pair ) {
+			if ( Pair::ROLE_LIVE === $pair->role && $pair->same_host ) {
+				$ids[ $pair->id ]          = true;
+				$uuids[ $pair->pair_uuid ] = true;
+			}
+		}
+		$count = count( $ids );
+		foreach ( $this->jobs->latest( array( self::JOB_PROVISION ), array( JobStatus::READY, JobStatus::RUNNING ), 0, 20 ) as $job ) {
+			// A provision counts once: before its pair row exists, the job stands for it. The pair row carries the
+			// pair UUID of the provision's target from the moment it is written.
+			$uuid = (string) ( $job->scope['target']['pair_uuid'] ?? '' );
+			if ( '' === $uuid || ! isset( $uuids[ $uuid ] ) ) {
+				++$count;
+			}
+		}
+		return $count;
+	}
+
+	/**
+	 * What a person reads when the live site has as many staging sites as it may have.
+	 */
+	public static function limit_message(): string {
+		/* translators: %d: most staging sites a live site may have. */
+		return sprintf( __( 'This live site already has %d staging sites. Remove one to make another.', 'stagebridge' ), \StageBridge\Contracts\StagingSites::LIMIT );
+	}
+
+	/**
 	 * Settle the database and the table prefix of a request.
 	 *
 	 * An automatic request gets what the detector finds: a separate database
 	 * when one can be used with the live credentials, the live database with a
-	 * table prefix otherwise. An empty prefix gets a free one.
+	 * table prefix otherwise. An empty prefix gets a free one, and a prefix
+	 * the request carries (the one the preview showed) is kept as it is.
 	 *
 	 * @param StagingRequest $request Request with a database choice.
 	 * @param string[]       $busy    Folders and table keys of other staging sites.
@@ -257,6 +346,10 @@ final class StagingService {
 
 		if ( $request->is_automatic() ) {
 			$choice = $detector->detect( $busy );
+			if ( $request->has_prefix() ) {
+				// The prefix the preview showed travels with the request: keep it, and let the preflight refuse it if it is taken now.
+				$choice = new DatabaseChoice( $choice->mode(), $choice->reason(), $choice->db_name(), $request->table_prefix() );
+			}
 			if ( $choice->shares_live_database() ) {
 				$chosen = $request->with_table_prefix( $choice->prefix() );
 			} else {
@@ -267,11 +360,12 @@ final class StagingService {
 
 		if ( Topology::DATABASE_PREFIX === $request->database() ) {
 			$prefix = $request->has_prefix() ? $request->table_prefix() : $detector->shared_prefix( $busy );
-			return array( $request->with_prefix( $prefix ), new DatabaseChoice( Topology::DATABASE_PREFIX, DatabaseChoice::MANUAL_PREFIX, '', $prefix, $request->has_prefix() ? array() : $detector->skipped_prefixes() ) );
+			return array( $request->with_prefix( $prefix ), new DatabaseChoice( Topology::DATABASE_PREFIX, DatabaseChoice::MANUAL_PREFIX, '', $prefix, $request->has_prefix() ? array() : $detector->skipped_prefixes(), $request->has_prefix() ? array() : $detector->found() ) );
 		}
 
 		$prefix  = $request->has_prefix() ? $request->table_prefix() : '';
 		$skipped = array();
+		$found   = array();
 		if ( '' === $prefix ) {
 			$password = $request->uses_live_password() ? $this->live->db_password() : $request->db_password();
 			$db       = StagingDb::connect( $request->db_host(), $request->db_name(), $request->db_user(), $password );
@@ -282,12 +376,13 @@ final class StagingService {
 				try {
 					$prefix  = $detector->separate_prefix( $db, $busy, $request->db_host(), $request->db_name() );
 					$skipped = $detector->skipped_prefixes();
+					$found   = $detector->found();
 				} finally {
 					$db->close();
 				}
 			}
 		}
-		return array( $request->with_prefix( $prefix ), new DatabaseChoice( Topology::DATABASE_SEPARATE, DatabaseChoice::ADVANCED, $request->db_name(), $prefix, $skipped ) );
+		return array( $request->with_prefix( $prefix ), new DatabaseChoice( Topology::DATABASE_SEPARATE, DatabaseChoice::ADVANCED, $request->db_name(), $prefix, $skipped, $found ) );
 	}
 
 	/**
@@ -523,6 +618,17 @@ final class StagingService {
 	}
 
 	/**
+	 * Give a staging site a new name on live, changing nothing else of its row, so a job that ends at the
+	 * same moment keeps the baseline and state it just wrote.
+	 *
+	 * @param int    $pair_id Pair ID.
+	 * @param string $label   New name, already made plain.
+	 */
+	public function rename_pair( int $pair_id, string $label ): void {
+		$this->pairs->save_label( $pair_id, $label );
+	}
+
+	/**
 	 * Every pair this site stores.
 	 *
 	 * @return list<Pair>
@@ -602,7 +708,8 @@ final class StagingService {
 		if ( null === $pair || ! $pair->same_host || Pair::ROLE_LIVE !== $pair->role || ! isset( $pair->security_meta['target'] ) ) {
 			throw new \InvalidArgumentException( 'Only same host staging pairs stored on live can be removed here.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
-		return $this->removal( $operation_id, (array) $pair->security_meta['target'], $pair->id, 0, false );
+		// The name it had on live, empty for none, which History and Pro still show once the pair row is gone.
+		return $this->removal( $operation_id, (array) $pair->security_meta['target'], $pair->id, 0, false, $pair->label );
 	}
 
 	/**
@@ -659,9 +766,10 @@ final class StagingService {
 	 * @param int                  $pair_id       Pair ID, 0 for none.
 	 * @param int                  $provision_id  Provision job, 0 for none.
 	 * @param bool                 $skip_database Whether the provision never touched the database.
+	 * @param string|null          $name          The staging site's name on live, kept for after the removal.
 	 * @throws Refusal When an approved sync or rollback exists.
 	 */
-	private function removal( string $operation_id, array $target, int $pair_id, int $provision_id, bool $skip_database ): Job {
+	private function removal( string $operation_id, array $target, int $pair_id, int $provision_id, bool $skip_database, ?string $name = null ): Job {
 		if ( $pair_id > 0 && array() !== $this->jobs->latest( array( DeploymentService::JOB_TYPE, DeploymentService::PACKAGE_INSTALL, \StageBridge\Kernel\Recovery\Rollback::JOB_TYPE ), array( JobStatus::READY, JobStatus::RUNNING ), $pair_id, 1 ) ) {
 			throw new Refusal( __( 'This staging site has an approved push, pull or undo. Finish it before removing the site.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
@@ -675,7 +783,10 @@ final class StagingService {
 			'provision_job_id' => $provision_id,
 			'skip_database'    => $skip_database,
 		);
-		$job           = $this->jobs->create( $job );
+		if ( null !== $name ) {
+			$job->scope['name'] = $name;
+		}
+		$job = $this->jobs->create( $job );
 		// Publish the removal before cancelling checks, so new planning and approvals stop.
 		if ( $pair_id > 0 ) {
 			$checks = $this->jobs->latest( array( DeploymentService::JOB_TYPE, DeploymentService::PACKAGE_INSTALL, \StageBridge\Kernel\Recovery\Rollback::JOB_TYPE ), array( JobStatus::PLANNING, JobStatus::REVIEW ), $pair_id, PHP_INT_MAX );
@@ -733,6 +844,25 @@ final class StagingService {
 	 */
 	public function pair_link(): HmacPairLink {
 		return new HmacPairLink( array( HmacPairLink::class, 'option_credentials' ), $this->pairs, new PairLinkSecret( $this->box, $this->pairs ), $this->leases, $this->wpdb, $this->schema, $this->clock );
+	}
+
+	/**
+	 * Tells live's own staging site whether live changed a page after the two sites last matched.
+	 */
+	public function live_version(): LiveVersion {
+		return new LiveVersion( $this->wpdb, $this->schema, $this->clock );
+	}
+
+	/**
+	 * The identities this site has as a staging site, or null when it is not one.
+	 */
+	public function own_identities(): ?WpdbResourceTable {
+		$credentials = HmacPairLink::option_credentials();
+		$pair        = null === $credentials ? null : $this->pairs->find_by_uuid( $credentials['pair_uuid'] );
+		if ( null === $pair || Pair::ROLE_STAGING !== $pair->role ) {
+			return null;
+		}
+		return WpdbResourceTable::for_schema( $this->wpdb, $this->schema, $pair->id, $this->clock );
 	}
 
 	/**
@@ -841,6 +971,14 @@ final class StagingService {
 		$key = self::problem_key( $pair );
 		delete_transient( $key );
 		unset( $this->problems[ $key ] );
+	}
+
+	/**
+	 * Whether any job of this live site was approved or is running, whichever staging site it belongs to.
+	 */
+	public function job_under_way(): bool {
+		$types = array_merge( DeploymentService::JOB_TYPES, \StageBridge\Recovery\RecoveryService::JOB_TYPES, array( self::JOB_PROVISION, self::JOB_REMOVE ) );
+		return $this->jobs->exists( $types, array( JobStatus::READY, JobStatus::RUNNING ) );
 	}
 
 	/**

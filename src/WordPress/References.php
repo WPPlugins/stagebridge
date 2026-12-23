@@ -342,6 +342,58 @@ final class References {
 	}
 
 	/**
+	 * Existing UUID of a post in any state, the trash included, without creating one.
+	 *
+	 * @param \WP_Post $post Post.
+	 */
+	public function known_post( \WP_Post $post ): ?string {
+		$types = array(
+			'attachment'    => self::TYPE_ATTACHMENT,
+			'nav_menu_item' => self::TYPE_MENU_ITEM,
+		) + $this->post_types;
+		return $this->known( $types[ $post->post_type ] ?? self::TYPE_POST, (string) $post->ID );
+	}
+
+	/**
+	 * UUID of a plugin's record that is in the trash or gone, such as a form: a page that names it still does when
+	 * it comes back, and the other site may still have it. Null for one that was never known.
+	 *
+	 * @param int    $id        Post ID.
+	 * @param string $post_type Post type the content says it names, '' when it says none.
+	 */
+	public function removed_record_uuid( int $id, string $post_type ): ?string {
+		if ( ! isset( $this->post_types[ $post_type ] ) ) {
+			return null;
+		}
+		$post = get_post( $id );
+		if ( null === $post ) {
+			return $this->known( $this->post_types[ $post_type ], (string) $id );
+		}
+		return 'trash' === $post->post_status && $post_type === $post->post_type ? $this->known_post( $post ) : null; // phpcs:ignore WordPress.PHP.YodaConditions.NotYoda -- Both sides are variables.
+	}
+
+	/**
+	 * This site's ID of a plugin's record in the trash, null when it is none.
+	 *
+	 * @param string $uuid      UUID.
+	 * @param string $post_type Post type the content says it names, '' when it says none.
+	 */
+	public function trashed_record( string $uuid, string $post_type ): ?int {
+		$key  = isset( $this->post_types[ $post_type ] ) ? $this->key_of( $uuid ) : null;
+		$post = null === $key ? null : get_post( (int) $key );
+		return $post instanceof \WP_Post && 'trash' === $post->post_status && $post_type === $post->post_type ? $post->ID : null; // phpcs:ignore WordPress.PHP.YodaConditions.NotYoda -- Both sides are variables.
+	}
+
+	/**
+	 * Local key recorded for a UUID, whatever became of the resource, or null when none is.
+	 *
+	 * @param string $uuid Resource UUID.
+	 */
+	public function key_of( string $uuid ): ?string {
+		return Uuid::is_valid( $uuid ) ? $this->identities->local_key_for( $uuid ) : null;
+	}
+
+	/**
 	 * Record the local key of a UUID.
 	 *
 	 * @param string $uuid      Resource UUID.

@@ -110,6 +110,13 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 	private $expanded = array();
 
 	/**
+	 * Told what the verified copy is, right before it is moved into place (before_move()).
+	 *
+	 * @var (callable(array{inode: int, mtime: int, size: int}): void)|null
+	 */
+	private $before_move = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param FileSite       $site   This site.
@@ -568,21 +575,50 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 	 * @return array{name: string, version: string}
 	 */
 	public function package_header( string $package ): array {
-		$none = array(
-			'name'    => '',
-			'version' => '',
-		);
+		$files = $this->header_files( $package );
+		if ( null === $files ) {
+			return array(
+				'name'    => '',
+				'version' => '',
+			);
+		}
+		return Packages::headers( $package, $files, $this->header_reader() );
+	}
+
+	/**
+	 * Plugins or themes a package needs on this site, read from its header without listing its files.
+	 *
+	 * The parent theme a child theme names in Template, and the plugins a
+	 * plugin names in Requires Plugins (Packages::requires()). Empty when the
+	 * package is not on this site or needs nothing.
+	 *
+	 * @param string $package Package, for example "plugins/akismet".
+	 * @return list<string>
+	 */
+	public function package_requires( string $package ): array {
+		$files = $this->header_files( $package );
+		return null === $files ? array() : Packages::requires( $package, $files, $this->header_reader() );
+	}
+
+	/**
+	 * The files WordPress reads a plugin or theme header from: style.css of a
+	 * theme, the PHP files directly in a plugin's folder, or a single file
+	 * plugin. Null when the package is not on this site.
+	 *
+	 * @param string $package Package.
+	 * @return array<string, string>|null Portable paths as keys.
+	 */
+	private function header_files( string $package ): ?array {
 		$kind = Packages::kind( $package );
 		if ( Packages::PLUGIN !== $kind && Packages::THEME !== $kind ) {
-			return $none;
+			return null;
 		}
-		$site = $this->site;
-		$fs   = $site->fs();
+		$fs = $this->site->fs();
 		try {
-			$root = $site->locations()->absolute( $package, $fs );
+			$root = $this->site->locations()->absolute( $package, $fs );
 			$stat = $fs->stat( $root );
 			if ( null === $stat ) {
-				return $none;
+				return null;
 			}
 			$files = array();
 			if ( $stat->is_file() ) {
@@ -599,22 +635,27 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 				}
 			}
 		} catch ( UnsafePath | \RuntimeException $e ) {
-			return $none;
+			return null;
 		}
+		return $files;
+	}
 
-		return Packages::headers(
-			$package,
-			$files,
-			static function ( string $path ) use ( $site ): string {
-				try {
-					$file = $site->locations()->absolute( $path, $site->fs() );
-					$stat = $site->fs()->stat( $file );
-					return null !== $stat && $stat->is_file() ? $site->fs()->read( $file, 0, 8192 ) : '';
-				} catch ( UnsafePath | \RuntimeException $e ) {
-					return '';
-				}
+	/**
+	 * Reads the start of a file of this site by portable path, empty when it is not a file.
+	 *
+	 * @return callable(string): string
+	 */
+	private function header_reader(): callable {
+		$site = $this->site;
+		return static function ( string $path ) use ( $site ): string {
+			try {
+				$file = $site->locations()->absolute( $path, $site->fs() );
+				$stat = $site->fs()->stat( $file );
+				return null !== $stat && $stat->is_file() ? $site->fs()->read( $file, 0, 8192 ) : '';
+			} catch ( UnsafePath | \RuntimeException $e ) {
+				return '';
 			}
-		);
+		};
 	}
 
 	/**
@@ -714,12 +755,21 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 			throw new \RuntimeException( 'Not enough free disk space to copy the file.' );
 		}
 
-		$part   = $dir . '/.sb-' . substr( hash( 'sha256', $purpose ), 0, 16 ) . '.part';
+		$part   = self::part_of( $target, $purpose );
 		$copied = $this->copier->copy( $read, $size, $part, $purpose );
 
 		if ( $copied !== $hash ) {
 			$this->copier->discard( $part, $purpose );
 			throw new SourceChanged( 'The source file changed during the transfer.' );
+		}
+
+		if ( null !== $this->before_move ) {
+			// The copy is the file the move puts at the target, so a retry can tell it from one put there by someone else.
+			$moving = $fs->stat( $part );
+			if ( null === $moving || ! $moving->is_file() ) {
+				throw new \RuntimeException( 'The copied file is missing before it is moved into place.' );
+			}
+			( $this->before_move )( self::mark_of( $moving ) );
 		}
 
 		$fs->replace( $part, $target );
@@ -732,6 +782,78 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 		$this->files->record( $path, $stat, $hash );
 
 		return $key;
+	}
+
+	/**
+	 * Tell a callback what each verified copy is, right before it is moved into place, or stop with null.
+	 *
+	 * The move keeps the file itself, so the target then has the same inode, modification time and size. A caller
+	 * that saves this mark before the move can tell after a lost request whether the file at the path is the one
+	 * StageBridge moved there (moved_here()), or one someone else put there with the same content.
+	 *
+	 * @param (callable(array{inode: int, mtime: int, size: int}): void)|null $hook Callback, or null.
+	 */
+	public function before_move( ?callable $hook ): void {
+		$this->before_move = $hook;
+	}
+
+	/**
+	 * Whether the file at a portable path is still the copy before_move() described: the same inode, modification
+	 * time and size. False when this platform reports no inode, so a file StageBridge cannot recognise is never
+	 * taken as its own.
+	 *
+	 * @param string $path Portable path.
+	 * @param mixed  $mark Mark given to the before_move() callback.
+	 * @throws UnsafePath When the path is not allowed here.
+	 */
+	public function moved_here( string $path, $mark ): bool {
+		if ( ! is_array( $mark ) || ! isset( $mark['inode'], $mark['mtime'], $mark['size'] ) || ! is_int( $mark['inode'] ) || $mark['inode'] <= 0 ) {
+			return false;
+		}
+		$stat = $this->site->fs()->stat( $this->writable( $path ) );
+		return null !== $stat && $stat->is_file() && self::mark_of( $stat ) === array(
+			'inode' => $mark['inode'],
+			'mtime' => $mark['mtime'],
+			'size'  => $mark['size'],
+		);
+	}
+
+	/**
+	 * Remove what an unfinished copy of apply() left next to a path: its partial file and its saved progress.
+	 *
+	 * @param string $path         Portable path.
+	 * @param string $operation_id Operation ID given to apply().
+	 * @throws UnsafePath When the path is not allowed here.
+	 * @throws \RuntimeException When the partial file cannot be removed.
+	 */
+	public function discard_transfer( string $path, string $operation_id ): void {
+		$purpose = 'transfer:' . $operation_id . "\n" . $path;
+		$this->copier->discard( self::part_of( $this->writable( $path ), $purpose ), $purpose );
+	}
+
+	/**
+	 * Partial file of a copy, next to its target.
+	 *
+	 * @param string $target  Absolute target.
+	 * @param string $purpose Stable purpose of the copy.
+	 */
+	private static function part_of( string $target, string $purpose ): string {
+		return dirname( $target ) . '/.sb-' . substr( hash( 'sha256', $purpose ), 0, 16 ) . '.part';
+	}
+
+	/**
+	 * What identifies a file across a move.
+	 *
+	 * @param FileStat $stat File metadata.
+	 * @return array{inode: int, mtime: int, size: int}
+	 */
+	private static function mark_of( FileStat $stat ): array {
+		list( $size, $mtime, , $inode ) = $stat->signature();
+		return array(
+			'inode' => $inode,
+			'mtime' => $mtime,
+			'size'  => $size,
+		);
 	}
 
 	/**

@@ -24,7 +24,7 @@ defined( 'ABSPATH' ) || exit;
  * cannot be asked to remove a variation. A variation removed on live, and
  * undoing a pull that created one, are blocked with a note on staging.
  */
-final class ScopedProductAdapter extends RuntimeSelectedAdapter implements \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers {
+final class ScopedProductAdapter extends RuntimeSelectedAdapter implements \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers, \StageBridge\Kernel\Contracts\StaysAfterUndo {
 
 	/** Typed catalog reader, also used for protected local before-images.
 	 *
@@ -159,6 +159,19 @@ final class ScopedProductAdapter extends RuntimeSelectedAdapter implements \Stag
 	/** Destination selected writes repair essential derived storage. */
 	public function repairs_derived_data(): bool {
 		return $this->product->repairs_derived_data();
+	}
+
+	/** Neither a product nor a variation is removed from staging, so both stay with what they use.
+	 *
+	 * @param string[] $local_keys Local keys.
+	 * @return array<string,list<string>>
+	 */
+	public function used_by( array $local_keys ): array {
+		return $this->scope->run(
+			static function () use ( $local_keys ): array {
+				return ProductUses::of( $local_keys );
+			}
+		);
 	}
 
 	/** Removal is never sent to staging (see the class comment).

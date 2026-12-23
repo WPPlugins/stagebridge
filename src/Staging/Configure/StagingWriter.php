@@ -86,11 +86,13 @@ final class StagingWriter {
 	/**
 	 * Write a file atomically.
 	 *
-	 * @param string $file     Absolute file.
-	 * @param string $contents Contents.
+	 * @param string   $file     Absolute file.
+	 * @param string   $contents Contents.
+	 * @param int|null $mode     Rights the file gets before anything is written to it, WordPress's own when null.
 	 * @throws UnsafePath When the file is outside the staging folder or reached through a symlink.
+	 * @throws \RuntimeException When the rights cannot be set.
 	 */
-	public function write( string $file, string $contents ): void {
+	public function write( string $file, string $contents, ?int $mode = null ): void {
 		$this->contain( $file );
 
 		$dir     = dirname( $file );
@@ -115,6 +117,12 @@ final class StagingWriter {
 		// and a web server that serves files by name (nginx) would hand it out.
 		$part = $dir . '/.sb-' . bin2hex( random_bytes( 16 ) ) . '.part';
 		try {
+			if ( null !== $mode ) {
+				$this->fs->write_at( $part, 0, '' );
+				if ( ! chmod( $part, $mode ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Keeps the rights of the file it replaces.
+					throw new \RuntimeException( 'The rights of a staging file could not be kept.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+				}
+			}
 			$this->fs->write_at( $part, 0, $contents );
 			$this->fs->replace( $part, $file );
 		} catch ( \Throwable $e ) {
@@ -125,7 +133,11 @@ final class StagingWriter {
 			}
 			throw $e;
 		}
-		$this->fs->settle( $file );
+		if ( null === $mode ) {
+			$this->fs->settle( $file );
+		} elseif ( function_exists( 'wp_opcache_invalidate' ) && 1 === preg_match( '/\.php$/i', $file ) ) {
+			wp_opcache_invalidate( $file, true );
+		}
 	}
 
 	/**

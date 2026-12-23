@@ -26,6 +26,7 @@ use StageBridge\Kernel\SyncKernel;
 use StageBridge\Kernel\SystemClock;
 use StageBridge\Recovery\RecoverySettings;
 use StageBridge\Staging\Database\StagingDb;
+use StageBridge\WordPress\EventPosts;
 use StageBridge\WordPress\PluginOwnership;
 use StageBridge\Storage\ProtectedStorage;
 use StageBridge\WordPress\AdapterRuntimeClient;
@@ -226,21 +227,30 @@ final class PairSites {
 	public function sites( WorkBudget $budget ): array {
 		list( $live_files, $staging_files ) = FileAdapter::for_same_host_pair( $this->live_files(), $this->staging_files(), TransferPolicy::defaults(), $budget );
 
-		$ownership    = $this->ownership();
-		$live_urls    = array(
+		$ownership = $this->ownership();
+		// Asked only when a site's post types are read: screens that list jobs build these sites without needing it.
+		$live_table     = $this->live_db->options;
+		$live_has_em    = function () use ( $live_table ): bool {
+			return EventPosts::events_manager_active_in( $this->live_db, $live_table );
+		};
+		$staging_has_em = function (): bool {
+			return EventPosts::events_manager_active_in( $this->staging_db, $this->target->prefix() . 'options' );
+		};
+		$live_urls      = array(
 			'home'    => (string) get_option( 'home' ),
 			'siteurl' => (string) get_option( 'siteurl' ),
 		);
-		$staging_urls = array(
+		$staging_urls   = array(
 			'home'    => $this->target->url(),
 			'siteurl' => $this->target->url(),
 		);
-		$live         = new Site(
+		$live           = new Site(
 			'live',
 			$this->live_identities,
-			( new ResourceAdapters() )->for_site( $this->live_identities, $live_files, true, $ownership, wp_normalize_path( WP_CONTENT_DIR ), $staging_urls, $live_urls ),
+			( new ResourceAdapters() )->for_site( $this->live_identities, $live_files, true, $ownership, wp_normalize_path( WP_CONTENT_DIR ), $staging_urls, $live_urls, $staging_has_em ),
 			static function ( \StageBridge\Kernel\Jobs\Job $job ): void {
-				\StageBridge\Elementor\AfterChanges::run( $job, false, \StageBridge\Elementor\AfterChanges::scope( $job ) );
+				// Live's page caches are cleared once, after the job: Deploy\LiveCache.
+				\StageBridge\Elementor\AfterChanges::run( $job, false, \StageBridge\Elementor\AfterChanges::scope( $job ), false );
 			},
 			array( \StageBridge\Elementor\AfterChanges::class, 'active' ),
 			new \StageBridge\WordPress\SaveEvents(),
@@ -250,7 +260,7 @@ final class PairSites {
 		// Staging runs inside a scope in live's request: plugin code loaded for live must not act on it.
 		$registry = new AdapterRegistry();
 		$registry->register( $staging_files );
-		$inner = ( new ResourceAdapters() )->for_site( $this->staging_identities, null, false, $ownership, $this->target->root() . '/wp-content', $live_urls, $staging_urls );
+		$inner = ( new ResourceAdapters() )->for_site( $this->staging_identities, null, false, $ownership, $this->target->root() . '/wp-content', $live_urls, $staging_urls, $live_has_em );
 		foreach ( $inner->types() as $type ) {
 			$adapter = $inner->get( $type );
 			if ( null === $adapter ) {
@@ -290,6 +300,13 @@ final class PairSites {
 				$this->staging_pages()
 			),
 		);
+	}
+
+	/**
+	 * Whether Events Manager is active on live or on staging, so its posts are left out of both directions (EventPosts).
+	 */
+	public function events_manager_active(): bool {
+		return EventPosts::events_manager_active_in( $this->live_db, $this->live_db->options ) || EventPosts::events_manager_active_in( $this->staging_db, $this->target->prefix() . 'options' );
 	}
 
 	/**
@@ -370,6 +387,13 @@ final class PairSites {
 		);
 		$site      = new Site( 'staging', $this->staging_identities, $registry, null, null, null, null, $health );
 		return ( new SyncContext( $this->pair->id, $incoming->site( $policy, $budget, $staging->exclusions() ), $site, $this->live_identities ) )->replacing_folders()->without_baseline();
+	}
+
+	/**
+	 * WordPress version staging runs, read from its version.php as plain text. Empty when unknown.
+	 */
+	public function staging_wordpress_version(): string {
+		return WordPressVersion::read( $this->target->root() );
 	}
 
 	/**

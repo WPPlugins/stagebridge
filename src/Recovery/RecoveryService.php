@@ -27,6 +27,7 @@ use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\FailureDetails;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobItem;
+use StageBridge\Kernel\Jobs\MemoryRelief;
 use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Kernel\Leases\LeaseManager;
 use StageBridge\Kernel\Recovery\CheckpointEntry;
@@ -34,6 +35,10 @@ use StageBridge\Kernel\Recovery\CorruptRecoveryCopy;
 use StageBridge\Kernel\Recovery\Rollback;
 use StageBridge\Kernel\Storage\WpdbJobStore;
 use StageBridge\Kernel\Storage\WpdbLeaseStore;
+use StageBridge\Kernel\Contracts\LegacySelectedFields;
+use StageBridge\Kernel\FieldSelection;
+use StageBridge\Kernel\Fingerprint;
+use StageBridge\Kernel\Recovery\KeptByUndo;
 use StageBridge\Kernel\SyncContext;
 use StageBridge\Kernel\SyncKernel;
 use StageBridge\Kernel\SystemClock;
@@ -191,6 +196,19 @@ final class RecoveryService {
 	private const CHECK_BATCH = 100;
 
 	/**
+	 * Committed items of a deployment read and compared at a time when its checkpoint is listed.
+	 */
+	private const ENTRY_PAGE = 200;
+
+	/** Transient, followed by the deployment, with what its Undo leaves with new products (kept_by_undo()). */
+	public const KEPT_TRANSIENT = 'stagebridge_kept_by_undo_';
+
+	/**
+	 * Entries a page of GET /recovery/checkpoints lists when the request does not say.
+	 */
+	public const CHECKPOINT_PAGE = 200;
+
+	/**
 	 * Staging service.
 	 *
 	 * @var StagingService
@@ -273,6 +291,13 @@ final class RecoveryService {
 	 * @var Clock
 	 */
 	private $clock;
+
+	/**
+	 * What Undo of the deployment being listed leaves with a product that stays (KeptByUndo), read once per request.
+	 *
+	 * @var array{job: int, uuids: array<string, true>}|null
+	 */
+	private $kept = null;
 
 	/**
 	 * Constructor.
@@ -381,15 +406,16 @@ final class RecoveryService {
 	 *
 	 * @param int $removed_limit Most removed items to build, newest first, or 0 for every one. With a limit
 	 *                           the overview also holds "deleted_total", the number of removed items there are.
+	 * @param int $pair_id       Only the rows of this staging site, or 0 for every staging site.
 	 * @return array<string, mixed>
 	 */
-	public function history_overview( int $removed_limit = 0 ): array {
+	public function history_overview( int $removed_limit = 0, int $pair_id = 0 ): array {
 		$this->fresh_reads();
 		// An update staging never finished settles now, so its row and Undo are here. A settle may change a pair, so sites are read after it.
 		$this->deployments->settle_staging_updates( 5 );
 		$this->staging->reuse_sites( true );
 		try {
-			return $this->build_history_overview( $removed_limit );
+			return $this->build_history_overview( $removed_limit, max( 0, $pair_id ) );
 		} finally {
 			$this->staging->reuse_sites( false );
 			$this->fresh_reads();
@@ -400,9 +426,10 @@ final class RecoveryService {
 	 * The History tab, built while the sites of each pair are read once.
 	 *
 	 * @param int $removed_limit Most removed items to build, or 0 for every one.
+	 * @param int $pair_id       Only the rows of this staging site, or 0 for every staging site.
 	 * @return array<string, mixed>
 	 */
-	private function build_history_overview( int $removed_limit ): array {
+	private function build_history_overview( int $removed_limit, int $pair_id ): array {
 		$reset       = $this->ensure_resets();
 		$checkpoints = array();
 		$deleted     = array();
@@ -411,11 +438,17 @@ final class RecoveryService {
 		$partials    = array();
 		$removed_ids = array();
 		// The jobs and their unapplied counts of every row are read together, not once for each row.
-		$listed     = $this->checkpoints->all();
+		$listed     = $pair_id > 0 ? $this->checkpoints->all( 50, $pair_id ) : $this->checkpoints->all();
 		$found      = $this->deployments->jobs_by_id( array_column( $listed, 'job_id' ) );
 		$unapplieds = $this->jobs->unapplied_counts_many( array_keys( array_filter( $found, array( self::class, 'undoable' ) ) ) );
-		foreach ( $listed as $index => $row ) {
+		$index      = -1;
+		foreach ( $listed as $row ) {
 			$deployment = $found[ (int) $row['job_id'] ] ?? null;
+			if ( $pair_id > 0 && ( null === $deployment || $deployment->pair_id !== $pair_id ) ) {
+				// Another staging site's row: it does not count toward the rows whose removed items are built.
+				continue;
+			}
+			++$index;
 			if ( null === $deployment || ! self::undoable( $deployment ) ) {
 				continue;
 			}
@@ -453,7 +486,7 @@ final class RecoveryService {
 			$this->fresh_reads();
 		}
 
-		$updates = $this->folder_rows( $jobs );
+		$updates = $this->folder_rows( $jobs, $pair_id );
 		if ( array() !== $updates ) {
 			$checkpoints = array_merge( $checkpoints, $updates );
 			usort(
@@ -499,7 +532,8 @@ final class RecoveryService {
 
 	/**
 	 * Whether every entry of a pull or push is already as it was before it. An entry that could not be
-	 * read, whose copy is gone or that was edited since is not: Undo stays offered for it.
+	 * read, whose copy is gone or that was edited since is not: Undo stays offered for it. A new
+	 * product that stays is not either, so History never calls a pull undone while its product is there.
 	 *
 	 * @param list<array<string, mixed>> $entries Checkpoint entries with their states.
 	 */
@@ -522,7 +556,8 @@ final class RecoveryService {
 	 */
 	private function mark_undone( Job $deployment ): void {
 		try {
-			if ( ! self::all_restored( $this->checkpoint( $deployment->id )['entries'] ) ) {
+			// More than 500 entries never count as all restored (all_restored()): one more is all that is listed then.
+			if ( ! self::all_restored( $this->checkpoint( $deployment->id, '', 501 )['entries'] ) ) {
 				return;
 			}
 		} catch ( \Exception $e ) {
@@ -629,13 +664,14 @@ final class RecoveryService {
 	/**
 	 * The updates staging made, which History lists with Undo from their snapshot. They have no checkpoint pack.
 	 *
-	 * @param array<int, Job> $jobs      Deployment jobs of the page, which this adds to.
+	 * @param array<int, Job> $jobs    Deployment jobs of the page, which this adds to.
+	 * @param int             $pair_id Only the updates of this staging site, or 0 for every staging site.
 	 * @return list<array<string, mixed>>
 	 */
-	private function folder_rows( array &$jobs ): array {
+	private function folder_rows( array &$jobs, int $pair_id = 0 ): array {
 		$rows      = array();
 		$rollbacks = array();
-		foreach ( $this->jobs->latest( array( DeploymentService::STAGING_UPDATE ), array( JobStatus::COMPLETED, JobStatus::FAILED ), 0, 20 ) as $update ) {
+		foreach ( $this->jobs->latest( array( DeploymentService::STAGING_UPDATE ), array( JobStatus::COMPLETED, JobStatus::FAILED ), $pair_id, 20 ) as $update ) {
 			try {
 				$row = $this->folder_row_of( $update, $rollbacks );
 			} catch ( \Throwable $e ) {
@@ -650,21 +686,68 @@ final class RecoveryService {
 	}
 
 	/**
+	 * The name of a staging site, a removed one too: the name it had when it was removed.
+	 *
+	 * @param int $pair_id Pair ID.
+	 */
+	public function staging_site_name( int $pair_id ): string {
+		$deployments = $this->deployments;
+		$sites       = new \StageBridge\Staging\StagingSites(
+			$this->staging,
+			$this->jobs,
+			static function () use ( $deployments ): DeploymentService {
+				return $deployments;
+			}
+		);
+		return $sites->name( $pair_id );
+	}
+
+	/**
+	 * The finished same host staging sites of this live site, the ones Home shows. History names its rows by them.
+	 *
+	 * @return list<\StageBridge\Staging\Pair>
+	 */
+	public function staging_sites(): array {
+		$pairs = array();
+		foreach ( $this->staging->pairs() as $pair ) {
+			if ( \StageBridge\Staging\Pair::ROLE_LIVE === $pair->role && $pair->same_host && \StageBridge\Staging\Pair::STATUS_ACTIVE === $pair->status ) {
+				$pairs[] = $pair;
+			}
+		}
+		return $pairs;
+	}
+
+	/**
 	 * Why a staging site of this live site cannot be reached, or null when every one can.
 	 *
 	 * History shows a notice with the way to Reconnect instead of failing on rows that need staging.
 	 */
 	public function unreachable_staging(): ?string {
-		foreach ( $this->staging->pairs() as $pair ) {
-			if ( \StageBridge\Staging\Pair::ROLE_LIVE !== $pair->role || ! $pair->same_host ) {
-				continue;
-			}
+		$all = $this->unreachable_pairs();
+		return array() === $all ? null : $all[0]['problem'];
+	}
+
+	/**
+	 * Every staging site of this live site that cannot be reached, with why, and how many staging sites live has.
+	 *
+	 * History shows one notice for each, naming it when live has several.
+	 *
+	 * @return list<array{pair: \StageBridge\Staging\Pair, problem: string, of: int}>
+	 */
+	public function unreachable_pairs(): array {
+		$pairs = $this->staging_sites();
+		$found = array();
+		foreach ( $pairs as $pair ) {
 			$problem = $this->staging->problem_of( $pair );
 			if ( null !== $problem ) {
-				return $problem;
+				$found[] = array(
+					'pair'    => $pair,
+					'problem' => $problem,
+					'of'      => count( $pairs ),
+				);
 			}
 		}
-		return null;
+		return $found;
 	}
 
 	/**
@@ -807,16 +890,25 @@ final class RecoveryService {
 	}
 
 	/**
-	 * One checkpoint with the state of every resource in it.
+	 * One checkpoint with the state of every resource in it, or of one page of them.
 	 *
-	 * @param int $deployment_id Deployment job ID.
-	 * @return array{checkpoint: array<string, mixed>, entries: list<array<string, mixed>>}
-	 * @throws Refusal When there is no checkpoint for the deployment, or it expired.
+	 * A page lists at most $limit entries from the position $after names (empty for the first page), and
+	 * `next` names where the following page starts, null on the last page. Without a limit every entry is
+	 * listed and `next` is null. Each page compares only its own entries with the site.
+	 *
+	 * @param int    $deployment_id Deployment job ID.
+	 * @param string $after         Where the page starts: the `next` of the page before, or empty for the first page.
+	 * @param int    $limit         Most entries, 0 for all.
+	 * @return array{checkpoint: array<string, mixed>, entries: list<array<string, mixed>>, next: string|null}
+	 * @throws Refusal When there is no checkpoint for the deployment, or it expired, or the position is not one a page gave.
 	 */
-	public function checkpoint( int $deployment_id ): array {
+	public function checkpoint( int $deployment_id, string $after = '', int $limit = 0 ): array {
+		if ( '' !== $after && 1 !== preg_match( '/^[0-9]{1,10}\.[0-9]{1,19}$/D', $after ) ) {
+			throw new Refusal( __( 'This page of the list does not exist.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
 		$this->staging->reuse_sites( true );
 		try {
-			return $this->read_checkpoint( $deployment_id );
+			return $this->read_checkpoint( $deployment_id, $after, max( 0, $limit ) );
 		} finally {
 			$this->staging->reuse_sites( false );
 			$this->fresh_reads();
@@ -826,20 +918,25 @@ final class RecoveryService {
 	/**
 	 * One checkpoint with its entries, read while the sites of each pair are read once.
 	 *
-	 * @param int $deployment_id Deployment job ID.
-	 * @return array{checkpoint: array<string, mixed>, entries: list<array<string, mixed>>}
+	 * @param int    $deployment_id Deployment job ID.
+	 * @param string $after         Where the page starts, empty for the first.
+	 * @param int    $limit         Most entries, 0 for all.
+	 * @return array{checkpoint: array<string, mixed>, entries: list<array<string, mixed>>, next: string|null}
 	 * @throws Refusal When there is nothing to undo.
 	 */
-	private function read_checkpoint( int $deployment_id ): array {
+	private function read_checkpoint( int $deployment_id, string $after, int $limit ): array {
 		$this->fresh_reads();
 		$folder = $this->deployments->job( $deployment_id );
 		if ( null !== $folder && DeploymentService::STAGING_UPDATE === $folder->job_type ) {
-			return $this->folder_checkpoint( $folder );
+			return $this->folder_checkpoint( $folder ) + array( 'next' => null );
 		}
 		list( $deployment, $row ) = $this->checkpointed( $deployment_id );
+		$position                 = '' === $after ? array( -1, 0 ) : array_map( 'intval', explode( '.', $after, 2 ) );
+		$page                     = $this->entries_from( $deployment, '', 0, $position[0], $position[1] ?? 0, $limit );
 		return array(
 			'checkpoint' => self::checkpoint_row( $deployment, $row ),
-			'entries'    => $this->entries( $deployment ),
+			'entries'    => $page['entries'],
+			'next'       => $page['next'],
 		);
 	}
 
@@ -992,7 +1089,8 @@ final class RecoveryService {
 		$context = $this->context( $deployment );
 		$this->label( $deployment, $context );
 		try {
-			return $this->rollback->plan( $context, $deployment, array_values( array_map( 'strval', $uuids ) ), $operation_id );
+			// A large undo compares its items over several requests: the browser steps it until its review.
+			return $this->rollback->plan( $context, $deployment, array_values( array_map( 'strval', $uuids ) ), $operation_id, RequestBudget::kernel() );
 		} catch ( Packed\DatabaseUnavailable $e ) {
 			throw new Refusal( self::retry_message(), Refusal::RETRY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		} catch ( CorruptRecoveryCopy $e ) {
@@ -1066,16 +1164,14 @@ final class RecoveryService {
 		if ( Rollback::JOB_TYPE !== $job->job_type || JobStatus::REVIEW !== $job->status || array() !== (array) ( $job->metrics['warnings'] ?? array() ) ) {
 			return false;
 		}
-		$items = $this->jobs->items( $job->id );
-		if ( array() === $items ) {
-			return false;
-		}
-		foreach ( $items as $item ) {
+		$any = false;
+		foreach ( $this->jobs->each_item( $job->id ) as $item ) {
+			$any = true;
 			if ( ItemStatus::PENDING !== $item->status || '' !== $item->conflict_type || '' !== $item->error || '' !== (string) $item->plan_string( 'blocked' ) || array() !== (array) ( $item->plan['warnings'] ?? array() ) || ! empty( $item->plan['notes'] ) ) {
 				return false;
 			}
 		}
-		return true;
+		return $any;
 	}
 
 	/**
@@ -1086,8 +1182,25 @@ final class RecoveryService {
 	 * @throws Refusal When there is no such rollback.
 	 */
 	public function rollback_items( int $job_id ): array {
+		return $this->rollback_page( $job_id, '', 0 )['items'];
+	}
+
+	/**
+	 * Items of a rollback in run order, all or one page of them, for its review.
+	 *
+	 * @param int    $job_id Rollback job ID.
+	 * @param string $after  Where the page starts: the `next` of the page before, or empty for the first page.
+	 * @param int    $limit  Most items, 0 for all.
+	 * @return array{items: list<array<string, mixed>>, next: string|null} The items, and where the next page starts, null on the last.
+	 * @throws Refusal When there is no such rollback, or the position is not one a page gave.
+	 */
+	public function rollback_page( int $job_id, string $after, int $limit ): array {
+		if ( '' !== $after && 1 !== preg_match( '/^[0-9]{1,10}\.[0-9]{1,19}$/D', $after ) ) {
+			throw new Refusal( __( 'This page of the list does not exist.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
 		$job     = $this->typed( $job_id, Rollback::JOB_TYPE );
 		$items   = array();
+		$next    = null;
 		$context = null;
 		if ( empty( $job->scope['folder'] ) ) {
 			try {
@@ -1097,13 +1210,24 @@ final class RecoveryService {
 				$context = null;
 			}
 		}
-		$paths = self::path_reader( $context );
-		foreach ( $this->jobs->items( $job->id ) as $item ) {
+		$paths    = self::path_reader( $context );
+		$position = '' === $after ? array( -1, 0 ) : array_map( 'intval', explode( '.', $after, 2 ) );
+		$last     = null;
+		// Read a page at a time: only the rows described so far are held.
+		foreach ( $this->jobs->each_from( $job->id, $position[0], $position[1] ?? 0, false, $limit > 0 ? min( $limit + 1, 500 ) : 500 ) as $item ) {
+			if ( $limit > 0 && count( $items ) >= $limit ) {
+				$next = $last->seq . '.' . $last->id;
+				break;
+			}
 			$described         = self::describe_item( $item );
 			$described['path'] = FileAdapter::TYPE === $item->type ? $paths( $described['key'] ) : '';
 			$items[]           = $described;
+			$last              = $item;
 		}
-		return $items;
+		return array(
+			'items' => $items,
+			'next'  => $next,
+		);
 	}
 
 	/**
@@ -1165,7 +1289,13 @@ final class RecoveryService {
 			if ( 'ok' !== $state ) {
 				throw new Refusal( $this->folder_refusal( $update, $state ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 			}
-			return $this->rollback->approve( $job->id );
+			$rollback = $this->rollback;
+			return $this->deployments->approve_alone(
+				$job,
+				static function ( Job $job ) use ( $rollback ): Job {
+					return $rollback->approve( $job->id );
+				}
+			);
 		}
 		if ( in_array( $job->status, array( JobStatus::PLANNING, JobStatus::REVIEW ), true )
 			&& ! $this->checkpoints->review_holds( $job->scope, $job->created_at, RecoverySettings::retention() ) ) {
@@ -1181,7 +1311,10 @@ final class RecoveryService {
 			// The review hold admitted above keeps the whole source checkpoint, not selected copies.
 			$this->copies->hold( $source->id );
 		}
-		foreach ( $this->jobs->items( $job->id, ItemStatus::RUNNABLE ) as $item ) {
+		foreach ( $this->jobs->each_item( $job->id ) as $item ) {
+			if ( ! in_array( $item->status, ItemStatus::RUNNABLE, true ) ) {
+				continue;
+			}
 			$reference = $item->plan_string( 'checkpoint_ref' );
 			if ( null !== $reference && ! $this->copy_available( $reference, $deployment ) ) {
 				$this->copies->release_holds();
@@ -1214,16 +1347,27 @@ final class RecoveryService {
 	/**
 	 * Cancel a rollback before approval. Nothing was changed.
 	 *
-	 * @param int    $job_id Rollback job ID.
-	 * @param string $reason Why it was cancelled, shown in History.
-	 * @throws Refusal When it was approved already.
+	 * A person who cancels an undo that is still comparing does not wait for the request comparing it. Work
+	 * StageBridge cancels by itself (another change starting, staging being removed) waits for it, as before.
+	 *
+	 * @param int    $job_id         Rollback job ID.
+	 * @param string $reason         Why it was cancelled, shown in History.
+	 * @param bool   $wait_for_lease Whether an undo that is still comparing waits for the request comparing it.
+	 * @throws Refusal When it was approved or has finished already, or another request is working on it.
 	 */
-	public function cancel_rollback( int $job_id, string $reason = '' ): Job {
+	public function cancel_rollback( int $job_id, string $reason = '', bool $wait_for_lease = true ): Job {
 		$job = $this->typed( $job_id, Rollback::JOB_TYPE );
 		try {
-			$cancelled = $this->rollback->cancel( $job->id, $reason );
+			$cancelled = $this->rollback->cancel( $job->id, $reason, $wait_for_lease );
 		} catch ( \LogicException $e ) {
-			throw new Refusal( __( 'Only a job that has not been approved can be cancelled.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			if ( Rollback::CANCEL_BUSY === $e->getCode() ) {
+				$message = __( 'Another request is working on this undo right now. Try again in a moment.', 'stagebridge' );
+			} elseif ( Rollback::CANCEL_APPROVED === $e->getCode() ) {
+				$message = __( 'This undo was approved already, so it can no longer be cancelled.', 'stagebridge' );
+			} else {
+				$message = __( 'This undo has finished, so it can no longer be cancelled.', 'stagebridge' );
+			}
+			throw new Refusal( $message, Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		$sites = $this->staging->sites( $job->pair_id );
 		foreach ( array( $sites->live_files(), $sites->staging_files() ) as $site ) {
@@ -1607,6 +1751,10 @@ final class RecoveryService {
 	 * @param int $job_id Job ID.
 	 */
 	public function retry_after( int $job_id ): int {
+		$wait = $this->deployments->live_wait( $job_id );
+		if ( $wait > 0 ) {
+			return $wait;
+		}
 		$job = $this->jobs->find( $job_id );
 		$at  = null === $job ? 0.0 : (float) ( $job->cursor['key_retry_at'] ?? 0 );
 		if ( $at > $this->clock->now() ) {
@@ -1776,8 +1924,13 @@ final class RecoveryService {
 	 * @throws Refusal When the rollback leaves planning before the request finishes, or a brief database problem stopped the planning (it can be tried again).
 	 */
 	private function rollback_step( Job $job, string $owner ): array {
+		$started = microtime( true );
 		if ( CheckpointReset::legacy( $job ) ) {
 			throw new Refusal( CheckpointReset::waiting_message(), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+		if ( LiveCache::pending( $job ) ) {
+			// A finished Undo only clears cached pages: it never reads its pull again, which may be gone by now.
+			return $this->deployments->clear_live_cache( $job, $owner, $started );
 		}
 		$execution = $this->deployments->begin_execution( $job );
 		if ( null === $execution ) {
@@ -1810,7 +1963,7 @@ final class RecoveryService {
 				if ( JobStatus::PLANNING !== $job->status ) {
 					throw new Refusal( __( 'This job is no longer ready to run.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 				}
-				$job = $this->rollback->plan( $this->context( $deployment ), $deployment, array_map( 'strval', (array) $job->scope['uuids'] ), $job->operation_id );
+				$job = $this->rollback->plan( $this->context( $deployment ), $deployment, array_map( 'strval', (array) $job->scope['uuids'] ), $job->operation_id, RequestBudget::kernel() );
 				if ( JobStatus::PLANNING !== $job->status && JobStatus::REVIEW !== $job->status ) {
 					throw new Refusal( __( 'This job is no longer ready to run.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 				}
@@ -1896,7 +2049,7 @@ final class RecoveryService {
 		}
 		if ( SyncKernel::DIRECTION_PUSH === $deployment->direction ) {
 			// Undoing a pull into live clears the cached copies of the pages it put back.
-			$job = LiveCache::after( $this->jobs, $job );
+			$job = LiveCache::after( $this->jobs, $job, RequestBudget::kernel(), $started );
 		}
 
 		return array(
@@ -1971,7 +2124,7 @@ final class RecoveryService {
 						$snapshot->swap( $package, $job->id, $kind, $old );
 						$snapshot->clean( $package, $job->id );
 					}
-					foreach ( $this->jobs->items( $job->id ) as $item ) {
+					foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $this->jobs, $job->id ) as $item ) {
 						$item->status = ItemStatus::COMMITTED;
 						$this->jobs->save_item( $item );
 					}
@@ -2018,7 +2171,7 @@ final class RecoveryService {
 			/* translators: %s: folder inside wp-content, such as upgrade/stagebridge-undo-12. */
 			$message = sprintf( __( 'StageBridge kept the old and new copies in wp-content/%s. Put one back by hand.', 'stagebridge' ), 'upgrade/stagebridge-undo-' . $job->id );
 		}
-		foreach ( $this->jobs->items( $job->id ) as $item ) {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $this->jobs, $job->id ) as $item ) {
 			$item->status = ItemStatus::FAILED;
 			$item->error  = $message;
 			$this->jobs->save_item( $item );
@@ -2892,10 +3045,9 @@ final class RecoveryService {
 	/**
 	 * Entries of a deployment's checkpoint with labels and states.
 	 *
-	 * The committed items are read once, for the labels and the entries. With an
-	 * action, only entries with that action are listed, and only they are
-	 * compared with the destination. A need limits only those comparisons: the
-	 * committed items of the deployment are still read in full, once.
+	 * The committed items are read a page at a time, for the labels and the entries, so only the rows
+	 * built so far are held, never every item. With an action, only entries with that action are listed,
+	 * and only they are compared with the destination. A need limits only those comparisons.
 	 *
 	 * @param Job    $deployment Deployment.
 	 * @param string $action     Only entries with this rollback action, or every entry when empty.
@@ -2904,25 +3056,106 @@ final class RecoveryService {
 	 * @return list<array<string, mixed>>
 	 */
 	private function entries( Job $deployment, string $action = '', int $need = 0 ): array {
+		return $this->entries_from( $deployment, $action, $need, -1, 0, 0 )['entries'];
+	}
+
+	/**
+	 * Entries of a deployment's checkpoint from a position in run order, a page at a time.
+	 *
+	 * @param Job    $deployment Deployment.
+	 * @param string $action     Only entries with this rollback action, or every entry when empty.
+	 * @param int    $need       Stop once that many entries History offers to bring back are found, 0 for no stop.
+	 * @param int    $seq        Seq of the last deployment item already listed, -1 from the start.
+	 * @param int    $id         ID of that item, 0 from the start.
+	 * @param int    $limit      Most entries, 0 for all.
+	 * @return array{entries: list<array<string, mixed>>, next: string|null} The entries, and where the next page starts when the limit was reached.
+	 */
+	private function entries_from( Job $deployment, string $action, int $need, int $seq, int $id, int $limit ): array {
 		try {
 			$context = $this->context( $deployment );
 		} catch ( \Exception $e ) {
 			$context = null;
 		}
-		$items = $this->jobs->items( $deployment->id, array( ItemStatus::COMMITTED ) );
-		$this->label( $deployment, $context, $items );
-		$paths = self::path_reader( $context );
+		$paths   = self::path_reader( $context );
+		$entries = array();
+		$next    = null;
+		$page    = array();
+		$count   = 0;
+		$last    = null;
+		foreach ( $this->jobs->each_from( $deployment->id, $seq, $id, false, self::ENTRY_PAGE ) as $item ) {
+			if ( ItemStatus::COMMITTED !== $item->status ) {
+				continue;
+			}
+			$is_entry = null !== CheckpointEntry::of( $item );
+			if ( $limit > 0 && $is_entry && $count >= $limit ) {
+				// One more entry exists: the next page starts after the last item listed.
+				$next = $last->seq . '.' . $last->id;
+				break;
+			}
+			$page[] = $item;
+			$last   = $item;
+			if ( $is_entry ) {
+				++$count;
+			}
+			if ( count( $page ) >= self::ENTRY_PAGE ) {
+				if ( $this->entry_rows( $deployment, $context, $paths, $page, $action, $need, $entries ) ) {
+					return array(
+						'entries' => $entries,
+						'next'    => null,
+					);
+				}
+				$page = array();
+			}
+		}
+		$this->entry_rows( $deployment, $context, $paths, $page, $action, $need, $entries );
+		return array(
+			'entries' => $entries,
+			'next'    => $next,
+		);
+	}
 
+	/**
+	 * Rows of one page of committed items, added to the entries listed so far.
+	 *
+	 * @param Job                        $deployment Deployment.
+	 * @param SyncContext|null           $context    Context, null when the sites cannot be read.
+	 * @param \Closure                   $paths      Path reader (path_reader()).
+	 * @param JobItem[]                  $items      Committed items of the page.
+	 * @param string                     $action     Only entries with this rollback action, or every entry when empty.
+	 * @param int                        $need       Stop once that many entries History offers to bring back are found, 0 for no stop.
+	 * @param list<array<string, mixed>> $entries    Entries listed so far, added to.
+	 * @return bool Whether the need is met, so no more pages are read.
+	 *
+	 * @phpstan-param \Closure(string): string $paths
+	 * @phpstan-param list<JobItem> $items
+	 */
+	private function entry_rows( Job $deployment, ?SyncContext $context, \Closure $paths, array $items, string $action, int $need, array &$entries ): bool {
+		if ( array() === $items ) {
+			return false;
+		}
+		$this->label( $deployment, $context, $items );
 		$committed = array();
 		$wanted    = array();
+		$owners    = array();
 		foreach ( $items as $item ) {
 			$committed[ $item->uuid ] = $committed[ $item->uuid ] ?? $item;
 			$entry                    = CheckpointEntry::of( $item );
 			if ( null !== $entry && ( '' === $action || $action === $entry->action() ) ) {
 				$wanted[] = $entry;
+				if ( null !== $entry->follows_owner() ) {
+					$owners[] = $entry->follows_owner();
+				}
 			}
 		}
-		$entries = array();
+		// An overlay's owner may be on another page: read the owners this page lacks in one query.
+		$missing = array_values( array_diff( array_unique( $owners ), array_keys( $committed ) ) );
+		if ( array() !== $missing ) {
+			foreach ( $this->jobs->items_by_uuids( $deployment->id, $missing ) as $uuid => $owner ) {
+				if ( ItemStatus::COMMITTED === $owner->status ) {
+					$committed[ $uuid ] = $owner;
+				}
+			}
+		}
 		// With a need, the entries are read in groups and reading stops as soon as enough can be shown.
 		$groups = $need > 0 ? array_chunk( $this->removable( $wanted ), max( $need, 10 ) ) : array( $wanted );
 		foreach ( $groups as $group ) {
@@ -2930,7 +3163,7 @@ final class RecoveryService {
 			try {
 				$kept = null === $context ? array() : $this->read_ahead( $group, $committed, $deployment, $context );
 				foreach ( $group as $entry ) {
-					$row = array(
+					$row   = array(
 						'uuid'   => $entry->uuid(),
 						'type'   => $entry->type(),
 						'action' => $entry->action(),
@@ -2938,11 +3171,18 @@ final class RecoveryService {
 						'key'    => (string) $entry->destination_key(),
 						'state'  => null === $context ? 'unavailable' : $this->state( $entry, $deployment, $context, $committed, $kept[ $entry->uuid() ] ?? null ),
 					);
+					$stays = null === $context || ! in_array( $row['state'], array( 'restorable', 'changed' ), true ) ? null : $this->stays( $entry, $deployment, $context );
+					if ( null !== $stays ) {
+						$row['state']  = 'kept';
+						$row['reason'] = $stays;
+					}
 					if ( FileAdapter::TYPE === $entry->type() ) {
 						// A long path is kept under a hash key: the panel groups files by their real path.
 						$row['path'] = $paths( $row['key'] );
 					}
 					$entries[] = $row;
+					// What WordPress cached to compare this entry is not kept for the rest of the request.
+					MemoryRelief::trim();
 				}
 			} finally {
 				if ( null !== $context ) {
@@ -2950,10 +3190,10 @@ final class RecoveryService {
 				}
 			}
 			if ( $need > 0 && count( HistoryScreen::bring_back_rows( $entries ) ) >= $need ) {
-				break;
+				return true;
 			}
 		}
-		return $entries;
+		return false;
 	}
 
 	/**
@@ -3054,6 +3294,59 @@ final class RecoveryService {
 	}
 
 	/**
+	 * Why Undo leaves something the pull or push created on this site, as its plan will say (Rollback), or null
+	 * when Undo removes it.
+	 *
+	 * @param CheckpointEntry $entry      Entry.
+	 * @param Job             $deployment Deployment.
+	 * @param SyncContext     $context    Context.
+	 */
+	private function stays( CheckpointEntry $entry, Job $deployment, SyncContext $context ): ?string {
+		if ( ! KeptByUndo::brought( $entry ) ) {
+			return null;
+		}
+		if ( isset( $this->kept_by_undo( $deployment, $context )[ $entry->uuid() ] ) ) {
+			return KeptByUndo::note();
+		}
+		$adapter = $context->destination()->adapter( $entry->type() );
+		$key     = $context->destination()->identities()->local_key_for( $entry->uuid() ) ?? $entry->destination_key();
+		return Rollback::REMOVE === $entry->action() && null !== $key && $adapter instanceof \StageBridge\Kernel\Contracts\ResourceGuard ? $adapter->resource_requirement( $key, true ) : null;
+	}
+
+	/**
+	 * What Undo leaves because a product that stays uses it. A long list is remembered for two minutes, because
+	 * the browser asks for the pages of a large pull one after another. Only the panel reads it: Undo itself
+	 * always works it out again.
+	 *
+	 * @param Job         $deployment Deployment.
+	 * @param SyncContext $context    Context.
+	 * @return array<string, true>
+	 */
+	private function kept_by_undo( Job $deployment, SyncContext $context ): array {
+		if ( null !== $this->kept && $this->kept['job'] === $deployment->id ) {
+			return $this->kept['uuids'];
+		}
+		$name  = self::KEPT_TRANSIENT . $deployment->id;
+		$uuids = get_transient( $name );
+		if ( ! is_array( $uuids ) ) {
+			try {
+				$uuids = KeptByUndo::of( $this->jobs, $context, $deployment );
+			} catch ( \RuntimeException $e ) {
+				// The list is shown without it. Undo works it out again before it plans anything, and stops when it cannot.
+				$uuids = array();
+			}
+			if ( count( $uuids ) > self::ENTRY_PAGE ) {
+				set_transient( $name, $uuids, 2 * MINUTE_IN_SECONDS );
+			}
+		}
+		$this->kept = array(
+			'job'   => $deployment->id,
+			'uuids' => $uuids,
+		);
+		return $uuids;
+	}
+
+	/**
 	 * Where a resource stands compared with its checkpoint.
 	 *
 	 * @param CheckpointEntry             $entry      Entry.
@@ -3082,7 +3375,19 @@ final class RecoveryService {
 		}
 		try {
 			$key     = $context->destination()->identities()->local_key_for( $entry->uuid() ) ?? $entry->destination_key();
-			$current = null === $key ? null : $context->destination()->adapter( $entry->type() )->fingerprint( $key );
+			$adapter = null === $key ? null : $context->destination()->adapter( $entry->type() );
+			$current = null === $key || null === $adapter ? null : $adapter->fingerprint( $key );
+			$fields  = Rollback::REMOVE === $entry->action() ? null : $entry->selected_fields();
+			if ( null !== $fields && null !== $adapter && null !== $current ) {
+				// Only the fields the pull or push wrote are compared, as Rollback compares them. The marks it
+				// recorded are of those fields, so the whole product never matches them.
+				$current = Fingerprint::of( FieldSelection::values( $adapter->export( $key ), $fields ) );
+				if ( $current !== $entry->checkpoint_fingerprint() && $current !== $entry->deployed_fingerprint() && $adapter instanceof LegacySelectedFields ) {
+					// Recorded by an earlier version, in the form it kept these fields in.
+					$legacy  = Fingerprint::of( FieldSelection::values( $adapter->legacy_export( $key ), $fields ) );
+					$current = in_array( $legacy, array( $entry->checkpoint_fingerprint(), $entry->deployed_fingerprint() ), true ) ? $legacy : $current;
+				}
+			}
 		} catch ( \Exception $e ) {
 			return 'unavailable';
 		}
@@ -3231,7 +3536,7 @@ final class RecoveryService {
 	private static function plain_failure( JobItem $item ): string {
 		switch ( $item->error ) {
 			case \StageBridge\Kernel\Executor::ERROR_VERIFICATION:
-				$message = __( 'It was saved here but did not read back the same as on the other site, for example because another plugin changed it while it was saved.', 'stagebridge' );
+				$message = __( 'It was saved here but did not read back the same as on the other site, for example because another plugin changed it while it was saved. Copy it again: the copy here is finished then, never made twice. If it fails again, open it here and check it.', 'stagebridge' );
 				break;
 			case \StageBridge\Kernel\Executor::ERROR_APPLY:
 				$message = __( 'WordPress or another plugin refused to save it here.', 'stagebridge' );
@@ -3266,7 +3571,10 @@ final class RecoveryService {
 	 * @param JobItem[]|null   $items      Its committed items, labelled in place, or null to read them.
 	 */
 	private function label( Job $deployment, ?SyncContext $context, ?array $items = null ): void {
-		foreach ( $items ?? $this->jobs->items( $deployment->id, array( ItemStatus::COMMITTED ) ) as $item ) {
+		foreach ( $items ?? $this->jobs->each_item( $deployment->id ) as $item ) {
+			if ( ItemStatus::COMMITTED !== $item->status ) {
+				continue;
+			}
 			$saved_label = DeploymentService::saved_label( $item, $deployment );
 			if ( null === $saved_label && null === $context ) {
 				continue;
@@ -3616,18 +3924,21 @@ final class RecoveryService {
 	 */
 	private static function describe_item( JobItem $item ): array {
 		return array(
-			'uuid'          => $item->uuid,
-			'type'          => $item->type,
-			'action'        => (string) $item->plan_string( 'rollback' ),
-			'status'        => $item->status,
-			'label'         => PluginSettingAdapter::TYPE === $item->type ? ( \StageBridge\Admin\RowLabels::safe_label( (string) $item->plan_string( 'label' ), ! empty( $item->plan['setting_label_plain'] ) ) ?? '' ) : (string) $item->plan_string( 'label' ),
-			'key'           => (string) ( $item->plan_string( 'destination_key' ) ?? '' ),
-			'reason'        => (string) $item->plan_string( 'reason' ),
-			'blocked'       => (string) $item->plan_string( 'blocked' ),
-			'conflict_type' => $item->conflict_type,
-			'resolution'    => (string) $item->plan_string( 'resolution' ),
-			'error'         => $item->error,
-			'attempts'      => $item->attempts,
+			'uuid'             => $item->uuid,
+			'type'             => $item->type,
+			'action'           => (string) $item->plan_string( 'rollback' ),
+			'status'           => $item->status,
+			'label'            => PluginSettingAdapter::TYPE === $item->type ? ( \StageBridge\Admin\RowLabels::safe_label( (string) $item->plan_string( 'label' ), ! empty( $item->plan['setting_label_plain'] ) ) ?? '' ) : (string) $item->plan_string( 'label' ),
+			'key'              => (string) ( $item->plan_string( 'destination_key' ) ?? '' ),
+			'reason'           => (string) $item->plan_string( 'reason' ),
+			'blocked'          => (string) $item->plan_string( 'blocked' ),
+			'conflict_type'    => $item->conflict_type,
+			// Comments left on live on a resource Undo would remove, and whether they alone are why it asks.
+			'visitor_comments' => (int) ( $item->plan['visitor_comments'] ?? 0 ),
+			'comments_only'    => ! empty( $item->plan['comments_conflict'] ),
+			'resolution'       => (string) $item->plan_string( 'resolution' ),
+			'error'            => $item->error,
+			'attempts'         => $item->attempts,
 		);
 	}
 }

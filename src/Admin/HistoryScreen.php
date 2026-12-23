@@ -72,9 +72,8 @@ final class HistoryScreen {
 		echo '</nav></div>';
 		Admin::notice_area();
 		Admin::progress_area();
-		$problem = $this->recovery->unreachable_staging();
-		if ( null !== $problem ) {
-			Admin::unreachable_notice( $problem );
+		foreach ( $this->recovery->unreachable_pairs() as $unreachable ) {
+			Admin::unreachable_notice( $unreachable['problem'], true, $unreachable['pair'], $unreachable['of'] > 1 );
 		}
 
 		try {
@@ -140,12 +139,47 @@ final class HistoryScreen {
 	 * @param bool $all_removed Whether every removed item is listed, not the newest ones.
 	 */
 	private function changes( int $open, bool $all_removed = false ): void {
-		$overview = $open > 0 ? $this->recovery->history_row_overview( $open ) : $this->recovery->history_overview( $all_removed ? 0 : self::REMOVED_SHOWN );
+		/**
+		 * Which staging site History lists, when live has several: a pair ID, or 0 for every one.
+		 *
+		 * @param int $pair_id Pair ID, or 0 for all.
+		 */
+		$only     = 0 === $open ? max( 0, (int) apply_filters( 'stagebridge_history_pair', 0 ) ) : 0;
+		$overview = $open > 0 ? $this->recovery->history_row_overview( $open ) : $this->recovery->history_overview( $all_removed ? 0 : self::REMOVED_SHOWN, $only );
 		$this->checkpoint_reset( $overview );
 		$this->open_jobs( (array) $overview['open'] );
 
 		// Reconnects are listed among the pulls and pushes by their time, newest first like the rest.
 		$reconnects = 0 === $open ? ReconnectLog::all() : array();
+		if ( $only > 0 ) {
+			$reconnects = array_values(
+				array_filter(
+					$reconnects,
+					static function ( array $entry ) use ( $only ): bool {
+						return (int) $entry['pair'] === $only;
+					}
+				)
+			);
+		}
+		$sites = $this->recovery->staging_sites();
+		if ( 0 === $open ) {
+			/**
+			 * Above the History list, for example a choice of which staging site to list.
+			 *
+			 * @param \StageBridge\Staging\Pair[] $sites Staging sites of this live site.
+			 * @param int                          $shown The staging site listed, or 0 for every one.
+			 */
+			do_action_ref_array( 'stagebridge_history_filters', array( $sites, $only ) );
+		}
+		// With rows of more than one staging site, each row says which one it belongs to, removed ones too.
+		$recovery = $this->recovery;
+		$names    = self::site_names(
+			$sites,
+			array_merge( array_column( (array) $overview['checkpoints'], 'pair_id' ), array_column( $reconnects, 'pair' ) ),
+			static function ( int $pair_id ) use ( $recovery ): string {
+				return $recovery->staging_site_name( $pair_id );
+			}
+		);
 		usort(
 			$reconnects,
 			static function ( array $a, array $b ): int {
@@ -162,7 +196,7 @@ final class HistoryScreen {
 				$id                       = (int) $row['job_id'];
 				list( $due, $reconnects ) = self::reconnects_due( $reconnects, (int) $row['finished_at'] );
 				foreach ( $due as $entry ) {
-					self::reconnect_item( $entry );
+					self::reconnect_item( $entry, $names );
 				}
 				if ( ! empty( $row['unreadable'] ) ) {
 					echo '<li class="sb-event"><div class="sb-event-row"><span class="sb-event-what">' . esc_html__( 'This entry could not be read.', 'stagebridge' ) . '</span><span class="sb-muted sb-small">' . esc_html( Admin::date( (int) $row['finished_at'] ) ) . '</span></div></li>';
@@ -188,7 +222,9 @@ final class HistoryScreen {
 				$when   = Admin::date( (int) ( $row['created_at'] ?? 0 ) > 0 ? (int) $row['created_at'] : (int) $row['finished_at'] );
 				$undone = ! empty( $row['undone'] );
 				echo '<li class="sb-event' . ( $id === $open ? ' sb-event-open' : '' ) . '">';
-				echo '<div class="sb-event-row"><span class="sb-event-what">' . esc_html( $title ) . '</span><span class="sb-muted sb-small">' . esc_html( $when ) . '</span>';
+				echo '<div class="sb-event-row"><span class="sb-event-what">' . esc_html( $title ) . '</span>';
+				self::site_tag( $names, (int) ( $row['pair_id'] ?? 0 ) );
+				echo '<span class="sb-muted sb-small">' . esc_html( $when ) . '</span>';
 				if ( $undone && $id !== $open ) {
 					// Everything it changed is back as it was, so there is nothing left to undo.
 					echo '<span class="sb-muted sb-small sb-recent-undone">' . esc_html__( 'Undone', 'stagebridge' ) . '</span>';
@@ -232,7 +268,7 @@ final class HistoryScreen {
 				echo '</li>';
 			}
 			foreach ( $reconnects as $entry ) {
-				self::reconnect_item( $entry );
+				self::reconnect_item( $entry, $names );
 			}
 			$reconnects = array();
 			echo '</ul>';
@@ -242,7 +278,7 @@ final class HistoryScreen {
 			// No pull or push to list them among.
 			echo '<ul class="sb-events sb-reconnects">';
 			foreach ( $reconnects as $entry ) {
-				self::reconnect_item( $entry );
+				self::reconnect_item( $entry, $names );
 			}
 			echo '</ul>';
 		}
@@ -279,12 +315,66 @@ final class HistoryScreen {
 	}
 
 	/**
+	 * The name of each staging site a list holds rows of, or nothing when they all belong to one.
+	 *
+	 * A staging site that was removed since keeps the name it had then: its ID is never used again.
+	 *
+	 * @param \StageBridge\Staging\Pair[] $sites    Staging sites live has now.
+	 * @param array<int, mixed>           $pair_ids Pair ID of each row.
+	 * @param callable|null               $removed  Name of a staging site that is no longer listed, by pair ID.
+	 * @return array<int, string> Name by pair ID.
+	 */
+	public static function site_names( array $sites, array $pair_ids, ?callable $removed = null ): array {
+		$ids = array_unique( array_filter( array_map( 'intval', $pair_ids ) ) );
+		if ( count( $ids ) < 2 ) {
+			return array();
+		}
+		$names = array();
+		$open  = array_map(
+			static function ( $site ): int {
+				return (int) $site->id;
+			},
+			$sites
+		);
+		foreach ( $ids as $id ) {
+			$names[ $id ] = __( 'Removed staging site', 'stagebridge' );
+			$was          = null !== $removed && ! in_array( $id, $open, true ) ? (string) $removed( $id ) : '';
+			if ( '' !== $was && $names[ $id ] !== $was ) {
+				// A removed staging site keeps the name it had when it was removed, marked so a new one of that name differs.
+				/* translators: %s: name or address a removed staging site had. */
+				$names[ $id ] = sprintf( __( '%s (removed)', 'stagebridge' ), $was );
+			}
+		}
+		foreach ( $sites as $site ) {
+			if ( isset( $names[ $site->id ] ) ) {
+				$names[ $site->id ] = Admin::pair_name( $site );
+			}
+		}
+		return $names;
+	}
+
+	/**
+	 * The staging site a row belongs to, when the list names them.
+	 *
+	 * @param array<int, string> $names   Name by pair ID.
+	 * @param int                $pair_id The row's pair.
+	 */
+	private static function site_tag( array $names, int $pair_id ): void {
+		if ( isset( $names[ $pair_id ] ) ) {
+			echo '<span class="sb-muted sb-small sb-event-site">' . esc_html( $names[ $pair_id ] ) . '</span>';
+		}
+	}
+
+	/**
 	 * One line for staging being reconnected after a server move. Dates only: nothing secret is ever recorded.
 	 *
 	 * @param array{at: int, pair: int, changed: array<int, string>} $entry Reconnect record.
+	 * @param array<int, string>                                     $names Staging site names by pair ID, empty when rows are not named.
 	 */
-	private static function reconnect_item( array $entry ): void {
-		echo '<li class="sb-event sb-event-reconnect"><div class="sb-event-row"><span class="sb-event-what">' . esc_html__( 'Reconnected staging', 'stagebridge' ) . '</span><span class="sb-muted sb-small">' . esc_html( Admin::date( $entry['at'] ) ) . '</span></div></li>';
+	private static function reconnect_item( array $entry, array $names = array() ): void {
+		echo '<li class="sb-event sb-event-reconnect"><div class="sb-event-row"><span class="sb-event-what">' . esc_html__( 'Reconnected staging', 'stagebridge' ) . '</span>';
+		self::site_tag( $names, (int) $entry['pair'] );
+		echo '<span class="sb-muted sb-small">' . esc_html( Admin::date( $entry['at'] ) ) . '</span></div></li>';
 	}
 
 	/**
@@ -377,18 +467,21 @@ final class HistoryScreen {
 	 * @param Job|null $job      The deployment, when known.
 	 */
 	private function checkpoint( int $deployment_id, int $expires_at, ?Job $job = null ): void {
-		$detail = $this->recovery->checkpoint( $deployment_id );
+		// One page of entries: each is compared with what the site holds now, and a large pull has thousands.
+		// The browser asks for the other pages (rows()) and adds them to this form.
+		$detail = $this->recovery->checkpoint( $deployment_id, '', RecoveryService::CHECKPOINT_PAGE );
+		$next   = (string) ( $detail['next'] ?? '' );
 
-		$undoable = 0;
+		$undoable = '' !== $next ? 1 : 0;
 		foreach ( $detail['entries'] as $entry ) {
-			if ( ! in_array( $entry['state'], array( 'unavailable', 'restored' ), true ) ) {
+			if ( ! in_array( $entry['state'], array( 'unavailable', 'restored', 'kept' ), true ) ) {
 				++$undoable;
 			}
 		}
 
 		$update = null !== $job && DeploymentService::STAGING_UPDATE === $job->job_type ? $job : null;
 		$folder = null !== $update;
-		echo '<form id="stagebridge-checkpoint-form" class="sb-panel" data-deployment="' . esc_attr( (string) $deployment_id ) . '">';
+		echo '<form id="stagebridge-checkpoint-form" class="sb-panel" data-deployment="' . esc_attr( (string) $deployment_id ) . '"' . ( '' !== $next ? ' data-next="' . esc_attr( $next ) . '"' : '' ) . '>';
 		if ( null !== $update ) {
 			/* translators: %s: plugin or theme name. */
 			echo '<p>' . esc_html( sprintf( __( 'Undo puts the whole old folder of %s back on the staging site. Files the update added are removed, and changes made inside this folder since the update are replaced. This site is not changed.', 'stagebridge' ), Admin::package_name( $update ) ) ) . '</p>';
@@ -401,17 +494,11 @@ final class HistoryScreen {
 		} else {
 			echo '<fieldset><legend>' . esc_html( $undoable > 0 ? __( 'Tick what should go back to how it was before', 'stagebridge' ) : __( 'Nothing in this pull or push can be undone.', 'stagebridge' ) ) . '</legend>';
 		}
-		$manifests = null === $job ? array() : (array) ( $job->metrics['packages'] ?? array() );
-		foreach ( self::package_groups( $detail['entries'], $manifests, ! $folder ) as $group ) {
-			if ( '' !== $group['package'] ) {
-				self::package_row( $group );
-				continue;
-			}
-			foreach ( $group['entries'] as $entry ) {
-				self::entry_row( $entry, $update );
-			}
-		}
+		echo wp_kses( self::rows( $detail['entries'], $job, $update ), Markup::allowed() );
 		if ( array() !== $detail['entries'] ) {
+			if ( '' !== $next ) {
+				echo '<p class="sb-muted sb-small" id="stagebridge-checkpoint-more" aria-live="polite">' . esc_html__( 'Reading the other items of this pull or push', 'stagebridge' ) . '</p>';
+			}
 			echo '</fieldset>';
 		}
 		if ( $expires_at > 0 && $undoable > 0 ) {
@@ -420,10 +507,35 @@ final class HistoryScreen {
 		}
 		echo '<div class="sb-actions sb-actions-end"><a class="sb-btn sb-btn-secondary" href="' . esc_url( Admin::url( Admin::PAGE_HISTORY ) ) . '">' . esc_html__( 'Close', 'stagebridge' ) . '</a>';
 		if ( $undoable > 0 ) {
-			echo '<button type="button" class="sb-btn sb-btn-primary" id="stagebridge-rollback-selected">' . esc_html( $folder ? __( 'Undo this update', 'stagebridge' ) : __( 'Undo the ticked items', 'stagebridge' ) ) . '</button>';
+			// Undo waits until the browser has read every page of items.
+			echo '<button type="button" class="sb-btn sb-btn-primary" id="stagebridge-rollback-selected"' . ( '' !== $next ? ' disabled' : '' ) . '>' . esc_html( $folder ? __( 'Undo this update', 'stagebridge' ) : __( 'Undo the ticked items', 'stagebridge' ) ) . '</button>';
 		}
 		echo '</div>';
 		echo '</form>';
+	}
+
+	/**
+	 * The rows of the Undo panel for some entries: one per entry, and one per plugin or theme for its files.
+	 * The first page is part of the panel, the other pages come through the checkpoint route.
+	 *
+	 * @param list<array<string, mixed>> $entries Checkpoint entries.
+	 * @param Job|null                   $job     The deployment, when known.
+	 * @param Job|null                   $update  The staging update this is the folder of, when it is one.
+	 * @return string Escaped markup.
+	 */
+	public static function rows( array $entries, ?Job $job, ?Job $update = null ): string {
+		$manifests = null === $job ? array() : (array) ( $job->metrics['packages'] ?? array() );
+		ob_start();
+		foreach ( self::package_groups( $entries, $manifests, null === $update ) as $group ) {
+			if ( '' !== $group['package'] ) {
+				self::package_row( $group );
+				continue;
+			}
+			foreach ( $group['entries'] as $entry ) {
+				self::entry_row( $entry, $update );
+			}
+		}
+		return (string) ob_get_clean();
 	}
 
 	/**
@@ -435,7 +547,7 @@ final class HistoryScreen {
 	private static function entry_row( array $entry, ?Job $update ): void {
 		$id = 'stagebridge-entry-' . (string) $entry['uuid'];
 		echo '<div class="sb-check-row"><input type="checkbox" id="' . esc_attr( $id ) . '" name="uuids[]" value="' . esc_attr( (string) $entry['uuid'] ) . '" data-undo="' . esc_attr( (string) $entry['action'] ) . '"' . esc_attr( self::checkpoint_choice( (string) $entry['state'] ) ) . '>';
-		echo '<label for="' . esc_attr( $id ) . '"><span class="sb-item-name">' . esc_html( (string) $entry['label'] ) . '</span> <span class="sb-muted sb-small">' . esc_html( self::action( (string) $entry['action'] ) ) . '</span>';
+		echo '<label for="' . esc_attr( $id ) . '"><span class="sb-item-name">' . esc_html( (string) $entry['label'] ) . '</span> <span class="sb-muted sb-small">' . esc_html( 'kept' === $entry['state'] ? __( 'stays', 'stagebridge' ) : self::action( (string) $entry['action'] ) ) . '</span>';
 		if ( 'restorable' !== $entry['state'] ) {
 			echo ' <span class="sb-muted sb-small">' . esc_html( '' !== (string) ( $entry['reason'] ?? '' ) ? (string) $entry['reason'] : self::state( (string) $entry['state'] ) ) . '</span>';
 		}
@@ -477,7 +589,7 @@ final class HistoryScreen {
 		if ( $blocked ) {
 			$uuids = array();
 		}
-		echo '<div class="sb-check-row sb-package-row"><input type="checkbox" id="' . esc_attr( $id ) . '" data-package="' . esc_attr( $group['package'] ) . '" data-uuids="' . esc_attr( implode( ' ', $uuids ) ) . '" data-undo="' . esc_attr( $group['action'] ) . '"' . ( array() === $uuids ? ' disabled' : ' checked' ) . '>';
+		echo '<div class="sb-check-row sb-package-row"><input type="checkbox" id="' . esc_attr( $id ) . '" data-package="' . esc_attr( $group['package'] ) . '" data-uuids="' . esc_attr( implode( ' ', $uuids ) ) . '" data-undo="' . esc_attr( $group['action'] ) . '"' . ( $blocked ? ' data-blocked="1"' : '' ) . ( array() === $uuids ? ' disabled' : ' checked' ) . '>';
 		echo '<label for="' . esc_attr( $id ) . '"><span class="sb-item-name">' . esc_html( $group['name'] ) . '</span> <span class="sb-muted sb-small">' . esc_html( self::package_action( $group ) ) . '</span>';
 		if ( '' !== $note ) {
 			echo ' <span class="sb-muted sb-small">' . esc_html( $note ) . '</span>';
@@ -489,7 +601,7 @@ final class HistoryScreen {
 			return;
 		}
 		/* translators: %s: number of files. */
-		echo '<details class="sb-package-files"><summary>' . esc_html( sprintf( _n( 'Show %s file', 'Show %s files', $count, 'stagebridge' ), number_format_i18n( $count ) ) ) . wp_kses( Admin::context( $group['name'] ), Markup::allowed() ) . '</summary><ul>';
+		echo '<details class="sb-package-files"><summary><span class="sb-files-count">' . esc_html( sprintf( _n( 'Show %s file', 'Show %s files', $count, 'stagebridge' ), number_format_i18n( $count ) ) ) . '</span>' . wp_kses( Admin::context( $group['name'] ), Markup::allowed() ) . '</summary><ul>';
 		foreach ( $group['entries'] as $entry ) {
 			$key = self::path_of( $entry );
 			echo '<li><span class="sb-package-file">' . esc_html( 0 === strpos( $key, $prefix ) ? substr( $key, strlen( $prefix ) ) : $key ) . '</span>';
@@ -660,7 +772,7 @@ final class HistoryScreen {
 	 * @param string $state Checkpoint state.
 	 */
 	public static function checkpoint_choice( string $state ): string {
-		return in_array( $state, array( 'unavailable', 'restored' ), true ) ? ' disabled' : ' checked';
+		return in_array( $state, array( 'unavailable', 'restored', 'kept' ), true ) ? ' disabled' : ' checked';
 	}
 
 	/**
@@ -803,7 +915,10 @@ final class HistoryScreen {
 	 */
 	private static function undo_item( array $item, Job $job, bool $review, bool $whole, bool $folder ): void {
 		$job_id = $job->id;
-		echo '<li class="sb-item"><span class="sb-item-name">' . esc_html( (string) $item['label'] ) . ' <span class="sb-muted sb-small">' . esc_html( self::action( (string) $item['action'] ) ) . '</span>';
+		echo '<li class="sb-item"><span class="sb-item-name">' . esc_html( (string) $item['label'] );
+		if ( $whole || self::says_action( $item, $job->status ) ) {
+			echo ' <span class="sb-muted sb-small">' . esc_html( self::action( (string) $item['action'] ) ) . '</span>';
+		}
 		self::option_line( $item );
 		// After a finished update undo every file reads as already as it was, because it now is: the sentence above says what went back.
 		$status = $whole ? '' : self::item_status( $item, $job->status );
@@ -826,6 +941,22 @@ final class HistoryScreen {
 	}
 
 	/**
+	 * Whether a row says what Undo does to its item. Once the Undo is over, only when it did it: an item it left
+	 * as it was is never said to have been removed or to have gone back, and one it always leaves (a new product) never is.
+	 *
+	 * @param array<string, mixed> $item       Undo item.
+	 * @param string               $job_status Status of the Undo.
+	 */
+	private static function says_action( array $item, string $job_status ): bool {
+		if ( ! empty( $item['blocked'] ) ) {
+			return false;
+		}
+		return in_array( $job_status, array( JobStatus::PLANNING, JobStatus::REVIEW, JobStatus::READY, JobStatus::RUNNING ), true )
+			|| 'committed' === $item['status']
+			|| ( 'already_restored' === ( $item['reason'] ?? '' ) && 'failed' !== $item['status'] && in_array( $job_status, array( JobStatus::COMPLETED, JobStatus::PARTIAL ), true ) );
+	}
+
+	/**
 	 * A plugin or theme in a finished Undo's list: one row, with its files and what became of each under a disclosure.
 	 *
 	 * @param array{package: string, kind: string, name: string, from: string, to: string, action: string, entries: list<array<string, mixed>>} $group  Package group.
@@ -834,13 +965,21 @@ final class HistoryScreen {
 	private static function finished_package( array $group, string $status ): void {
 		$prefix   = $group['package'] . '/';
 		$statuses = array();
+		$did      = array();
 		foreach ( $group['entries'] as $entry ) {
+			if ( self::says_action( $entry, $status ) ) {
+				$did[] = (string) $entry['action'];
+			}
 			$text = self::item_status( $entry, $status );
 			if ( '' !== $text ) {
 				$statuses[ $text ] = $text;
 			}
 		}
-		echo '<li class="sb-item sb-package-item"><span class="sb-item-name">' . esc_html( $group['name'] ) . ' <span class="sb-muted sb-small">' . esc_html( self::package_action( $group ) ) . '</span>';
+		echo '<li class="sb-item sb-package-item"><span class="sb-item-name">' . esc_html( $group['name'] );
+		if ( in_array( $group['action'], $did, true ) ) {
+			// Not when only files the pull added went and the changed ones stayed: the files below say so.
+			echo ' <span class="sb-muted sb-small">' . esc_html( self::package_action( $group ) ) . '</span>';
+		}
 		foreach ( $statuses as $text ) {
 			echo '<span class="sb-item-warning">' . esc_html( $text ) . '</span>';
 		}
@@ -851,8 +990,11 @@ final class HistoryScreen {
 			foreach ( $group['entries'] as $entry ) {
 				$key = self::path_of( $entry );
 				echo '<li><span class="sb-package-file">' . esc_html( 0 === strpos( $key, $prefix ) ? substr( $key, strlen( $prefix ) ) : $key ) . '</span>';
-				if ( $entry['action'] !== $group['action'] ) {
+				if ( $entry['action'] !== $group['action'] && self::says_action( $entry, $status ) ) {
 					echo ' <span class="sb-muted sb-small">' . esc_html( self::action( (string) $entry['action'] ) ) . '</span>';
+				} elseif ( array() !== $did && ! self::says_action( $entry, $status ) ) {
+					// Some files were put back and this one was not, so it says so itself.
+					echo ' <span class="sb-muted sb-small">' . esc_html( self::item_status( $entry, $status ) ) . '</span>';
 				}
 				echo '</li>';
 			}
@@ -1021,6 +1163,19 @@ final class HistoryScreen {
 	}
 
 	/**
+	 * Why Undo asks before removing a post that has comments on live (Daniel, 2026-12-21).
+	 *
+	 * @param int $count Comments on it on live.
+	 */
+	public static function comments_text( int $count ): string {
+		return sprintf(
+			/* translators: %d: number of comments. */
+			_n( 'It has %d comment on live since the pull, which staging does not have. Undoing it moves it to the trash with its comments, and they are deleted for good when the trash is emptied.', 'It has %d comments on live since the pull, which staging does not have. Undoing it moves it to the trash with its comments, and they are deleted for good when the trash is emptied.', $count, 'stagebridge' ),
+			$count
+		);
+	}
+
+	/**
 	 * Translated status of an undo item, with why it needs a choice.
 	 *
 	 * @param array<string, mixed> $item       Item.
@@ -1032,6 +1187,11 @@ final class HistoryScreen {
 		}
 		if ( 'skipped' === $item['status'] && 'skip' === ( $item['resolution'] ?? '' ) ) {
 			return __( 'Kept as it is, as you chose.', 'stagebridge' );
+		}
+		$comments      = (int) ( $item['visitor_comments'] ?? 0 );
+		$comments_only = ! empty( $item['comments_only'] );
+		if ( $comments_only && Rollback::RESTORE_ANYWAY === ( $item['resolution'] ?? '' ) && 'changed_after_deployment' === $item['conflict_type'] && 'pending' === $item['status'] ) {
+			return __( 'Will be moved to the trash with its comments.', 'stagebridge' );
 		}
 		if ( Rollback::RESTORE_ANYWAY === ( $item['resolution'] ?? '' ) && '' !== $item['conflict_type'] && 'pending' === $item['status'] ) {
 			return __( 'Will be undone, overwriting newer work.', 'stagebridge' );
@@ -1045,6 +1205,9 @@ final class HistoryScreen {
 		}
 		if ( 'committed' !== $item['status'] && in_array( $job_status, array( JobStatus::COMPLETED, JobStatus::PARTIAL ), true ) ) {
 			// A finished undo: the item was left as it is, so say so instead of what undoing it would have done.
+			if ( 'changed_after_deployment' === $item['conflict_type'] && $comments_only ) {
+				return __( 'Left as it is: it has comments on live.', 'stagebridge' );
+			}
 			if ( 'changed_after_deployment' === $item['conflict_type'] ) {
 				return __( 'Left as it is: it was edited again since.', 'stagebridge' );
 			}
@@ -1056,8 +1219,15 @@ final class HistoryScreen {
 			// The undo stopped before it reached this row.
 			return __( 'Not undone.', 'stagebridge' );
 		}
+		if ( 'changed_after_deployment' === $item['conflict_type'] && 'committed' !== $item['status'] && $comments_only ) {
+			return self::comments_text( $comments );
+		}
 		if ( 'changed_after_deployment' === $item['conflict_type'] && 'committed' !== $item['status'] ) {
-			return __( 'Edited again since. Undoing it would overwrite newer work.', 'stagebridge' );
+			$edited = __( 'Edited again since. Undoing it would overwrite newer work.', 'stagebridge' );
+			return $comments > 0 ? $edited . ' ' . self::comments_text( $comments ) : $edited;
+		}
+		if ( 'destination_changed_after_review' === $item['conflict_type'] && $comments_only ) {
+			return __( 'A comment arrived after you asked, so it was left as it is.', 'stagebridge' );
 		}
 		if ( 'resurrection' === $item['conflict_type'] && 'committed' !== $item['status'] ) {
 			return __( 'Created again since it was removed.', 'stagebridge' );
@@ -1116,6 +1286,7 @@ final class HistoryScreen {
 			'changed'     => __( 'Edited again since', 'stagebridge' ),
 			'resurrected' => __( 'Created again since', 'stagebridge' ),
 			'restored'    => __( 'Already as it was before', 'stagebridge' ),
+			'kept'        => __( 'Undo leaves it as it is', 'stagebridge' ),
 			'unavailable' => __( 'Cannot be undone: the kept copy or the staging site is gone', 'stagebridge' ),
 		);
 		return $names[ $state ] ?? $state;

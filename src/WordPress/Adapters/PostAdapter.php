@@ -7,10 +7,13 @@
 
 namespace StageBridge\WordPress\Adapters;
 
+use StageBridge\Kernel\Contracts\ItemGuard;
 use StageBridge\Kernel\Contracts\LinksGroupMembers;
-use StageBridge\Kernel\Contracts\UserFacingFailure;
+use StageBridge\WordPress\CarriesPostFields;
 use StageBridge\WordPress\ContentLanguages;
+use StageBridge\WordPress\OlderForm;
 use StageBridge\WordPress\References;
+use StageBridge\WordPress\Unfiltered;
 use StageBridge\WordPress\Unresolved;
 
 defined( 'ABSPATH' ) || exit;
@@ -22,14 +25,17 @@ defined( 'ABSPATH' ) || exit;
  * Payload fields: post_type, status, title, content, excerpt, slug, parent,
  * menu_order, comment_status, ping_status, password, date, date_gmt,
  * featured_media, terms and meta, and with a multilingual module (ContentLanguages) the
- * post's language and translations when it has them. References are UUIDs. The author is left
+ * post's language and translations when it has them, and the fields a plugin's module adds to posts
+ * of its type (CarriesPostFields). References are UUIDs. The author is left
  * out because users are not synchronized; updates keep the destination author.
  *
  * Discovery runs patterns first, then content, then navigation, template
  * parts and templates, each with parents before children, so most references
  * already resolve when they are written.
  */
-final class PostAdapter extends PostRecords implements LinksGroupMembers {
+final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGuard {
+
+	use LinksTranslations;
 
 	/**
 	 * Post types that come before (negative) or after (positive) ordinary content.
@@ -105,7 +111,7 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers {
 	 * @return string[]
 	 */
 	protected function discovery_meta_keys( string $post_type ): array {
-		return array_merge( array( '_thumbnail_id' ), $this->site->policy()->post_meta_keys( $post_type ) );
+		return array_merge( array( '_thumbnail_id' ), $this->site->policy()->post_meta_keys( $post_type ), $this->added_meta_keys( $post_type ) );
 	}
 
 	/**
@@ -116,9 +122,20 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers {
 	protected function discovery_weight_keys(): array {
 		$keys = array( '_thumbnail_id' );
 		foreach ( $this->site->policy()->post_types() as $post_type ) {
-			$keys = array_merge( $keys, $this->site->policy()->post_meta_keys( $post_type ) );
+			$keys = array_merge( $keys, $this->site->policy()->post_meta_keys( $post_type ), $this->added_meta_keys( $post_type ) );
 		}
 		return array_values( array_unique( $keys ) );
+	}
+
+	/**
+	 * Meta keys of the fields a module adds to posts of a type (CarriesPostFields).
+	 *
+	 * @param string $post_type Post type.
+	 * @return list<string>
+	 */
+	private function added_meta_keys( string $post_type ): array {
+		$fields = $this->site->post_fields( $post_type );
+		return null === $fields ? array() : array_merge( array(), ...array_values( $fields->meta_fields() ), ...array( array_values( $fields->reference_fields() ) ) );
 	}
 
 	/**
@@ -147,21 +164,116 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers {
 			'terms'          => $this->read_terms( $post, $pending ),
 			'meta'           => $this->read_meta( $post->ID, $this->site->policy()->post_meta_keys( $post->post_type ) ),
 		);
+		$fields    = OlderForm::is_on() ? null : $this->site->post_fields( $post->post_type );
+		$payload   = null === $fields ? $payload : array_merge( $payload, $this->read_added( $post->ID, $fields, $pending ) );
 		$languages = $this->site->languages();
 		return null === $languages ? $payload : array_merge( $payload, $languages->read_post( $post, $pending ) );
 	}
 
 	/**
-	 * With a multilingual module, the other members of the page's translation groups load
-	 * together, not one by one as each anchor is chosen.
+	 * The fields a module adds to a post.
 	 *
-	 * @param int[] $ids Post IDs of the page.
+	 * @param int                         $id      Post ID.
+	 * @param CarriesPostFields           $fields  Fields.
+	 * @param array<string, list<string>> $pending Waiting references.
+	 * @return array<string, mixed>
 	 */
-	protected function prime_page( array $ids ): void {
-		$languages = $this->site->languages();
-		if ( null !== $languages ) {
-			$languages->prime_posts( $ids );
+	private function read_added( int $id, CarriesPostFields $fields, array $pending ): array {
+		$payload = array();
+		foreach ( $fields->meta_fields() as $field => $keys ) {
+			$payload[ $field ] = $this->read_meta( $id, $keys );
 		}
+		foreach ( $fields->reference_fields() as $field => $key ) {
+			$uuids = array();
+			foreach ( get_post_meta( $id, $key, false ) as $value ) {
+				$uuid = is_numeric( $value ) && (int) $value > 0 ? $this->named_uuid( (int) $value ) : null;
+				if ( null !== $uuid ) {
+					$uuids[] = $uuid;
+				}
+			}
+			// While one of them is not here yet, the whole list waits, in its order (write_added()).
+			$payload[ $field ] = $pending[ $field ] ?? array_values( array_unique( $uuids ) );
+		}
+		return $payload;
+	}
+
+	/**
+	 * UUID of a post a field names. One in the trash keeps its identity, so the field reads the same as before.
+	 *
+	 * @param int $id Post ID.
+	 */
+	private function named_uuid( int $id ): ?string {
+		$post = get_post( $id );
+		if ( ! $post instanceof \WP_Post ) {
+			return null;
+		}
+		return $this->site->references()->post_uuid( $id ) ?? $this->site->references()->known_post( $post );
+	}
+
+	/**
+	 * Write the fields a module adds to a post, those the payload has.
+	 *
+	 * @param int                  $id         Post ID.
+	 * @param CarriesPostFields    $fields     Fields.
+	 * @param array<string, mixed> $payload    Payload.
+	 * @param Unresolved           $unresolved Collects references not here yet.
+	 */
+	private function write_added( int $id, CarriesPostFields $fields, array $payload, Unresolved $unresolved ): void {
+		foreach ( $fields->meta_fields() as $field => $keys ) {
+			if ( array_key_exists( $field, $payload ) ) {
+				$this->write_meta( $id, $payload[ $field ], $keys );
+			}
+		}
+		foreach ( $fields->reference_fields() as $field => $key ) {
+			if ( ! array_key_exists( $field, $payload ) ) {
+				continue;
+			}
+			$uuids = array_values( array_filter( is_array( $payload[ $field ] ) ? $payload[ $field ] : array(), 'is_string' ) );
+			$ids   = array();
+			foreach ( $uuids as $uuid ) {
+				$local = $this->named_post( $uuid );
+				if ( null !== $local ) {
+					$ids[] = $local;
+				}
+			}
+			if ( count( $ids ) < count( $uuids ) ) {
+				foreach ( $uuids as $uuid ) {
+					$unresolved->add( $field, $uuid );
+				}
+			}
+			$stored = array_values( array_filter( array_map( 'intval', get_post_meta( $id, $key, false ) ) ) );
+			if ( $stored !== $ids ) {
+				delete_post_meta( $id, $key );
+				foreach ( $ids as $local ) {
+					add_post_meta( $id, $key, (string) $local );
+				}
+			}
+		}
+	}
+
+	/**
+	 * This site's ID of a post a field names, in use or in the trash.
+	 *
+	 * @param string $uuid UUID.
+	 */
+	private function named_post( string $uuid ): ?int {
+		$id = $this->site->references()->local_post( $uuid );
+		if ( null !== $id ) {
+			return $id;
+		}
+		$key = $this->site->references()->key_of( $uuid );
+		return null !== $key && get_post( (int) $key ) instanceof \WP_Post ? (int) $key : null;
+	}
+
+	/**
+	 * Why a post stays as it is on each site, by the module that adds fields to its type.
+	 *
+	 * @param string $local_key Post ID.
+	 */
+	public function item_requirement( string $local_key ): ?string {
+		$post   = $this->load( $local_key );
+		$fields = null === $post ? null : $this->site->post_fields( $post->post_type );
+		return null === $post || null === $fields ? null : $fields->requirement( $post );
 	}
 
 	/**
@@ -247,92 +359,19 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers {
 		if ( null !== $languages ) {
 			$languages->write_post_translations( $id, $payload, $unresolved );
 		}
+		$fields = OlderForm::is_on() ? null : $this->site->post_fields( $post_type );
+		if ( null !== $fields ) {
+			// The plugin's own filters would store another value than the one reviewed, such as 1 for "yes".
+			Unfiltered::post_meta(
+				$this->added_meta_keys( $post_type ),
+				$post_type,
+				function () use ( $id, $fields, $payload, $unresolved ): void {
+					$this->write_added( $id, $fields, $payload, $unresolved );
+				}
+			);
+			$fields->written( $id );
+		}
 
 		return $id;
-	}
-
-	/**
-	 * Translations are linked through their original (ContentLanguages::TRANSLATIONS).
-	 */
-	public function group_field(): string {
-		return null === $this->site->languages() ? '' : ContentLanguages::TRANSLATIONS;
-	}
-
-	/**
-	 * UUIDs of the other managed members of its translation group here.
-	 *
-	 * @param string $local_key Local key.
-	 * @return list<string>
-	 */
-	public function group_members( string $local_key ): array {
-		$languages = $this->site->languages();
-		$found     = $this->load( $local_key );
-		return null === $languages || null === $found ? array() : $languages->group_members( (int) $found->ID, false );
-	}
-
-	/**
-	 * Local keys of the other members of its translation group here, those in the trash included, also of a
-	 * post in the trash itself.
-	 *
-	 * @param string $local_key Local key.
-	 * @return list<string>
-	 */
-	public function group_member_keys( string $local_key ): array {
-		$languages = $this->site->languages();
-		// In the trash too: a retried Undo compares the group of the post it trashed (Rollback::removed_as_reviewed()).
-		$found = $this->load( $local_key ) ?? ( $this->kept_removed( $local_key ) ? $this->post( $local_key ) : null );
-		return null === $languages || null === $found ? array() : array_map( 'strval', $languages->group_member_ids( (int) $found->ID, false ) );
-	}
-
-	/**
-	 * Its payload linked as its translation group would be here without some members.
-	 *
-	 * @param string               $local_key Local key.
-	 * @param array<string, mixed> $payload   Payload.
-	 * @param string[]             $without   UUIDs of the members left out.
-	 * @return array<string, mixed>
-	 */
-	public function link_without( string $local_key, array $payload, array $without ): array {
-		$languages = $this->site->languages();
-		$found     = $this->load( $local_key );
-		return null === $languages || null === $found ? $payload : $languages->link_without( (int) $found->ID, false, $payload, $without );
-	}
-
-	/**
-	 * Its payload linked through the translation group this site keeps, when writing it as it is would unlink the others.
-	 *
-	 * @param string               $local_key Local key.
-	 * @param array<string, mixed> $payload   Payload.
-	 * @return array{payload: array<string, mixed>, others: array<string, string>}|null
-	 */
-	public function link_kept( string $local_key, array $payload ): ?array {
-		$languages = $this->site->languages();
-		$found     = $this->load( $local_key );
-		return null === $languages || null === $found ? null : $languages->link_kept( (int) $found->ID, false, $payload );
-	}
-
-	/**
-	 * Why its languages would refuse a write here (TranslationRefused, LanguageMissing), or null.
-	 *
-	 * @param string|null          $local_key Local key, null when it is new here.
-	 * @param array<string, mixed> $payload   Payload.
-	 * @throws \RuntimeException When the check fails for another reason.
-	 */
-	public function write_refusal( ?string $local_key, array $payload ): ?string {
-		$languages = $this->site->languages();
-		if ( null === $languages ) {
-			return null;
-		}
-		$found = null === $local_key ? null : $this->post( $local_key );
-		try {
-			$languages->check( $payload, false, null === $found ? 0 : (int) $found->ID );
-		} catch ( \RuntimeException $e ) {
-			if ( ! $e instanceof UserFacingFailure ) {
-				throw $e;
-			}
-			// Its message is escaped for HTML; the review escapes what it shows.
-			return wp_specialchars_decode( $e->getMessage(), ENT_QUOTES );
-		}
-		return null;
 	}
 }

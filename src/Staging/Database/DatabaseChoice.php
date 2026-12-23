@@ -83,20 +83,29 @@ final class DatabaseChoice {
 	private $skipped;
 
 	/**
+	 * The first thing found using a prefix that was passed over.
+	 *
+	 * @var array{prefix?: string, kind?: string, name?: string}
+	 */
+	private $found;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param string   $mode    Topology::DATABASE_SEPARATE or Topology::DATABASE_PREFIX.
-	 * @param string   $reason  One of the reason constants.
-	 * @param string   $db_name Separate database name, empty for a table prefix.
-	 * @param string   $prefix  Table prefix.
-	 * @param string[] $skipped Prefixes passed over because live names already use them.
+	 * @param string                                               $mode    Topology::DATABASE_SEPARATE or Topology::DATABASE_PREFIX.
+	 * @param string                                               $reason  One of the reason constants.
+	 * @param string                                               $db_name Separate database name, empty for a table prefix.
+	 * @param string                                               $prefix  Table prefix.
+	 * @param string[]                                             $skipped Prefixes passed over because live names already use them.
+	 * @param array{prefix?: string, kind?: string, name?: string} $found The first thing found using a prefix that was passed over.
 	 */
-	public function __construct( string $mode, string $reason, string $db_name, string $prefix, array $skipped = array() ) {
+	public function __construct( string $mode, string $reason, string $db_name, string $prefix, array $skipped = array(), array $found = array() ) {
 		$this->mode    = $mode;
 		$this->reason  = $reason;
 		$this->db_name = $db_name;
 		$this->prefix  = $prefix;
 		$this->skipped = $skipped;
+		$this->found   = $found;
 	}
 
 	/**
@@ -147,12 +156,52 @@ final class DatabaseChoice {
 	 * A short plain note for the Staging screen.
 	 */
 	public function note(): string {
-		$note = $this->reason_note();
-		if ( array() !== $this->skipped ) {
-			/* translators: %s: table prefixes such as "stg_, stg2_". */
+		$note  = $this->reason_note();
+		$named = $this->found_label();
+		if ( '' !== $named ) {
+			$prefixes = $this->skipped;
+			if ( array() === $prefixes ) {
+				$prefixes = array( (string) $this->found['prefix'] );
+			}
+			/* translators: 1: table prefixes such as "sbs4k7q_, sbs9x2m_", 2: what was found, such as "the option row stg_user_roles". */
+			$note .= ' ' . sprintf( __( 'StageBridge did not use %1$s because this site already has %2$s, probably left by an earlier staging tool.', 'stagebridge' ), implode( ', ', $prefixes ), $named );
+		} elseif ( array() !== $this->skipped ) {
+			/* translators: %s: table prefixes such as "sbs4k7q_, sbs9x2m_". */
 			$note .= ' ' . sprintf( __( 'StageBridge did not use %s because this site already has settings or user data named with it, probably left by an earlier staging tool.', 'stagebridge' ), implode( ', ', $this->skipped ) );
 		}
 		return $note;
+	}
+
+	/**
+	 * What was found, in words, or an empty string when nothing is named.
+	 */
+	private function found_label(): string {
+		return self::describe( (string) ( $this->found['kind'] ?? '' ), (string) ( $this->found['name'] ?? '' ) );
+	}
+
+	/**
+	 * A found table, option row or user meta key in words, shared with the preflight warnings.
+	 *
+	 * @param string $kind "table", "option" or "usermeta".
+	 * @param string $name Table name, option name or user meta key.
+	 * @return string Empty when nothing is named.
+	 */
+	public static function describe( string $kind, string $name ): string {
+		if ( '' === $name ) {
+			return '';
+		}
+		switch ( $kind ) {
+			case 'table':
+				/* translators: %s: database table name. */
+				return sprintf( __( 'the table %s', 'stagebridge' ), $name );
+			case 'option':
+				/* translators: %s: option name. */
+				return sprintf( __( 'the option row %s', 'stagebridge' ), $name );
+			case 'usermeta':
+				/* translators: %s: user meta key. */
+				return sprintf( __( 'the user meta key %s', 'stagebridge' ), $name );
+		}
+		return '';
 	}
 
 	/**
@@ -170,13 +219,13 @@ final class DatabaseChoice {
 				/* translators: %s: database name. */
 				return sprintf( __( 'Staging will use the database %s that you entered.', 'stagebridge' ), $this->db_name );
 			case self::MANUAL_PREFIX:
-				/* translators: %s: table prefix such as stg_. */
+				/* translators: %s: table prefix such as sbs4k7q_. */
 				return sprintf( __( 'Staging will use this database with its own table prefix, %s.', 'stagebridge' ), $this->prefix );
 			case self::NOT_EMPTY:
-				/* translators: 1: database name, 2: table prefix such as stg_. */
+				/* translators: 1: database name, 2: table prefix such as sbs4k7q_. */
 				return sprintf( __( 'The database %1$s already holds other tables, so staging will use this database with its own table prefix, %2$s. This is safe: StageBridge only ever changes tables with that prefix and checks this before every change.', 'stagebridge' ), $this->db_name, $this->prefix );
 		}
-		/* translators: %s: table prefix such as stg_. */
+		/* translators: %s: table prefix such as sbs4k7q_. */
 		return sprintf( __( 'Staging will use this database with the table prefix %s because your hosting does not allow creating a database. This is safe: StageBridge only ever changes tables with that prefix and checks this before every change.', 'stagebridge' ), $this->prefix );
 	}
 

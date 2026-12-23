@@ -7,6 +7,7 @@
 
 namespace StageBridge\Admin;
 
+use StageBridge\Database\TableSpace;
 use StageBridge\Deploy\BackgroundCheck;
 use StageBridge\Deploy\DeploymentService;
 use StageBridge\Deploy\IgnoredSelfChanges;
@@ -15,6 +16,7 @@ use StageBridge\Files\Packages;
 use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Kernel\SyncKernel;
 use StageBridge\Recovery\RecoverySettings;
+use StageBridge\Staging\Configure\CacheTesting;
 use StageBridge\Staging\Pair;
 use StageBridge\Staging\StagingInstalledPackages;
 use StageBridge\Staging\StagingService;
@@ -143,7 +145,16 @@ final class SettingsScreen {
 			}
 		}
 
-		echo '<section class="sb-section" aria-labelledby="sb-staging-settings-title"><h2 id="sb-staging-settings-title" class="sb-section-label">' . esc_html__( 'Staging site', 'stagebridge' ) . '</h2>';
+		// Named when live has several finished staging sites, as Home counts them: one still being made does not count.
+		$several = count(
+			array_filter(
+				$pairs,
+				static function ( Pair $pair ): bool {
+					return Pair::STATUS_ACTIVE === $pair->status;
+				}
+			)
+		) > 1;
+		echo '<section class="sb-section" aria-labelledby="sb-staging-settings-title"><h2 id="sb-staging-settings-title" class="sb-section-label">' . esc_html( $several ? __( 'Staging sites', 'stagebridge' ) : __( 'Staging site', 'stagebridge' ) ) . '</h2>';
 		if ( array() === $pairs ) {
 			echo '<div class="sb-row"><div class="sb-row-text">' . esc_html__( 'There is no staging site yet.', 'stagebridge' ) . '</div><a class="sb-btn sb-btn-secondary" href="' . esc_url( Admin::url( Admin::PAGE_HOME ) ) . '">' . esc_html__( 'Create staging', 'stagebridge' ) . '</a></div>';
 		}
@@ -152,14 +163,19 @@ final class SettingsScreen {
 			echo '<div class="notice notice-success inline" role="status"><p>' . esc_html__( 'Staging is reconnected. Home checks for changes again now.', 'stagebridge' ) . '</p></div>';
 		}
 		foreach ( $pairs as $pair ) {
-			$name    = '' !== $pair->label ? $pair->label : HomeScreen::host( $pair->peer_url );
+			$name    = Admin::pair_name( $pair );
 			$problem = $this->staging->problem_of( $pair );
+			if ( $several ) {
+				// Each staging site under its own name, so its rows and its Reconnect are told apart.
+				echo '<h3 class="sb-subsection-title" id="sb-staging-' . esc_attr( (string) $pair->id ) . '">' . esc_html( $name ) . '</h3>';
+			}
 			if ( null !== $problem ) {
-				Admin::unreachable_notice( $problem, false );
+				Admin::unreachable_notice( $problem, false, $pair, $several );
 			}
 			echo '<div class="sb-row"><div class="sb-row-text">' . esc_html__( 'Address', 'stagebridge' ) . '<p class="sb-muted sb-small"><a href="' . esc_url( $pair->peer_url ) . '">' . esc_html( HomeScreen::host( $pair->peer_url ) ) . '</a></p></div></div>';
 			echo '<div class="sb-row"><div class="sb-row-text">' . esc_html__( 'Setup', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html( Admin::topology( $pair->topology ) ) . '</p></div></div>';
 			echo '<div class="sb-row"><div class="sb-row-text">' . esc_html__( 'Private, hidden from search engines, emails held and payment calls blocked', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'Always on', 'stagebridge' ) . '</p></div><span class="sb-ok"><span aria-hidden="true">&#10003;</span><span class="screen-reader-text">' . esc_html__( 'On', 'stagebridge' ) . '</span></span></div>';
+			$this->cache_testing( $pair, $name, null === $problem );
 			$this->reconnect( $pair, null !== $problem );
 			if ( $this->staging->removal_blocks( $pair->id ) ) {
 				echo '<p>' . esc_html__( 'Removal is unfinished. Retry removing staging before starting another check.', 'stagebridge' ) . '</p>';
@@ -168,31 +184,59 @@ final class SettingsScreen {
 			$unpulled = null === $problem ? $this->unpulled( $pair ) : null;
 			echo wp_kses( '<button type="button" class="sb-btn sb-btn-danger-quiet" data-stagebridge-remove="' . esc_attr( (string) $pair->id ) . '" data-name="' . esc_attr( $name ) . '"' . ( null === $unpulled ? '' : ' data-unpulled="' . esc_attr( (string) $unpulled ) . '"' ) . '>' . esc_html__( 'Remove', 'stagebridge' ) . Admin::context( $name ) . '</button></div>', Markup::allowed() );
 		}
+		/**
+		 * At the end of the staging sites section, for example a link to a screen that lists them. Called by
+		 * reference so a list of one staging site still arrives as a list.
+		 *
+		 * @param Pair[] $pairs Staging sites of this live site.
+		 */
+		do_action_ref_array( 'stagebridge_settings_staging_sites', array( $pairs ) );
 		echo '</section>';
+	}
+
+	/**
+	 * The switch that lets page caching be tested on a staging site, and why it is off.
+	 *
+	 * @param Pair   $pair      Live pair.
+	 * @param string $name      Name of the staging site.
+	 * @param bool   $reachable Whether staging can be reached.
+	 */
+	private function cache_testing( Pair $pair, string $name, bool $reachable ): void {
+		$id     = 'stagebridge-cache-testing-' . $pair->id;
+		$on     = CacheTesting::is_on( $pair );
+		$locked = CacheTesting::has_password( $pair );
+		echo '<div class="sb-row"><div class="sb-row-text"><label for="' . esc_attr( $id ) . '">' . esc_html__( 'Allow cache testing on staging', 'stagebridge' ) . '</label>';
+		echo '<p class="sb-muted sb-small" id="' . esc_attr( $id ) . '-help">' . esc_html__( 'Page caching and scheduled tasks (WP-Cron) are off on staging, so you always see your latest edit and no plugin does its live work twice. Switch this on to try a cache plugin there. Both then run on staging, and scheduled tasks of every plugin run too. Emails stay held and payment calls stay blocked. Switch it off when you are done.', 'stagebridge' ) . '</p>';
+		if ( $locked ) {
+			echo '<p class="sb-small">' . esc_html__( 'Not available while staging has a password: a cached page would be shown without asking for it.', 'stagebridge' ) . '</p>';
+		}
+		echo '</div><input type="checkbox" class="sb-switch stagebridge-cache-testing" role="switch" id="' . esc_attr( $id ) . '" data-pair="' . esc_attr( (string) $pair->id ) . '" data-name="' . esc_attr( $name ) . '" aria-describedby="' . esc_attr( $id ) . '-help"' . checked( $on, true, false ) . disabled( ( $locked || ! $reachable ) && ! $on, true, false ) . '></div>';
 	}
 
 	/**
 	 * Reconnect staging: for a site that moved to another server. Opens by itself when staging cannot be reached.
 	 *
 	 * The page only holds the empty form. admin.js makes the calls: check, then reconnect. A password is
-	 * never filled in or echoed, and the stored folder is the only thing prefilled.
+	 * never filled in or echoed, and the stored folder is the only thing prefilled. Every ID ends with the
+	 * pair ID, so each staging site's button opens and fills its own form.
 	 *
 	 * @param Pair $pair   Live pair.
 	 * @param bool $broken Whether staging cannot be reached.
 	 */
 	private function reconnect( Pair $pair, bool $broken ): void {
 		$root = (string) ( $pair->security_meta['target']['root'] ?? '' );
-		echo '<div class="sb-row" id="stagebridge-reconnect"><div class="sb-row-text">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'Use this when your site moved to a new server and StageBridge cannot reach staging any more. Nothing is copied or changed: StageBridge finds the staging site again and saves its new location.', 'stagebridge' ) . '</p></div>';
-		echo wp_kses( '<button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-reconnect-open="' . esc_attr( (string) $pair->id ) . '" aria-controls="stagebridge-reconnect-form" aria-expanded="' . ( $broken ? 'true' : 'false' ) . '">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '</button>', Markup::allowed() );
+		$id   = (string) $pair->id;
+		echo '<div class="sb-row" id="stagebridge-reconnect-' . esc_attr( $id ) . '"><div class="sb-row-text">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'Use this when your site moved to a new server and StageBridge cannot reach staging any more. Nothing is copied or changed: StageBridge finds the staging site again and saves its new location.', 'stagebridge' ) . '</p></div>';
+		echo wp_kses( '<button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-reconnect-open="' . esc_attr( (string) $pair->id ) . '" aria-controls="stagebridge-reconnect-form-' . esc_attr( $id ) . '" aria-expanded="' . ( $broken ? 'true' : 'false' ) . '">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '</button>', Markup::allowed() );
 		echo '</div>';
-		echo '<form id="stagebridge-reconnect-form" class="sb-form sb-reconnect" data-pair="' . esc_attr( (string) $pair->id ) . '" novalidate autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"' . ( $broken ? '' : ' hidden' ) . '>';
-		echo '<div class="sb-field"><label class="sb-field-label" for="stagebridge-reconnect-path">' . esc_html__( 'Staging folder', 'stagebridge' ) . '</label>';
-		echo '<input class="sb-input" type="text" id="stagebridge-reconnect-path" name="reconnect_path" value="' . esc_attr( $root ) . '" data-default="' . esc_attr( $root ) . '" autocomplete="off" spellcheck="false" aria-describedby="stagebridge-reconnect-path-help">';
-		echo '<p class="sb-muted sb-small" id="stagebridge-reconnect-path-help">' . esc_html__( 'The folder of the staging site on this server. StageBridge uses the saved folder unless you change it here.', 'stagebridge' ) . '</p></div>';
-		echo '<div id="stagebridge-reconnect-fields"></div>';
-		echo '<div id="stagebridge-reconnect-result" class="sb-reconnect-result" role="status" aria-live="polite"></div>';
-		echo '<div class="sb-actions"><button type="button" class="sb-btn sb-btn-secondary" id="stagebridge-reconnect-check" data-stagebridge-reconnect-check="' . esc_attr( (string) $pair->id ) . '">' . esc_html__( 'Find and check staging', 'stagebridge' ) . '</button>';
-		echo '<button type="button" class="sb-btn sb-btn-primary" id="stagebridge-reconnect-save" data-stagebridge-reconnect-save="' . esc_attr( (string) $pair->id ) . '" hidden>' . esc_html__( 'Reconnect now', 'stagebridge' ) . '</button></div>';
+		echo '<form id="stagebridge-reconnect-form-' . esc_attr( $id ) . '" class="sb-form sb-reconnect" data-pair="' . esc_attr( (string) $pair->id ) . '" novalidate autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"' . ( $broken ? '' : ' hidden' ) . '>';
+		echo '<div class="sb-field"><label class="sb-field-label" for="stagebridge-reconnect-path-' . esc_attr( $id ) . '">' . esc_html__( 'Staging folder', 'stagebridge' ) . '</label>';
+		echo '<input class="sb-input sb-reconnect-path" type="text" id="stagebridge-reconnect-path-' . esc_attr( $id ) . '" name="reconnect_path" value="' . esc_attr( $root ) . '" data-default="' . esc_attr( $root ) . '" autocomplete="off" spellcheck="false" aria-describedby="stagebridge-reconnect-path-help-' . esc_attr( $id ) . '">';
+		echo '<p class="sb-muted sb-small" id="stagebridge-reconnect-path-help-' . esc_attr( $id ) . '">' . esc_html__( 'The folder of the staging site on this server. StageBridge uses the saved folder unless you change it here.', 'stagebridge' ) . '</p></div>';
+		echo '<div id="stagebridge-reconnect-fields-' . esc_attr( $id ) . '" class="sb-reconnect-fields"></div>';
+		echo '<div id="stagebridge-reconnect-result-' . esc_attr( $id ) . '" class="sb-reconnect-result" role="status" aria-live="polite"></div>';
+		echo '<div class="sb-actions"><button type="button" class="sb-btn sb-btn-secondary" id="stagebridge-reconnect-check-' . esc_attr( $id ) . '" data-stagebridge-reconnect-check="' . esc_attr( (string) $pair->id ) . '">' . esc_html__( 'Find and check staging', 'stagebridge' ) . '</button>';
+		echo '<button type="button" class="sb-btn sb-btn-primary" id="stagebridge-reconnect-save-' . esc_attr( $id ) . '" data-stagebridge-reconnect-save="' . esc_attr( (string) $pair->id ) . '" hidden>' . esc_html__( 'Reconnect now', 'stagebridge' ) . '</button></div>';
 		echo '</form>';
 	}
 
@@ -339,8 +383,27 @@ final class SettingsScreen {
 			echo '<input class="sb-input sb-input-number" type="number" id="' . esc_attr( $id ) . '" name="' . esc_attr( $name ) . '" min="' . esc_attr( (string) $min ) . '" max="' . esc_attr( (string) $max ) . '" value="' . esc_attr( (string) (int) $settings[ $name ] ) . '"></div>';
 		}
 		echo '</form>';
+		$this->space();
 		echo '<div class="sb-actions sb-actions-end"><button type="button" class="sb-btn sb-btn-secondary" id="stagebridge-clean-up">' . esc_html__( 'Clean up now', 'stagebridge' ) . '</button>';
 		echo '<button type="button" class="sb-btn sb-btn-primary" id="stagebridge-save-settings">' . esc_html__( 'Save settings', 'stagebridge' ) . '</button></div>';
 		echo '</section>';
+	}
+
+	/**
+	 * The room StageBridge's tables take in the database. Clean up now gives back what can go.
+	 */
+	private function space(): void {
+		$usage = TableSpace::for_current_site()->usage();
+		$text  = sprintf(
+			/* translators: %s: size, such as "339 MB". */
+			__( 'StageBridge uses %s in this site\'s database, for undo, full backups and its record of both sites.', 'stagebridge' ),
+			(string) size_format( $usage['used'], 1 )
+		);
+		if ( $usage['free'] >= TableSpace::REBUILD_BYTES ) {
+			/* translators: %s: size, such as "336 MB". */
+			$text .= ' ' . sprintf( __( 'Another %s is empty space the database still holds.', 'stagebridge' ), (string) size_format( $usage['free'], 1 ) );
+		}
+		$text .= ' ' . __( 'Clean up now removes what old checks found and gives empty space back. What you can still undo is kept.', 'stagebridge' );
+		echo '<div class="sb-row" id="stagebridge-space"><div class="sb-row-text">' . esc_html__( 'Space used in the database', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html( $text ) . '</p></div></div>';
 	}
 }

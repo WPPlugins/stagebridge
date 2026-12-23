@@ -31,7 +31,7 @@ defined( 'ABSPATH' ) || exit;
  * Use wrap() so adapters keep the contracts the kernel looks for: the
  * plugin contract, telling person changes apart and being restored last.
  */
-class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
+class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, \StageBridge\Kernel\Contracts\FillsUnsaidFields, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\ItemGuard {
 
 	/**
 	 * Staging adapter.
@@ -537,6 +537,25 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 	}
 
 	/**
+	 * A payload with the fields it says nothing about as the staging resource holds them.
+	 *
+	 * @param string               $local_key Local key.
+	 * @param array<string, mixed> $payload   Payload.
+	 * @return array<string, mixed>
+	 */
+	public function fill_unsaid( string $local_key, array $payload ): array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\FillsUnsaidFields ) {
+			return $payload;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key, $payload ): array {
+				return $inner->fill_unsaid( $local_key, $payload );
+			}
+		);
+	}
+
+	/**
 	 * Why staging would refuse a write, or null.
 	 *
 	 * @param string|null          $local_key Local key, null when new.
@@ -550,6 +569,23 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 		return $this->scope->run(
 			static function () use ( $inner, $local_key, $payload ): ?string {
 				return $inner->write_refusal( $local_key, $payload );
+			}
+		);
+	}
+
+	/**
+	 * Why a resource stays as it is on staging, or null.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function item_requirement( string $local_key ): ?string {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\ItemGuard ) {
+			return null;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): ?string {
+				return $inner->item_requirement( $local_key );
 			}
 		);
 	}

@@ -414,7 +414,7 @@ final class BackgroundJobs implements Contract {
 				continue;
 			}
 			$job = $this->jobs->find( $job_id );
-			if ( null === $job || in_array( $job->status, self::ENDED_STATUSES, true ) ) {
+			if ( null === $job || self::finished( $job ) ) {
 				continue;
 			}
 			$open[] = self::view( $grant, $job );
@@ -639,9 +639,10 @@ final class BackgroundJobs implements Contract {
 		$row   = $this->row( $job_id );
 		$grant = null === $row ? null : self::decode( $row['value'], $job_id );
 		$job   = $this->jobs->find( $job_id );
-		$ended = null === $job || in_array( $job->status, self::ENDED_STATUSES, true );
+		$ended = null === $job || self::finished( $job );
 		if ( null === $grant || self::STATE_ALLOWED !== $grant['state'] ) {
-			if ( null !== $row && $ended ) {
+			// A grant that may not run is removed once its job ended, also with cached pages left: a tab clears them.
+			if ( null !== $row && ( null === $job || in_array( $job->status, self::ENDED_STATUSES, true ) ) ) {
 				$this->remove( $job_id );
 				$this->refresh_any();
 			}
@@ -677,6 +678,26 @@ final class BackgroundJobs implements Contract {
 	}
 
 	/**
+	 * Whether a job has ended and has nothing left to do: a pull or Undo into live that ended still clears the
+	 * cached copies of its pages over further steps (LiveCache), and no tab steps it on once it ended.
+	 *
+	 * @param Job $job Job.
+	 */
+	private static function finished( Job $job ): bool {
+		return in_array( $job->status, self::ENDED_STATUSES, true ) && ! LiveCache::pending( $job );
+	}
+
+	/**
+	 * Whether a job has ended and only clears the cached copies of its pages: the steps that are left plan,
+	 * approve, resolve and write nothing on the site but those cache entries.
+	 *
+	 * @param Job $job Job.
+	 */
+	private static function clearing( Job $job ): bool {
+		return ( JobStatus::COMPLETED === $job->status || JobStatus::PARTIAL === $job->status ) && LiveCache::pending( $job );
+	}
+
+	/**
 	 * The hard reason an allowed grant may not step its job before anything else is checked, or ''.
 	 *
 	 * @param array<string, mixed> $grant Allowed grant.
@@ -684,7 +705,7 @@ final class BackgroundJobs implements Contract {
 	 * @phpstan-param Grant $grant
 	 */
 	private function refusal( array $grant, Job $job ): string {
-		if ( JobStatus::READY !== $job->status && JobStatus::RUNNING !== $job->status ) {
+		if ( JobStatus::READY !== $job->status && JobStatus::RUNNING !== $job->status && ! self::clearing( $job ) ) {
 			// Planning, review or any later state that waits for a person: never stepped in the background.
 			return self::REASON_REVIEW;
 		}
@@ -859,10 +880,11 @@ final class BackgroundJobs implements Contract {
 		}
 		$now      = (int) $this->clock->now();
 		$progress = $signature !== $before;
-		if ( in_array( $after->status, self::ENDED_STATUSES, true ) ) {
+		if ( self::finished( $after ) ) {
 			return $this->end( self::after_run( $running, $progress, $now ), $after, 'background', $step['processed'] );
 		}
-		$waits   = JobStatus::READY !== $after->status && JobStatus::RUNNING !== $after->status;
+		// Ended with cached pages still to clear: the next runs step it on until they are cleared, then end it.
+		$waits   = JobStatus::READY !== $after->status && JobStatus::RUNNING !== $after->status && ! self::clearing( $after );
 		$written = $this->update(
 			$running,
 			static function ( array $old ) use ( $progress, $now, $waits, $signature ): array {

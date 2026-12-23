@@ -7,6 +7,7 @@
 
 namespace StageBridge\Kernel;
 
+use StageBridge\Kernel\Contracts\FillsUnsaidFields;
 use StageBridge\Kernel\Contracts\LinksGroupMembers;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Resources\BaselineEntry;
@@ -36,9 +37,12 @@ final class KeptLinks {
 	 * @param ResourceAdapter      $destination Destination adapter.
 	 * @param string               $key         Destination local key of the resource written.
 	 * @param array<string, mixed> $payload     Payload to write.
+	 * @param bool                 $fill        Whether fields the payload says nothing about stay as the resource has
+	 *                                          them here (FillsUnsaidFields). Not when an Undo takes back what the
+	 *                                          deployment gave it.
 	 * @return array{payload: array<string, mixed>, field: string, held: string, others: array<string, array{key: string, before: string}>}|null
 	 */
-	public static function prepare( ResourceAdapter $destination, string $key, array $payload ): ?array {
+	public static function prepare( ResourceAdapter $destination, string $key, array $payload, bool $fill = true ): ?array {
 		if ( ! $destination instanceof LinksGroupMembers ) {
 			return null;
 		}
@@ -46,8 +50,12 @@ final class KeptLinks {
 		if ( '' === $field ) {
 			return null;
 		}
-		$kept = $destination->link_kept( $key, $payload );
-		if ( null === $kept || $kept['payload'] === $payload ) {
+		$filled = $fill && $destination instanceof FillsUnsaidFields ? $destination->fill_unsaid( $key, $payload ) : $payload;
+		$kept   = $destination->link_kept( $key, $filled ) ?? array(
+			'payload' => $filled,
+			'others'  => array(),
+		);
+		if ( $kept['payload'] === $payload ) {
 			return null;
 		}
 		$others = array();
@@ -74,7 +82,9 @@ final class KeptLinks {
 	 * @return array<string, string>
 	 */
 	public static function hold( array $fields, string $site, array $kept ): array {
-		$fields[ BaselineEntry::held_key( $site, (string) $kept['field'] ) ] = (string) $kept['held'];
+		if ( '' !== (string) $kept['held'] ) {
+			$fields[ BaselineEntry::held_key( $site, (string) $kept['field'] ) ] = (string) $kept['held'];
+		}
 		return $fields;
 	}
 

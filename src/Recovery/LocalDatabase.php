@@ -7,6 +7,7 @@
 
 namespace StageBridge\Recovery;
 
+use StageBridge\Database\SiteTables;
 use StageBridge\Deploy\BackgroundJobs;
 use StageBridge\Files\SwitchRecovery;
 use StageBridge\Staging\Configure\SafetyProfile;
@@ -57,6 +58,38 @@ final class LocalDatabase {
 	 * Name of a retired working table after the site prefix, followed by 12 hex digits.
 	 */
 	public const RETIRED = 'stagebridge_ro_';
+
+	/**
+	 * Filter through which another plugin, such as StageBridge Pro, names options of the site's own options
+	 * table that hold its keys (a list of exact option names). They are left out of every full backup and its
+	 * download, the backup records their names, and a full restore keeps the site's current values of them
+	 * (FullRestore::kept_options()). A backup that holds them already, made before they were named, is not
+	 * damaged: its download leaves them out and its restore keeps the site's own.
+	 */
+	public const KEPT_OPTIONS_FILTER = 'stagebridge_backup_kept_options';
+
+	/**
+	 * Parts of an option name that holds a plugin's keys (is_key_name()), lower case: the options table is
+	 * searched for names that contain one, and only those are checked against the full rule.
+	 */
+	private const KEY_NAME_PARTS = array( 'key', 'secret', 'token', 'passw', 'pwd', 'credential', 'salt', 'licen', 'purchase', 'activation' );
+
+	/**
+	 * Words that make the word key (or keys) in an option name a credential when they come right before it
+	 * (Daniel, 2026-12-16: narrower than the word key alone), for example api_key, private_key or
+	 * LicenseKey. A key after any other word (sort_key, cache_key, meta_key, site_key) is a plain setting.
+	 */
+	private const KEY_QUALIFIERS = array( 'api', 'license', 'licence', 'secret', 'private', 'access', 'auth', 'client', 'consumer', 'app', 'application', 'encryption', 'signing', 'webhook', 'product', 'activation', 'serial', 'registration', 'purchase', 'subscription', 'master', 'merchant', 'account', 'developer', 'smtp', 'ssh', 'live', 'test' );
+
+	/**
+	 * Option names known to hold a plugin's licence key behind the word key alone, lower case.
+	 */
+	private const KNOWN_KEY_OPTIONS = array( 'rg_gforms_key' );
+
+	/**
+	 * Longest option name WordPress stores.
+	 */
+	private const OPTION_NAME_BYTES = 191;
 
 	/**
 	 * Most bytes of one slice of a big value read in one SELECT: one content block.
@@ -126,6 +159,16 @@ final class LocalDatabase {
 	 * @param string $name Option name.
 	 */
 	public static function excluded_option( string $name ): bool {
+		return self::own_secret( $name ) || in_array( strtolower( $name ), self::kept_options(), true );
+	}
+
+	/**
+	 * Whether an option is one of StageBridge's own secrets and environment options, which no backup
+	 * of the current format ever stored.
+	 *
+	 * @param string $name Option name.
+	 */
+	private static function own_secret( string $name ): bool {
 		foreach ( self::EXCLUDED_OPTIONS as $excluded => $partial ) {
 			if ( $partial ? 0 === strpos( $name, $excluded ) : $name === $excluded ) {
 				return true;
@@ -135,22 +178,132 @@ final class LocalDatabase {
 	}
 
 	/**
+	 * Whether an option's name says it holds a plugin's licence or keys (standing list item 34), for example
+	 * elementor_pro_license_key, _elementor_pro_license_v2_data, acf_pro_license, rg_gforms_key,
+	 * wordpress_api_key or some_plugin_access_token. The word key counts only after a word in KEY_QUALIFIERS,
+	 * so a plain setting such as sort_key or cache_key stays in backups and is restored. Such options are left out of every full backup and its
+	 * download, and a restore keeps the site's own, as for the names other plugins give through
+	 * KEPT_OPTIONS_FILTER. The rule is the narrow one for keys inside a setting's value
+	 * (ContentPolicy::is_secret_field()): settings that only describe a licence (license_status,
+	 * license_expires) or an address (api_url) stay in backups. StageBridge's own options follow their own rules.
+	 *
+	 * @param string $name Option name.
+	 */
+	public static function is_key_name( string $name ): bool {
+		if ( '' === $name || 0 === strpos( strtolower( $name ), 'stagebridge' ) ) {
+			return false;
+		}
+		if ( in_array( strtolower( $name ), self::KNOWN_KEY_OPTIONS, true ) ) {
+			return true;
+		}
+		// The word key counts only after a word in KEY_QUALIFIERS: any other key is read as a plain word.
+		$words = (string) preg_replace( '/([a-z0-9])([A-Z])/', '$1_$2', $name );
+		$words = (string) preg_replace( '/([A-Z]+)([A-Z][a-z])/', '$1_$2', $words );
+		$words = explode( '_', strtolower( (string) preg_replace( '/[^A-Za-z0-9]+/', '_', $words ) ) );
+		foreach ( $words as $i => $word ) {
+			if ( ( 'key' === $word || 'keys' === $word ) && ! ( $i > 0 && in_array( $words[ $i - 1 ], self::KEY_QUALIFIERS, true ) ) ) {
+				$words[ $i ] = 'word';
+			}
+		}
+		return \StageBridge\WordPress\ContentPolicy::is_secret_field( implode( '_', $words ) );
+	}
+
+	/**
+	 * Options of an options table whose names hold a plugin's keys (is_key_name()), lower case.
+	 *
+	 * One query that reads names only, and only names that contain a part of the rule. Run when a full backup
+	 * starts and when a restore keeps the site's own rows, never otherwise.
+	 *
+	 * @param string $table Options table, the site's own when empty.
+	 * @return list<string>
+	 * @throws \RuntimeException When the names cannot be read.
+	 */
+	public function key_options( string $table = '' ): array {
+		$db    = $this->db;
+		$where = array();
+		$args  = array( '' === $table ? $this->prefix . 'options' : $table );
+		foreach ( self::KEY_NAME_PARTS as $part ) {
+			$where[] = 'LOWER(option_name) LIKE %s';
+			$args[]  = '%' . $db->esc_like( $part ) . '%';
+		}
+		$names = $db->get_col( $db->prepare( 'SELECT option_name FROM %i WHERE ' . implode( ' OR ', $where ), ...$args ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Only fixed SQL and placeholders are joined. Reads the table a backup or restore works on.
+		if ( '' !== (string) $db->last_error ) {
+			throw new \RuntimeException( function_exists( '__' ) ? __( 'The names of the site\'s options could not be read.', 'stagebridge' ) : 'The names of the site\'s options could not be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+		}
+		$keys = array();
+		foreach ( (array) $names as $name ) {
+			if ( is_string( $name ) && self::is_key_name( $name ) ) {
+				$keys[] = $name;
+			}
+		}
+		return self::option_names( $keys );
+	}
+
+	/**
+	 * Options other plugins keep out of backups, named now through the KEPT_OPTIONS_FILTER filter.
+	 *
+	 * Exact option names in lower case, as the database compares them. StageBridge's own excluded
+	 * options and anything that is not an option name are ignored. Cheap: reads no setting.
+	 *
+	 * @return list<string>
+	 */
+	public static function kept_options(): array {
+		if ( ! function_exists( 'apply_filters' ) ) {
+			return array();
+		}
+		return self::option_names( apply_filters( 'stagebridge_backup_kept_options', array() ) );
+	}
+
+	/**
+	 * Valid, distinct option names in lower case, without StageBridge's own excluded options.
+	 *
+	 * @param mixed $names Names as given by a filter or recorded in a backup.
+	 * @return list<string>
+	 */
+	public static function option_names( $names ): array {
+		$kept = array();
+		foreach ( is_array( $names ) ? $names : array() as $name ) {
+			if ( ! is_string( $name ) || '' === trim( $name ) || strlen( $name ) > self::OPTION_NAME_BYTES || self::own_secret( $name ) ) {
+				continue;
+			}
+			$kept[ strtolower( $name ) ] = true;
+		}
+		return array_map( 'strval', array_keys( $kept ) );
+	}
+
+	/**
+	 * Leave out exactly these options other plugins keep out of backups when rows are read, such as the
+	 * names a backup recorded when it started, instead of those named now.
+	 *
+	 * @param string[] $names Option names.
+	 */
+	public function leave_out( array $names ): void {
+		$this->left_out = self::option_names( $names );
+	}
+
+	/**
 	 * Rows of an exported chunk without the options that are never exported.
 	 *
 	 * Older restore points stored those rows, so the download filters them too.
 	 *
+	 * Options other plugins keep out of backups are left out too: those named now, those in $also,
+	 * such as the names a backup recorded, and those whose name holds a plugin's keys (is_key_name()), which
+	 * a backup made before that rule still holds. Pass null for StageBridge's own options alone.
+	 *
 	 * @param string            $table  Table of the chunk.
 	 * @param string            $prefix Site prefix of the restore point.
 	 * @param array<int, mixed> $rows   Rows as stored.
+	 * @param list<string>|null $also   More option names to leave out, or null for StageBridge's own options only.
 	 * @return list<mixed>
 	 */
-	public static function exportable_rows( string $table, string $prefix, array $rows ): array {
+	public static function exportable_rows( string $table, string $prefix, array $rows, ?array $also = array() ): array {
 		if ( '' === $prefix || $prefix . 'options' !== $table ) {
 			return array_values( $rows );
 		}
-		$kept = array();
+		$others = null === $also ? array() : array_fill_keys( array_merge( self::kept_options(), self::option_names( $also ) ), true );
+		$kept   = array();
 		foreach ( $rows as $row ) {
-			if ( is_array( $row ) && isset( $row['option_name'] ) && self::excluded_option( (string) $row['option_name'] ) ) {
+			if ( is_array( $row ) && isset( $row['option_name'] ) && ( self::own_secret( (string) $row['option_name'] ) || ( null !== $also && ( isset( $others[ strtolower( (string) $row['option_name'] ) ] ) || self::is_key_name( (string) $row['option_name'] ) ) ) ) ) {
 				continue;
 			}
 			$kept[] = $row;
@@ -164,6 +317,13 @@ final class LocalDatabase {
 	 * @var \wpdb
 	 */
 	private $db;
+
+	/**
+	 * Options other plugins keep out of backups that this capture leaves out, or null for those named now.
+	 *
+	 * @var list<string>|null
+	 */
+	private $left_out = null;
 
 	/**
 	 * Whether the server ignores the case of table names, once read.
@@ -228,26 +388,8 @@ final class LocalDatabase {
 	 */
 	public function tables(): array {
 		$db     = $this->db;
-		$all    = array_map( 'strval', (array) $db->get_col( $db->prepare( 'SHOW FULL TABLES WHERE Table_type = %s', 'BASE TABLE' ) ) );
-		$others = array();
-		foreach ( $all as $table ) {
-			if ( 0 === strpos( $table, $this->prefix ) && 'options' === substr( $table, -7 ) && $table !== $this->prefix . 'options' ) {
-				$others[] = substr( $table, 0, -7 );
-			}
-		}
-
-		$tables = array();
-		foreach ( $all as $table ) {
-			if ( ! $this->owns( $table ) ) {
-				continue;
-			}
-			foreach ( $others as $other ) {
-				if ( 0 === strpos( $table, $other ) ) {
-					continue 2;
-				}
-			}
-			$tables[] = $table;
-		}
+		$all    = (array) $db->get_col( $db->prepare( 'SHOW FULL TABLES WHERE Table_type = %s', 'BASE TABLE' ) );
+		$tables = array_values( array_filter( SiteTables::of( $all, $this->prefix ), array( $this, 'owns' ) ) );
 		sort( $tables, SORT_STRING );
 		return $tables;
 	}
@@ -411,6 +553,10 @@ final class LocalDatabase {
 			foreach ( self::EXCLUDED_OPTIONS as $name => $partial ) {
 				$where .= ( '' === $where ? ' WHERE ' : ' AND ' ) . ( $partial ? 'option_name NOT LIKE %s' : 'option_name <> %s' );
 				$args[] = $partial ? $db->esc_like( $name ) . '%' : $name;
+			}
+			foreach ( $this->left_out ?? self::kept_options() as $name ) {
+				$where .= ' AND option_name <> %s';
+				$args[] = $name;
 			}
 		}
 		$sql  = 'SELECT * FROM %i' . $where . $order . ' LIMIT %d OFFSET %d';
@@ -602,6 +748,9 @@ final class LocalDatabase {
 		if ( $table === $this->prefix . 'options' ) {
 			foreach ( self::EXCLUDED_OPTIONS as $name => $partial ) {
 				$where[] = $partial ? $db->prepare( 'option_name NOT LIKE %s', $db->esc_like( $name ) . '%' ) : $db->prepare( 'option_name <> %s', $name );
+			}
+			foreach ( $this->left_out ?? self::kept_options() as $name ) {
+				$where[] = $db->prepare( 'option_name <> %s', $name );
 			}
 		}
 		// Every ORDER BY column is qualified with the table. The select list returns character

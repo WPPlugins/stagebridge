@@ -215,8 +215,9 @@ final class AfterChanges {
 	 * @param Job    $job Finished job in its destination runtime.
 	 * @param bool   $pending Whether staging already scheduled runtime cleanup.
 	 * @param string $scope EVERYTHING or POSTS, see scope().
+	 * @param bool   $pages Whether page caches are cleared here too. False when Deploy\LiveCache clears them after the job.
 	 */
-	public static function run( Job $job, bool $pending = false, string $scope = self::EVERYTHING ): void {
+	public static function run( Job $job, bool $pending = false, string $scope = self::EVERYTHING, bool $pages = true ): void {
 		if ( ( ! $pending && ! self::active() ) || isset( $job->metrics['elementor_css_finished'] ) ) {
 			return;
 		}
@@ -227,7 +228,7 @@ final class AfterChanges {
 		} catch ( \Throwable $e ) {
 			$failed = true;
 		}
-		$purges = array( 'rocket_clean_domain', 'w3tc_flush_all', 'wp_cache_clear_cache', 'sg_cachepress_purge_cache' );
+		$purges = $pages ? array( 'rocket_clean_domain', 'w3tc_flush_all', 'wp_cache_clear_cache', 'sg_cachepress_purge_cache' ) : array();
 		foreach ( $purges as $purge ) {
 			if ( function_exists( $purge ) ) {
 				try {
@@ -244,7 +245,7 @@ final class AfterChanges {
 		} catch ( \Throwable $e ) {
 			$failed = true;
 		}
-		foreach ( array( 'litespeed_purge_all', 'stagebridge_after_css_regenerated' ) as $hook ) {
+		foreach ( $pages ? array( 'litespeed_purge_all', 'stagebridge_after_css_regenerated' ) : array( 'stagebridge_after_css_regenerated' ) as $hook ) {
 			if ( has_action( $hook ) ) {
 				try {
 					do_action( $hook ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.DynamicHooknameFound -- Documented third-party public hooks and our extension hook.

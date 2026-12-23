@@ -14,7 +14,6 @@ use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\ManagedPosts;
-use StageBridge\WordPress\Multilingual;
 use StageBridge\WordPress\PendingReferences;
 use StageBridge\WordPress\Portable;
 use StageBridge\WordPress\PostCaches;
@@ -29,7 +28,7 @@ defined( 'ABSPATH' ) || exit;
  * Subclasses decide which posts they manage, how a post reads as a portable
  * payload and how a payload is written. The local key is the post ID.
  */
-abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved {
+abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\HoldsVisitorComments, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved {
 
 	/**
 	 * Posts loaded per page during discovery.
@@ -416,6 +415,30 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	public function removed_fingerprint( string $local_key ): ?string {
 		$payload = $this->removed_in_use( $local_key );
 		return null === $payload ? null : Fingerprint::of( $payload );
+	}
+
+	/**
+	 * Comments visitors left on this post that people see or moderate (HoldsVisitorComments).
+	 *
+	 * @param string $local_key Post ID.
+	 * @return array{count: int, newest: int}
+	 */
+	public function visitor_comments( string $local_key ): array {
+		global $wpdb;
+		$id = (int) $local_key;
+		if ( $id <= 0 || (string) $id !== $local_key ) {
+			return array(
+				'count'  => 0,
+				'newest' => 0,
+			);
+		}
+		// Approved ('1') or waiting for approval ('0'). Spam, trash and the comments of a trashed post are
+		// nobody's visible words, and a note is an editor's, not a visitor's.
+		$row = $wpdb->get_row( $wpdb->prepare( "SELECT COUNT(*) AS c, COALESCE(MAX(comment_ID), 0) AS n FROM %i WHERE comment_post_ID = %d AND comment_approved IN ('0', '1') AND comment_type <> 'note'", $wpdb->comments, $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Read at the moment of planning and applying, never cached.
+		return array(
+			'count'  => is_array( $row ) ? (int) $row['c'] : 0,
+			'newest' => is_array( $row ) ? (int) $row['n'] : 0,
+		);
 	}
 
 	/**
@@ -1212,23 +1235,31 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	/**
 	 * Post an earlier attempt of this operation created, if any.
 	 *
+	 * Read from the posts and post meta tables, never through WP_Query: a plugin that hides posts
+	 * in some requests (pre_get_posts, posts_pre_query) would hide the post from a retry, which then
+	 * created a second one. It matches what get_posts() matched: any registered post type and status,
+	 * the newest first.
+	 *
 	 * @param string $operation_id Operation ID.
+	 * @throws \RuntimeException When the database does not answer: never a second post in its place.
 	 */
 	private function created_by( string $operation_id ): ?\WP_Post {
-		$ids = get_posts(
-			Multilingual::every_language(
-				array(
-					'post_type'      => array_values( get_post_types() ),
-					'post_status'    => array_values( get_post_stati() ),
-					'meta_key'       => self::OPERATION_META, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Only runs when a create has no local key yet.
-					'meta_value'     => $operation_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- See above.
-					'fields'         => 'ids',
-					'posts_per_page' => 1,
-					'no_found_rows'  => true,
-				)
+		global $wpdb;
+		$types = array_values( array_map( 'strval', get_post_types() ) );
+		$stati = array_values( array_map( 'strval', get_post_stati() ) );
+		if ( array() === $types || array() === $stati ) {
+			return null;
+		}
+		$id = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read as stored, past every post query filter; only runs when a create has no local key yet.
+			$wpdb->prepare(
+				'SELECT p.ID FROM %i AS p INNER JOIN %i AS pm ON pm.post_id = p.ID WHERE pm.meta_key = %s AND pm.meta_value = %s AND p.post_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ') AND p.post_status IN (' . implode( ', ', array_fill( 0, count( $stati ), '%s' ) ) . ') ORDER BY p.post_date DESC, p.ID DESC LIMIT 1', // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are generated.
+				array_merge( array( $wpdb->posts, $wpdb->postmeta, self::OPERATION_META, $operation_id ), $types, $stati )
 			)
 		);
-		return array() === $ids ? null : $this->post( (string) $ids[0] );
+		if ( '' !== $wpdb->last_error ) {
+			throw new \RuntimeException( sprintf( 'Could not look for the post of operation %1$s: %2$s', $operation_id, $wpdb->last_error ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+		}
+		return null === $id ? null : $this->post( (string) $id );
 	}
 
 	/**

@@ -138,7 +138,9 @@ final class StagingGuard {
 	 * later request until configure.
 	 *
 	 * A missing file is written and a guard file is left as it is, except a
-	 * web.config of an earlier release, which gets the current rules. During
+	 * web.config of an earlier release, which gets the current rules. Any
+	 * other web.config (staging's own, or one somebody put there) is left as
+	 * it is too, unless $replace is set. During
 	 * creation the folder was empty and carries this pair's marker, so any
 	 * other file there came from StageBridge's own copy, except a
 	 * wp-config.php: the copy never writes one, so a foreign wp-config.php
@@ -162,6 +164,11 @@ final class StagingGuard {
 			$file = $this->root . '/' . $name;
 			$stat = $this->fs->stat( $file );
 			if ( null !== $stat && $this->is_guard( $name ) && ( 'web.config' !== $name || self::contents( $name ) === $this->fs->read( $file, 0, max( 1, $stat->size() ) ) ) ) {
+				continue;
+			}
+			if ( null !== $stat && 'web.config' === $name && ! $replace && ! $this->is_guard( $name ) ) {
+				// Staging's own rules (StagingConfigurator) or somebody else's: never overwritten while staging is
+				// created. The placeholders still stop every request, and configure says when the rules are not its own.
 				continue;
 			}
 			if ( null !== $stat && 'wp-config.php' === $name && ! $replace ) {
@@ -216,9 +223,11 @@ final class StagingGuard {
 	}
 
 	/**
-	 * Remove the guard's web.config, which no staging site keeps. The
-	 * .htaccess is replaced by the staging rules instead, and the two
-	 * placeholders by the real files.
+	 * Remove the guard's web.config where staging keeps none (any server but
+	 * IIS). On IIS configure replaces it with staging's own rules first
+	 * (StagingConfigurator), so this finds nothing. The .htaccess is
+	 * replaced by the staging rules instead, and the two placeholders by the
+	 * real files. Only the guard's own web.config is ever deleted.
 	 */
 	public function release_deny(): void {
 		if ( $this->is_guard( 'web.config' ) ) {
