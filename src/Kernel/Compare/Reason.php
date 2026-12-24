@@ -44,6 +44,10 @@ final class Reason {
 	 * A child (a menu item) whose parent was not on the destination when it ran: skipped, never written alone.
 	 */
 	public const PARENT_MISSING = 'parent_missing';
+	/**
+	 * A setting whose page was not on the destination when it ran, or a page the destination's settings still name: left as it is (SettingTargets).
+	 */
+	public const TARGET_MISSING = 'target_missing';
 
 	/**
 	 * Constants only.

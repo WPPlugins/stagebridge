@@ -7,6 +7,7 @@
 
 namespace StageBridge\Staging\Configure;
 
+use StageBridge\Files\FileRights;
 use StageBridge\Files\Filesystem;
 use StageBridge\Files\UnsafePath;
 
@@ -86,13 +87,14 @@ final class StagingWriter {
 	/**
 	 * Write a file atomically.
 	 *
-	 * @param string   $file     Absolute file.
-	 * @param string   $contents Contents.
-	 * @param int|null $mode     Rights the file gets before anything is written to it, WordPress's own when null.
+	 * A file that is there keeps its rights, and a new one gets WordPress's usual ones.
+	 *
+	 * @param string                    $file     Absolute file.
+	 * @param string                    $contents Contents.
+	 * @param array{int, int|null}|null $like     Rights and group of another file this one must be as private as, whatever it had.
 	 * @throws UnsafePath When the file is outside the staging folder or reached through a symlink.
-	 * @throws \RuntimeException When the rights cannot be set.
 	 */
-	public function write( string $file, string $contents, ?int $mode = null ): void {
+	public function write( string $file, string $contents, ?array $like = null ): void {
 		$this->contain( $file );
 
 		$dir     = dirname( $file );
@@ -117,13 +119,15 @@ final class StagingWriter {
 		// and a web server that serves files by name (nginx) would hand it out.
 		$part = $dir . '/.sb-' . bin2hex( random_bytes( 16 ) ) . '.part';
 		try {
-			if ( null !== $mode ) {
-				$this->fs->write_at( $part, 0, '' );
-				if ( ! chmod( $part, $mode ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Keeps the rights of the file it replaces.
-					throw new \RuntimeException( 'The rights of a staging file could not be kept.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
-				}
-			}
+			// Private before it holds anything.
+			$this->fs->truncate( $part, 0 );
+			FileRights::give( $part, 0600 );
 			$this->fs->write_at( $part, 0, $contents );
+			if ( null === $like ) {
+				FileRights::settle_copy( $part, $file, null );
+			} else {
+				FileRights::place( $part, basename( $file ), FileRights::for_copy( $like[0] ), $like[1] );
+			}
 			$this->fs->replace( $part, $file );
 		} catch ( \Throwable $e ) {
 			try {
@@ -133,11 +137,7 @@ final class StagingWriter {
 			}
 			throw $e;
 		}
-		if ( null === $mode ) {
-			$this->fs->settle( $file );
-		} elseif ( function_exists( 'wp_opcache_invalidate' ) && 1 === preg_match( '/\.php$/i', $file ) ) {
-			wp_opcache_invalidate( $file, true );
-		}
+		FileRights::forget_code( $file );
 	}
 
 	/**

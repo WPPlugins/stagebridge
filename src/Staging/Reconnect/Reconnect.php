@@ -14,6 +14,7 @@ use StageBridge\Files\NativeFilesystem;
 use StageBridge\Files\UnsafePath;
 use StageBridge\Kernel\SystemClock;
 use StageBridge\Kernel\Uuid;
+use StageBridge\Staging\Database\DatabaseHost;
 use StageBridge\Staging\Database\StagingDb;
 use StageBridge\Staging\Pair;
 use StageBridge\Staging\PairStore;
@@ -106,6 +107,9 @@ final class Reconnect {
 		if ( 'ready' !== $proof['step'] ) {
 			throw new Refusal( __( 'Check the details first. StageBridge saves nothing until it has proven that this is the staging site.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
+		if ( $proof['ask'] && empty( $input['same_site'] ) ) {
+			throw new Refusal( StagingService::not_own_message(), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
 
 		// Rewriting the pair: nothing starts or is approved meanwhile, and the row is read again inside the lease.
 		$owner = Uuid::v4();
@@ -150,6 +154,7 @@ final class Reconnect {
 			// The target is saved. What follows must not undo that, whatever it meets.
 			try {
 				$saved = $this->staging->pair( $pair_id ) ?? $fresh;
+				$this->staging->reconnected( $saved );
 				StagingLocation::remember( $this->staging->target_of( $saved ) );
 				// A link secret sealed with older site keys is made again and written to staging, so signed requests work.
 				$this->staging->ensure_pair_link( $saved );
@@ -230,7 +235,7 @@ final class Reconnect {
 
 		// Find: the stored folder, unless the person entered another one.
 		$candidate = '' !== $given ? $given : $old_dir;
-		if ( '' === $given && ! self::is_folder( $old_dir ) ) {
+		if ( '' === $given && ( ! self::is_folder( $old_dir ) || $this->staging->left_behind( $pair ) ) ) {
 			return array(
 				'step'      => 'folder',
 				'reason'    => 'missing',
@@ -262,9 +267,18 @@ final class Reconnect {
 			);
 		}
 		$values = $this->valid_values( $values );
+		if ( in_array( 'db_host', $config['manual'], true ) && ! in_array( 'db_password', $config['manual'], true ) ) {
+			// The host was typed and the password comes from staging's wp-config.php: live's own password stays on live's own server.
+			$live = $this->staging->live_environment();
+			if ( '' !== $live->db_password() && hash_equals( $live->db_password(), $values['db_password'] ) && ! DatabaseHost::same( $values['db_host'], $live->db_host() ) ) {
+				/* translators: %s: database host of the live site, such as localhost. */
+				throw new Refusal( sprintf( __( 'This staging site uses the live database password, which is only used on the live site\'s own database server (%s). If staging\'s database is on another server, write that server as plain text for DB_HOST in staging\'s wp-config.php and try again.', 'stagebridge' ), $live->db_host() ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			}
+		}
 
 		// Prove: it is this pair's staging site, before anything is saved.
-		$proof = $this->proof( $pair, $stored, $values );
+		$said  = ! empty( $input['same_site'] );
+		$proof = $this->proof( $pair, $stored, $values, $said );
 
 		// Confirm: what changes, old against new. The password is never shown.
 		$box      = $this->staging->secret_box();
@@ -307,6 +321,7 @@ final class Reconnect {
 			'changes'      => $changes,
 			'password'     => null !== $old_pass && hash_equals( $old_pass, $values['db_password'] ) ? 'unchanged' : 'changed',
 			'database'     => $proof['database'],
+			'ask'          => $proof['ask'],
 			'will_drop'    => count( $state['droppable'] ),
 			'new'          => $values,
 			'new_password' => $values['db_password'],
@@ -453,10 +468,11 @@ final class Reconnect {
 	 * @param Pair                  $pair   Live pair.
 	 * @param array<string, mixed>  $stored Stored target.
 	 * @param array<string, string> $values New values.
-	 * @return array{database: string}
+	 * @param bool                  $said   Whether the person said that this is the site that made it.
+	 * @return array{database: string, ask: bool} Ask: another live site may have made it, so the person must say.
 	 * @throws Refusal When it does not.
 	 */
-	private function proof( Pair $pair, array $stored, array $values ): array {
+	private function proof( Pair $pair, array $stored, array $values, bool $said ): array {
 		// A host that does not answer fails within a few seconds, with the same refusal as a wrong password.
 		$db = StagingDb::reachable( $values['db_host'], $values['db_name'], $values['db_user'], $values['db_password'], 5 )
 			? StagingDb::connect( $values['db_host'], $values['db_name'], $values['db_user'], $values['db_password'] )
@@ -504,12 +520,19 @@ final class Reconnect {
 					);
 				}
 			}
+			$ask = $this->staging->reconnect_asks( $pair, $db, $prefix );
+			if ( $ask && $said ) {
+				$this->staging->refuse_used_elsewhere( $pair, $db, $values['db_host'], $prefix );
+			}
 		} catch ( StagingFailure $e ) {
 			throw new Refusal( $e->getMessage(), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		} finally {
 			$db->close();
 		}
-		return array( 'database' => $shares ? Topology::DATABASE_PREFIX : Topology::DATABASE_SEPARATE );
+		return array(
+			'database' => $shares ? Topology::DATABASE_PREFIX : Topology::DATABASE_SEPARATE,
+			'ask'      => $ask,
+		);
 	}
 
 	/**

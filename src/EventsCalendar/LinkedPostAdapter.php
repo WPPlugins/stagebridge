@@ -8,6 +8,7 @@
 namespace StageBridge\EventsCalendar;
 
 use StageBridge\WordPress\Adapters\PluginPostRecords;
+use StageBridge\WordPress\EditorText;
 use StageBridge\WordPress\Unfiltered;
 use StageBridge\WordPress\Unresolved;
 
@@ -61,7 +62,16 @@ abstract class LinkedPostAdapter extends PluginPostRecords {
 	 * @return string[]
 	 */
 	protected function discovery_weight_keys(): array {
-		return array_merge( array( '_thumbnail_id' ), ...array_values( static::keys() ) );
+		return array_merge( array( '_thumbnail_id' ), EditorText::META_KEYS, ...array_values( static::keys() ) );
+	}
+
+	/**
+	 * A venue's or an organizer's picture is a link (HoldsLinks).
+	 *
+	 * @return array<string, string>
+	 */
+	protected function link_fields(): array {
+		return array( 'featured_media' => '_thumbnail_id' );
 	}
 
 	/**
@@ -73,7 +83,7 @@ abstract class LinkedPostAdapter extends PluginPostRecords {
 	 */
 	protected function read( \WP_Post $post, array $pending ): array {
 		$payload = array(
-			'content'        => $this->site->blocks()->export( $post->post_content ),
+			'content'        => EditorText::read( $post, $this->site->blocks() ),
 			'excerpt'        => $post->post_excerpt,
 			'featured_media' => $this->site->post_ref( (int) get_post_meta( $post->ID, '_thumbnail_id', true ), $pending, 'featured_media' ),
 			'status'         => $post->post_status,
@@ -94,17 +104,20 @@ abstract class LinkedPostAdapter extends PluginPostRecords {
 	 * @param string               $operation_id Operation ID.
 	 */
 	protected function write( ?\WP_Post $existing, array $payload, Unresolved $unresolved, string $operation_id ): int {
+		$content   = EditorText::columns( $payload['content'] ?? '', $this->site->blocks(), $unresolved, $existing );
 		$id        = $this->save_record(
 			array(
-				'post_content' => $this->site->blocks()->import( (string) ( $payload['content'] ?? '' ), $unresolved ),
-				'post_excerpt' => (string) ( $payload['excerpt'] ?? '' ),
-				'post_status'  => (string) ( $payload['status'] ?? 'draft' ),
-				'post_title'   => (string) ( $payload['title'] ?? '' ),
+				'post_content'          => $content['post_content'],
+				'post_content_filtered' => $content['post_content_filtered'],
+				'post_excerpt'          => (string) ( $payload['excerpt'] ?? '' ),
+				'post_status'           => (string) ( $payload['status'] ?? 'draft' ),
+				'post_title'            => (string) ( $payload['title'] ?? '' ),
 			),
 			$existing,
-			$operation_id
+			$operation_id,
+			$content['editor_meta']
 		);
-		$thumbnail = $this->site->import_post( $payload['featured_media'] ?? null, 'featured_media', $unresolved );
+		$thumbnail = $this->site->import_post_over( (int) get_post_meta( $id, '_thumbnail_id', true ), $payload['featured_media'] ?? null, 'featured_media', $unresolved );
 		if ( $thumbnail > 0 ) {
 			update_post_meta( $id, '_thumbnail_id', $thumbnail );
 		} else {

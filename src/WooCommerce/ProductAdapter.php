@@ -127,7 +127,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		$hashes                        = array();
 		foreach ( array_chunk( $keys, 100 ) as $page ) {
 			$ids = array_map( 'intval', $page );
-			_prime_post_caches( $ids, true, true );
+			\StageBridge\WordPress\PostCaches::load_posts( $ids, true );
 			$this->relations->prime( $ids );
 			foreach ( $page as $key ) {
 				$payload        = $this->discovered( $key );
@@ -485,7 +485,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 			$ids = self::VARIATION_TYPE === $this->type
 				? $wpdb->get_col( $wpdb->prepare( 'SELECT v.ID FROM %i v INNER JOIN %i p ON p.ID = v.post_parent AND p.post_type = %s WHERE v.post_type = %s AND v.post_status NOT IN (%s, %s) AND v.ID > %d ORDER BY v.ID LIMIT %d', $wpdb->posts, $wpdb->posts, 'product', $this->post_type, 'trash', 'auto-draft', $last, 100 ) ) // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Bounded catalog discovery.
 				: $wpdb->get_col( $wpdb->prepare( 'SELECT ID FROM %i WHERE post_type = %s AND post_status NOT IN (%s, %s) AND ID > %d ORDER BY ID LIMIT %d', $wpdb->posts, $this->post_type, 'trash', 'auto-draft', $last, 100 ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Bounded catalog discovery.
-			_prime_post_caches( array_map( 'intval', $ids ), true, true );
+			\StageBridge\WordPress\PostCaches::load_posts( array_map( 'intval', $ids ), true );
 			$this->relations->prime( array_map( 'intval', $ids ) );
 			foreach ( $ids as $id ) {
 				$last    = (int) $id;
@@ -1557,6 +1557,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 	/**
 	 * Check a product's attribute filter rows against the saved product, the
 	 * way WooCommerce builds them. Stock flags stay destination data.
+	 * WooCommerce 11.3.0 and later keep no rows for a variation that is not published.
 	 *
 	 * @param int $id Simple or variable product ID.
 	 */
@@ -1569,11 +1570,12 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		if ( ! $product instanceof \WC_Product ) {
 			return false;
 		}
-		$variations = array();
+		$variations     = array();
+		$published_only = defined( 'WC_VERSION' ) && version_compare( WC_VERSION, '11.3.0-dev', '>=' );
 		if ( $product instanceof \WC_Product_Variable ) {
 			foreach ( $product->get_children() as $child ) {
 				$variation = wc_get_product( $child );
-				if ( $variation instanceof \WC_Product_Variation ) {
+				if ( $variation instanceof \WC_Product_Variation && ( ! $published_only || 'publish' === $variation->get_status( 'edit' ) ) ) {
 					$variations[] = $variation;
 				}
 			}

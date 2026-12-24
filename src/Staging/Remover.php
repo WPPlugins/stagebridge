@@ -11,6 +11,7 @@ use StageBridge\Database\Schema;
 use StageBridge\Files\UnsafePath;
 use StageBridge\Staging\Database\DatabaseDetector;
 use StageBridge\Staging\Database\DbError;
+use StageBridge\Staging\Database\MadeTables;
 use StageBridge\Staging\Database\SchemaGuard;
 use StageBridge\Files\WpFilesystem;
 use StageBridge\Kernel\Contracts\Clock;
@@ -59,6 +60,11 @@ final class Remover {
 	 */
 	private const MAX_NOTES       = 5;
 	private const MAX_NOTE_LENGTH = 300;
+
+	/**
+	 * Most kept tables the finish message names.
+	 */
+	private const MAX_KEPT_NAMED = 10;
 
 	/**
 	 * Live site.
@@ -110,6 +116,15 @@ final class Remover {
 	private $busy;
 
 	/**
+	 * What a stopped provision can have made in the database: the first and last second it worked, on this
+	 * server's clock, and the tables it made and when, null for a job that failed under 2.3.0 or earlier
+	 * and did not record them. Null when nothing is known, or its table names went to a later staging site.
+	 *
+	 * @var callable(int): (array{from: int, until: int, tables: array<string, int>|null}|null)
+	 */
+	private $record;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param LiveEnvironment $live   Live site.
@@ -119,9 +134,11 @@ final class Remover {
 	 * @param SecretBox       $box    Credential box.
 	 * @param PairStore       $pairs  Live pairs.
 	 * @param callable        $busy   Returns the folders and table keys of staging sites and unfinished staging jobs, read when the tables are dropped.
+	 * @param callable        $record Returns what a provision job can have made in the database, or null when no table can be told to be its own.
 	 * @phpstan-param callable(): list<string> $busy
+	 * @phpstan-param callable(int): (array{from: int, until: int, tables: array<string, int>|null}|null) $record
 	 */
-	public function __construct( LiveEnvironment $live, \wpdb $wpdb, Schema $schema, Clock $clock, SecretBox $box, PairStore $pairs, callable $busy ) {
+	public function __construct( LiveEnvironment $live, \wpdb $wpdb, Schema $schema, Clock $clock, SecretBox $box, PairStore $pairs, callable $busy, callable $record ) {
 		$this->live   = $live;
 		$this->wpdb   = $wpdb;
 		$this->schema = $schema;
@@ -129,6 +146,7 @@ final class Remover {
 		$this->box    = $box;
 		$this->pairs  = $pairs;
 		$this->busy   = $busy;
+		$this->record = $record;
 	}
 
 	/**
@@ -358,8 +376,12 @@ final class Remover {
 	 * These are the tables with the staging prefix, except those under a longer prefix that belongs
 	 * to someone else: another staging site or unfinished staging job in the same database whose
 	 * prefix starts with the staging prefix, or another install whose options and posts tables are
-	 * both there (the staging prefix plus more letters plus "options" and "posts"). The list
-	 * is read again on every run, so a removal that stopped half way finishes the same tables.
+	 * both there (the staging prefix plus more letters plus "options" and "posts"). The list, and the
+	 * proof that the database still holds this staging site, are read again on every run.
+	 *
+	 * The clean up of an unfinished creation drops only the tables that creation made: all of them
+	 * when staging's own pairs table names this pair, else each table it recorded and made at that time.
+	 * Its table prefix may have gone to another site since. What it cannot tell is kept and named.
 	 *
 	 * @param Job           $job    Job.
 	 * @param StagingTarget $target Staging site.
@@ -373,19 +395,37 @@ final class Remover {
 		}
 
 		$db = $target->connect();
-		if ( empty( $job->cursor['proven'] ) && ! $this->holds_this_staging( $job, $target, $db ) ) {
-			// Someone else's tables may carry the staging prefix now: none is dropped.
-			$left = $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $target->prefix() ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+		if ( ! $this->drop_set_aside( $target, $db, $budget ) ) {
 			$db->close();
-			if ( null === $left ) {
+			return false;
+		}
+		// Proven again on every run: a removal that stopped can go on much later, and another site may have been
+		// made under the prefix since. What proves it goes last, so a run that stopped half way still finds it.
+		$provision = (int) ( $job->scope['provision_job_id'] ?? 0 );
+		$by_pairs  = $this->has_pairs_table( $target, $db );
+		$whole     = $this->holds_this_staging( $job, $target, $db );
+		if ( $whole && ! $by_pairs && 'pairs' === ( $job->cursor['proven'] ?? null ) ) {
+			// Staging's own pairs table proved it before and is gone: that went last, so these tables came later.
+			$whole = false;
+		}
+		$made = $whole || 0 === $provision ? null : $this->made_by( $provision, $target, $db );
+		if ( ! $whole && null === $made ) {
+			// Someone else's tables may carry the staging prefix now: none is dropped.
+			$left   = $this->tables( $target, $db );
+			$unsure = ! $by_pairs && self::at_staging_address( $target, $db );
+			$db->close();
+			if ( array() === $left ) {
 				// Nothing with the prefix is left, for example after a request that dropped the last table died.
 				$budget->done();
 				return true;
 			}
 			$warnings   = array_values( array_map( 'strval', (array) ( $job->metrics['warnings'] ?? array() ) ) );
 			$warnings[] = sprintf(
-				/* translators: 1: database name, 2: table prefix such as "stg_". */
-				__( 'The database %1$s no longer holds this staging site, so StageBridge deleted no tables there. Tables whose names start with %2$s were kept.', 'stagebridge' ),
+				$unsure
+					/* translators: 1: database name, 2: table prefix such as "stg_". */
+					? __( 'StageBridge could not tell whether the tables in the database %1$s still belong to this staging site, so it deleted no tables there now. Tables whose names start with %2$s were kept.', 'stagebridge' )
+					/* translators: 1: database name, 2: table prefix such as "stg_". */
+					: __( 'The database %1$s no longer holds this staging site, so StageBridge deleted no tables there. Tables whose names start with %2$s were kept.', 'stagebridge' ),
 				$target->db_name(),
 				$target->prefix()
 			);
@@ -393,8 +433,8 @@ final class Remover {
 			$budget->done();
 			return true;
 		}
-		// Proven once, so a removal that stopped half way finishes even after its own pairs table went.
-		$job->cursor['proven'] = true;
+		$job->cursor['proven'] = $whole ? ( $by_pairs ? 'pairs' : 'address' ) : false;
+		$kept                  = array();
 		// Staging tables can point at each other through foreign keys, and
 		// SHOW TABLES lists a referenced table before the tables pointing at
 		// it. Checks are switched off on this staging connection only, so
@@ -404,29 +444,14 @@ final class Remover {
 		$checks = (string) $db->get_var( 'SELECT @@SESSION.foreign_key_checks' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging session setting.
 		try {
 			$db->query( 'SET SESSION foreign_key_checks = 0' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging session setting, put back below.
-			$tables = array_map( 'strval', (array) $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $target->prefix() ) . '%' ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
-			// Staging's own pairs table goes last: it is what proves this database holds this staging site.
-			$pairs_table = ( new Schema( $target->prefix(), '' ) )->table( 'pairs' );
-			usort(
-				$tables,
-				static function ( string $a, string $b ) use ( $pairs_table ): int {
-					return (int) ( 0 === strcasecmp( $a, $pairs_table ) ) - (int) ( 0 === strcasecmp( $b, $pairs_table ) );
-				}
-			);
-			$others = $this->others( $target, $tables );
-			foreach ( $tables as $table ) {
-				if ( ! $target->owns_table( $table, $this->live->table_prefix() ) || self::under( $table, $others ) ) {
+			$views = array_map( 'strtolower', array_map( 'strval', (array) $db->get_col( "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE NOT IN ('BASE TABLE', 'SYSTEM VERSIONED')" ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+			foreach ( $this->tables( $target, $db ) as $table ) {
+				if ( null !== $made && ! isset( $made[ strtolower( $table ) ] ) ) {
+					$kept[] = $table;
 					continue;
 				}
-				SchemaGuard::check( $target, $db, $this->wpdb, $this->live->table_prefix(), $table );
-				if ( false === $db->query( $db->prepare( 'DROP TABLE IF EXISTS %i', $table ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Drops a staging table, checked above.
-					$error  = DbError::of( $db );
-					$detail = (string) $table;
-					if ( '' !== $error ) {
-						/* translators: 1: table name, 2: database error such as "MySQL 1153: Got a packet bigger than 'max_allowed_packet' bytes". */
-						$detail = sprintf( __( 'Table %1$s: %2$s', 'stagebridge' ), $detail, $error );
-					}
-					throw new StagingFailure( __( 'A staging table could not be deleted.', 'stagebridge' ), $detail ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+				if ( ! $this->drop( $target, $db, $budget, $table, in_array( strtolower( $table ), $views, true ) ) ) {
+					return false;
 				}
 				$budget->done();
 				if ( $budget->exhausted() ) {
@@ -439,8 +464,174 @@ final class Remover {
 			}
 			$db->close();
 		}
+		if ( array() !== $kept ) {
+			sort( $kept );
+			$warnings   = array_values( array_map( 'strval', (array) ( $job->metrics['warnings'] ?? array() ) ) );
+			$warnings[] = sprintf(
+				/* translators: 1: database name, 2: table names separated by commas. */
+				__( 'StageBridge could not tell whether these tables in the database %1$s belong to the unfinished staging site, so it kept them: %2$s.', 'stagebridge' ),
+				$target->db_name(),
+				implode( ', ', array_slice( $kept, 0, self::MAX_KEPT_NAMED ) ) . ( count( $kept ) > self::MAX_KEPT_NAMED ? ', …' : '' )
+			);
+			$job->metrics['warnings'] = $warnings;
+		}
 		$budget->done();
 		return true;
+	}
+
+	/**
+	 * Drop one table, unless another request went on with the job.
+	 *
+	 * The table is set aside first, under a name that holds this pair, and dropped under that name. A request
+	 * can hang between its last look at the job and the server's answer. By then another request may have
+	 * ended the removal and a new site may have a table with the same name. That one is put back.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 * @param \wpdb         $db     Staging database.
+	 * @param StepBudget    $budget Budget, which knows whether this request still holds the job.
+	 * @param string        $table  Table.
+	 * @param bool          $view   Whether it is a view, which is not set aside.
+	 * @return bool False when another request holds the job now.
+	 * @throws StagingFailure When the table cannot be dropped, or may be live's.
+	 */
+	private function drop( StagingTarget $target, \wpdb $db, StepBudget $budget, string $table, bool $view ): bool {
+		SchemaGuard::check( $target, $db, $this->wpdb, $this->live->table_prefix(), $table );
+		if ( ! $budget->held() ) {
+			return false;
+		}
+		$aside = self::set_aside( $target ) . substr( md5( $table ), 0, 12 );
+		// A user who may not rename, or a server that cannot, leaves the table where it is: it is dropped under its own name.
+		$moved = ! $view && false !== $db->query( $db->prepare( 'RENAME TABLE %i TO %i', $table, $aside ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Sets a staging table aside, checked above.
+		if ( ! $budget->held() ) {
+			if ( $moved ) {
+				$db->query( $db->prepare( 'RENAME TABLE %i TO %i', $aside, $table ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Puts back a table that is not this job's.
+			}
+			return false;
+		}
+		$this->drop_named( $db, $moved ? $aside : $table, $table );
+		return true;
+	}
+
+	/**
+	 * Drop the tables a request set aside before it died. Their names hold this pair, so they are its own.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 * @param \wpdb         $db     Staging database.
+	 * @param StepBudget    $budget Budget.
+	 * @return bool False when the request must stop.
+	 * @throws StagingFailure When a table cannot be dropped, or may be live's.
+	 */
+	private function drop_set_aside( StagingTarget $target, \wpdb $db, StepBudget $budget ): bool {
+		foreach ( (array) $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( self::set_aside( $target ) ) . '%' ) ) as $table ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+			SchemaGuard::check( $target, $db, $this->wpdb, $this->live->table_prefix(), (string) $table );
+			$this->drop_named( $db, (string) $table, (string) $table );
+			$budget->done();
+			if ( $budget->exhausted() ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Drop a table by name.
+	 *
+	 * @param \wpdb  $db    Staging database.
+	 * @param string $name  Name it has now, checked by the caller.
+	 * @param string $table Name it had, for the message.
+	 * @throws StagingFailure When it cannot be dropped.
+	 */
+	private function drop_named( \wpdb $db, string $name, string $table ): void {
+		if ( false === $db->query( $db->prepare( 'DROP TABLE IF EXISTS %i', $name ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Drops a staging table, checked by the caller.
+			$error  = DbError::of( $db );
+			$detail = $table;
+			if ( '' !== $error ) {
+				/* translators: 1: table name, 2: database error such as "MySQL 1153: Got a packet bigger than 'max_allowed_packet' bytes". */
+				$detail = sprintf( __( 'Table %1$s: %2$s', 'stagebridge' ), $detail, $error );
+			}
+			throw new StagingFailure( __( 'A staging table could not be deleted.', 'stagebridge' ), $detail ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+	}
+
+	/**
+	 * Start of the names of this pair's tables that are about to be dropped.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 */
+	private static function set_aside( StagingTarget $target ): string {
+		return $target->prefix() . 'sbdrop_' . substr( md5( $target->pair_uuid() ), 0, 12 ) . '_';
+	}
+
+	/**
+	 * The tables under the staging prefix that are not live's and not under someone else's longer prefix.
+	 *
+	 * What proves that the database holds this staging site goes last: its options table, which holds the
+	 * address, and after that its own pairs table.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 * @param \wpdb         $db     Staging database.
+	 * @return list<string>
+	 */
+	private function tables( StagingTarget $target, \wpdb $db ): array {
+		$tables = array_map( 'strval', (array) $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $target->prefix() ) . '%' ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+		$others = $this->others( $target, $tables );
+		$last   = array( strtolower( $target->prefix() . 'options' ), strtolower( ( new Schema( $target->prefix(), '' ) )->table( 'pairs' ) ) );
+		$first  = array();
+		$proof  = array();
+		foreach ( $tables as $table ) {
+			if ( ! $target->owns_table( $table, $this->live->table_prefix() ) || self::under( $table, $others ) ) {
+				continue;
+			}
+			$rank = array_search( strtolower( $table ), $last, true );
+			if ( false === $rank ) {
+				$first[] = $table;
+			} else {
+				$proof[ $rank ] = $table;
+			}
+		}
+		ksort( $proof );
+		return array_merge( $first, array_values( $proof ) );
+	}
+
+	/**
+	 * Whether staging's own StageBridge pairs table is there.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 * @param \wpdb         $db     Staging database.
+	 */
+	private function has_pairs_table( StagingTarget $target, \wpdb $db ): bool {
+		$table = ( new Schema( $target->prefix(), '' ) )->table( 'pairs' );
+		return null !== $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $table ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Looks for staging's own pairs table.
+	}
+
+	/**
+	 * The tables under the staging prefix that a stopped provision made.
+	 *
+	 * Each must be one the provision recorded, made at the time it recorded (MadeTables): the person may
+	 * have dropped the provision's tables and installed another site under the prefix since. A job that
+	 * failed under 2.3.0 or earlier recorded none, but its preflight found no table with the prefix, so
+	 * what was made while it ran is its own. A table whose time the server does not tell is not listed.
+	 *
+	 * @param int           $provision Provision job.
+	 * @param StagingTarget $target    Staging site.
+	 * @param \wpdb         $db        Staging database.
+	 * @return array<string, true>|null Table names in lower case, or null when the tables may all be someone else's.
+	 */
+	private function made_by( int $provision, StagingTarget $target, \wpdb $db ): ?array {
+		// Staging's own pairs table names another staging site: all of the tables are that site's.
+		$schema = new Schema( $target->prefix(), '' );
+		if ( $this->has_pairs_table( $target, $db ) ) {
+			foreach ( ( new PairStore( $db, $schema, $this->clock ) )->all() as $mirror ) {
+				if ( $mirror->pair_uuid !== $target->pair_uuid() ) {
+					return null;
+				}
+			}
+		}
+		$record = ( $this->record )( $provision );
+		if ( null === $record ) {
+			return null;
+		}
+		return array_filter( MadeTables::check( $db, $target->prefix(), $record['tables'], $record['from'], $record['until'] ) );
 	}
 
 	/**
@@ -448,22 +639,20 @@ final class Remover {
 	 *
 	 * Staging's own StageBridge pairs table names this pair as staging, with live as its peer
 	 * when live still has the pair, as Reconnect proves it. Without that table (StageBridge was
-	 * deleted on staging) the site's home and siteurl must be the stored staging address. Tables of a staging site whose
-	 * creation stopped before that row was written are dropped by its clean up, which runs
-	 * for that unfinished creation only.
+	 * deleted on staging) the site's home and siteurl must be the stored staging address, in an
+	 * options table made before the removal was asked for. For the
+	 * clean up of an unfinished creation only that row is proof: a site made later may be at the
+	 * same address. Tables made before the row was written are told by made_by().
 	 *
 	 * @param Job           $job    Job.
 	 * @param StagingTarget $target Staging site.
 	 * @param \wpdb         $db     Staging database.
 	 */
 	private function holds_this_staging( Job $job, StagingTarget $target, \wpdb $db ): bool {
-		if ( (int) ( $job->scope['provision_job_id'] ?? 0 ) > 0 ) {
-			return true;
-		}
 		$schema = new Schema( $target->prefix(), '' );
-		if ( null === $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $schema->table( 'pairs' ) ) ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Looks for staging's own pairs table.
+		if ( ! $this->has_pairs_table( $target, $db ) ) {
 			// StageBridge was deleted on staging, which drops its own tables: the site's address proves it instead.
-			return self::at_staging_address( $target, $db );
+			return (int) ( $job->scope['provision_job_id'] ?? 0 ) < 1 && self::at_staging_address( $target, $db ) && self::there_before( $job, $target, $db );
 		}
 		$mirror = ( new PairStore( $db, $schema, $this->clock ) )->find_by_uuid( $target->pair_uuid() );
 		if ( null === $mirror || Pair::ROLE_STAGING !== $mirror->role ) {
@@ -502,6 +691,23 @@ final class Remover {
 	}
 
 	/**
+	 * Whether staging's options table was there when the removal was asked for.
+	 *
+	 * The address alone cannot tell this staging site from another site put at the same address, under the same
+	 * prefix, while the removal waited. Not proven when the server does not tell when the table was made, or
+	 * when it was rebuilt or brought back from a backup since.
+	 *
+	 * @param Job           $job    Removal job.
+	 * @param StagingTarget $target Staging site.
+	 * @param \wpdb         $db     Staging database.
+	 */
+	private static function there_before( Job $job, StagingTarget $target, \wpdb $db ): bool {
+		$table = $target->prefix() . 'options';
+		$found = MadeTables::check( $db, $table, null, 0, $job->created_at );
+		return true === ( $found[ strtolower( $table ) ] ?? null );
+	}
+
+	/**
 	 * Longer prefixes under the staging prefix whose tables belong to someone else.
 	 *
 	 * @param StagingTarget $target Staging site.
@@ -511,7 +717,7 @@ final class Remover {
 	private function others( StagingTarget $target, array $tables ): array {
 		$prefix = $target->prefix();
 		$others = array();
-		foreach ( DatabaseDetector::overlapping_prefixes( ( $this->busy )(), $target->db_host(), $target->db_name(), $prefix ) as $other ) {
+		foreach ( DatabaseDetector::overlapping_prefixes( ( $this->busy )(), '', $target->db_name(), $prefix ) as $other ) {
 			if ( strlen( $other ) > strlen( $prefix ) ) {
 				$others[] = $other;
 			}

@@ -72,6 +72,33 @@ final class StepBudget {
 	private $stopped = false;
 
 	/**
+	 * Seconds between two looks at the job's lease. Well under the lease's own time, so a request
+	 * that was never away longer than this still holds it.
+	 */
+	private const HOLD_SECONDS = 20.0;
+
+	/**
+	 * Renews the job's lease and tells whether this request still holds it, null when nobody else can work on the job.
+	 *
+	 * @var (callable(): bool)|null
+	 */
+	private $renew;
+
+	/**
+	 * When the lease was last known to be held.
+	 *
+	 * @var float
+	 */
+	private $held_at = 0.0;
+
+	/**
+	 * Whether another request took the job over.
+	 *
+	 * @var bool
+	 */
+	private $lost = false;
+
+	/**
 	 * Constructor. The request starts now.
 	 *
 	 * @param Clock $clock        Clock.
@@ -98,6 +125,36 @@ final class StepBudget {
 	}
 
 	/**
+	 * Stop this request once it no longer holds the job's lease.
+	 *
+	 * @param callable $renew Renews the lease and tells whether this request still holds it.
+	 * @phpstan-param callable(): bool $renew
+	 */
+	public function hold( callable $renew ): void {
+		$this->renew   = $renew;
+		$this->held_at = $this->started;
+	}
+
+	/**
+	 * Whether this request still holds the job. A request that hung for longer than its lease may find that
+	 * another one went on with the job, and that another site is in the same place now.
+	 *
+	 * @phpstan-impure
+	 */
+	public function held(): bool {
+		if ( $this->lost || null === $this->renew ) {
+			return ! $this->lost;
+		}
+		$now = $this->clock->now();
+		if ( abs( $now - $this->held_at ) < self::HOLD_SECONDS ) {
+			return true;
+		}
+		$this->held_at = $now;
+		$this->lost    = ! ( $this->renew )();
+		return ! $this->lost;
+	}
+
+	/**
 	 * Record finished units.
 	 *
 	 * @param int $units Units.
@@ -121,9 +178,17 @@ final class StepBudget {
 	}
 
 	/**
-	 * Whether the request should stop before the next unit. Never before the first.
+	 * Whether the request should stop before the next unit. Never before the first, unless it lost the job.
 	 */
 	public function exhausted(): bool {
+		// The look at the lease comes last, right before the next unit.
+		return $this->spent() || ! $this->held();
+	}
+
+	/**
+	 * Whether the time, units or memory of this request are used up.
+	 */
+	private function spent(): bool {
 		if ( $this->stopped ) {
 			return true;
 		}

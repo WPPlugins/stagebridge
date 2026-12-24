@@ -27,4 +27,11 @@ interface TellsPersonChanges extends ResourceAdapter {
 	 * @param int    $since     Unix time.
 	 */
 	public function person_changed( string $local_key, int $since ): bool;
+
+	/**
+	 * Whether the resource holds exactly what a person last saved there on this site, however long ago.
+	 *
+	 * @param string $local_key Local key. The resource may be absent now.
+	 */
+	public function left_by_person( string $local_key ): bool;
 }

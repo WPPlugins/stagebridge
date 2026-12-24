@@ -25,7 +25,8 @@ defined( 'ABSPATH' ) || exit;
  * Left out: everything file sync excludes (section 16.2, including the
  * patterns of the stagebridge_file_exclusions filter, so a new staging
  * site holds exactly the files the first sync compares), the live
- * wp-config.php and server configuration, object and page cache drop ins
+ * wp-config.php with every copy of it, database dumps in the root and the
+ * content folder, server configuration, object and page cache drop ins
  * that could share a cache with live, and symlinks, which are never
  * followed. wp-settings.php is held back for configure, which puts it in
  * place last, so the staging guard (StagingGuard) stops every request until
@@ -66,6 +67,17 @@ final class CopyPlan {
 	 * Root files that are backups or exports.
 	 */
 	private const ROOT_BACKUP = '#\.(sql|sql\.gz|sql\.bz2|sql\.zip|zip|tar|tar\.gz|tgz|gz|bz2|7z|rar|wpress|daf|bak|jpa)$#i';
+
+	/**
+	 * Copies of wp-config.php people and editors leave behind, such as wp-config.php.bak or wp-config-old.php.
+	 * They hold live's database password, and most open as plain text on the web.
+	 */
+	private const CONFIG_COPY = '#wp[-_ ]?config(?!ur)#i';
+
+	/**
+	 * Database dumps, also with something added to the name, such as dump.sql.gz or dump.sql.1.
+	 */
+	private const DUMP = '#\.(sql|mysql|dump|wpress|daf|sqlite3?)([.~_-].*)?(?<!\.php)$#iD';
 
 	/**
 	 * Text files in generated folders whose live URLs are rewritten, by extension.
@@ -260,6 +272,26 @@ final class CopyPlan {
 	}
 
 	/**
+	 * Whether a file left out is one to tell the person about: a copy of wp-config.php, another file
+	 * with passwords, a database dump or a backup, in the root or the content folder of live.
+	 *
+	 * Live's own wp-config.php is always left out, so it is not named.
+	 *
+	 * @param string $kind     Unit kind.
+	 * @param string $relative Path relative to the unit source.
+	 * @param string $reason   Why it is left out.
+	 */
+	public static function is_worth_naming( string $kind, string $relative, string $reason ): bool {
+		if ( ! in_array( $reason, array( Exclusions::SECRET, Exclusions::BACKUP ), true ) ) {
+			return false;
+		}
+		if ( self::KIND_ROOT === $kind ) {
+			return 'wp-config.php' !== $relative;
+		}
+		return self::KIND_CONTENT === $kind && ! self::is_code( $relative );
+	}
+
+	/**
 	 * Whether a file to copy is inside a generated asset folder of uploads.
 	 *
 	 * @param string $kind     Unit kind.
@@ -298,6 +330,10 @@ final class CopyPlan {
 		if ( 1 === preg_match( self::ROOT_ENVIRONMENT, $name ) ) {
 			return Exclusions::DROPIN;
 		}
+		$reason = self::private_copy( $name );
+		if ( null !== $reason ) {
+			return $reason;
+		}
 		if ( 1 === preg_match( self::ROOT_BACKUP, $name ) ) {
 			return Exclusions::BACKUP;
 		}
@@ -314,9 +350,7 @@ final class CopyPlan {
 	 * @param bool   $is_dir   Whether it is a folder.
 	 */
 	private function content_reason( string $relative, bool $is_dir ): ?string {
-		$first = explode( '/', $relative )[0];
-
-		if ( in_array( $first, array( 'plugins', 'themes', 'mu-plugins' ), true ) ) {
+		if ( self::is_code( $relative ) ) {
 			$reason = $this->exclusions->match( $relative, $is_dir );
 			if ( Exclusions::STAGEBRIDGE === $reason && 1 === preg_match( '#^plugins/stagebridge$#', $relative ) ) {
 				return null;
@@ -324,7 +358,17 @@ final class CopyPlan {
 			return $reason;
 		}
 
-		if ( $first === $relative ) {
+		if ( ! $is_dir ) {
+			$reason = self::private_copy( basename( $relative ) );
+			if ( null !== $reason ) {
+				return $reason;
+			}
+		}
+
+		if ( false === strpos( $relative, '/' ) ) {
+			if ( ! $is_dir && 1 === preg_match( self::ROOT_BACKUP, $relative ) ) {
+				return Exclusions::BACKUP;
+			}
 			foreach ( self::CONTENT_SKIP as $pattern => $reason ) {
 				if ( 1 === preg_match( $pattern, $relative ) ) {
 					return $reason;
@@ -333,6 +377,32 @@ final class CopyPlan {
 		}
 
 		return $this->exclusions->match( 'content/' . $relative, $is_dir );
+	}
+
+	/**
+	 * Why a file is a copy of live's secrets or database, or null when its name does not say so.
+	 *
+	 * Files of plugins and themes never get here: a plugin may well hold an install.sql.
+	 *
+	 * @param string $name File name.
+	 */
+	private static function private_copy( string $name ): ?string {
+		if ( 'wp-config-sample.php' === strtolower( $name ) ) {
+			return null;
+		}
+		if ( 1 === preg_match( self::CONFIG_COPY, $name ) ) {
+			return Exclusions::SECRET;
+		}
+		return 1 === preg_match( self::DUMP, $name ) ? Exclusions::BACKUP : null;
+	}
+
+	/**
+	 * Whether a path in the content folder belongs to the plugins, themes or must use plugins.
+	 *
+	 * @param string $relative Path relative to the content folder.
+	 */
+	private static function is_code( string $relative ): bool {
+		return in_array( explode( '/', $relative )[0], array( 'plugins', 'themes', 'mu-plugins' ), true );
 	}
 
 	/**

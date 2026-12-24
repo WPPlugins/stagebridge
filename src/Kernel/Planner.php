@@ -3254,7 +3254,8 @@ final class Planner {
 	 * (OlderForm). Otherwise a page with a form that a person edited on one site only looked edited on both.
 	 *
 	 * Read only when neither site reads as the baseline, which is seldom so. A part the baseline knows nothing
-	 * of, such as the dates of an event, stays unknown to it: where the sites differ in it, a person is asked.
+	 * of, such as the dates of an event, stays unknown to it: where the sites differ in it, a person is asked. So
+	 * is where both still hold a field as it was then and differ today, such as in the text typed in a Markdown editor.
 	 *
 	 * @param BaselineEntry                                      $entry Baseline.
 	 * @param list<array{0: ResourceAdapter, 1: SideState|null}> $sides Adapter and state of each site.
@@ -3268,6 +3269,8 @@ final class Planner {
 		$recorded    = $entry->fields();
 		$fields      = $recorded;
 		$fingerprint = $entry->fingerprint();
+		$whole       = array();
+		$parts       = array();
 		foreach ( $sides as list( $adapter, $state ) ) {
 			if ( null === $state ) {
 				continue;
@@ -3286,12 +3289,20 @@ final class Planner {
 			$now = $merge ? $adapter->field_fingerprints( $key ) : array();
 			foreach ( $older[1] as $field => $hash ) {
 				if ( isset( $now[ $field ] ) && ( $recorded[ $field ] ?? null ) === $hash ) {
-					$fields[ $field ] = $now[ $field ];
+					$parts[ $field ][ $now[ $field ] ] = true;
 				}
 			}
 			if ( $older[0] === $entry->fingerprint() && array() === array_diff_key( $now, $older[1] ) ) {
-				$fingerprint = $state->fingerprint();
+				$whole[ $state->fingerprint() ] = true;
 			}
+		}
+		foreach ( $parts as $field => $hashes ) {
+			if ( 1 === count( $hashes ) ) {
+				$fields[ $field ] = (string) array_key_first( $hashes );
+			}
+		}
+		if ( 1 === count( $whole ) ) {
+			$fingerprint = (string) array_key_first( $whole );
 		}
 		return $fields === $recorded && $fingerprint === $entry->fingerprint() ? $entry
 			: BaselineEntry::active( $entry->uuid(), $entry->type(), $fingerprint, array_merge( $fields, array_diff_key( $entry->stored_fields(), $recorded ) ), $entry->job_id() );

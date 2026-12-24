@@ -11,6 +11,7 @@ use StageBridge\Kernel\Contracts\ItemGuard;
 use StageBridge\Kernel\Contracts\LinksGroupMembers;
 use StageBridge\WordPress\CarriesPostFields;
 use StageBridge\WordPress\ContentLanguages;
+use StageBridge\WordPress\EditorText;
 use StageBridge\WordPress\OlderForm;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\Unfiltered;
@@ -111,7 +112,7 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 	 * @return string[]
 	 */
 	protected function discovery_meta_keys( string $post_type ): array {
-		return array_merge( array( '_thumbnail_id' ), $this->site->policy()->post_meta_keys( $post_type ), $this->added_meta_keys( $post_type ) );
+		return array_merge( array( '_thumbnail_id' ), EditorText::META_KEYS, $this->site->policy()->post_meta_keys( $post_type ), $this->added_meta_keys( $post_type ) );
 	}
 
 	/**
@@ -120,7 +121,7 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 	 * @return string[]
 	 */
 	protected function discovery_weight_keys(): array {
-		$keys = array( '_thumbnail_id' );
+		$keys = array_merge( array( '_thumbnail_id' ), EditorText::META_KEYS );
 		foreach ( $this->site->policy()->post_types() as $post_type ) {
 			$keys = array_merge( $keys, $this->site->policy()->post_meta_keys( $post_type ), $this->added_meta_keys( $post_type ) );
 		}
@@ -139,6 +140,18 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 	}
 
 	/**
+	 * A post's parent and its featured picture are links (HoldsLinks).
+	 *
+	 * @return array<string, string>
+	 */
+	protected function link_fields(): array {
+		return array(
+			'parent'         => '',
+			'featured_media' => '_thumbnail_id',
+		);
+	}
+
+	/**
 	 * Portable payload.
 	 *
 	 * @param \WP_Post                    $post    Post.
@@ -150,7 +163,7 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 			'post_type'      => $post->post_type,
 			'status'         => $post->post_status,
 			'title'          => $post->post_title,
-			'content'        => $this->site->blocks()->export( $post->post_content ),
+			'content'        => EditorText::read( $post, $this->site->blocks() ),
 			'excerpt'        => $post->post_excerpt,
 			'slug'           => $post->post_name,
 			'parent'         => $this->site->post_ref( (int) $post->post_parent, $pending, 'parent' ),
@@ -322,24 +335,27 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 			}
 		}
 
-		$id = $this->save_post(
+		$content = EditorText::columns( $payload['content'] ?? '', $this->site->blocks(), $unresolved, $existing );
+		$id      = $this->save_post(
 			array(
-				'post_type'      => $post_type,
-				'post_status'    => (string) ( $payload['status'] ?? 'draft' ),
-				'post_title'     => (string) ( $payload['title'] ?? '' ),
-				'post_content'   => $this->site->blocks()->import( (string) ( $payload['content'] ?? '' ), $unresolved ),
-				'post_excerpt'   => (string) ( $payload['excerpt'] ?? '' ),
-				'post_name'      => (string) ( $payload['slug'] ?? '' ),
-				'post_parent'    => $this->site->import_post( $payload['parent'] ?? null, 'parent', $unresolved ),
-				'menu_order'     => (int) ( $payload['menu_order'] ?? 0 ),
-				'comment_status' => (string) ( $payload['comment_status'] ?? 'closed' ),
-				'ping_status'    => (string) ( $payload['ping_status'] ?? 'closed' ),
-				'post_password'  => (string) ( $payload['password'] ?? '' ),
-				'post_date'      => (string) ( $payload['date'] ?? '' ),
-				'post_date_gmt'  => (string) ( $payload['date_gmt'] ?? '' ),
+				'post_type'             => $post_type,
+				'post_status'           => (string) ( $payload['status'] ?? 'draft' ),
+				'post_title'            => (string) ( $payload['title'] ?? '' ),
+				'post_content'          => $content['post_content'],
+				'post_content_filtered' => $content['post_content_filtered'],
+				'post_excerpt'          => (string) ( $payload['excerpt'] ?? '' ),
+				'post_name'             => (string) ( $payload['slug'] ?? '' ),
+				'post_parent'           => $this->site->import_post_over( null === $existing ? 0 : (int) $existing->post_parent, $payload['parent'] ?? null, 'parent', $unresolved ),
+				'menu_order'            => (int) ( $payload['menu_order'] ?? 0 ),
+				'comment_status'        => (string) ( $payload['comment_status'] ?? 'closed' ),
+				'ping_status'           => (string) ( $payload['ping_status'] ?? 'closed' ),
+				'post_password'         => (string) ( $payload['password'] ?? '' ),
+				'post_date'             => (string) ( $payload['date'] ?? '' ),
+				'post_date_gmt'         => (string) ( $payload['date_gmt'] ?? '' ),
 			),
 			$existing,
-			$operation_id
+			$operation_id,
+			$content['editor_meta']
 		);
 
 		if ( null !== $languages ) {
@@ -347,7 +363,7 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 			$languages->write_post_language( $id, $payload );
 		}
 
-		$thumbnail = $this->site->import_post( $payload['featured_media'] ?? null, 'featured_media', $unresolved );
+		$thumbnail = $this->site->import_post_over( (int) get_post_meta( $id, '_thumbnail_id', true ), $payload['featured_media'] ?? null, 'featured_media', $unresolved );
 		if ( $thumbnail > 0 ) {
 			update_post_meta( $id, '_thumbnail_id', $thumbnail );
 		} else {

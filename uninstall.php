@@ -7,7 +7,8 @@
  * listed narrowly in Installer::DYNAMIC_OPTIONS), working tables left by crashed
  * copies and restores (Installer::WORKING_TABLES), the color scheme preference
  * in user meta, the daily clean up schedule and the protected storage folder
- * wp-content/uploads/stagebridge-private. Nothing else is touched: posts,
+ * wp-content/uploads/stagebridge-private, unless another site may use that
+ * folder too (StorageOwner). Nothing else is touched: posts,
  * media, other plugins' data, StageBridge 1.x options, tables and backups,
  * staging sites with their databases and files, and StageBridge's markers in
  * post meta all stay.
@@ -27,10 +28,15 @@ require_once __DIR__ . '/src/Autoloader.php';
 
 ( new StageBridge\Autoloader( 'StageBridge\\', __DIR__ . '/src' ) )->register();
 
-// Storage first: it needs nothing from the tables or options. A symlinked folder is refused and left as it is.
-StageBridge\Storage\ProtectedStorage::destroy(
-	wp_get_upload_dir()['basedir'] . '/' . StageBridge\Storage\ProtectedStorage::FOLDER,
-	new StageBridge\Files\NativeFilesystem()
-);
+// Storage first: whose it is can only be told while the options are there. A symlinked folder is refused and left as
+// it is, and so is one that another site may use, for example the site this one was copied from.
+( static function (): void {
+	$base = wp_get_upload_dir()['basedir'] . '/' . StageBridge\Storage\ProtectedStorage::FOLDER;
+	if ( StageBridge\Storage\StorageOwner::OWN === StageBridge\Storage\StorageOwner::state( $base, StageBridge\Staging\LiveEnvironment::for_current_site(), $GLOBALS['wpdb'] ) ) {
+		StageBridge\Storage\ProtectedStorage::destroy( $base, new StageBridge\Files\NativeFilesystem() );
+	} else {
+		StageBridge\DebugLog::write( 'StageBridge was deleted and left its private folder, because another site may use it.' );
+	}
+} )();
 
 StageBridge\Database\Installer::for_wpdb( $GLOBALS['wpdb'] )->uninstall();

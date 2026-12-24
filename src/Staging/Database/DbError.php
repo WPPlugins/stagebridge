@@ -30,6 +30,8 @@ final class DbError {
 	/**
 	 * The last error of a connection, or an empty string when there is none.
 	 *
+	 * @phpstan-impure Every statement changes it.
+	 *
 	 * @param \wpdb $db Connection.
 	 */
 	public static function of( \wpdb $db ): string {

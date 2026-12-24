@@ -137,7 +137,12 @@ final class DatabaseDetector {
 		}
 
 		if ( $this->can_create( $name ) ) {
-			return new DatabaseChoice( Topology::DATABASE_SEPARATE, DatabaseChoice::CREATE, $name, $this->live->table_prefix() );
+			$prefix = $this->live->table_prefix();
+			if ( self::held( $busy, $name, $prefix ) ) {
+				// An unfinished staging job still holds the prefix there, though its database is gone.
+				$prefix = $this->distinctive_prefix( $this->wpdb, $busy, $this->live->db_host(), $name, false );
+			}
+			return new DatabaseChoice( Topology::DATABASE_SEPARATE, DatabaseChoice::CREATE, $name, $prefix );
 		}
 		return $this->shared( DatabaseChoice::NO_ACCESS, '', $busy );
 	}
@@ -283,27 +288,48 @@ final class DatabaseDetector {
 	 * servers store table names in lower case.
 	 *
 	 * @param string[] $busy   Folders and table keys of staging sites and unfinished staging jobs.
-	 * @param string   $host   Database host as staging sites store it.
+	 * @param string   $host   Database host as staging sites store it, or empty for a database of that name on
+	 *                         any host, as one server can be written in more than one way.
 	 * @param string   $name   Database name.
 	 * @param string   $prefix Table prefix.
 	 * @return list<string>
 	 */
 	public static function overlapping_prefixes( array $busy, string $host, string $name, string $prefix ): array {
-		$key   = strtolower( $host . '/' . $name . '/' );
 		$own   = strtolower( $prefix );
 		$found = array();
-		foreach ( $busy as $entry ) {
-			$entry = (string) $entry;
-			if ( 0 !== strpos( $entry, $key ) ) {
-				continue;
-			}
-			$other = substr( $entry, strlen( $key ) );
+		foreach ( self::prefixes( $busy, $host, $name ) as $other ) {
 			$lower = strtolower( $other );
-			if ( '' === $other || '' === $own || $lower === $own || false !== strpos( $other, '/' ) ) {
+			if ( '' === $own || $lower === $own ) {
 				continue;
 			}
 			if ( 0 === strpos( $lower, $own ) || 0 === strpos( $own, $lower ) ) {
 				$found[] = $other;
+			}
+		}
+		return array_values( array_unique( $found ) );
+	}
+
+	/**
+	 * Table prefixes of staging sites and unfinished staging jobs in a database.
+	 *
+	 * @param string[] $busy Folders and table keys of staging sites and unfinished staging jobs.
+	 * @param string   $host Database host as staging sites store it, or empty for any host.
+	 * @param string   $name Database name.
+	 * @return list<string>
+	 */
+	private static function prefixes( array $busy, string $host, string $name ): array {
+		$found = array();
+		foreach ( $busy as $entry ) {
+			$entry = (string) $entry;
+			$slash = strrpos( $entry, '/' );
+			// A folder starts with a slash, a table key with its host. A socket in the host has slashes too.
+			if ( false === $slash || 0 === strpos( $entry, '/' ) || strlen( $entry ) === $slash + 1 ) {
+				continue;
+			}
+			$database = substr( $entry, 0, $slash );
+			$end      = '/' . strtolower( $name );
+			if ( '' === $host ? substr( $database, -strlen( $end ) ) === $end : strtolower( $host ) . $end === $database ) {
+				$found[] = substr( $entry, $slash + 1 );
 			}
 		}
 		return array_values( array_unique( $found ) );
@@ -438,10 +464,7 @@ final class DatabaseDetector {
 	 * @param string   $table  Receives the first table found with the prefix, empty when a staging site holds it.
 	 */
 	private static function free( \wpdb $db, array $busy, string $host, string $name, string $prefix, string &$table = '' ): bool {
-		if ( in_array( strtolower( $host . '/' . $name . '/' ) . $prefix, $busy, true ) ) {
-			return false;
-		}
-		if ( array() !== self::overlapping_prefixes( $busy, $host, $name, $prefix ) ) {
+		if ( self::held( $busy, $name, $prefix ) ) {
 			return false;
 		}
 		$tables = $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $prefix ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read every time.
@@ -450,6 +473,19 @@ final class DatabaseDetector {
 		}
 		$table = (string) reset( $tables );
 		return false;
+	}
+
+	/**
+	 * Whether a staging site or unfinished staging job has a prefix in a database of that name, or one that
+	 * overlaps it. The host is left out, as one server can be written in more than one way: at worst another
+	 * free prefix is chosen.
+	 *
+	 * @param string[] $busy   Folders and table keys of staging sites and unfinished staging jobs.
+	 * @param string   $name   Database name.
+	 * @param string   $prefix Table prefix.
+	 */
+	private static function held( array $busy, string $name, string $prefix ): bool {
+		return in_array( strtolower( $prefix ), array_map( 'strtolower', self::prefixes( $busy, '', $name ) ), true ) || array() !== self::overlapping_prefixes( $busy, '', $name, $prefix );
 	}
 
 	/**

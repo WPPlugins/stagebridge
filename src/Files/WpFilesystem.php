@@ -196,7 +196,7 @@ final class WpFilesystem implements Filesystem {
 	public function settle( string $file ): void {
 		$stat = $this->native->stat( $file );
 		if ( null !== $stat && $stat->is_file() ) {
-			$this->writable( $file )->chmod( $file, self::file_mode() );
+			$this->writable( $file )->chmod( $file, FileRights::usual() );
 		}
 		if ( function_exists( 'wp_opcache_invalidate' ) && 1 === preg_match( '/\.php$/i', $file ) ) {
 			wp_opcache_invalidate( $file, true );
@@ -223,7 +223,8 @@ final class WpFilesystem implements Filesystem {
 		if ( null !== $context ) {
 			if ( ! isset( $this->methods[ $context ] ) ) {
 				require_once ABSPATH . 'wp-admin/includes/file.php';
-				$this->methods[ $context ] = (string) get_filesystem_method( array(), $context );
+				// A folder that does not exist yet, such as mu-plugins, is made in its parent: WordPress tries a file there.
+				$this->methods[ $context ] = (string) get_filesystem_method( array(), null === $this->native->stat( $context ) ? dirname( $context ) : $context );
 			}
 			if ( 'direct' !== $this->methods[ $context ] ) {
 				throw new FilesystemUnavailable( 'WordPress needs filesystem credentials to write in ' . $context ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Never rendered as HTML.
@@ -245,13 +246,6 @@ final class WpFilesystem implements Filesystem {
 	 */
 	private static function dir_mode(): int {
 		return defined( 'FS_CHMOD_DIR' ) ? (int) FS_CHMOD_DIR : ( ( (int) fileperms( ABSPATH ) & 0777 ) | 0755 );
-	}
-
-	/**
-	 * Permissions for written files, as WP_Filesystem() defines FS_CHMOD_FILE.
-	 */
-	private static function file_mode(): int {
-		return defined( 'FS_CHMOD_FILE' ) ? (int) FS_CHMOD_FILE : ( ( (int) fileperms( ABSPATH . 'index.php' ) & 0777 ) | 0644 );
 	}
 
 	/**

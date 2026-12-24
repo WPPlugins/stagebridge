@@ -235,7 +235,7 @@ final class Admin {
 				'failed'               => __( 'The job stopped:', 'stagebridge' ),
 				'details'              => __( 'Details:', 'stagebridge' ),
 				'technical'            => __( 'Technical details', 'stagebridge' ),
-				'backupsLink'          => __( 'Open Full backups to restore the backup made just before this restore', 'stagebridge' ),
+				'backupsLink'          => __( 'Open Full backups', 'stagebridge' ),
 				'cancelled'            => __( 'Cancelled. Nothing was changed.', 'stagebridge' ),
 				'serverBusy'           => __( 'Your server is busy. Trying again…', 'stagebridge' ),
 				'hostTimeout'          => __( 'Your server did not answer for a while. Nothing is lost: open this screen again to carry on.', 'stagebridge' ),
@@ -253,6 +253,12 @@ final class Admin {
 				'unpulledMany'         => __( '%s changes on staging were not pulled into live yet and will be lost.', 'stagebridge' ),
 				'unpulledUnknown'      => __( 'Changes on staging that were not pulled into live yet will be lost.', 'stagebridge' ),
 				'confirmCleanUp'       => __( 'Remove what the unfinished staging site left behind? Your live site is not touched.', 'stagebridge' ),
+				/* translators: %s: address of the staging site. */
+				'confirmForget'        => __( 'Forget the staging site %s on this site? Nothing of the staging site is deleted. Earlier pulls from it can no longer be undone here.', 'stagebridge' ),
+				'forget'               => __( 'Forget it here', 'stagebridge' ),
+				/* translators: %s: address of the staging site. */
+				'confirmOwn'           => __( 'Did this site make the staging site %s, and only move since? After a wrong yes, this site can change and delete a staging site that another site still uses. StageBridge cannot see every site on this server, so it may not find that other site.', 'stagebridge' ),
+				'own'                  => __( 'Yes, this site moved', 'stagebridge' ),
 				'confirmResetRepaired' => __( 'Confirm only after you checked that the site works, or recovered it from an independent backup. StageBridge then stops that old restore for good and removes the older full backups.', 'stagebridge' ),
 				'resetRepaired'        => __( 'Confirm the site is checked', 'stagebridge' ),
 				'cleanUp'              => __( 'Clean up', 'stagebridge' ),
@@ -310,6 +316,10 @@ final class Admin {
 				'saveChoices'          => __( 'Save the choices, change nothing else', 'stagebridge' ),
 				'checkpointMoreFailed' => __( 'Some items of this pull or push could not be read. Reload the page to try again.', 'stagebridge' ),
 				'pullAndRemove'        => __( 'Pull and remove', 'stagebridge' ),
+				'pullAnyway'           => __( 'Pull anyway', 'stagebridge' ),
+				/* translators: %s: names of folders, such as uploads/private. */
+				'closedConfirm'        => __( 'Staging closes these folders to visitors: %s. Live has no such rule yet, so anyone who knows the address of a file could open it there.', 'stagebridge' ),
+				'pullNow'              => __( 'Pull now?', 'stagebridge' ),
 				/* translators: %s: name of the backup. */
 				'confirmStopPoint'     => __( 'Stop %s? What it saved so far is removed. Your site is not changed.', 'stagebridge' ),
 				'cancellingPoint'      => __( 'Cancelling the backup and removing what it saved so far…', 'stagebridge' ),
@@ -497,14 +507,19 @@ final class Admin {
 	 * Reconnect repairs it without losing the baseline. With several staging sites, each one that
 	 * cannot be reached gets its own notice, with its name and a link to its own Reconnect.
 	 *
-	 * @param string                         $problem "folder", "database" or "keys", as StagingService::problem_of() says.
+	 * @param string                         $problem "folder", "database", "keys", "moved" or "owner", as StagingService::problem_of() says.
 	 * @param bool                           $link    Whether to link to Reconnect, which is on the Settings screen.
 	 * @param \StageBridge\Staging\Pair|null $pair    The staging site, for the link to its own Reconnect.
 	 * @param bool                           $named   Whether to name it, when live has several.
 	 */
 	public static function unreachable_notice( string $problem, bool $link = true, ?\StageBridge\Staging\Pair $pair = null, bool $named = false ): void {
+		if ( 'owner' === $problem && null !== $pair ) {
+			self::not_own_notice( (string) $pair->id, HomeScreen::host( $pair->peer_url ) );
+			return;
+		}
 		$reasons = array(
 			'folder'   => __( 'The staging folder is missing.', 'stagebridge' ),
+			'moved'    => __( 'This site moved to another folder, and StageBridge still looks for the staging site in the old one.', 'stagebridge' ),
 			'database' => __( 'The staging database cannot be reached.', 'stagebridge' ),
 			'keys'     => __( 'The saved staging passwords cannot be read, because the site keys in wp-config.php changed.', 'stagebridge' ),
 		);
@@ -520,6 +535,41 @@ final class Admin {
 			echo '<p><a class="sb-btn sb-btn-secondary" href="' . esc_url( self::url( self::PAGE_SETTINGS ) . '#stagebridge-reconnect' . ( null === $pair ? '' : '-' . $pair->id ) ) . '">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '</a></p>';
 		}
 		echo '</div>';
+	}
+
+	/**
+	 * The notice for a staging site that another live site seems to have made, with the two ways on.
+	 *
+	 * @param string $which Pair ID.
+	 * @param string $name  Address of the staging site.
+	 */
+	public static function not_own_notice( string $which, string $name ): void {
+		echo '<div class="notice notice-warning inline sb-unreachable" role="status"><p><strong>';
+		/* translators: %s: address of the staging site. */
+		echo esc_html( sprintf( __( 'The staging site %s seems to belong to another site.', 'stagebridge' ), $name ) );
+		echo '</strong> ' . esc_html__( 'A copy of a site still remembers the staging site of the site it was copied from. StageBridge does not read, change or remove that staging site from here.', 'stagebridge' ) . '</p>';
+		echo '<p>' . esc_html__( 'Is this site the copy? Then forget the staging site here. The staging site itself stays as it is. Did this site make it, and move since? Then say so, and everything works as before.', 'stagebridge' ) . '</p>';
+		echo '<p class="sb-actions"><button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-forget="' . esc_attr( $which ) . '" data-name="' . esc_attr( $name ) . '">' . esc_html__( 'Forget it here', 'stagebridge' ) . '</button> ';
+		echo '<button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-own="' . esc_attr( $which ) . '" data-name="' . esc_attr( $name ) . '">' . esc_html__( 'This is the same site, it moved', 'stagebridge' ) . '</button></p></div>';
+	}
+
+	/**
+	 * The notice for a staging site that was never finished and that another live site seems to have begun.
+	 *
+	 * It can only be forgotten here. Nobody's work is in it, so a site that really moved loses the clean up alone.
+	 *
+	 * @param \StageBridge\Kernel\Jobs\Job $job Creation or clean up.
+	 */
+	public static function not_own_unfinished_notice( \StageBridge\Kernel\Jobs\Job $job ): void {
+		$target = (array) ( $job->scope['target'] ?? array() );
+		$name   = HomeScreen::host( (string) ( $target['url'] ?? '' ) );
+		echo '<div class="notice notice-warning inline sb-unreachable" role="status"><p><strong>';
+		/* translators: %s: address of the staging site. */
+		echo esc_html( sprintf( __( 'The unfinished staging site %s seems to belong to another site.', 'stagebridge' ), $name ) );
+		echo '</strong> ' . esc_html__( 'A copy of a site still remembers what the site it was copied from was making. StageBridge does not continue it or clean it up from here. You can only forget it.', 'stagebridge' ) . '</p>';
+		/* translators: 1: folder, 2: start of the table names, 3: database name. */
+		echo '<p>' . esc_html( sprintf( __( 'If this site made it, and no other site uses it, you can delete what is left by hand: the folder %1$s, and the tables whose names start with %2$s in the database %3$s.', 'stagebridge' ), (string) ( $target['root'] ?? '' ), (string) ( $target['prefix'] ?? '' ), (string) ( $target['db_name'] ?? '' ) ) ) . '</p>';
+		echo '<p class="sb-actions"><button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-forget="' . esc_attr( 'jobs/' . $job->id ) . '" data-name="' . esc_attr( $name ) . '">' . esc_html__( 'Forget it here', 'stagebridge' ) . '</button></p></div>';
 	}
 
 	/**

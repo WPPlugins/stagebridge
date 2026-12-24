@@ -1167,7 +1167,8 @@ final class SyncKernel {
 				$item = $runnable->next();
 				$next = null === $item ? array() : array( $item );
 				if ( array() === $next ) {
-					if ( $processed > 0 ) {
+					if ( $processed > 0 || null === RunnableItems::at_end( $this->jobs, $job->id ) ) {
+						// Never on to the end because the database did not list the items that are left.
 						break;
 					}
 					if ( ! $this->retire_excluded( $job, $context ) ) {
@@ -1301,19 +1302,20 @@ final class SyncKernel {
 	}
 
 	/**
-	 * Close a job with nothing left to run.
+	 * Close a job with nothing left to run. When the database does not say how its items ended, the next request does.
 	 *
 	 * @param Job $job Job.
 	 */
 	private function finish( Job $job ): void {
-		$counts = $this->jobs->count_items( $job->id );
+		$end = RunnableItems::at_end( $this->jobs, $job->id );
+		if ( null === $end ) {
+			return;
+		}
 		// A conflict left to decide later is no problem of the job: only failures and conflicts found while it ran are.
-		$open = ( $counts[ ItemStatus::CONFLICT ] ?? 0 ) + ( $counts[ ItemStatus::FAILED ] ?? 0 ) > 0 ? $this->jobs->count_unapplied( $job->id ) : 0;
-
-		$job->status           = $open > 0 ? JobStatus::PARTIAL : JobStatus::COMPLETED;
+		$job->status           = $end['unapplied'] > 0 ? JobStatus::PARTIAL : JobStatus::COMPLETED;
 		$job->phase            = 'done';
 		$job->finished_at      = $this->now();
-		$job->metrics['items'] = $counts;
+		$job->metrics['items'] = $end['items'];
 	}
 
 	/**

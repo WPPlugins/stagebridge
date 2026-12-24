@@ -6,6 +6,7 @@
 
 namespace StageBridge\Recovery\Packed;
 
+use StageBridge\Files\FileRights;
 use StageBridge\Files\FileSite;
 use StageBridge\Files\SourceChanged;
 use StageBridge\Files\WorkBudget;
@@ -90,6 +91,11 @@ final class Builder {
 	 * @var array<int,list<array<string,mixed>>>
 	 */
 	private $staged = array();
+	/** The folder of the last listed file, and the rights of the closed folders on the way to it.
+	 *
+	 * @var array{0: string, 1: list<array{int, int}>}
+	 */
+	private $folder = array( '', array() );
 	/** The last slice of a big value read in this request: source, offset and bytes.
 	 *
 	 * @var array{0:string,1:int,2:string}|null
@@ -119,6 +125,11 @@ final class Builder {
 	public const LISTED_MARGIN = 5;
 	/** Entries read at most from the top of a folder to estimate a first backup's progress. */
 	private const TOP_ENTRIES = 20000;
+	/** Whether a pack file was on disk with its full size when this request looked, by UUID.
+	 *
+	 * @var array<string,bool>
+	 */
+	private $present = array();
 	/**
 	 * Bind the registered dependencies.
 	 *
@@ -155,6 +166,7 @@ final class Builder {
 	public function unit( Job $job ): void {
 		// The working cursor may be newer than the last save; pack fields always come from the guard.
 		$cursor      = $this->merged( $job->cursor );
+		$before      = $cursor;
 		$phase       = $job->phase;
 		$this->force = false;
 		$finished    = false;
@@ -257,6 +269,12 @@ final class Builder {
 			}
 			$finished = true;
 		} finally {
+			if ( ! $finished ) {
+				// Whatever was thrown, also a PHP Error of another plugin's filter: the unit is done again from where it began,
+				// as after a killed request. Half of its progress would leave out what it had not stored yet.
+				$cursor     = $before;
+				$job->phase = $phase;
+			}
 			// Where the time of this build goes, per phase, like finish_ms: milliseconds and units (reported in the job's metrics).
 			$spent                           = (array) ( $cursor['build_ms'] ?? array() );
 			$spent[ $phase ]                 = (int) ( $spent[ $phase ] ?? 0 ) + (int) round( ( microtime( true ) - $began ) * 1000 );
@@ -344,7 +362,7 @@ final class Builder {
 			Format::check( strlen( Catalogue::encode( $data ) ) < Format::PACK_METADATA_PAGE_BYTES - 1024 );
 			$row        = $this->rows->put( 'catalogue_entry', 'table:' . $table, $data );
 			$definition = $this->definition( $table );
-			unset( $cursor['range'], $cursor['range_end'], $cursor['batch'], $cursor['flush_chunk'], $cursor['table_done'] );
+			unset( $cursor['range'], $cursor['range_end'], $cursor['batch'], $cursor['flush_chunk'], $cursor['table_done'], $cursor['digest'] );
 			$cursor['table']       = $row['id'];
 			$cursor['table_name']  = $table;
 			$cursor['integer_key'] = $definition['integer_key'];
@@ -441,7 +459,7 @@ final class Builder {
 	 */
 	private function finish_table( array &$cursor ): void {
 		$cursor['table'] = 0;
-		unset( $cursor['table_name'], $cursor['position'], $cursor['guard'], $cursor['segments'], $cursor['chunk_rows'], $cursor['chunk_bytes'], $cursor['table_done'], $cursor['range_end'] );
+		unset( $cursor['table_name'], $cursor['position'], $cursor['guard'], $cursor['segments'], $cursor['chunk_rows'], $cursor['chunk_bytes'], $cursor['table_done'], $cursor['range_end'], $cursor['digest'] );
 		$this->definitions = array();
 	}
 	/**
@@ -471,9 +489,20 @@ final class Builder {
 	 * @param string              $table Table.
 	 * @param array<string,mixed> $definition Definition.
 	 * @param array<string,mixed> $cursor Cursor.
+	 * @throws \StageBridge\Recovery\DatabaseFailure When an older version read part of the table in another order.
 	 * @throws \RuntimeException When the request cannot reserve the bounded batch.
 	 */
 	private function stage( string $table, array $definition, array &$cursor ): void {
+		// A key of which only the first letters count is read in the order of a digest since 2.3.1. A position an
+		// older version saved is one in another order, so reading on from it would pass over rows without a word.
+		$digest = array() !== $definition['lengths'];
+		if ( $digest && empty( $cursor['digest'] ) ) {
+			if ( $this->start( $definition ) !== $cursor['position'] ) {
+				/* translators: %s: table name. */
+				throw new \StageBridge\Recovery\DatabaseFailure( sprintf( __( 'StageBridge was updated while this backup was reading the table %s, so the backup stopped. Nothing on your site was changed. Make the backup again.', 'stagebridge' ), $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+			}
+			$cursor['digest'] = true;
+		}
 		$keyless = array() === $definition['keys'];
 		$guard   = $keyless ? Format::PACK_DATABASE_CHUNK_BYTES : min( Format::PACK_DATABASE_CHUNK_BYTES, max( self::MIN_GUARD, (int) $cursor['guard'] ) );
 		$limit   = $keyless ? Format::PACK_DATABASE_BATCH_ROWS : max( 1, min( self::BATCH_ROWS, intdiv( Format::PACK_DATABASE_KEYED_BATCH_BYTES, $guard ) ) );
@@ -491,7 +520,8 @@ final class Builder {
 		}
 		$key   = $table . ':' . ( $cursor['range']['start'] ?? '' ) . ':' . Catalogue::encode( $cursor['position'] );
 		$batch = $this->rows->put( 'database_batch', hash( 'sha256', $key ), array( 'complete' => false ), $cursor['table'] );
-		if ( empty( $batch['data']['complete'] ) ) {
+		// A batch an older version staged, whose request died before it saved the position, is read again too.
+		if ( empty( $batch['data']['complete'] ) || ( $digest && empty( $batch['data']['digest'] ) ) ) {
 			while ( $this->rows->remove( 'database_row', $batch['id'] ) >= Format::PACK_INDEX_BATCH ) {
 				continue;
 			}
@@ -538,7 +568,7 @@ final class Builder {
 					'count'    => $count,
 					'last'     => $found['last'],
 					'next'     => $next,
-				)
+				) + ( $digest ? array( 'digest' => true ) : array() )
 			);
 			$batch = $this->rows->get( $batch['id'] );
 			if ( ! $keyless ) {
@@ -903,7 +933,7 @@ final class Builder {
 				'count'    => count( $rows ),
 				'last'     => false,
 				'next'     => array( 'after' => $key ),
-			)
+			) + ( empty( $cursor['digest'] ) ? array() : array( 'digest' => true ) )
 		);
 		unset( $cursor['large'], $this->staged[ $id ] );
 		$cursor['batch']     = $id;
@@ -965,6 +995,11 @@ final class Builder {
 		if ( ! isset( $cursor['walk'] ) ) {
 			// Stat reuse by a later point compares change times with when this listing began.
 			$cursor['manifest']['listed_at'][ $location ] = time();
+			if ( 'mu-plugins' === $location && null === $this->files->fs()->stat( $this->files->locations()->get( $location )->root() ) ) {
+				// WordPress does not make this folder until something needs it: a site without it has no must use plugins.
+				++$cursor['location'];
+				return;
+			}
 			if ( ! isset( $cursor['expected_parts'][ $location ] ) && ! isset( $cursor['expected'] ) ) {
 				// No earlier backup says how big this folder is: the progress counts its top level entries instead.
 				$cursor['top'] = array(
@@ -1010,6 +1045,13 @@ final class Builder {
 			);
 		}
 		Format::check( $cursor['file']['id'] === $row['id'] );
+		$read = static function ( int $offset, int $length ) use ( $fs, $source, $path ): string {
+			try {
+				return $fs->read( $source, $offset, $length );
+			} catch ( \RuntimeException $error ) {
+				throw UnreadableSource::unreadable( $path, $error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+			}
+		};
 		try {
 			if ( ! isset( $cursor['file']['sha256'] ) ) {
 				// The one capture hash: whole native blocks, resumable at block boundaries.
@@ -1020,7 +1062,7 @@ final class Builder {
 						return;
 					}
 					$take  = $hash->take();
-					$bytes = $fs->read( $source, $hash->offset(), $take );
+					$bytes = $read( $hash->offset(), $take );
 					Format::check( strlen( $bytes ) === $take );
 					$hash->update( $bytes );
 					$cursor['file']['hash'] = $hash->state();
@@ -1046,9 +1088,7 @@ final class Builder {
 				Format::restore_id( 1, $sha ),
 				$stat->size(),
 				$identity,
-				static function ( int $offset, int $length ) use ( $fs, $source ): string {
-					return $fs->read( $source, $offset, $length );
-				},
+				$read,
 				static function () use ( $fs, $source, $signature ): bool {
 					$now = $fs->stat( $source );
 					return null !== $now && $now->signature() === $signature;
@@ -1088,6 +1128,20 @@ final class Builder {
 			'ctime' => $signature[2],
 			'inode' => $signature[3],
 		);
+		// The file's rights, for a restore that has to make it again. The same for its folders.
+		$file = $this->files->locations()->absolute( $path, $this->files->fs() );
+		$mode = FileRights::of( $file );
+		if ( null !== $mode ) {
+			$descriptor['mode'] = $mode;
+		}
+		$dir = dirname( $file );
+		if ( $dir !== $this->folder[0] ) {
+			// Up to the uploads, plugins or themes folder. The files of a folder come one after the other.
+			$this->folder = array( $dir, FileRights::closed_folders( $dir, substr_count( $path, '/' ) - 1 ) );
+		}
+		if ( array() !== $this->folder[1] ) {
+			$descriptor['folders'] = $this->folder[1];
+		}
 		// Deferred and written in batches. A replay from the saved cursor lists the file again
 		// and finds the same entry: in the active pack's index, or the same shared entry.
 		$this->rows->defer_put( 'file_entry', $path, $descriptor );
@@ -1220,7 +1274,8 @@ final class Builder {
 	/**
 	 * Choose an existing instance of some content instead of writing it again.
 	 *
-	 * Only a sealed, undamaged entry is chosen. One in another point's pack is
+	 * Only a sealed, undamaged entry is chosen, and only while its pack file is
+	 * on disk with its full size. One in another point's pack is
 	 * used in place only while that pack is densely used; otherwise the new
 	 * point writes its own copy, which is how sparse old packs are copied
 	 * forward. The reference is recorded before any descriptor names the entry.
@@ -1241,6 +1296,12 @@ final class Builder {
 			return null;
 		}
 		if ( $found['creator'] !== $this->point['id'] && ! $references->dense( $found ) ) {
+			return null;
+		}
+		// One look at each pack file per request, however many entries it gives.
+		$uuid                   = (string) $found['pack']['uuid'];
+		$this->present[ $uuid ] = $this->present[ $uuid ] ?? $references->present( $found['pack'] );
+		if ( ! $this->present[ $uuid ] ) {
 			return null;
 		}
 		$this->guard->hold();
@@ -1362,8 +1423,9 @@ final class Builder {
 	 *
 	 * The size and all three change fields must equal the previous list, both
 	 * change times must precede that listing by the skew margin and be nonzero,
-	 * and the indexed entry must exist with that size. Payload bytes are not
-	 * hashed: restore verifies them.
+	 * the indexed entry must exist with that size, and the pack file that holds
+	 * it must be there with its full size. Payload bytes are not hashed: restore
+	 * verifies them.
 	 *
 	 * @param array<string,mixed>         $cursor Cursor.
 	 * @param string                      $location Location.

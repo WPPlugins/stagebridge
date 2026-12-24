@@ -6,6 +6,7 @@
 
 namespace StageBridge\Recovery\Packed;
 
+use StageBridge\Files\FileRights;
 use StageBridge\Files\FileSite;
 use StageBridge\Files\WorkBudget;
 use StageBridge\Files\SourceChanged;
@@ -115,8 +116,9 @@ final class FileCopy {
 					throw new SourceChanged( 'The restore destination changed before replacement.' );
 				}
 				$this->files->locations()->absolute( $temp_path, $fs );
+				$this->give_rights( $temp, $target, $entry );
 				$fs->replace( $temp, $target );
-				$fs->settle( $target );
+				FileRights::forget_code( $target );
 				return true;
 			}
 			// Whole native blocks: one source hash while copying, one readback hash before replacement.
@@ -130,7 +132,12 @@ final class FileCopy {
 				if ( 'copy' === $state['phase'] ) {
 					$this->guard->check();
 					$this->files->locations()->absolute( $temp_path, $fs );
-					$fs->mkdir_p( dirname( $temp ) );
+					FileRights::make_folders( $fs, dirname( $temp ), FileRights::known_folders( $entry['folders'] ?? null ) );
+					if ( 0 === $state['offset'] ) {
+						// Private before it holds anything: it may be the copy of a file nobody else may read.
+						$fs->truncate( $temp, 0 );
+						FileRights::give( $temp, 0600 );
+					}
 					$fs->write_at( $temp, $state['offset'], $bytes );
 				}
 				$hash->update( $bytes );
@@ -143,7 +150,8 @@ final class FileCopy {
 			$matches = hash_equals( $entry['sha256'], $hash->digest() );
 			if ( in_array( $state['phase'], array( 'check', 'settle_check' ), true ) ) {
 				if ( $matches ) {
-					$fs->settle( $target );
+					// The rights are not touched: the file kept its own, or got them before it was put in place.
+					FileRights::forget_code( $target );
 					return 'settle_check' === $state['phase'];
 				}
 				Format::check( 'check' === $state['phase'] );
@@ -160,14 +168,32 @@ final class FileCopy {
 			$checkpoint();
 			if ( 'copy' === $state['phase'] ) {
 				$this->guard->check();
-				$fs->mkdir_p( dirname( $temp ) );
+				FileRights::make_folders( $fs, dirname( $temp ), FileRights::known_folders( $entry['folders'] ?? null ) );
 				$fs->truncate( $temp, 0 );
 			}
 			if ( 0 === $entry['size'] && 'verify' === $state['phase'] && null === $fs->stat( $temp ) ) {
 				$this->guard->check();
-				$fs->mkdir_p( dirname( $temp ) );
+				FileRights::make_folders( $fs, dirname( $temp ), FileRights::known_folders( $entry['folders'] ?? null ) );
 				$fs->truncate( $temp, 0 );
 			}
 		}
+	}
+	/**
+	 * Give the finished copy its rights before it is put in place, so a restore never opens a file up.
+	 *
+	 * A file that exists keeps its rights. One that is gone gets the rights the backup recorded, or for a backup made
+	 * before they were recorded the ones WordPress gives a new file.
+	 *
+	 * @param string              $temp   Absolute finished copy.
+	 * @param string              $target Absolute destination.
+	 * @param array<string,mixed> $entry  Logical entry.
+	 * @throws \RuntimeException When the copy would be open to more people than the file it replaces.
+	 */
+	private function give_rights( string $temp, string $target, array $entry ): void {
+		if ( null === $this->files->fs()->stat( $target ) && is_int( $entry['mode'] ?? null ) ) {
+			FileRights::place( $temp, basename( $target ), $entry['mode'] & 0777, null );
+			return;
+		}
+		FileRights::settle_copy( $temp, $target, null );
 	}
 }

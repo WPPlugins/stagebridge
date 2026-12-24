@@ -233,6 +233,8 @@ final class Manifest {
 	 * descriptions through wp_filter_nohtml_kses(), which slashes, the canonical through
 	 * esc_url_raw(), everything else through RankMath\CMB2::sanitize_textfield(), copied
 	 * in textfield()). Such a value is a format problem of its own field only.
+	 * Later versions store less (1.0.284 decodes entities in titles and cleans keywords),
+	 * but leave what is stored as it is, so what 1.0.280 stored stays a known format.
 	 * Without WordPress loaded (kernel tests) only the shape above is checked.
 	 *
 	 * @param string $key Claimed metadata key.
@@ -249,6 +251,44 @@ final class Manifest {
 			return esc_url_raw( $value ) === $value;
 		}
 		return self::textfield( $value ) === $value;
+	}
+
+	/**
+	 * Whether a key holds plain text a person typed: a title, a description or the focus keywords.
+	 *
+	 * How Rank Math cleans these as it saves them depends on its version, and an update never cleans
+	 * what is stored. So the format checked here decides, not the version that runs on this site.
+	 *
+	 * @param string $key Claimed metadata key.
+	 */
+	public static function plain_text( string $key ): bool {
+		return 'rank_math_focus_keyword' === $key || in_array( $key, self::TEXT_KEYS, true );
+	}
+
+	/**
+	 * Whether a plain text value holds markup written as entities (`&lt;img&gt;`, at any depth). Rank Math strips it
+	 * since 1.0.284, so no pull or push brings it to the other site. It is a value the site itself may hold,
+	 * so it is still read, and an Undo still removes it or puts it back.
+	 *
+	 * @param string $key Claimed metadata key.
+	 * @param mixed  $value Stored value.
+	 */
+	public static function hides_markup( string $key, $value ): bool {
+		if ( ! is_string( $value ) || ! self::plain_text( $key ) ) {
+			return false;
+		}
+		for ( $round = 0; $round < 10; $round++ ) {
+			$decoded = html_entity_decode( $value, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+			if ( 1 === preg_match( '#<[a-z!/?]#i', $decoded ) ) {
+				return true;
+			}
+			if ( $decoded === $value ) {
+				return false;
+			}
+			$value = $decoded;
+		}
+		// Encoded deeper than any editor writes it.
+		return true;
 	}
 
 	/**

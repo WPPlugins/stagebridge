@@ -118,6 +118,7 @@ final class FolderSnapshot {
 			$storage->delete( $path );
 			throw new \RuntimeException( 'The zip cannot be written.' );
 		}
+		$storage->seal( $path );
 
 		$entries = 0;
 		$stored  = 0;

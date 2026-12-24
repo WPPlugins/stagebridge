@@ -7,6 +7,7 @@
 
 namespace StageBridge\WordPress\Adapters;
 
+use StageBridge\Database\Answered;
 use StageBridge\Kernel\Contracts\LinksGroupMembers;
 use StageBridge\Kernel\Contracts\UserFacingFailure;
 use StageBridge\WordPress\ContentLanguages;
@@ -24,7 +25,7 @@ defined( 'ABSPATH' ) || exit;
  * multilingual module (ContentLanguages) the term's language and translations when it
  * has them. The term count is derived data and is left out.
  */
-final class TermAdapter extends TermRecords implements LinksGroupMembers {
+final class TermAdapter extends TermRecords implements LinksGroupMembers, \StageBridge\Kernel\Contracts\HoldsLinks {
 
 	/**
 	 * Resource type.
@@ -89,6 +90,69 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 	}
 
 	/**
+	 * Parent a payload names that is not here (HoldsLinks).
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return list<string>
+	 */
+	public function lacking_links( array $payload ): array {
+		$uuid = $payload['parent'] ?? null;
+		return is_string( $uuid ) && '' !== $uuid && null === $this->site->references()->local_term( $uuid ) ? array( $uuid ) : array();
+	}
+
+	/**
+	 * Whether the term's parent is there but reads as no link (HoldsLinks).
+	 *
+	 * @param string $local_key Term ID.
+	 * @return list<string>
+	 */
+	public function lost_links( string $local_key ): array {
+		$term = $this->load( $local_key );
+		return null !== $term && $this->parent_unread( $term ) ? array( 'parent' ) : array();
+	}
+
+	/**
+	 * A payload with the term's own parent where the new one is not here (HoldsLinks).
+	 *
+	 * @param string               $local_key Term ID.
+	 * @param array<string, mixed> $payload   Payload to write.
+	 * @param string[]             $absent    UUIDs that are not here and do not come.
+	 * @param string[]             $lost      Fields the source lost without a person clearing them.
+	 * @return array<string, mixed>
+	 */
+	public function keep_links( string $local_key, array $payload, array $absent, array $lost ): array {
+		$term = $this->load( $local_key );
+		$uuid = $payload['parent'] ?? null;
+		if ( null !== $term && $term->parent > 0 && ( null === $uuid ? in_array( 'parent', $lost, true ) : in_array( $uuid, $absent, true ) ) ) {
+			$payload['parent'] = $this->site->references()->term_uuid( (int) $term->parent );
+		}
+		return $payload;
+	}
+
+	/**
+	 * Parent to write: the term keeps one that reads as no link when the payload names none.
+	 *
+	 * @param \WP_Term|null $existing   Term to replace.
+	 * @param mixed         $uuid       UUID from the payload, or null.
+	 * @param Unresolved    $unresolved Collects references not here yet.
+	 */
+	private function parent_over( ?\WP_Term $existing, $uuid, Unresolved $unresolved ): int {
+		if ( null === $uuid && null !== $existing && $this->parent_unread( $existing ) ) {
+			return (int) $existing->parent;
+		}
+		return $this->site->import_term( $uuid, 'parent', $unresolved );
+	}
+
+	/**
+	 * Whether a term has a parent that is there but reads as no link.
+	 *
+	 * @param \WP_Term $term Term.
+	 */
+	private function parent_unread( \WP_Term $term ): bool {
+		return $term->parent > 0 && null === $this->site->references()->term_uuid( (int) $term->parent ) && get_term( (int) $term->parent ) instanceof \WP_Term;
+	}
+
+	/**
 	 * With a multilingual module, the language and group of a page of terms load in one query.
 	 *
 	 * @param int[] $ids Term IDs of the page.
@@ -120,7 +184,7 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 		$args      = array(
 			'slug'        => (string) ( $payload['slug'] ?? '' ),
 			'description' => (string) ( $payload['description'] ?? '' ),
-			'parent'      => $this->site->import_term( $payload['parent'] ?? null, 'parent', $unresolved ),
+			'parent'      => $this->parent_over( $existing, $payload['parent'] ?? null, $unresolved ),
 		);
 		$name      = (string) ( $payload['name'] ?? '' );
 		$languages = $this->site->languages();
@@ -203,7 +267,20 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 			throw new \RuntimeException( 'The term is still used by posts, child terms or menu items on this site. It was not deleted.' );
 		}
 
-		$result = wp_delete_term( $term->term_id, $term->taxonomy );
+		// WordPress files each post under what it reads there without this term, so a read that was not answered
+		// would take the post out of all its terms. This term is always among them: none means no answer.
+		$filed = static function ( $terms ) {
+			if ( array() === $terms ) {
+				Answered::check( $GLOBALS['wpdb'] );
+			}
+			return $terms;
+		};
+		add_filter( 'get_object_terms', $filed, PHP_INT_MIN );
+		try {
+			$result = wp_delete_term( $term->term_id, $term->taxonomy );
+		} finally {
+			remove_filter( 'get_object_terms', $filed, PHP_INT_MIN );
+		}
 		self::check( $result );
 		if ( true !== $result ) {
 			throw new \RuntimeException( 'WordPress did not delete the term.' );
@@ -220,6 +297,7 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 	 * that still holds (RemovedPosts::still_stagebridge_s()).
 	 *
 	 * @param \WP_Term $term Term.
+	 * @throws \RuntimeException When the database did not answer: whether something uses the term is not known.
 	 */
 	private static function in_use( \WP_Term $term ): bool {
 		global $wpdb;
@@ -228,10 +306,12 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 		if ( null !== $child ) {
 			return true;
 		}
+		Answered::check( $wpdb );
 		$post = $wpdb->get_var( $wpdb->prepare( 'SELECT p.ID FROM %i r INNER JOIN %i p ON p.ID = r.object_id WHERE r.term_taxonomy_id = %d AND p.post_status NOT IN ( %s, %s ) LIMIT 1', $wpdb->term_relationships, $wpdb->posts, $term->term_taxonomy_id, 'auto-draft', 'trash' ) );
 		if ( null !== $post ) {
 			return true;
 		}
+		Answered::check( $wpdb );
 		// A post in the trash keeps the term unless it is still in the trash StageBridge put it in. Posts a
 		// removal marked no earlier than WordPress's newest trash time are let through here, in one read, by
 		// the rule of RemovedPosts::still_stagebridge_s(). The rest
@@ -253,6 +333,7 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 				)
 			)
 		);
+		Answered::check( $wpdb );
 		if ( count( $trashed ) > 100 ) {
 			return true;
 		}
@@ -279,6 +360,7 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers {
 			)
 		);
 		// phpcs:enable
+		Answered::check( $wpdb );
 		return null !== $item;
 	}
 

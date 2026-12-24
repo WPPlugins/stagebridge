@@ -7,6 +7,8 @@
 
 namespace StageBridge\Staging;
 
+use StageBridge\WordPress\StoredOption;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -28,7 +30,7 @@ final class LiveEnvironment {
 	 * Constructor. Missing folders default to the standard WordPress layout below the root.
 	 *
 	 * @param array<string, mixed> $values Values: root, content_dir, uploads_dir, plugins_dir,
-	 *                                     mu_plugins_dir, themes_dir, home, siteurl, db_host,
+	 *                                     mu_plugins_dir, themes_dir, home, stored_home, siteurl, db_host,
 	 *                                     db_name, db_user, db_password, db_charset, db_collate,
 	 *                                     table_prefix, multisite, is_staging, constants.
 	 * @throws \InvalidArgumentException When the root is missing.
@@ -49,6 +51,7 @@ final class LiveEnvironment {
 				'mu_plugins_dir' => $content . '/mu-plugins',
 				'themes_dir'     => $content . '/themes',
 				'siteurl'        => $home,
+				'stored_home'    => $home,
 				'db_host'        => 'localhost',
 				'db_name'        => '',
 				'db_user'        => '',
@@ -96,6 +99,7 @@ final class LiveEnvironment {
 				'mu_plugins_dir' => WPMU_PLUGIN_DIR,
 				'themes_dir'     => get_theme_root(),
 				'home'           => (string) get_option( 'home' ),
+				'stored_home'    => (string) StoredOption::get( 'home' ),
 				'siteurl'        => (string) get_option( 'siteurl' ),
 				'db_host'        => DB_HOST,
 				'db_name'        => DB_NAME,
@@ -176,6 +180,13 @@ final class LiveEnvironment {
 	 */
 	public function home(): string {
 		return (string) $this->values['home'];
+	}
+
+	/**
+	 * Home URL as WordPress had it stored when these values were read, whatever wp-config.php or a plugin makes of it.
+	 */
+	public function stored_home(): string {
+		return (string) $this->values['stored_home'];
 	}
 
 	/**

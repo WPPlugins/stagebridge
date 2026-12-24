@@ -7,14 +7,18 @@
 
 namespace StageBridge\WordPress\Adapters;
 
+use StageBridge\Database\SureOption;
+use StageBridge\Kernel\Contracts\NamesOtherResources;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
+use StageBridge\Kernel\SettingTargets;
 use StageBridge\Kernel\Uuid;
 use StageBridge\WordPress\ContentPolicy;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\PendingReferences;
 use StageBridge\WordPress\Portable;
+use StageBridge\WordPress\References;
 use StageBridge\WordPress\RewritesPending;
 use StageBridge\WordPress\StoredOption;
 use StageBridge\WordPress\Unresolved;
@@ -40,7 +44,7 @@ defined( 'ABSPATH' ) || exit;
  * Polylang create translations of that category for its other languages by
  * itself: those exist only on the destination and are preserved.
  */
-final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
+final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBridge\Kernel\Contracts\ReadsCreateTarget, NamesOtherResources, \StageBridge\WordPress\ReadsStoredSettings {
 
 	/**
 	 * Last operation applied per option.
@@ -57,6 +61,19 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 	 * Options that change rewrite rules.
 	 */
 	private const REWRITE_OPTIONS = array( 'permalink_structure', 'category_base', 'tag_base' );
+
+	/**
+	 * The homepage and the posts page: visitors must be able to open them, and one page is never both.
+	 */
+	private const COUNTERPARTS = array(
+		'page_on_front'  => 'page_for_posts',
+		'page_for_posts' => 'page_on_front',
+	);
+
+	/**
+	 * Settings WordPress clears when the page they name goes to the trash.
+	 */
+	private const PAGE_OPTIONS = array( 'page_on_front', 'page_for_posts', 'wp_page_for_privacy_policy' );
 
 	/**
 	 * The site.
@@ -150,6 +167,16 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 	}
 
 	/**
+	 * The option itself (ReadsStoredSettings).
+	 *
+	 * @param string|null $local_key Local key.
+	 * @return list<string>
+	 */
+	public function setting_names( ?string $local_key ): array {
+		return null === $local_key ? array() : array( $local_key );
+	}
+
+	/**
 	 * The option a create of this one would write: apply() writes over one that exists (D2).
 	 *
 	 * @param array<string, mixed> $payload Portable payload.
@@ -202,6 +229,7 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 			throw new \InvalidArgumentException( sprintf( 'Option "%s" is not portable on this site.', $local_key ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 		delete_option( $local_key );
+		SureOption::written( $local_key, true );
 		$this->site->pending()->set( PendingReferences::KIND_OPTION, $local_key, array() );
 	}
 
@@ -217,6 +245,165 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 		$pending = $this->site->pending()->get( PendingReferences::KIND_OPTION, $local_key );
 		$this->write( $local_key, $this->read( $local_key, $pending ) );
 		return true;
+	}
+
+	/**
+	 * Why this site cannot use the page, picture or category a payload names (SettingTargets), or ''.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 */
+	public function target_problem( array $payload ): string {
+		$name = (string) ( $payload['name'] ?? '' );
+		$uuid = $payload['value'] ?? null;
+		if ( array() !== $this->lacks( $payload ) ) {
+			return SettingTargets::MISSING;
+		}
+		if ( ! isset( self::COUNTERPARTS[ $name ] ) || ! is_string( $uuid ) || '' === $uuid ) {
+			return '';
+		}
+		return 'publish' !== get_post_status( (int) $this->local_target( $name, $uuid ) ) ? SettingTargets::UNPUBLISHED : '';
+	}
+
+	/**
+	 * UUIDs a setting's payload names that are not here.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return list<string>
+	 */
+	public function lacks( array $payload ): array {
+		$name  = (string) ( $payload['name'] ?? '' );
+		$lacks = array();
+		foreach ( '' === $this->reference( $name ) ? array() : (array) ( $payload['value'] ?? array() ) as $uuid ) {
+			if ( is_string( $uuid ) && '' !== $uuid && null === $this->local_target( $name, $uuid ) ) {
+				$lacks[] = $uuid;
+			}
+		}
+		return $lacks;
+	}
+
+	/**
+	 * Names of what a setting names here, by UUID.
+	 *
+	 * @param string $local_key Option name.
+	 * @return array<string, string>
+	 */
+	public function targets( string $local_key ): array {
+		$kind    = $this->reference( $local_key );
+		$payload = '' === $kind ? null : $this->payload( $local_key );
+		$names   = array();
+		foreach ( (array) ( $payload['value'] ?? array() ) as $uuid ) {
+			if ( ! is_string( $uuid ) || '' === $uuid ) {
+				continue;
+			}
+			$id             = $this->local_target( $local_key, $uuid );
+			$names[ $uuid ] = null === $id ? '' : (string) ( ContentPolicy::REF_TERM === $kind ? get_term_field( 'name', $id, '', 'raw' ) : get_post_field( 'post_title', $id, 'raw' ) );
+		}
+		return $names;
+	}
+
+	/**
+	 * Whether a setting that names one resource holds an ID here that cannot be read, such as a page in the trash.
+	 *
+	 * @param string $local_key Option name.
+	 */
+	public function points_nowhere( string $local_key ): bool {
+		return $this->points( $local_key ) && ContentPolicy::REF_POSTS !== $this->reference( $local_key ) && null === ( $this->payload( $local_key )['value'] ?? null );
+	}
+
+	/**
+	 * Whether a setting holds the ID of a page, picture or category here.
+	 *
+	 * @param string $local_key Option name.
+	 */
+	public function points( string $local_key ): bool {
+		if ( '' === $this->reference( $local_key ) || ! $this->site->policy()->is_portable_option( $local_key ) ) {
+			return false;
+		}
+		return ContentPolicy::REF_POSTS === $this->reference( $local_key ) ? array() !== array_filter( (array) StoredOption::get( $local_key ) ) : $this->stored_id( $local_key ) > 0;
+	}
+
+	/**
+	 * The posts page for the homepage and the other way round, '' for any other setting.
+	 *
+	 * @param string $local_key Option name.
+	 */
+	public function counterpart( string $local_key ): string {
+		return self::COUNTERPARTS[ $local_key ] ?? '';
+	}
+
+	/**
+	 * The homepage, for the setting that switches this site from its latest posts to a fixed homepage.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 */
+	public function relies_on( array $payload ): string {
+		return 'show_on_front' === ( $payload['name'] ?? '' ) && 'page' === ( $payload['value'] ?? null ) && 'page' !== StoredOption::get( 'show_on_front' ) ? 'page_on_front' : '';
+	}
+
+	/**
+	 * Whether the homepage and the posts page would be one page here.
+	 *
+	 * @param array<string, mixed>      $payload     Payload of the one that would be written.
+	 * @param array<string, mixed>|null $counterpart Payload the other will have, null when it stays as it is here.
+	 */
+	public function names_same( array $payload, ?array $counterpart ): bool {
+		$name  = (string) ( $payload['name'] ?? '' );
+		$uuid  = $payload['value'] ?? null;
+		$other = $this->counterpart( $name );
+		if ( '' === $other || ! is_string( $uuid ) || '' === $uuid ) {
+			return false;
+		}
+		if ( null !== $counterpart ) {
+			return ( $counterpart['value'] ?? null ) === $uuid;
+		}
+		$id = $this->local_target( $name, $uuid );
+		return null !== $id && $this->stored_id( $other ) === $id;
+	}
+
+	/**
+	 * Pages the settings here name, by "type:local key" (NamesOtherResources).
+	 *
+	 * @return array<string, list<string>> Option names.
+	 */
+	public function named_pages(): array {
+		$pages = array();
+		foreach ( self::PAGE_OPTIONS as $name ) {
+			$id = $this->site->policy()->is_portable_option( $name ) ? $this->stored_id( $name ) : 0;
+			if ( $id > 0 ) {
+				$pages[ References::TYPE_POST . ':' . $id ][] = $name;
+			}
+		}
+		return $pages;
+	}
+
+	/**
+	 * Kind of reference a setting holds, '' when it holds none.
+	 *
+	 * @param string $name Option name.
+	 */
+	private function reference( string $name ): string {
+		$kind = $this->site->policy()->options()[ $name ] ?? ContentPolicy::REF_NONE;
+		return in_array( $kind, array( ContentPolicy::REF_POST, ContentPolicy::REF_POSTS, ContentPolicy::REF_TERM ), true ) ? $kind : '';
+	}
+
+	/**
+	 * Local ID of what a setting's payload names, null when it is not here.
+	 *
+	 * @param string $name Option name.
+	 * @param string $uuid UUID.
+	 */
+	private function local_target( string $name, string $uuid ): ?int {
+		return ContentPolicy::REF_TERM === $this->reference( $name ) ? $this->site->references()->local_term( $uuid ) : $this->site->references()->local_post( $uuid );
+	}
+
+	/**
+	 * The ID a setting holds here as stored, 0 for none.
+	 *
+	 * @param string $name Option name.
+	 */
+	private function stored_id( string $name ): int {
+		$value = StoredOption::get( $name );
+		return is_numeric( $value ) ? (int) $value : 0;
 	}
 
 	/**
@@ -297,9 +484,11 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 		}
 
 		if ( ! $this->exists( $name ) ) {
+			StoredOption::sure_missing( $name );
 			StoredOption::add( $name, $value );
 		} elseif ( self::stored( StoredOption::get( $name ) ) !== self::stored( $value ) ) {
 			StoredOption::update( $name, $value );
+			SureOption::written( $name, false );
 		}
 		$this->site->pending()->set( PendingReferences::KIND_OPTION, $name, $unresolved->all() );
 

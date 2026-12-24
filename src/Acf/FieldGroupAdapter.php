@@ -260,6 +260,10 @@ final class FieldGroupAdapter extends PluginPostRecords implements DescribesOthe
 			throw new DiscoveryUnreadable( self::TYPE, (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is a fixed translated sentence, escaped where shown; the detail is admin only technical text.
 		}
 		$ids = array_map( 'intval', $ids );
+		// A group is compared and written with all its fields, so an older field kept by WordPress would hide what a person changed in it.
+		foreach ( $ids as $id ) {
+			wp_cache_delete( (string) $id, 'posts' );
+		}
 		_prime_post_caches( $ids, false, false );
 		return array_values(
 			array_filter(

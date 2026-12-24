@@ -7,6 +7,7 @@
 
 namespace StageBridge\WordPress\Adapters;
 
+use StageBridge\Database\Answered;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
@@ -23,7 +24,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * The local key is the term ID.
  */
-abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\KeyedByRowId, RewritesPending, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery {
+abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\KeyedByRowId, RewritesPending, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\ResumesRemoval {
 
 	/**
 	 * Operation that created the term.
@@ -170,7 +171,7 @@ abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 */
 	private function discover_ids( array $ids ): \Generator {
 		foreach ( array_chunk( $ids, 250 ) as $chunk ) {
-			update_termmeta_cache( $chunk );
+			PostCaches::load_meta( 'term', $chunk );
 			$this->prime_page( $chunk );
 			foreach ( $chunk as $id ) {
 				$term = get_term( $id );
@@ -293,6 +294,20 @@ abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	}
 
 	/**
+	 * A term is there or gone, never in between. But a request that died right after WordPress deleted it leaves
+	 * it in a persistent object cache, where it would be deleted again and fail.
+	 *
+	 * @param string $local_key Term ID.
+	 */
+	public function rest_of_removal( string $local_key ): bool {
+		$term = get_term( (int) $local_key );
+		if ( $term instanceof \WP_Term ) {
+			clean_term_cache( $term->term_id, $term->taxonomy );
+		}
+		return false;
+	}
+
+	/**
 	 * Write a waiting term again so references that arrived since are filled in.
 	 *
 	 * @param string $local_key Term ID.
@@ -331,7 +346,11 @@ abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		if ( '' === $local_key || ! ctype_digit( $local_key ) ) {
 			return null;
 		}
-		$term = get_term( (int) $local_key );
+		$term = Answered::by(
+			static function () use ( $local_key ) {
+				return get_term( (int) $local_key );
+			}
+		);
 		return $term instanceof \WP_Term && $this->owns( $term ) ? $term : null;
 	}
 

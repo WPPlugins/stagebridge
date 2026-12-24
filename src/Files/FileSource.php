@@ -28,4 +28,13 @@ interface FileSource {
 	 * @throws \RuntimeException When the file cannot be read.
 	 */
 	public function read( string $path, int $offset, int $length ): string;
+
+	/**
+	 * Rights and group of a file on the other site, or null when that site has none for it.
+	 *
+	 * @param string $path Portable path.
+	 * @return array{int, int|null}|null
+	 * @throws UnsafePath When the path is not allowed on that site.
+	 */
+	public function rights( string $path ): ?array;
 }

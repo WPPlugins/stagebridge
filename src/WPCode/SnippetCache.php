@@ -42,6 +42,10 @@ final class SnippetCache {
 			return;
 		}
 		$cache = array();
+		// WPCode runs what is kept here, so never from an older row or older fields.
+		wp_cache_delete_multiple( $ids, 'posts' );
+		wp_cache_delete_multiple( $ids, 'post_meta' );
+		_prime_post_caches( $ids, false, true );
 		foreach ( $ids as $id ) {
 			$post  = get_post( $id );
 			$slugs = wp_get_post_terms( $id, SnippetAdapter::LOCATION, array( 'fields' => 'slugs' ) );
@@ -59,6 +63,7 @@ final class SnippetCache {
 	 * @param int[] $ids Active snippets.
 	 */
 	private static function thin_out( array $ids ): void {
+		\StageBridge\WordPress\StoredOption::read_again( self::OPTION );
 		$cache = get_option( self::OPTION, array() );
 		if ( ! is_array( $cache ) ) {
 			return;

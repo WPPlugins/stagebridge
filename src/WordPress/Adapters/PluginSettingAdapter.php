@@ -7,12 +7,14 @@
 
 namespace StageBridge\WordPress\Adapters;
 
+use StageBridge\Database\SureOption;
 use StageBridge\Kernel\Contracts\ComparesEmptyAlike;
 use StageBridge\Kernel\Contracts\KeepsSettingsPerSite;
 use StageBridge\Kernel\Contracts\TellsPersonChanges;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
 use StageBridge\Kernel\Uuid;
+use StageBridge\WordPress\StoredOption;
 use StageBridge\WordPress\ContentPolicy;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\PersonChanges;
@@ -30,7 +32,7 @@ defined( 'ABSPATH' ) || exit;
  * addresses inside values travel as tokens. Values PHP objects would need
  * to be rebuilt from are left alone.
  */
-final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPerSite, ComparesEmptyAlike, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
+final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPerSite, ComparesEmptyAlike, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\WordPress\ReadsStoredSettings {
 
 	public const TYPE = 'plugin_setting';
 
@@ -224,6 +226,16 @@ final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPer
 	}
 
 	/**
+	 * The option (ReadsStoredSettings).
+	 *
+	 * @param string|null $local_key Local key.
+	 * @return list<string>
+	 */
+	public function setting_names( ?string $local_key ): array {
+		return null === $local_key ? array() : array( $local_key );
+	}
+
+	/**
 	 * The option a create of this setting would write: apply() writes over one that exists (D2). An option whose
 	 * compared value is empty is no setting (is_empty()), and one that holds only parts each site keeps, such as
 	 * the menu locations a menu of this job wrote into a theme's settings, keeps those parts (keep_local()).
@@ -235,7 +247,12 @@ final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPer
 	 */
 	public function create_target( array $payload ): ?array {
 		$name = (string) ( $payload['name'] ?? '' );
-		if ( '' === $name || ! $this->exists( $name ) ) {
+		if ( '' === $name ) {
+			return null;
+		}
+		// A create has no key yet, so nothing read this setting again: one saved while this request runs is not in its cache.
+		StoredOption::read_again( $name );
+		if ( ! $this->exists( $name ) ) {
 			return null;
 		}
 		$found = $this->fingerprint( $name );
@@ -270,9 +287,11 @@ final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPer
 			$value = $this->site->tokens()->detokenize( $payload['value'] ?? null );
 			$value = self::keep_local( $name, $value, $this->exists( $name ) ? get_option( $name ) : null );
 			if ( ! $this->exists( $name ) ) {
+				StoredOption::sure_missing( $name );
 				add_option( $name, $value );
 			} elseif ( self::stored( get_option( $name ) ) !== self::stored( $value ) ) {
 				update_option( $name, $value );
+				SureOption::written( $name, false );
 			}
 			$operations[ $key ] = $operation_id;
 			update_option( OptionAdapter::OPERATIONS_OPTION, $operations, false );
@@ -297,8 +316,26 @@ final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPer
 			// A person's save here is not stored yet: never take a change for the plugin's own meanwhile.
 			return true;
 		}
-		$current = $this->exists( $local_key ) ? PersonChanges::state( $local_key, get_option( $local_key ) ) : PersonChanges::DELETED;
-		return PersonChanges::is_person_change( PersonChanges::load(), $local_key, $current, $since, self::empty_fingerprints( $local_key ) );
+		return PersonChanges::is_person_change( PersonChanges::load(), $local_key, $this->state_now( $local_key ), $since, self::empty_fingerprints( $local_key ) );
+	}
+
+	/**
+	 * Whether the option holds exactly what a person last saved here, by this site's record of person changes.
+	 * Only the entry itself counts: a record that is not sure about a time never makes this true.
+	 *
+	 * @param string $local_key Option name.
+	 */
+	public function left_by_person( string $local_key ): bool {
+		return PersonChanges::is_last_saved( PersonChanges::load(), $local_key, $this->state_now( $local_key ), self::empty_fingerprints( $local_key ) );
+	}
+
+	/**
+	 * State of the option now, as the record of person changes writes it.
+	 *
+	 * @param string $local_key Option name.
+	 */
+	private function state_now( string $local_key ): string {
+		return $this->exists( $local_key ) ? PersonChanges::state( $local_key, get_option( $local_key ) ) : PersonChanges::DELETED;
 	}
 
 	/**
@@ -433,9 +470,11 @@ final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPer
 			// IDs adapter modules declare) never go with the setting: only what was compared is removed.
 			// Deleting the whole option would also make WordPress delete site_logo for an active theme.
 			update_option( $local_key, $kept );
+			SureOption::written( $local_key, false );
 			return;
 		}
 		delete_option( $local_key );
+		SureOption::written( $local_key, true );
 	}
 
 	/**
@@ -573,8 +612,13 @@ final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPer
 	 * @param string $name Option name.
 	 */
 	private function exists( string $name ): bool {
-		$missing = new \stdClass();
-		return get_option( $name, $missing ) !== $missing;
+		return StoredOption::answered(
+			$name,
+			static function () use ( $name ): bool {
+				$missing = new \stdClass();
+				return get_option( $name, $missing ) !== $missing;
+			}
+		);
 	}
 
 	/**

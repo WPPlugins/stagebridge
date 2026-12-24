@@ -7,6 +7,9 @@
 
 namespace StageBridge\Deploy;
 
+use StageBridge\Database\CheckRules;
+use StageBridge\Database\ColumnKinds;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -265,19 +268,34 @@ final class PluginTables {
 				$setting    = self::settings_columns( $from, $source );
 				$charsets   = $metadata['results'];
 				$collations = $metadata['collations'];
+				$metadata['kinds']->page_by( $key );
 				while ( self::COPYING === $queue[ $index ]['state'] && microtime( true ) < $deadline ) {
 					// Older cursors may already contain JSON-damaged bytes: safely replay them.
-					$last  = isset( $queue[ $index ]['last'] ) && is_array( $queue[ $index ]['last'] ) ? ( ! empty( $queue[ $index ]['last_hex'] ) ? array_map( 'hex2bin', $queue[ $index ]['last'] ) : null ) : null;
-					$batch = self::chunk( $from, $source, $key, $last, $chunk, $charsets, $collations, $metadata['charsets'] );
+					$last = isset( $queue[ $index ]['last'] ) && is_array( $queue[ $index ]['last'] ) ? ( ! empty( $queue[ $index ]['last_hex'] ) ? array_map( 'hex2bin', $queue[ $index ]['last'] ) : null ) : null;
+					if ( null !== $last && $metadata['kinds']->vague( $key, $last ) ) {
+						// A position saved by an older version, which kept no exact time: the rows are read again and those that are there stay.
+						$last = null;
+					}
+					$batch = $metadata['kinds']->read(
+						$from,
+						static function () use ( $from, $source, $key, $last, $chunk, $charsets, $collations, $metadata ): array {
+							return self::chunk( $from, $source, $key, $last, $chunk, $charsets, $collations, $metadata['charsets'], $metadata['kinds'] );
+						}
+					);
 					$later = (int) ( $queue[ $index ]['pass'] ?? 1 ) > 1;
 					// A later pass only tries the rows not in the scratch copy yet, and counts none as copied again.
-					$tried = $later ? self::not_copied_yet( $to, $temporary, $key, $batch, $charsets, $collations, $metadata['charsets'] ) : $batch;
+					$tried = ! $later ? $batch : $metadata['kinds']->read(
+						$to,
+						static function () use ( $to, $temporary, $key, $batch, $charsets, $collations, $metadata ): array {
+							return self::not_copied_yet( $to, $temporary, $key, $batch, $charsets, $collations, $metadata['charsets'], $metadata['kinds'] );
+						}
+					);
 					// A settings table's rows that look secret are never copied (standing list item 33).
 					$kept = self::without_secrets( $tried, $setting );
 					if ( ! $later && count( $kept ) < count( $tried ) ) {
 						$queue[ $index ]['secrets'] = (int) ( $queue[ $index ]['secrets'] ?? 0 ) + count( $tried ) - count( $kept );
 					}
-					$queue[ $index ]['refused'] = (int) ( $queue[ $index ]['refused'] ?? 0 ) + self::insert_all( $to, $temporary, $kept, $charsets );
+					$queue[ $index ]['refused'] = (int) ( $queue[ $index ]['refused'] ?? 0 ) + self::insert_all( $to, $temporary, $kept, $charsets, $metadata['kinds'] );
 					$rows                      += $later ? 0 : count( $batch );
 					if ( array() !== $batch ) {
 						$end = $batch[ count( $batch ) - 1 ];
@@ -430,10 +448,11 @@ final class PluginTables {
 	 * @param array<string, string>      $charsets        Results charsets by column.
 	 * @param array<string, string>      $collations      Collations by column.
 	 * @param array<string, string>      $column_charsets Column charsets by column.
+	 * @param ColumnKinds                $kinds           Columns that need care.
 	 * @return list<array<string, mixed>>
 	 * @throws \RuntimeException When the scratch copy cannot be read.
 	 */
-	private static function not_copied_yet( \wpdb $to, string $temporary, array $key, array $batch, array $charsets, array $collations, array $column_charsets ): array {
+	private static function not_copied_yet( \wpdb $to, string $temporary, array $key, array $batch, array $charsets, array $collations, array $column_charsets, ColumnKinds $kinds ): array {
 		if ( array() === $batch ) {
 			return array();
 		}
@@ -445,7 +464,7 @@ final class PluginTables {
 			$args[] = $temporary;
 			foreach ( $key as $column ) {
 				$args[]  = $column;
-				$match[] = '%i = ' . self::bound_placeholder( (string) ( $row[ $column ] ?? '' ), $charsets[ $column ] ?? '', $collations[ $column ] ?? '', $column_charsets[ $column ] ?? '', $args );
+				$match[] = '%i = ' . self::bound_placeholder( $kinds, (string) $column, (string) ( $row[ $column ] ?? '' ), $charsets[ $column ] ?? '', $collations[ $column ] ?? '', $column_charsets[ $column ] ?? '', $args );
 			}
 			$parts[] = 'SELECT %d AS n FROM %i WHERE ' . implode( ' AND ', $match );
 		}
@@ -726,13 +745,15 @@ final class PluginTables {
 	 * @param array<string, string> $charsets Text results charsets by column, empty for binary.
 	 * @param array<string, string> $collations Column collations.
 	 * @param array<string, string> $column_charsets Column character sets.
+	 * @param ColumnKinds           $kinds Columns that need care.
 	 * @return list<array<string, mixed>>
 	 * @throws \RuntimeException When the table cannot be read.
 	 */
-	private static function chunk( \wpdb $db, string $table, array $key, ?array $after, int $limit, array $charsets, array $collations, array $column_charsets ): array {
-		$order = array_fill( 0, count( $key ), '%i' );
+	private static function chunk( \wpdb $db, string $table, array $key, ?array $after, int $limit, array $charsets, array $collations, array $column_charsets, ColumnKinds $kinds ): array {
 		$where = '';
-		$args  = array( $table );
+		$args  = array();
+		$list  = $kinds->select( array_keys( $column_charsets ), $args );
+		$args  = array_merge( $args, array( $table ) );
 		if ( null !== $after && count( $after ) === count( $key ) ) {
 			// (k1 > a) OR (k1 = a AND k2 > b) OR ...: rows after the last key, in the same order.
 			$any = array();
@@ -740,17 +761,18 @@ final class PluginTables {
 				$all = array();
 				for ( $j = 0; $j < $i; $j++ ) {
 					$args[] = $key[ $j ];
-					$all[]  = '%i = ' . self::bound_placeholder( $after[ $j ], $charsets[ $key[ $j ] ] ?? '', $collations[ $key[ $j ] ] ?? '', $column_charsets[ $key[ $j ] ] ?? '', $args );
+					$all[]  = '%i = ' . self::bound_placeholder( $kinds, (string) $key[ $j ], $after[ $j ], $charsets[ $key[ $j ] ] ?? '', $collations[ $key[ $j ] ] ?? '', $column_charsets[ $key[ $j ] ] ?? '', $args );
 				}
 				$args[] = $column;
-				$all[]  = '%i > ' . self::bound_placeholder( $after[ $i ], $charsets[ $column ] ?? '', $collations[ $column ] ?? '', $column_charsets[ $column ] ?? '', $args );
+				$all[]  = '%i > ' . self::bound_placeholder( $kinds, (string) $column, $after[ $i ], $charsets[ $column ] ?? '', $collations[ $column ] ?? '', $column_charsets[ $column ] ?? '', $args );
 				$any[]  = '(' . implode( ' AND ', $all ) . ')';
 			}
 			$where = ' WHERE ' . implode( ' OR ', $any );
 		}
-		$args  = array_merge( $args, $key, array( $limit ) );
-		$sql   = 'SELECT * FROM %i' . $where . ' ORDER BY ' . implode( ', ', $order ) . ' LIMIT %d';
-		$batch = $db->get_results( $db->prepare( $sql, $args ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Key names and values prepared together.
+		$order  = $kinds->order( $table, $key, $args );
+		$args[] = $limit;
+		$sql    = 'SELECT ' . $list . ' FROM %i' . $where . ' ORDER BY ' . $order . ' LIMIT %d';
+		$batch  = $db->get_results( $db->prepare( $sql, $args ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Key names and values prepared together.
 		if ( '' !== $db->last_error || ! is_array( $batch ) ) {
 			throw new \RuntimeException( sprintf( 'Table %s could not be read.', $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
@@ -798,6 +820,14 @@ final class PluginTables {
 			},
 			$out
 		);
+		if ( array() !== CheckRules::of( $out ) && CheckRules::named_by_database( $to ) ) {
+			$out = CheckRules::rename(
+				$out,
+				static function ( string $name ) use ( $source, $destination ): string {
+					return CheckRules::with_table( $name, $source, $destination ) ?? self::constraint_name( $name, $source, $destination );
+				}
+			);
+		}
 		// A table it points at may not be there (one left out, for example a
 		// table of a cycle), so foreign key checks are off for this statement only, on
 		// this connection only. Rows are always inserted with checks on, so a
@@ -859,15 +889,34 @@ final class PluginTables {
 	 * @param string                     $table    Full table name.
 	 * @param list<array<string, mixed>> $rows     Rows.
 	 * @param array<string, string>      $charsets Text results charsets by column, empty for binary.
+	 * @param ColumnKinds                $kinds    Columns that need care.
 	 * @return int Rows refused because they point at a row the destination does not have.
 	 * @throws \RuntimeException When a row cannot be written.
 	 */
-	private static function insert_all( \wpdb $to, string $table, array $rows, array $charsets ): int {
+	private static function insert_all( \wpdb $to, string $table, array $rows, array $charsets, ColumnKinds $kinds ): int {
 		$refused = 0;
+		$runs    = array();
+		$apart   = null;
 		foreach ( $rows as $row ) {
-			if ( 0 === self::insert( $to, $table, $row, $charsets ) && self::refused_by_key( $to ) ) {
-				++$refused;
+			$exact = $kinds->is_exact( $row );
+			if ( $apart !== $exact ) {
+				$runs[] = array();
+				$apart  = $exact;
 			}
+			$runs[ count( $runs ) - 1 ][] = $row;
+		}
+		foreach ( $runs as $run ) {
+			$kinds->write(
+				$to,
+				$run,
+				static function () use ( $to, $table, $run, $charsets, $kinds, &$refused ): void {
+					foreach ( $run as $row ) {
+						if ( 0 === self::insert( $to, $table, $row, $charsets, $kinds ) && self::refused_by_key( $to ) ) {
+							++$refused;
+						}
+					}
+				}
+			);
 		}
 		return $refused;
 	}
@@ -1041,25 +1090,38 @@ final class PluginTables {
 	 * @param string                $table Full table name.
 	 * @param array<string, mixed>  $row   Row.
 	 * @param array<string, string> $charsets Text results charsets by column, empty for binary.
+	 * @param ColumnKinds           $kinds Columns that need care.
 	 * @return int Rows written: 0 when the row was left out.
 	 * @throws \RuntimeException When a column name is unusable or the insert fails.
 	 */
-	private static function insert( \wpdb $db, string $table, array $row, array $charsets ): int {
+	private static function insert( \wpdb $db, string $table, array $row, array $charsets, ColumnKinds $kinds ): int {
 		$columns = array();
 		$values  = array();
-		$args    = array_merge( array( $table ), array_keys( $row ) );
+		foreach ( array_keys( $row ) as $column ) {
+			if ( $kinds->is_computed( (string) $column ) ) {
+				unset( $row[ $column ] );
+			}
+		}
+		$args = array_merge( array( $table ), array_keys( $row ) );
 		foreach ( $row as $column => $value ) {
 			if ( 1 !== preg_match( self::NAME, (string) $column ) ) {
 				throw new \RuntimeException( sprintf( 'Table %s has a column StageBridge cannot copy.', $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 			}
 			$columns[] = '%i';
-			$values[]  = self::value_placeholder( null === $value ? null : (string) $value, $charsets[ $column ] ?? '', $args );
+			$cell      = null === $value ? null : $kinds->cell( (string) $column, (string) $value, $args );
+			$values[]  = $cell ?? self::value_placeholder( null === $value ? null : (string) $value, $charsets[ $column ] ?? '', $args );
 		}
 		if ( array() === $columns ) {
 			return 0;
 		}
-		$sql     = 'INSERT IGNORE INTO %i (' . implode( ', ', $columns ) . ') VALUES (' . implode( ', ', $values ) . ')';
-		$written = $db->query( $db->prepare( $sql, $args ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Column names and values prepared together.
+		$sql = 'INSERT IGNORE INTO %i (' . implode( ', ', $columns ) . ') VALUES (' . implode( ', ', $values ) . ')';
+		// WordPress writes a failed statement to the server's error log, and this one holds the row's values.
+		$previous = $db->suppress_errors( true );
+		try {
+			$written = $db->query( $db->prepare( $sql, $args ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Column names and values prepared together.
+		} finally {
+			$db->suppress_errors( $previous );
+		}
 		if ( false === $written ) {
 			throw new \RuntimeException( sprintf( 'A row could not be copied into %s.', $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
@@ -1071,24 +1133,26 @@ final class PluginTables {
 	 *
 	 * @param \wpdb  $db Source database.
 	 * @param string $table Full table name.
-	 * @return array{results: array<string, string>, charsets: array<string, string>, collations: array<string, string>}
+	 * @return array{results: array<string, string>, charsets: array<string, string>, collations: array<string, string>, kinds: ColumnKinds}
 	 */
 	private static function column_metadata( \wpdb $db, string $table ): array {
 		$charset = strtolower( (string) $db->get_var( 'SELECT @@character_set_results' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Source connection encoding.
 		$charset = 1 === preg_match( '/^[a-z0-9]+$/', $charset ) && 'binary' !== $charset ? $charset : '';
 		self::check_read( $db, $table );
-		$columns = $db->get_results( $db->prepare( 'SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s', $table ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Source column metadata.
+		$columns = $db->get_results( $db->prepare( 'SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME, COLUMN_TYPE, EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION', $table ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Source column metadata.
 		self::check_read( $db, $table );
 		$out = array(
 			'results'    => array(),
 			'charsets'   => array(),
 			'collations' => array(),
+			'kinds'      => new ColumnKinds(),
 		);
 		foreach ( (array) $columns as $column ) {
-			$name                       = (string) $column['COLUMN_NAME'];
+			$name = (string) $column['COLUMN_NAME'];
+			$out['kinds']->add( $name, (string) $column['COLUMN_TYPE'], (string) $column['EXTRA'] );
 			$out['charsets'][ $name ]   = (string) ( $column['CHARACTER_SET_NAME'] ?? '' );
 			$out['collations'][ $name ] = (string) ( $column['COLLATION_NAME'] ?? '' );
-			$out['results'][ $name ]    = '' === $out['charsets'][ $name ] ? '' : $charset;
+			$out['results'][ $name ]    = '' === $out['charsets'][ $name ] && ColumnKinds::TEXT !== $out['kinds']->kind( $name ) ? '' : $charset;
 		}
 		return $out;
 	}
@@ -1109,13 +1173,19 @@ final class PluginTables {
 	/**
 	 * Interpret result bytes, then compare in the column's charset and collation.
 	 *
+	 * @param ColumnKinds      $kinds Columns that need care.
+	 * @param string           $column Column.
 	 * @param string           $value Bound.
 	 * @param string           $charset Results charset.
 	 * @param string           $collation Column collation.
 	 * @param string           $column_charset Column character set.
 	 * @param list<int|string> $args Arguments.
 	 */
-	private static function bound_placeholder( string $value, string $charset, string $collation, string $column_charset, array &$args ): string {
+	private static function bound_placeholder( ColumnKinds $kinds, string $column, string $value, string $charset, string $collation, string $column_charset, array &$args ): string {
+		$cell = $kinds->cell( $column, $value, $args );
+		if ( null !== $cell ) {
+			return $cell;
+		}
 		if ( '' === $collation || 'binary' === $collation ) {
 			return self::value_placeholder( $value, '', $args );
 		}

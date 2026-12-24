@@ -8,6 +8,7 @@
 namespace StageBridge\Staging\Cloning;
 
 use StageBridge\Files\ContentHash;
+use StageBridge\Files\FileRights;
 use StageBridge\Files\FileStat;
 use StageBridge\Files\Filesystem;
 use StageBridge\Files\PathGuard;
@@ -122,6 +123,11 @@ final class TreeCopier {
 	public const MAX_HASH_CHUNKS = 1024;
 
 	/**
+	 * Most names of private files left out that the cursor keeps for the person. The rest is counted.
+	 */
+	public const MAX_LEFT_OUT = 20;
+
+	/**
 	 * Largest generated text file whose live URLs are rewritten. It is read whole, so this bounds memory.
 	 */
 	public const REWRITE_MAX_BYTES = 2097152;
@@ -228,7 +234,7 @@ final class TreeCopier {
 			}
 			if ( null === $c['dir'] ) {
 				if ( $this->next_dir( $c ) ) {
-					$this->ensure_dir( $this->target_dir( $c ) );
+					$this->ensure_dir( $this->target_dir( $c ), $this->source_dir( $c ), $this->plan->units()[ $c['unit'] ]['source'] );
 				}
 				continue;
 			}
@@ -243,6 +249,7 @@ final class TreeCopier {
 			if ( null !== $entry['reason'] ) {
 				if ( '' !== $entry['reason'] ) {
 					$c['skipped'][ $entry['reason'] ] = ( $c['skipped'][ $entry['reason'] ] ?? 0 ) + 1;
+					$this->name_left_out( $c, $entry );
 				}
 				continue;
 			}
@@ -268,6 +275,23 @@ final class TreeCopier {
 	}
 
 	/**
+	 * Keep the name of a file left out because it holds secrets or a copy of the database.
+	 *
+	 * @param array<string, mixed>                                                       $c     Cursor.
+	 * @param array{name: string, relative: string, stat: FileStat, reason: string|null} $entry Entry.
+	 */
+	private function name_left_out( array &$c, array $entry ): void {
+		$unit = $this->plan->units()[ $c['unit'] ];
+		if ( ! $entry['stat']->is_file() || ! CopyPlan::is_worth_naming( $unit['kind'], $entry['relative'], (string) $entry['reason'] ) ) {
+			return;
+		}
+		++$c['left_out_count'];
+		if ( count( $c['left_out'] ) < self::MAX_LEFT_OUT ) {
+			$c['left_out'][] = '' === $unit['target'] ? $entry['relative'] : $unit['target'] . '/' . $entry['relative'];
+		}
+	}
+
+	/**
 	 * Fill in a missing or empty cursor.
 	 *
 	 * @param array<string, mixed> $cursor Stored cursor.
@@ -276,20 +300,22 @@ final class TreeCopier {
 	private static function start( array $cursor ): array {
 		return array_merge(
 			array(
-				'unit'      => -1,
-				'queue'     => array(),
-				'dir'       => null,
-				'after'     => '',
-				'file'      => null,
-				'files'     => 0,
-				'bytes'     => 0,
-				'skipped'   => array(),
-				'generated' => array(
+				'unit'           => -1,
+				'queue'          => array(),
+				'dir'            => null,
+				'after'          => '',
+				'file'           => null,
+				'files'          => 0,
+				'bytes'          => 0,
+				'skipped'        => array(),
+				'left_out'       => array(),
+				'left_out_count' => 0,
+				'generated'      => array(
 					'files'     => 0,
 					'rewritten' => 0,
 					'too_large' => 0,
 				),
-				'finished'  => false,
+				'finished'       => false,
 			),
 			$cursor
 		);
@@ -457,7 +483,7 @@ final class TreeCopier {
 		$source = $unit['source'] . '/' . $file['source'];
 		$target = $this->plan->target_root() . '/' . $file['path'];
 		$dir    = dirname( $target );
-		$this->ensure_dir( $dir );
+		$this->ensure_dir( $dir, dirname( $source ), $unit['source'] );
 
 		$part   = $dir . '/.sb-' . sha1( $file['path'] ) . '.part';
 		$size   = (int) $file['size'];
@@ -489,6 +515,9 @@ final class TreeCopier {
 
 		$length = min( $this->chunk_bytes, $size - $offset );
 		$bytes  = $length > 0 ? $this->reader->read( $source, $offset, $length ) : '';
+		if ( 0 === $offset ) {
+			$this->start_private( $part );
+		}
 		$this->writer->write_at( $part, $offset, $bytes );
 		$start   = $offset;
 		$offset += strlen( $bytes );
@@ -502,8 +531,9 @@ final class TreeCopier {
 		}
 
 		// Complete, or the live file shrank while it was copied: keep what was read.
+		FileRights::settle_copy( $part, $target, FileRights::with_group( $source ) );
 		$this->writer->replace( $part, $target );
-		$this->writer->settle( $target );
+		FileRights::forget_code( $target );
 		$placed = is_array( $hashes ) ? $this->writer->stat( $target ) : null;
 		if ( is_array( $hashes ) && null !== $placed && $placed->is_file() && $placed->size() === $offset ) {
 			$taken = array(
@@ -570,14 +600,29 @@ final class TreeCopier {
 			++$c['generated']['rewritten'];
 		}
 		unset( $bytes );
+		$this->start_private( $part );
 		$this->writer->write_at( $part, 0, $text );
+		FileRights::settle_copy( $part, $target, FileRights::with_group( $source ) );
 		$this->writer->replace( $part, $target );
-		$this->writer->settle( $target );
+		FileRights::forget_code( $target );
 
 		++$c['generated']['files'];
 		++$c['files'];
 		$c['bytes'] += strlen( $text );
 		$c['file']   = null;
+	}
+
+	/**
+	 * Start an empty partial file others cannot read: it may become the copy of a private file.
+	 *
+	 * @param string $part Partial file.
+	 */
+	private function start_private( string $part ): void {
+		$this->writer->write_at( $part, 0, '' );
+		$now = FileRights::of( $part );
+		if ( null !== $now ) {
+			FileRights::give( $part, FileRights::private_file( $now ) );
+		}
 	}
 
 	/**
@@ -609,10 +654,12 @@ final class TreeCopier {
 	/**
 	 * Create a staging folder, refusing any symlink on the way from the staging root.
 	 *
-	 * @param string $dir Absolute folder inside the staging root.
+	 * @param string $dir  Absolute folder inside the staging root.
+	 * @param string $live Live folder it is the copy of.
+	 * @param string $from Live folder the unit starts in.
 	 * @throws UnsafePath When it is outside the root or reached through a symlink.
 	 */
-	private function ensure_dir( string $dir ): void {
+	private function ensure_dir( string $dir, string $live, string $from ): void {
 		if ( isset( $this->checked[ $dir ] ) ) {
 			return;
 		}
@@ -627,12 +674,21 @@ final class TreeCopier {
 			throw new UnsafePath( 'The folder that holds the staging folder must exist.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 
+		// The live folder each staging folder is the copy of, up to the folder the unit starts in.
+		$copy_of = array();
+		$folder  = $dir;
+		while ( $folder !== $root && ( $live === $from || 0 === strpos( $live, $from . '/' ) ) ) {
+			$copy_of[ $folder ] = $live;
+			$folder             = dirname( $folder );
+			$live               = dirname( $live );
+		}
+
 		$current  = $root;
 		$segments = $dir === $root ? array() : explode( '/', substr( $dir, strlen( $root ) + 1 ) );
 		$this->check_dir( $current );
 		foreach ( $segments as $segment ) {
 			$current .= '/' . $segment;
-			$this->check_dir( $current );
+			$this->check_dir( $current, $copy_of[ $current ] ?? null );
 		}
 
 		$this->checked[ $dir ] = true;
@@ -641,14 +697,20 @@ final class TreeCopier {
 	/**
 	 * Create one folder if missing and refuse anything that is not a plain folder.
 	 *
-	 * @param string $dir Absolute folder.
+	 * @param string      $dir  Absolute folder.
+	 * @param string|null $live Live folder it is the copy of. A new folder is as private as that one.
 	 * @throws UnsafePath When it is a symlink or a file.
 	 */
-	private function check_dir( string $dir ): void {
+	private function check_dir( string $dir, ?string $live = null ): void {
 		$stat = $this->writer->stat( $dir );
 		if ( null === $stat ) {
 			$this->writer->mkdir_p( $dir );
-			$stat = $this->writer->stat( $dir );
+			$stat   = $this->writer->stat( $dir );
+			$rights = null === $live ? null : FileRights::with_group( $live );
+			$now    = FileRights::of( $dir );
+			if ( null !== $rights && null !== $now ) {
+				FileRights::place( $dir, '', ( $now & $rights[0] ) | 0700, $rights[1] );
+			}
 		}
 		if ( null === $stat || $stat->is_link() || ! $stat->is_dir() ) {
 			throw new UnsafePath( 'A folder in the staging site is not a plain folder.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.

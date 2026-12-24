@@ -21,6 +21,7 @@ use StageBridge\Recovery\RecoverySettings;
 use StageBridge\Staging\Configure\SafetyRefresher;
 use StageBridge\Staging\Pair;
 use StageBridge\Staging\StagingService;
+use StageBridge\Storage\ProtectedStorage;
 use StageBridge\WooCommerce\ProductAdapter;
 
 defined( 'ABSPATH' ) || exit;
@@ -106,6 +107,42 @@ final class HomeScreen {
 	}
 
 	/**
+	 * Whether this live site made a staging site, as far as can be told now.
+	 *
+	 * @param Pair $pair Live pair.
+	 */
+	private function made( Pair $pair ): bool {
+		try {
+			return $this->staging->owns( $pair );
+		} catch ( \RuntimeException $e ) {
+			return false;
+		}
+	}
+
+	/**
+	 * Say in one line when the server lets other accounts open a folder that holds backups.
+	 *
+	 * @param Pair[] $pairs Staging sites.
+	 */
+	private function open_storage( array $pairs ): void {
+		$storages = array( ProtectedStorage::folder_in( (string) wp_get_upload_dir()['basedir'] ) );
+		foreach ( $pairs as $pair ) {
+			// The stored folder only: Home also opens when the stored passwords no longer do.
+			$root = (string) ( $pair->security_meta['target']['root'] ?? '' );
+			if ( '' !== $root && $this->made( $pair ) ) {
+				$storages[] = ProtectedStorage::folder_in( $root . '/wp-content/uploads' );
+			}
+		}
+		foreach ( $storages as $storage ) {
+			if ( $storage->is_open() && ! $storage->close() ) {
+				/* translators: %s: folder on the server. */
+				echo '<div class="sb-admin-notice sb-admin-notice-warning"><p>' . esc_html( sprintf( __( 'Other accounts on this server may be able to read your StageBridge backups, because StageBridge could not make this folder private: %s. Ask your host to set its permissions to 700.', 'stagebridge' ), $storage->base() ) ) . '</p></div>';
+				return;
+			}
+		}
+	}
+
+	/**
 	 * Render the state the sites are in.
 	 */
 	public function render(): void {
@@ -119,8 +156,9 @@ final class HomeScreen {
 			echo '<div class="sb-admin-notice sb-admin-notice-' . esc_attr( $refreshed['type'] ) . '"><p>' . esc_html( $refreshed['message'] ) . '</p></div>';
 		}
 
-		$pairs         = $this->live_pairs();
-		$pair          = $this->chosen_pair( $pairs );
+		$pairs = $this->live_pairs();
+		$pair  = $this->chosen_pair( $pairs );
+		$this->open_storage( $pairs );
 		$this->several = count( $pairs ) > 1;
 		if ( null !== $pair && 1 === count( $pairs ) ) {
 			// No other staging site to make a review stale: Home asks the database nothing more for it.
@@ -142,7 +180,23 @@ final class HomeScreen {
 			}
 		}
 
+		// Begun by the site this one was copied from, as far as can be told: it is not continued or cleaned up here.
+		$foreign = null;
+		foreach ( array( $gone, $making, $broken ) as $job ) {
+			$foreign = $foreign ?? ( null !== $job && ! $this->owns( $job ) ? $job : null );
+		}
+
 		echo '<div class="sb-home">';
+		if ( null !== $foreign ) {
+			// With a finished staging site, its own notice below asks.
+			$known = $this->staging->pair_for_job( $foreign );
+			if ( null === $known || Pair::STATUS_ACTIVE !== $known->status ) {
+				Admin::not_own_unfinished_notice( $foreign );
+			}
+			$gone   = $gone === $foreign ? null : $gone;
+			$making = $making === $foreign ? null : $making;
+			$broken = $broken === $foreign ? null : $broken;
+		}
 		if ( null !== $gone ) {
 			$this->removing( $gone );
 		} elseif ( null === $pair && null !== $making ) {
@@ -180,6 +234,19 @@ final class HomeScreen {
 			}
 		}
 		echo '</div>';
+	}
+
+	/**
+	 * Whether this live site began a creation or removal. When that cannot be read, its own step says so.
+	 *
+	 * @param Job $job Provision or removal job.
+	 */
+	private function owns( Job $job ): bool {
+		try {
+			return $this->staging->owns_job( $job );
+		} catch ( \RuntimeException $e ) {
+			return true;
+		}
 	}
 
 	/**
@@ -618,6 +685,11 @@ final class HomeScreen {
 	 * @param string $problem What StagingService::problem_of() found.
 	 */
 	private function unreachable( Pair $pair, string $problem ): void {
+		if ( 'owner' === $problem ) {
+			self::title( __( 'Whose staging site is this?', 'stagebridge' ), __( 'Your live site is not touched.', 'stagebridge' ) );
+			Admin::unreachable_notice( $problem, true, $pair, $this->several );
+			return;
+		}
 		self::title( __( 'StageBridge cannot reach staging.', 'stagebridge' ), __( 'Your live site is not touched.', 'stagebridge' ) );
 		Admin::unreachable_notice( $problem, true, $pair, $this->several );
 		echo '<div class="sb-sites">';
@@ -920,14 +992,14 @@ final class HomeScreen {
 				$settings = $bundled && ! empty( $item['field_labels'] );
 				echo '<li class="sb-item' . ( empty( $item['deferred'] ) ? '' : ' sb-item-later' ) . ( $fielded || $settings ? ' sb-item-fields' : '' ) . '">';
 				if ( $generated ) {
-					echo '<input type="checkbox" class="sb-include" id="' . esc_attr( $id ) . '" data-job="' . esc_attr( (string) $job->id ) . '" data-folder="' . esc_attr( (string) $item['folder'] ) . '"' . ( $removal ? ' data-removal="1"' : '' ) . checked( empty( $item['deferred'] ), true, false ) . '>';
+					echo '<input type="checkbox" class="sb-include" id="' . esc_attr( $id ) . '" data-job="' . esc_attr( (string) $job->id ) . '" data-folder="' . esc_attr( (string) $item['folder'] ) . '"' . ( $removal ? ' data-removal="1"' : '' ) . ( empty( $item['closed'] ) ? '' : ' data-closed="' . esc_attr( implode( ', ', (array) $item['closed'] ) ) . '"' ) . checked( empty( $item['deferred'] ), true, false ) . '>';
 				} elseif ( $bundled ) {
 					// A plugin or theme is one row: all its files are pulled or left together.
 					// Files a plugin changed by itself are ticked apart from its settings and switch.
 					echo '<input type="checkbox" class="sb-include" id="' . esc_attr( $id ) . '" data-job="' . esc_attr( (string) $job->id ) . '" data-package="' . esc_attr( (string) $item['key'] ) . '" data-part="' . esc_attr( $own ? 'files' : ( 'activation' === ( $item['part'] ?? '' ) ? 'activation' : 'main' ) ) . '"' . ( $removal ? ' data-removal="1"' : '' ) . checked( empty( $item['deferred'] ), true, false ) . '>';
 				} elseif ( '' === (string) $item['package'] ) {
 					// An overlay listed with its page, post or product counts on that row: admin.js counts nothing for its tick.
-					echo '<input type="checkbox" class="sb-include" id="' . esc_attr( $id ) . '" data-job="' . esc_attr( (string) $job->id ) . '" data-uuid="' . esc_attr( (string) $item['uuid'] ) . '"' . ( $removal ? ' data-removal="1"' : '' ) . ( isset( $folded[ (string) $item['uuid'] ] ) ? ' data-with-owner="1"' : '' ) . checked( empty( $item['deferred'] ), true, false ) . disabled( ! empty( $item['owner_held'] ) || ! empty( $item['removal_held'] ), true, false ) . '>';
+					echo '<input type="checkbox" class="sb-include" id="' . esc_attr( $id ) . '" data-job="' . esc_attr( (string) $job->id ) . '" data-uuid="' . esc_attr( (string) $item['uuid'] ) . '"' . ( $removal ? ' data-removal="1"' : '' ) . ( isset( $folded[ (string) $item['uuid'] ] ) ? ' data-with-owner="1"' : '' ) . ( empty( $item['closed'] ) ? '' : ' data-closed="' . esc_attr( implode( ', ', (array) $item['closed'] ) ) . '"' ) . checked( empty( $item['deferred'] ), true, false ) . disabled( ! empty( $item['owner_held'] ) || ! empty( $item['removal_held'] ), true, false ) . '>';
 				} else {
 					echo '<span class="sb-include-none" aria-hidden="true"></span>';
 				}
@@ -942,9 +1014,15 @@ final class HomeScreen {
 				if ( 'plugin_setting' === $item['type'] ) {
 					echo ' <span class="sb-muted sb-small">' . esc_html( (string) $item['key'] ) . '</span>';
 				}
+				self::target_note( $item, $push );
 				if ( ! empty( $item['restore_note'] ) ) {
 					// A removal a full restore caused starts unticked (DeploymentService::defer_restore_removals()).
 					echo ' <span class="sb-muted sb-small sb-restore-note">' . esc_html( (string) $item['restore_note'] ) . '</span>';
+				}
+				if ( ! empty( $item['closed'] ) ) {
+					// The rules that close a folder are never copied (ClosedFolders).
+					/* translators: %s: names of folders, such as uploads/private. */
+					echo ' <span class="sb-item-warning sb-small sb-closed-folder">' . esc_html( sprintf( __( 'Closed to visitors on staging: %s. Live has no such rule yet, so anyone who knows the address of a file could open it there.', 'stagebridge' ), implode( ', ', (array) $item['closed'] ) ) ) . '</span>';
 				}
 				if ( ! empty( $item['failure'] ) ) {
 					// Why it failed, in words for people (DeploymentService::failure_note()), never the stored error text.
@@ -1148,7 +1226,7 @@ final class HomeScreen {
 		// admin.js fills these: a choice still saving, or one that could not be saved and keeps the button off.
 		echo '<p class="stagebridge-error sb-small" id="sb-drawer-error" role="alert" hidden></p>';
 		echo '<p class="sb-muted sb-small sb-center" id="sb-drawer-saving" role="status" hidden>' . esc_html__( 'Saving your choices…', 'stagebridge' ) . '</p>';
-		echo '<button type="button" class="sb-btn sb-btn-primary sb-btn-large sb-btn-block" data-stagebridge-approve="' . esc_attr( (string) $job->id ) . '" data-direction="' . esc_attr( $push ? 'pull' : 'push' ) . '" data-count="' . esc_attr( (string) $included ) . '" data-choices="' . esc_attr( (string) $choices ) . '" data-left="' . esc_attr( (string) $deferred ) . '" data-removals="' . esc_attr( (string) $removals ) . '" data-selection="' . esc_attr( (string) DeploymentService::selection( $job ) ) . '"' . disabled( $included < 1 && $choices < 1 && $deferred < 1, true, false ) . '>' . esc_html( $label ) . '</button>';
+		echo '<button type="button" class="sb-btn sb-btn-primary sb-btn-large sb-btn-block" data-stagebridge-approve="' . esc_attr( (string) $job->id ) . '" data-direction="' . esc_attr( $push ? 'pull' : 'push' ) . '" data-count="' . esc_attr( (string) $included ) . '" data-choices="' . esc_attr( (string) $choices ) . '" data-left="' . esc_attr( (string) $deferred ) . '" data-removals="' . esc_attr( (string) $removals ) . '" data-selection="' . esc_attr( (string) DeploymentService::selection( $job ) ) . '"' . ( empty( $review['closed'] ) ? '' : ' data-closed="' . esc_attr( implode( ', ', (array) $review['closed'] ) ) . '"' ) . disabled( $included < 1 && $choices < 1 && $deferred < 1, true, false ) . '>' . esc_html( $label ) . '</button>';
 		$days = RecoverySettings::load()->checkpoint_days();
 		/* translators: %d: number of days. */
 		echo '<p class="sb-muted sb-small sb-center">' . esc_html( sprintf( _n( 'A safety copy is saved first. You can undo this for %d day.', 'A safety copy is saved first. You can undo this for %d days.', $days, 'stagebridge' ), $days ) ) . '</p>';
@@ -1323,6 +1401,7 @@ final class HomeScreen {
 			self::setting_fields( (array) $item['field_labels'] );
 		}
 		echo '<p class="sb-small">' . esc_html( self::parent_conflict_text( $item, $push ) ?? self::conflict_text( (string) $item['conflict_type'], $push ) ) . '</p>';
+		self::target_note( $item, $push );
 		$which = $bundled ? self::conflict_versions( $item, $push ) : '';
 		if ( '' !== $which ) {
 			echo '<p class="sb-small sb-muted">' . esc_html( $which ) . '</p>';
@@ -1633,7 +1712,7 @@ final class HomeScreen {
 			echo $folded ? '<details class="sb-fyi sb-result-' . esc_attr( $outcome ) . '"><summary>' . esc_html( $heading ) . '</summary>' : '<div class="sb-result-' . esc_attr( $outcome ) . '"><h3>' . esc_html( $heading ) . '</h3>';
 			echo '<ul class="sb-items">';
 			foreach ( $lists[ $outcome ]['rows'] as $row ) {
-				self::result_row( $row );
+				self::result_row( $row, $push );
 			}
 			$more = $count - count( $lists[ $outcome ]['rows'] );
 			if ( $more > 0 ) {
@@ -1647,11 +1726,25 @@ final class HomeScreen {
 	}
 
 	/**
+	 * Why a row would be left as the destination has it, hidden while what it points at comes along (admin.js follows the ticks).
+	 *
+	 * @param array<string, mixed> $item Review row.
+	 * @param bool                 $push Whether live is written to.
+	 */
+	private static function target_note( array $item, bool $push ): void {
+		$text = TargetNotes::text( (string) ( $item['target_state'] ?? '' ), (string) ( $item['target_name'] ?? '' ), $push );
+		if ( '' !== $text ) {
+			echo ' <span class="sb-item-warning sb-small" id="sb-target-' . esc_attr( (string) $item['uuid'] ) . '"' . ( empty( $item['target_waits'] ) ? ' hidden' : '' ) . '>' . esc_html( $text ) . '</span>';
+		}
+	}
+
+	/**
 	 * One item of the result list, with why it failed or was left when that is known.
 	 *
-	 * @param array<string, string> $row Row of ResultRows::lists().
+	 * @param array<string, string> $row  Row of ResultRows::lists().
+	 * @param bool                  $push Whether live was written to.
 	 */
-	private static function result_row( array $row ): void {
+	private static function result_row( array $row, bool $push ): void {
 		$switches = array(
 			'on'    => __( 'switch on', 'stagebridge' ),
 			'off'   => __( 'switch off', 'stagebridge' ),
@@ -1665,11 +1758,15 @@ final class HomeScreen {
 		if ( '' !== $row['error'] ) {
 			// In words for people, never the stored error text.
 			echo ' <span class="sb-item-warning sb-small sb-item-failure">' . esc_html( DeploymentService::failure_note( $row['error'] ) ) . '</span>';
+		} elseif ( '' !== ( $row['target'] ?? '' ) ) {
+			echo ' <span class="sb-item-warning sb-small">' . esc_html( TargetNotes::text( $row['target'], $row['names'] ?? '', $push ) ) . '</span>';
 		} elseif ( '' !== $row['late'] ) {
 			$text = 'part' === $row['late']
 				? __( 'Something changed after the check, so only a part of this was copied. Check again to see the rest.', 'stagebridge' )
 				: __( 'Something changed after the check, so this was left as it was. Check again to see it.', 'stagebridge' );
 			echo ' <span class="sb-muted sb-small">' . esc_html( $text ) . '</span>';
+		} elseif ( '' !== ( $row['kept'] ?? '' ) ) {
+			echo ' <span class="sb-item-warning sb-small">' . esc_html( TargetNotes::kept( $row['kept'], $push ) ) . '</span>';
 		}
 		echo '</span><span class="sb-item-kind">' . esc_html( 'generated' === $row['type'] ? __( 'Plugin files', 'stagebridge' ) : self::kind( $row ) ) . '</span></li>';
 	}

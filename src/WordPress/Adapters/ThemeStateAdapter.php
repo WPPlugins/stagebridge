@@ -24,7 +24,7 @@ defined( 'ABSPATH' ) || exit;
  * WordPress switches the theme. On a staging site reached through a scope,
  * only the theme options are written.
  */
-final class ThemeStateAdapter implements RestoredLast, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
+final class ThemeStateAdapter implements RestoredLast, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\NamesFilesInUse, \StageBridge\WordPress\ReadsStoredSettings {
 
 	public const TYPE = 'theme_state';
 
@@ -143,6 +143,17 @@ final class ThemeStateAdapter implements RestoredLast, \StageBridge\Kernel\Contr
 	}
 
 	/**
+	 * The two options that name the active theme (ReadsStoredSettings).
+	 *
+	 * @param string|null $local_key Local key.
+	 * @return list<string>
+	 */
+	public function setting_names( ?string $local_key ): array {
+		unset( $local_key );
+		return array( 'template', 'stylesheet' );
+	}
+
+	/**
 	 * The active theme, when an installed one is active here: the review saw none (D2).
 	 *
 	 * @param array<string, mixed> $payload Payload.
@@ -206,6 +217,23 @@ final class ThemeStateAdapter implements RestoredLast, \StageBridge\Kernel\Contr
 	 */
 	public function remove( string $local_key, string $operation_id ): void {
 		throw new \RuntimeException( 'A site always keeps an active theme. Choose another theme on the Themes screen.' );
+	}
+
+	/**
+	 * The stylesheets of the active theme and its parent, as WordPress stores their names.
+	 *
+	 * @return array<string, string>|null
+	 */
+	public function files_in_use(): ?array {
+		$out = array();
+		foreach ( array( 'stylesheet', 'template' ) as $part ) {
+			$name = \StageBridge\WordPress\StoredOption::get( $part, '' );
+			if ( ! is_string( $name ) || '' === trim( $name, '/' ) ) {
+				return null;
+			}
+			$out[ $part ] = 'themes/' . trim( $name, '/' ) . '/style.css';
+		}
+		return $out;
 	}
 
 	/**

@@ -7,6 +7,8 @@
 
 namespace StageBridge\Admin;
 
+use StageBridge\Staging\Preflight\SystemHost;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -89,10 +91,23 @@ final class StagingForm {
 		echo '</fieldset>';
 
 		self::field( 'email_redirect', __( 'Email address', 'stagebridge' ), 'email', '', '', 'outbox_to' );
-		self::field( 'http_auth_user', __( 'Password protection user', 'stagebridge' ), 'text', '', __( 'Optional. Visitors need this user and password to see staging.', 'stagebridge' ), 'gate_ident' );
+		self::field( 'http_auth_user', __( 'Password protection user', 'stagebridge' ), 'text', '', self::password_help( ( new SystemHost() )->server_software() ), 'gate_ident' );
 		self::field( 'http_auth_password', __( 'Password protection password', 'stagebridge' ), 'password', '', '', 'gate_secret' );
 
 		echo '</form></details>';
+	}
+
+	/**
+	 * What the password of a staging site covers, and what it does not.
+	 *
+	 * @param string $server Web server software, such as "Apache" or "nginx/1.25".
+	 */
+	public static function password_help( string $server ): string {
+		$text = __( 'Optional. Visitors need this user and password to see the pages of staging. It covers pages only, not files: anyone who knows the address of a picture, document or other file on staging can open it without the password.', 'stagebridge' );
+		if ( '' !== $server && 1 !== preg_match( '/apache|litespeed/i', $server ) ) {
+			$text .= ' ' . __( 'This web server ignores .htaccess files, so this is also true for folders that a plugin closes with one, such as the files of paid downloads or of forms.', 'stagebridge' );
+		}
+		return $text;
 	}
 
 	/**

@@ -7,6 +7,7 @@
 
 namespace StageBridge\Staging;
 
+use StageBridge\Files\FileRights;
 use StageBridge\Files\Filesystem;
 use StageBridge\Files\UnsafePath;
 use StageBridge\Staging\Configure\StagingGuard;
@@ -42,6 +43,13 @@ final class StagingFolder {
 	private $root;
 
 	/**
+	 * Absolute live root.
+	 *
+	 * @var string
+	 */
+	private $live_root;
+
+	/**
 	 * Filesystem.
 	 *
 	 * @var Filesystem
@@ -65,7 +73,8 @@ final class StagingFolder {
 			throw new UnsafePath( function_exists( '__' ) ? __( 'The staging folder must not be a symlink.', 'stagebridge' ) : 'The staging folder must not be a symlink.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
 
-		$live_root = self::normalize( $live->root() );
+		$live_root       = self::normalize( $live->root() );
+		$this->live_root = $live_root;
 		if ( self::within( $live_root, $this->root ) ) {
 			throw new UnsafePath( function_exists( '__' ) ? __( 'The staging folder must not be the live folder or contain it.', 'stagebridge' ) : 'The staging folder must not be the live folder or contain it.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
@@ -107,7 +116,7 @@ final class StagingFolder {
 	}
 
 	/**
-	 * Create the folder when missing. Its parent must exist.
+	 * Create the folder when missing, open to nobody a shut live folder keeps out. Its parent must exist.
 	 *
 	 * @return bool True when StageBridge created it, false when it already existed.
 	 * @throws UnsafePath When the path is not a folder or its parent is missing.
@@ -125,6 +134,13 @@ final class StagingFolder {
 			throw new UnsafePath( function_exists( '__' ) ? __( 'The folder that holds the staging folder must exist.', 'stagebridge' ) : 'The folder that holds the staging folder must exist.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
 		$this->fs->mkdir_p( $this->root );
+		$made = FileRights::with_group( $this->root );
+		if ( null !== $made ) {
+			$rights = FileRights::outside( $made, $this->live_root, $this->root );
+			if ( $rights[0] !== $made[0] ) {
+				FileRights::place( $this->root, '', $rights[0], $rights[1] );
+			}
+		}
 		return true;
 	}
 
@@ -274,6 +290,11 @@ final class StagingFolder {
 		if ( ! $this->empty_tree( $this->root, $budget ) ) {
 			return false;
 		}
+		$last = $this->marker();
+		if ( ! $budget->held() || null === $last || $last['pair_uuid'] !== $pair_uuid ) {
+			// Another request ended the removal meanwhile. What is in the folder now is not this site's.
+			return false;
+		}
 
 		foreach ( StagingGuard::FILES as $name ) {
 			$this->fs->delete( $this->root . '/' . $name );
@@ -318,6 +339,8 @@ final class StagingFolder {
 					return false;
 				}
 				$this->fs->remove_empty_dir( $path );
+			} elseif ( ! $budget->held() ) {
+				return false;
 			} else {
 				$this->fs->delete( $path );
 			}

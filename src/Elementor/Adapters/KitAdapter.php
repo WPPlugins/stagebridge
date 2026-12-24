@@ -14,6 +14,7 @@ use StageBridge\Kernel\Contracts\PluginAdapter;
 use StageBridge\Kernel\Uuid;
 use StageBridge\WordPress\Adapters\PostRecords;
 use StageBridge\WordPress\LocalSite;
+use StageBridge\WordPress\ReadsStoredSettings;
 use StageBridge\WordPress\Unresolved;
 
 defined( 'ABSPATH' ) || exit;
@@ -34,7 +35,7 @@ defined( 'ABSPATH' ) || exit;
  * A kit change affects the CSS of every page, so regeneration clears all of
  * Elementor's generated CSS.
  */
-final class KitAdapter extends PostRecords implements PluginAdapter, \StageBridge\Kernel\Contracts\LegacyPayload {
+final class KitAdapter extends PostRecords implements PluginAdapter, \StageBridge\Kernel\Contracts\LegacyPayload, ReadsStoredSettings {
 
 	public const TYPE = 'elementor_kit';
 
@@ -94,6 +95,17 @@ final class KitAdapter extends PostRecords implements PluginAdapter, \StageBridg
 	 */
 	public function get_type(): string {
 		return self::TYPE;
+	}
+
+	/**
+	 * Which kit is in use decides whether a post is the kit at all.
+	 *
+	 * @param string|null $local_key Kit ID.
+	 * @return list<string>
+	 */
+	public function setting_names( ?string $local_key ): array {
+		unset( $local_key );
+		return array( Elementor::KIT_OPTION );
 	}
 
 	/**

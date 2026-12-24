@@ -867,6 +867,9 @@ final class HistoryScreen {
 				$text = sprintf( _n( 'Undo finished: %s item put back.', 'Undo finished: %s items put back.', $back, 'stagebridge' ), number_format_i18n( $back ) );
 			}
 			echo '<div class="notice notice-' . ( 0 === $left ? 'success' : 'warning' ) . ' inline" role="status"><p>' . esc_html( $text ) . '</p></div>';
+			foreach ( (array) ( $job->metrics['warnings'] ?? array() ) as $warning ) {
+				echo '<div class="notice notice-warning inline"><p>' . esc_html( (string) $warning ) . '</p></div>';
+			}
 		}
 		// The list of what an undo is doing is replaced by its progress while it runs.
 		$running = in_array( $job->status, array( JobStatus::READY, JobStatus::RUNNING ), true );
@@ -1066,6 +1069,10 @@ final class HistoryScreen {
 		$this->open_jobs( (array) $overview['open'], true );
 		$points = (array) $overview['restore_points'];
 		$names  = RecoveryService::parts();
+		$shared = $this->recovery->shared_storage_note();
+		if ( null !== $shared ) {
+			echo '<div class="notice notice-info inline"><p>' . esc_html( $shared ) . '</p></div>';
+		}
 		if ( '' !== (string) ( $overview['storage_reset'] ?? '' ) ) {
 			echo '<div class="notice notice-' . ( empty( $overview['storage_retry'] ) ? 'info' : 'warning' ) . ' inline"><p>' . esc_html( (string) $overview['storage_reset'] ) . '</p>';
 			if ( ! empty( $overview['storage_retry'] ) ) {
@@ -1122,6 +1129,27 @@ final class HistoryScreen {
 				echo '<span class="sb-muted sb-small sb-point-size">' . esc_html( $size ) . '</span><span class="sb-muted sb-small">' . esc_html( Admin::date( (int) $point['created_at'] ) ) . '</span></div>';
 				/* translators: 1: parts of the site, 2: WordPress version, 3: PHP version. */
 				echo '<p class="sb-muted sb-small">' . esc_html( sprintf( __( '%1$s. WordPress %2$s, PHP %3$s.', 'stagebridge' ), implode( ', ', $parts ), (string) ( $versions['wordpress'] ?? '' ), (string) ( $versions['php'] ?? '' ) ) ) . '</p>';
+				$question = '';
+				$until    = Admin::date( (int) ( $point['until'] ?? 0 ) );
+				if ( 'oldest' === ( $point['way_back'] ?? '' ) ) {
+					$why = '' === $until
+						? __( 'A restore stopped part way. This is the oldest backup left from before a try, so it is kept until a restore has finished or you delete it.', 'stagebridge' )
+						/* translators: %s: date and time. */
+						: sprintf( __( 'A restore stopped part way before a later one finished. This is the oldest backup left from before a try, so it is kept until %s in case you want to go back.', 'stagebridge' ), $until );
+					echo '<p class="sb-small">' . esc_html( $why ) . '</p>';
+					/* translators: %s: name of the backup. */
+					$question = sprintf( __( 'Delete the backup %s? A restore stopped part way, and this is the oldest backup left from before a try. This cannot be undone.', 'stagebridge' ), $name );
+				} elseif ( 'later' === ( $point['way_back'] ?? '' ) ) {
+					$why = '' === $until
+						? __( 'Made before a later try of a restore that stopped. It holds what was changed on the site since, and may hold a half restored site. It is kept until a restore has finished or you delete it.', 'stagebridge' )
+						/* translators: %s: date and time. */
+						: sprintf( __( 'Made before a later try of a restore that stopped. It holds what was changed on the site since, and may hold a half restored site. A later restore has finished, so it is kept until %s.', 'stagebridge' ), $until );
+					echo '<p class="sb-small">' . esc_html( $why ) . '</p>';
+					/* translators: %s: name of the backup. */
+					$question = sprintf( __( 'Delete the backup %s? It was made before a later try of a restore that stopped, and may be the only backup of what was changed on the site since. This cannot be undone.', 'stagebridge' ), $name );
+				} elseif ( ! empty( $point['tried'] ) ) {
+					echo '<p class="sb-small">' . esc_html__( 'A restore of this backup stopped part way. It is kept so you can try again, until a restore has finished or you delete it.', 'stagebridge' ) . '</p>';
+				}
 				echo wp_kses( '<details class="sb-point-actions"><summary>' . esc_html__( 'Restore, download or delete', 'stagebridge' ) . Admin::context( $name ) . '</summary>', Markup::allowed() );
 				echo '<fieldset class="stagebridge-restore-parts" data-point="' . esc_attr( (string) $point['id'] ) . '">';
 				/* translators: %s: backup label or date. */
@@ -1136,7 +1164,7 @@ final class HistoryScreen {
 				} else {
 					echo '<p class="sb-muted">' . esc_html( (string) ( $point['unavailable_reason'] ?? '' ) ) . '</p>';
 				}
-				echo wp_kses( '<button type="button" class="sb-btn sb-btn-danger-quiet" data-stagebridge-delete-point="' . esc_attr( (string) $point['id'] ) . '" data-name="' . esc_attr( $name ) . '">' . esc_html__( 'Delete', 'stagebridge' ) . Admin::context( $name ) . '</button>', Markup::allowed() );
+				echo wp_kses( '<button type="button" class="sb-btn sb-btn-danger-quiet" data-stagebridge-delete-point="' . esc_attr( (string) $point['id'] ) . '" data-name="' . esc_attr( $name ) . '" data-question="' . esc_attr( $question ) . '">' . esc_html__( 'Delete', 'stagebridge' ) . Admin::context( $name ) . '</button>', Markup::allowed() );
 				echo '</div></details></li>';
 			}
 			echo '</ul>';
@@ -1250,6 +1278,9 @@ final class HistoryScreen {
 	 * @param array<string, mixed> $item Item.
 	 */
 	private static function failed_status( array $item ): string {
+		if ( Rollback::ERROR_INCOMPLETE === $item['error'] && '' !== ( $item['message'] ?? '' ) ) {
+			return (string) $item['message'];
+		}
 		switch ( (string) $item['error'] ) {
 			case 'verification_failed':
 				return __( 'Failed: it was put back but did not read back the same, for example because another plugin changed it while it was saved.', 'stagebridge' );

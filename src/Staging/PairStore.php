@@ -215,6 +215,22 @@ final class PairStore {
 	}
 
 	/**
+	 * Change only the security metadata of a pair row, when it is still what the pair was read with.
+	 *
+	 * @param Pair                 $pair Pair as it was read.
+	 * @param array<string, mixed> $meta New metadata.
+	 * @return bool False when the row changed or went away meanwhile.
+	 */
+	public function save_meta( Pair $pair, array $meta ): bool {
+		$wpdb   = $this->wpdb;
+		$stored = $wpdb->get_var( $wpdb->prepare( 'SELECT security_meta FROM %i WHERE id = %d', $this->table, $pair->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table, live state.
+		if ( ! is_string( $stored ) || self::decode( $stored ) !== $pair->security_meta ) {
+			return false;
+		}
+		return 1 === $wpdb->query( $wpdb->prepare( 'UPDATE %i SET security_meta = %s WHERE id = %d AND security_meta = %s', $this->table, (string) wp_json_encode( $meta ), $pair->id, $stored ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
+	}
+
+	/**
 	 * Delete a pair row.
 	 *
 	 * @param int $id Row ID.

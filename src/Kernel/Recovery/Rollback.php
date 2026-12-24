@@ -23,8 +23,10 @@ use StageBridge\Kernel\Contracts\RestoredLast;
 use StageBridge\Kernel\Contracts\RestoresRecoveryMaterial;
 use StageBridge\Kernel\Contracts\RestoresSelectedFields;
 use StageBridge\Kernel\Executor;
+use StageBridge\Kernel\FailedReads;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\IncompleteWork;
+use StageBridge\Kernel\IdSpaces;
 use StageBridge\Kernel\KeptLinks;
 use StageBridge\Kernel\KeptRemoved;
 use StageBridge\Kernel\LinkOnlyChange;
@@ -43,6 +45,8 @@ use StageBridge\Kernel\Resources\BaselineEntry;
 use StageBridge\Kernel\SyncContext;
 use StageBridge\Kernel\Uuid;
 use StageBridge\WordPress\OlderForm;
+use StageBridge\WordPress\PostCaches;
+use StageBridge\WordPress\SharedAddress;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -121,6 +125,16 @@ final class Rollback {
 	private const UNDONE_REFRESHED = 'undone_refreshed';
 
 	/**
+	 * Set on an item whose resource was deleted for good and made again, and on the job while one is not looked at yet.
+	 */
+	private const MADE_AGAIN = 'made_again';
+
+	/**
+	 * Item error: the record is back, something it needs is gone (MissesAfterUndo).
+	 */
+	public const ERROR_INCOMPLETE = 'restored_incomplete';
+
+	/**
 	 * Job metric: where planning stopped (Rollback::cursor()). Gone once the undo waits for review.
 	 */
 	private const PLAN_CURSOR = 'plan_cursor';
@@ -134,6 +148,9 @@ final class Rollback {
 	 * Largest choice for one pass that planning reads by its resources only, instead of every deployment item.
 	 */
 	private const PLAN_FILTER = 500;
+
+	/** Export field with the UUID of the row a resource is kept on, where it is no overlay (Elementor's DocumentAdapter). */
+	private const ROW_FIELD = 'post';
 
 	/**
 	 * Job store.
@@ -183,6 +200,13 @@ final class Rollback {
 	 * @var array{job: int, uuids: array<string, true>}|null
 	 */
 	private $kept = null;
+
+	/**
+	 * New themes and plugins the site uses by now (KeptInUse), read once a request while an undo is planned.
+	 *
+	 * @var array{job: int, packages: array<string, true>}|null
+	 */
+	private $used = null;
 
 	/**
 	 * Constructor.
@@ -235,7 +259,8 @@ final class Rollback {
 	 */
 	public function plan( SyncContext $context, Job $deployment, array $uuids, string $operation_id, ?Budget $budget = null ): Job {
 		// The request's clock starts here, before anything is read: a planning request is held to its budget as a whole.
-		$started = microtime( true );
+		$started    = microtime( true );
+		$this->used = null;
 		$this->requirements->forget();
 		if ( ! Uuid::is_valid( $operation_id ) ) {
 			throw new \InvalidArgumentException( 'Operation IDs must be UUIDs.' );
@@ -260,7 +285,8 @@ final class Rollback {
 			$job           = new Job( $operation_id, $deployment->pair_id, $deployment->direction, $this->now() );
 			$job->job_type = self::JOB_TYPE;
 			$job->phase    = 'plan';
-			$choice        = $this->chosen( $context, $deployment, $uuids );
+			$brought       = array( 'packages' => array() );
+			$choice        = $this->chosen( $context, $deployment, $uuids, $brought );
 			$job->scope    = array(
 				'deployment' => $deployment->id,
 				'uuids'      => array_keys( $choice ),
@@ -270,14 +296,18 @@ final class Rollback {
 				// What stays with a product that stays (KeptByUndo), worked out before anything is removed.
 				'kept'       => array_keys( array_intersect_key( KeptByUndo::of( $this->jobs, $context, $deployment ), $choice ) ),
 			);
-			$job           = $this->jobs->create( $job );
+			if ( array() !== $brought['packages'] ) {
+				// New themes and plugins, with their settings: whether the site uses one is asked when its files are planned.
+				$job->scope[ KeptInUse::SCOPE ] = $brought;
+			}
+			$job = $this->jobs->create( $job );
 		}
 		// The scope holds the whole choice already: every later request reads it, not the deployment's items.
 		$chosen = self::passes( $job );
 		$total  = count( $chosen );
 
 		// Restores in deployment order, overlays after their owners, those that depend on others last,
-		// then removals of created resources in reverse order, and what describes others at the very end:
+		// then removals of created resources and what goes back to the trash in reverse order, and what describes others at the very end:
 		// five passes over the deployment's items.
 		// The cursor keeps the pass, the last deployment item handled and the last order number given, so
 		// a later request reads on from there instead of reading every item again.
@@ -384,10 +414,12 @@ final class Rollback {
 	 * @param SyncContext $context    Sites of the deployment, in its direction.
 	 * @param Job         $deployment Deployment.
 	 * @param string[]    $uuids      Resources the person chose.
+	 * @param array       $brought    Set to the new themes and plugins among them and the settings that came with those (KeptInUse).
+	 * @phpstan-param array{packages: array<string, list<string>>, settings?: array<string, string>} $brought
 	 * @return array<string, int> Planning pass by resource, in the order of the deployment.
 	 * @throws \InvalidArgumentException When nothing or something not in the checkpoint was chosen.
 	 */
-	private function chosen( SyncContext $context, Job $deployment, array $uuids ): array {
+	private function chosen( SyncContext $context, Job $deployment, array $uuids, array &$brought ): array {
 		$chosen   = array_fill_keys( array_map( 'strval', $uuids ), true );
 		$adapters = $context->destination()->adapters();
 		$files    = $adapters->get( 'file' );
@@ -395,6 +427,9 @@ final class Rollback {
 		$packages = array();
 		$in       = array();
 		$owners   = array();
+		$removed  = array();
+		$changed  = array();
+		$settings = array();
 		foreach ( $this->deployment_items( $deployment ) as $item ) {
 			$entry = CheckpointEntry::of( $item );
 			if ( null === $entry ) {
@@ -404,6 +439,9 @@ final class Rollback {
 			$order[ $uuid ] = self::pass_of( $entry, $adapters );
 			if ( null !== $entry->follows_owner() ) {
 				$owners[ $uuid ] = $entry->follows_owner();
+			}
+			if ( self::REMOVE === $entry->action() && '' !== KeptInUse::setting_package( $item ) ) {
+				$settings[ $uuid ] = KeptInUse::setting_package( $item );
 			}
 			if ( ! $files instanceof \StageBridge\Files\FileAdapter || 'file' !== $entry->type() || self::REOPEN === $entry->action() ) {
 				continue;
@@ -417,6 +455,11 @@ final class Rollback {
 			if ( in_array( \StageBridge\Files\Packages::kind( $package ), array( 'plugin', 'theme' ), true ) ) {
 				// Undo puts back a whole plugin or theme or none of it.
 				$in[ $package ][] = $uuid;
+				if ( self::REMOVE === $entry->action() ) {
+					$removed[ $package ][] = $path;
+				} else {
+					$changed[ $package ] = true;
+				}
 				if ( isset( $chosen[ $uuid ] ) ) {
 					$packages[ $package ] = true;
 				}
@@ -443,6 +486,11 @@ final class Rollback {
 		if ( array() === $out || count( $out ) !== count( $chosen ) ) {
 			throw new \InvalidArgumentException( 'Choose resources from the checkpoint of this deployment.' );
 		}
+		$new     = KeptInUse::brought( array_intersect_key( $removed, $packages ), $changed );
+		$brought = array(
+			'packages' => $new,
+			'settings' => array_intersect_key( array_intersect( $settings, array_keys( $new ) ), $out ),
+		);
 		return $out;
 	}
 
@@ -461,6 +509,39 @@ final class Rollback {
 			);
 		}
 		return isset( $this->kept['uuids'][ $uuid ] );
+	}
+
+	/**
+	 * The new theme or plugin a file or setting the deployment created belongs to, when the site uses it by now
+	 * and this undo does not switch it back. Asked once a request: what a longer comparison finds different is
+	 * settled for the whole package before its files are removed (PackageChanges).
+	 *
+	 * @param Job             $job     Undo job.
+	 * @param CheckpointEntry $entry   Entry the undo would remove.
+	 * @param string          $key     Local key.
+	 * @param SyncContext     $context Context.
+	 * @return string Package, empty when none.
+	 */
+	private function in_use( Job $job, CheckpointEntry $entry, string $key, SyncContext $context ): string {
+		$brought = (array) ( $job->scope[ KeptInUse::SCOPE ] ?? array() );
+		if ( empty( $brought['packages'] ) ) {
+			return '';
+		}
+		$package = (string) ( $brought['settings'][ $entry->uuid() ] ?? '' );
+		$files   = $context->destination()->adapters()->get( 'file' );
+		if ( 'file' === $entry->type() && $files instanceof \StageBridge\Files\FileAdapter ) {
+			$package = \StageBridge\Files\Packages::of( (string) $files->path_of( $key ) );
+		}
+		if ( ! isset( $brought['packages'][ $package ] ) ) {
+			return '';
+		}
+		if ( null === $this->used || $this->used['job'] !== $job->id ) {
+			$this->used = array(
+				'job'      => $job->id,
+				'packages' => KeptInUse::used( (array) $brought['packages'], $context, $this->jobs, $this->recovery, $job ),
+			);
+		}
+		return isset( $this->used['packages'][ $package ] ) ? $package : '';
 	}
 
 	/**
@@ -594,14 +675,18 @@ final class Rollback {
 	}
 
 	/**
-	 * Which planning pass an entry belongs to: 0 restores, 1 overlays after their owners, 2 resources that
-	 * depend on others, 3 removals of created resources, 4 what describes others (DescribesOthers).
+	 * Which planning pass an entry belongs to: 0 restores, 1 overlays and other data of a row after
+	 * their owners, 2 resources that depend on others, 3 removals of created resources and what goes back to the
+	 * trash, 4 what describes others
+	 * (DescribesOthers).
 	 *
 	 * @param CheckpointEntry                               $entry    Entry.
 	 * @param \StageBridge\Kernel\Resources\AdapterRegistry $adapters Destination adapters.
 	 */
 	private static function pass_of( CheckpointEntry $entry, \StageBridge\Kernel\Resources\AdapterRegistry $adapters ): int {
-		if ( self::REMOVE === $entry->action() ) {
+		if ( self::REMOVE === $entry->action() || $entry->removed() ) {
+			// What goes back to the trash leaves the site too: WordPress clears a homepage setting with the page it names,
+			// so everything that names it goes back first.
 			return 3;
 		}
 		$adapter = $adapters->get( $entry->type() );
@@ -613,6 +698,10 @@ final class Rollback {
 			return 2;
 		}
 		if ( null !== $entry->follows_owner() || $adapter instanceof \StageBridge\Kernel\Contracts\OverlayAdapter ) {
+			return 1;
+		}
+		if ( null !== IdSpaces::space( $entry->type() ) && ! IdSpaces::owns_rows( $entry->type() ) ) {
+			// Data on another type's row, such as the Elementor design of a page: the row comes back first.
 			return 1;
 		}
 		return 0;
@@ -868,7 +957,8 @@ final class Rollback {
 				$item = $runnable->next();
 				$next = null === $item ? array() : array( $item );
 				if ( array() === $next ) {
-					if ( $processed > 0 ) {
+					if ( $processed > 0 || null === RunnableItems::at_end( $this->jobs, $job->id ) ) {
+						// Never on to the end because the database did not list the items that are left.
 						break;
 					}
 					$more = function ( int $done ) use ( $budget, $started ): bool {
@@ -876,6 +966,9 @@ final class Rollback {
 					};
 					if ( ! $this->refresh_undone( $job, $context, $more ) ) {
 						// More marks to record again; the next request goes on.
+						break;
+					}
+					if ( ! $this->check_made_again( $job, $context, $more ) ) {
 						break;
 					}
 					if ( \StageBridge\Kernel\SyncKernel::PHASE_SEAL !== $job->phase ) {
@@ -891,7 +984,11 @@ final class Rollback {
 						$job->phase = \StageBridge\Kernel\SyncKernel::PHASE_SEAL;
 						break;
 					}
-					$counts                = $this->jobs->count_items( $job->id );
+					$end = RunnableItems::at_end( $this->jobs, $job->id );
+					if ( null === $end ) {
+						break;
+					}
+					$counts                = $end['items'];
 					$open                  = ( $counts[ ItemStatus::CONFLICT ] ?? 0 ) + ( $counts[ ItemStatus::FAILED ] ?? 0 );
 					$job->status           = $open > 0 ? JobStatus::PARTIAL : JobStatus::COMPLETED;
 					$job->phase            = 'done';
@@ -1206,6 +1303,13 @@ final class Rollback {
 			PluginRequirements::block( $item, KeptByUndo::note() );
 			return $item;
 		}
+		if ( self::REMOVE === $entry->action() && null !== $key && null !== $current ) {
+			$package = $this->in_use( $job, $entry, $key, $context );
+			if ( '' !== $package ) {
+				KeptInUse::hold( $item, $package );
+				return $item;
+			}
+		}
 		if ( self::REMOVE === $entry->action() && null !== $key && null !== $current && $adapter instanceof \StageBridge\Kernel\Contracts\ResourceGuard ) {
 			$requirement = $adapter->resource_requirement( $key, true );
 			if ( null !== $requirement ) {
@@ -1308,6 +1412,7 @@ final class Rollback {
 		}
 
 		$outcome = Executor::RAN;
+		$before  = clone $item;
 		try {
 			try {
 				$this->in_rollback_mode(
@@ -1328,6 +1433,10 @@ final class Rollback {
 				$this->fail( $item, self::ERROR_CORRUPT, $e->getMessage() );
 			} catch ( \Exception $e ) {
 				$this->fail( $item, Executor::ERROR_UNEXPECTED, $e->getMessage() );
+			}
+			if ( FailedReads::settle( $item, $before, false ) ) {
+				$this->jobs->save_item( $item );
+				$outcome = Executor::PAUSED;
 			}
 		} catch ( \Exception $e ) {
 			// Anything thrown after the lease was taken, also from inside a handler above, frees it.
@@ -1389,7 +1498,16 @@ final class Rollback {
 			$this->fail( $item, Executor::ERROR_UNEXPECTED, 'This resource exists again on this site as a separate item, so it was not restored over it.' );
 			return;
 		}
+		PostCaches::read_again( $adapter, $key );
 		$current = null === $key ? null : self::present( $adapter, $key, null === $item->plan_string( 'current_fingerprint' ) );
+		$row     = null === $key || null !== $current ? null : $this->row_made_again( $item, $adapter, $key, $context );
+		if ( null !== $row ) {
+			// What a person has put on that row since is not this item's: it reads as changed below.
+			$key = $row;
+			// Like the old number above: a lasting cache can still say that nothing is on it.
+			PostCaches::read_again( $adapter, $key );
+			$current = self::is_bare( $adapter, $key ) ? null : $adapter->fingerprint( $key );
+		}
 		$removed = ! empty( $item->plan['removed'] ) && $adapter instanceof KeepsRemoved;
 		$trashed = false;
 		if ( $removed && null !== $key && null === $current ) {
@@ -1442,7 +1560,8 @@ final class Rollback {
 		if ( isset( $item->plan['follows_owner'] ) ) {
 			// Settings that followed their owner come back only after it; from their own copy when the owner's metadata is gone.
 			$owner = $this->jobs->find_item( $job->id, (string) $item->plan['follows_owner'] );
-			if ( null === $owner || ItemStatus::COMMITTED !== $owner->status || null === $item->plan_string( 'checkpoint_ref' ) ) {
+			$back  = null !== $owner && ( ItemStatus::COMMITTED === $owner->status || ( ItemStatus::SKIPPED === $owner->status && 'already_restored' === $owner->plan_string( 'reason' ) ) );
+			if ( ! $back || null === $item->plan_string( 'checkpoint_ref' ) ) {
 				$this->fail( $item, Executor::ERROR_VERIFICATION, 'These settings come back with the page, post or product they belong to. Restore that first.' );
 				return;
 			}
@@ -1524,6 +1643,16 @@ final class Rollback {
 		if ( ItemStatus::APPLYING !== $item->status || ! isset( $item->result['progress'] ) ) {
 			++$item->attempts;
 		}
+		if ( null !== $payload && null === $current && $adapter instanceof \StageBridge\Kernel\Contracts\MissesAfterUndo
+			&& ( null === $key || ! $adapter instanceof KeepsRemoved || ! $adapter->kept_removed( $key ) ) ) {
+			// Deleted for good since: made again from the copy, and looked at once everything else is undone.
+			$item->result[ self::MADE_AGAIN ] = true;
+			if ( empty( $job->metrics[ self::MADE_AGAIN ] ) ) {
+				// Saved first: a request that dies here never leaves such an item unchecked.
+				$job->metrics[ self::MADE_AGAIN ] = true;
+				$this->jobs->save( $job );
+			}
+		}
 		$item->status = ItemStatus::APPLYING;
 		$this->jobs->save_item( $item );
 
@@ -1567,11 +1696,20 @@ final class Rollback {
 			unset( $payload[ Executor::RECOVERY_MATERIAL ] );
 			$adapter->restore_removed( $item->uuid, $key, $payload, $item->operation_id );
 		} elseif ( null !== $fields && $adapter instanceof RestoresSelectedFields && null !== $material ) {
-			$key = $adapter->restore_fields( $item->uuid, $key, FieldSelection::values( $payload, $fields ), $fields, $material, $item->operation_id );
+			$write = static function () use ( $adapter, $item, $key, $payload, $fields, $material ): string {
+				return $adapter->restore_fields( $item->uuid, $key, FieldSelection::values( $payload, $fields ), $fields, $material, $item->operation_id );
+			};
+			$key   = $this->with_its_address( $job, $item, $context, $write );
 		} elseif ( null !== $fields && $adapter instanceof SelectedFields ) {
-			$key = $adapter->apply_fields( $item->uuid, $key, FieldSelection::values( $payload, $fields ), $fields, $item->operation_id );
+			$write = static function () use ( $adapter, $item, $key, $payload, $fields ): string {
+				return $adapter->apply_fields( $item->uuid, $key, FieldSelection::values( $payload, $fields ), $fields, $item->operation_id );
+			};
+			$key   = $this->with_its_address( $job, $item, $context, $write );
 		} elseif ( $adapter instanceof RestoresRecoveryMaterial ) {
-			$key = $adapter->restore( $item->uuid, $key, $payload, $item->operation_id );
+			$write = static function () use ( $adapter, $item, $key, $payload ): string {
+				return $adapter->restore( $item->uuid, $key, $payload, $item->operation_id );
+			};
+			$key   = $this->with_its_address( $job, $item, $context, $write );
 		} else {
 			unset( $payload[ Executor::RECOVERY_MATERIAL ] );
 			if ( ! empty( $item->plan['link_moved'] ) && null !== $key && null !== $current ) {
@@ -1595,7 +1733,10 @@ final class Rollback {
 				$item->result['kept_target'] = $target;
 				$this->jobs->save_item( $item );
 			}
-			$key = $adapter->apply( $item->uuid, $key, $payload, $item->operation_id );
+			$write = static function () use ( $adapter, $item, $key, $payload ): string {
+				return $adapter->apply( $item->uuid, $key, $payload, $item->operation_id );
+			};
+			$key   = $this->with_its_address( $job, $item, $context, $write );
 		}
 		$item->result['local_key'] = $key;
 		$context->destination()->identities()->map( $item->uuid, $item->type, $key );
@@ -1619,6 +1760,38 @@ final class Rollback {
 		}
 
 		$this->commit( $job, $item, $context, $key );
+	}
+
+	/**
+	 * Write a restored resource with its own address, also while what this undo removes later still has it (SharedAddress).
+	 *
+	 * @param Job         $job     Undo job.
+	 * @param JobItem     $item    Item being restored.
+	 * @param SyncContext $context Context.
+	 * @param callable    $write   Write, which returns the local key.
+	 * @phpstan-param callable(): string $write
+	 */
+	private function with_its_address( Job $job, JobItem $item, SyncContext $context, callable $write ): string {
+		return SharedAddress::during(
+			function ( string $holder, bool $media ) use ( $job, $item, $context ): bool {
+				return $this->leaves_later( $job, $media ? 'attachment' : $item->type, $holder, $context );
+			},
+			$write
+		);
+	}
+
+	/**
+	 * Whether this undo still removes a resource, or puts it back in the trash, after what it restores now.
+	 *
+	 * @param Job         $job     Undo job.
+	 * @param string      $type    Resource type.
+	 * @param string      $key     Local key.
+	 * @param SyncContext $context Context.
+	 */
+	private function leaves_later( Job $job, string $type, string $key, SyncContext $context ): bool {
+		$uuid = $context->destination()->identities()->uuid_for( $type, $key );
+		$item = null === $uuid ? null : $this->jobs->find_item( $job->id, $uuid );
+		return null !== $item && ItemStatus::PENDING === $item->status && ( self::REMOVE === $item->plan_string( 'rollback' ) || ! empty( $item->plan['removed'] ) );
 	}
 
 	/**
@@ -1718,6 +1891,44 @@ final class Rollback {
 			$adapter->mark_undone( $key );
 			$item->result['undone_key'] = $key;
 		}
+	}
+
+	/**
+	 * Once every item ran, whether what this Undo made again is whole (MissesAfterUndo): a picture's file may
+	 * come back with another item. One that is not is reported as failed, so the Undo never says it is all done.
+	 *
+	 * @param Job                 $job     Rollback job.
+	 * @param SyncContext         $context Context.
+	 * @param callable(int): bool $more    Whether the request may go on after this many.
+	 * @return bool Whether all of them were looked at.
+	 */
+	private function check_made_again( Job $job, SyncContext $context, callable $more ): bool {
+		if ( empty( $job->metrics[ self::MADE_AGAIN ] ) ) {
+			return true;
+		}
+		$count = 0;
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $this->jobs, $job->id, array( ItemStatus::COMMITTED ) ) as $item ) {
+			// A request that died right after making it had not noted its key yet: its identity has it.
+			$key = empty( $item->result[ self::MADE_AGAIN ] ) ? null : $item->result['local_key'] ?? $context->destination()->identities()->local_key_for( $item->uuid );
+			if ( ! is_string( $key ) ) {
+				continue;
+			}
+			if ( $count > 0 && ! $more( $count ) ) {
+				return false;
+			}
+			++$count;
+			unset( $item->result[ self::MADE_AGAIN ] );
+			$adapter = $context->destination()->adapters()->get( $item->type );
+			$missing = $adapter instanceof \StageBridge\Kernel\Contracts\MissesAfterUndo ? $adapter->missing_after_undo( $key ) : null;
+			if ( null !== $missing ) {
+				$item->result['user_facing'] = true;
+				$this->fail( $item, self::ERROR_INCOMPLETE, $missing );
+				continue;
+			}
+			$this->jobs->save_item( $item );
+		}
+		unset( $job->metrics[ self::MADE_AGAIN ] );
+		return true;
 	}
 
 	/**
@@ -1827,7 +2038,13 @@ final class Rollback {
 	 * @param CheckpointEntry $entry   Entry.
 	 */
 	private function current_key( SyncContext $context, CheckpointEntry $entry ): ?string {
-		return $context->destination()->identities()->local_key_for( $entry->uuid() ) ?? $entry->destination_key();
+		$key = $context->destination()->identities()->local_key_for( $entry->uuid() ) ?? $entry->destination_key();
+		if ( null === $key && self::REMOVE === $entry->action() ) {
+			// Made, but its reads failed until the item was given up (FailedReads): known by the mark of the operation.
+			$adapter = $context->destination()->adapter( $entry->type() );
+			$key     = $adapter instanceof \StageBridge\Kernel\Contracts\FindsOwnCreation ? $adapter->created_by_operation( $entry->uuid(), $entry->operation_id() ) : null;
+		}
+		return $key;
 	}
 
 	/**
@@ -1867,6 +2084,42 @@ final class Rollback {
 		}
 		$other = $context->destination()->identities()->uuid_for( $type, $key );
 		return null !== $other && $other !== $uuid;
+	}
+
+	/**
+	 * Key of the row that took the place of the one an item was kept on. The Elementor design or the SEO fields of a
+	 * page have the number of the page. Deleted from the trash for good and made again by an Undo, the page has a new one.
+	 *
+	 * @param JobItem         $item    Item.
+	 * @param ResourceAdapter $adapter Its adapter.
+	 * @param string          $key     Local key the item had.
+	 * @param SyncContext     $context Context.
+	 * @return string|null Null when nothing took its place.
+	 */
+	private function row_made_again( JobItem $item, ResourceAdapter $adapter, string $key, SyncContext $context ): ?string {
+		$space     = IdSpaces::space( $item->type );
+		$reference = $item->plan_string( 'checkpoint_ref' );
+		if ( null === $space || null === $reference || IdSpaces::owns_rows( $item->type ) ) {
+			return null;
+		}
+		$copy = $this->recovery->load( $reference );
+		$uuid = $copy['payload'][ $adapter instanceof \StageBridge\Kernel\Contracts\OverlayAdapter ? $adapter->owner_field() : self::ROW_FIELD ] ?? null;
+		if ( $copy['uuid'] !== $item->uuid || ! is_string( $uuid ) || ! Uuid::is_valid( $uuid ) ) {
+			return null;
+		}
+		$row = $context->destination()->identities()->local_key_for( $uuid );
+		return $row === $key ? null : $row;
+	}
+
+	/**
+	 * Whether nothing is kept on a row but the name of the row itself, as on a page that was just made again.
+	 *
+	 * @param ResourceAdapter $adapter Adapter of what is kept on it.
+	 * @param string          $key     Local key.
+	 */
+	private static function is_bare( ResourceAdapter $adapter, string $key ): bool {
+		return $adapter instanceof \StageBridge\Kernel\Contracts\OverlayAdapter && null !== $adapter->fingerprint( $key )
+			&& array() === array_diff_key( $adapter->export( $key ), array( $adapter->owner_field() => true ) );
 	}
 
 	/**

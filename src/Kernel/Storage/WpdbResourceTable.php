@@ -7,6 +7,7 @@
 
 namespace StageBridge\Kernel\Storage;
 
+use StageBridge\Database\Answered;
 use StageBridge\Database\Schema;
 use StageBridge\Kernel\Contracts\BaselineStore;
 use StageBridge\Kernel\Contracts\ChecksRowIds;
@@ -268,6 +269,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 		);
 
 		if ( ! is_string( $uuid ) ) {
+			Answered::check( $wpdb );
 			return null;
 		}
 		$this->uuid_cache[ $cache_key ] = $uuid;
@@ -295,6 +297,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 			ARRAY_A
 		);
 		if ( ! is_array( $row ) ) {
+			Answered::check( $wpdb );
 			return null;
 		}
 		$this->key_cache[ $uuid ] = (string) $row['local_key'];

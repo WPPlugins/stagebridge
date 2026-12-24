@@ -7,11 +7,13 @@
 
 namespace StageBridge\WordPress\Adapters;
 
+use StageBridge\Database\Answered;
 use StageBridge\Kernel\Contracts\ExportsWithFingerprint;
 use StageBridge\Kernel\Contracts\KeepsRemoved;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
+use StageBridge\WordPress\EditorText;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\ManagedPosts;
 use StageBridge\WordPress\PendingReferences;
@@ -28,7 +30,12 @@ defined( 'ABSPATH' ) || exit;
  * Subclasses decide which posts they manage, how a post reads as a portable
  * payload and how a payload is written. The local key is the post ID.
  */
-abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\HoldsVisitorComments, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved {
+abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\HoldsVisitorComments, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\HoldsLinks {
+
+	/**
+	 * Columns WordPress resets on an update that does not name them.
+	 */
+	private const COLUMNS = array( 'post_content', 'post_content_filtered', 'post_excerpt', 'post_date', 'post_date_gmt', 'comment_status', 'ping_status', 'post_password', 'to_ping', 'pinged', 'post_parent', 'menu_order', 'post_mime_type' );
 
 	/**
 	 * Posts loaded per page during discovery.
@@ -190,16 +197,25 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			};
 			add_filter( 'wp_insert_post_data', $keep, PHP_INT_MAX, 2 );
 		}
+		// Before too: a request that dies right after the trash leaves no post there that the clean up deletes.
+		\StageBridge\WordPress\RemovedPosts::expect( $id );
 		try {
-			$trashed = defined( 'EMPTY_TRASH_DAYS' ) && ! EMPTY_TRASH_DAYS ? self::trash_kept( $post ) : wp_trash_post( $id );
+			$trashed = EditorText::keep(
+				$post,
+				static function () use ( $post, $id ) {
+					return defined( 'EMPTY_TRASH_DAYS' ) && ! EMPTY_TRASH_DAYS ? self::trash_kept( $post ) : wp_trash_post( $id );
+				}
+			);
 		} finally {
 			if ( null !== $keep ) {
 				remove_filter( 'wp_insert_post_data', $keep, PHP_INT_MAX );
 			}
 		}
 		if ( ! $trashed instanceof \WP_Post ) {
+			delete_post_meta( $id, \StageBridge\WordPress\RemovedPosts::META );
 			throw new \RuntimeException( 'WordPress did not move the post to the trash.' );
 		}
+		// Again, no older than the trash time WordPress recorded (RemovedPosts::still_stagebridge_s()).
 		\StageBridge\WordPress\RemovedPosts::mark( $id );
 	}
 
@@ -435,6 +451,9 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		// Approved ('1') or waiting for approval ('0'). Spam, trash and the comments of a trashed post are
 		// nobody's visible words, and a note is an editor's, not a visitor's.
 		$row = $wpdb->get_row( $wpdb->prepare( "SELECT COUNT(*) AS c, COALESCE(MAX(comment_ID), 0) AS n FROM %i WHERE comment_post_ID = %d AND comment_approved IN ('0', '1') AND comment_type <> 'note'", $wpdb->comments, $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Read at the moment of planning and applying, never cached.
+		if ( ! is_array( $row ) ) {
+			Answered::check( $wpdb );
+		}
 		return array(
 			'count'  => is_array( $row ) ? (int) $row['c'] : 0,
 			'newest' => is_array( $row ) ? (int) $row['n'] : 0,
@@ -876,7 +895,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			}
 		}
 		if ( $whole <= PostCaches::KEEP_BYTES ) {
-			update_postmeta_cache( $chunk );
+			PostCaches::load_meta( 'post', $chunk );
 			return null;
 		}
 		return array(
@@ -896,11 +915,12 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 */
 	private function page_meta_keys( array $chunk ): ?array {
 		if ( null === $this->discovery_weight_keys() ) {
-			_prime_post_caches( $chunk, true, true );
+			PostCaches::load_posts( $chunk, true );
 			return null;
 		}
 		// Only rows and terms: the meta is read next, whole or a few keys of it.
-		_prime_post_caches( $chunk, true, false );
+		_prime_post_caches( $chunk, false, false );
+		PostCaches::load_terms( $chunk, array_values( array_unique( array_filter( array_map( 'get_post_type', $chunk ) ) ) ) );
 		$keys = array( PendingReferences::META_KEY => true );
 		foreach ( $chunk as $id ) {
 			$post = get_post( $id );
@@ -909,7 +929,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			}
 			$type = $this->discovery_meta_keys( $post->post_type );
 			if ( null === $type ) {
-				update_postmeta_cache( $chunk );
+				PostCaches::load_meta( 'post', $chunk );
 				return null;
 			}
 			foreach ( $type as $key ) {
@@ -1046,6 +1066,101 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	}
 
 	/**
+	 * Payload fields that name one other post, with the meta key that stores the ID, '' for the post's parent.
+	 *
+	 * @return array<string, string>
+	 */
+	protected function link_fields(): array {
+		return array();
+	}
+
+	/**
+	 * Posts and terms a payload's links name that are not here (HoldsLinks).
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return list<string>
+	 */
+	public function lacking_links( array $payload ): array {
+		$fields  = array_keys( $this->link_fields() );
+		$lacking = array();
+		foreach ( $fields as $field ) {
+			$uuid = $payload[ $field ] ?? null;
+			if ( is_string( $uuid ) && '' !== $uuid && null === $this->site->references()->local_post( $uuid ) ) {
+				$lacking[] = $uuid;
+			}
+		}
+		foreach ( array() !== $fields && is_array( $payload['terms'] ?? null ) ? $payload['terms'] : array() as $uuids ) {
+			foreach ( (array) $uuids as $uuid ) {
+				if ( is_string( $uuid ) && '' !== $uuid && null === $this->site->references()->local_term( $uuid ) ) {
+					$lacking[] = $uuid;
+				}
+			}
+		}
+		return array_values( array_unique( $lacking ) );
+	}
+
+	/**
+	 * Link fields of a post here whose target is there but reads as no link (HoldsLinks).
+	 *
+	 * @param string $local_key Post ID.
+	 * @return list<string>
+	 */
+	public function lost_links( string $local_key ): array {
+		$post = $this->post( $local_key );
+		$lost = array();
+		foreach ( null === $post ? array() : $this->link_fields() as $field => $meta_key ) {
+			if ( $this->site->post_unread( $this->stored_link( $post, $meta_key ) ) ) {
+				$lost[] = $field;
+			}
+		}
+		return $lost;
+	}
+
+	/**
+	 * A payload with the links it would empty for no reason as this post has them (HoldsLinks).
+	 *
+	 * @param string               $local_key Post ID.
+	 * @param array<string, mixed> $payload   Payload to write.
+	 * @param string[]             $absent    UUIDs that are not here and do not come.
+	 * @param string[]             $lost      Fields the source lost without a person clearing them.
+	 * @return array<string, mixed>
+	 */
+	public function keep_links( string $local_key, array $payload, array $absent, array $lost ): array {
+		$post = $this->post( $local_key );
+		if ( null === $post ) {
+			return $payload;
+		}
+		foreach ( $this->link_fields() as $field => $meta_key ) {
+			$uuid   = $payload[ $field ] ?? null;
+			$stored = $this->stored_link( $post, $meta_key );
+			if ( $stored > 0 && ( null === $uuid ? in_array( $field, $lost, true ) : in_array( $uuid, $absent, true ) ) ) {
+				$payload[ $field ] = $this->site->references()->post_uuid( $stored );
+			}
+		}
+		if ( array() === $absent || ! is_array( $payload['terms'] ?? null ) ) {
+			return $payload;
+		}
+		$here = $this->read_terms( $post, array() );
+		foreach ( $payload['terms'] as $taxonomy => $uuids ) {
+			// Only when none of the new ones is there: the post would be left without any.
+			if ( is_array( $uuids ) && array() !== $uuids && array() === array_diff( $uuids, $absent ) && array() !== ( $here[ $taxonomy ] ?? array() ) ) {
+				$payload['terms'][ $taxonomy ] = $here[ $taxonomy ];
+			}
+		}
+		return $payload;
+	}
+
+	/**
+	 * The post ID a link field holds as stored, 0 for none.
+	 *
+	 * @param \WP_Post $post     Post.
+	 * @param string   $meta_key Meta key, '' for the parent.
+	 */
+	private function stored_link( \WP_Post $post, string $meta_key ): int {
+		return '' === $meta_key ? (int) $post->post_parent : (int) get_post_meta( $post->ID, $meta_key, true );
+	}
+
+	/**
 	 * Create or replace a post. Idempotent per operation ID.
 	 *
 	 * @param string               $uuid         Resource UUID.
@@ -1078,6 +1193,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			return (string) $existing->ID;
 		}
 
+		$this->ask_for_links( $payload );
 		$unresolved = new Unresolved();
 		$payload    = (array) $this->site->tokens()->detokenize( $payload );
 		$id         = $this->without_kses(
@@ -1203,7 +1319,11 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		if ( '' === $local_key || ! ctype_digit( $local_key ) ) {
 			return null;
 		}
-		$post = get_post( (int) $local_key );
+		$post = Answered::by(
+			static function () use ( $local_key ) {
+				return get_post( (int) $local_key );
+			}
+		);
 		return $post instanceof \WP_Post ? $post : null;
 	}
 
@@ -1263,24 +1383,42 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	}
 
 	/**
-	 * Insert or update a post row.
+	 * Insert or update a post row, with the content exactly as given (EditorText::save_as_given()).
 	 *
-	 * Updates keep the destination author: users are not synchronized.
+	 * Updates keep the destination author: users are not synchronized. They also keep every column $postarr does
+	 * not name, such as the addresses a post already pinged: WordPress would reset those, and no review says so.
 	 *
-	 * @param array<string, mixed> $postarr      Post fields.
-	 * @param \WP_Post|null        $existing     Post to update.
-	 * @param string               $operation_id Operation ID, recorded on created posts.
+	 * @param array<string, mixed>       $postarr      Post fields.
+	 * @param \WP_Post|null              $existing     Post to update.
+	 * @param string                     $operation_id Operation ID, recorded on created posts.
+	 * @param array<string, string>|null $editor_meta  Meta of a Markdown editor the post gets with its typed text, null to leave it.
 	 * @throws \RuntimeException When WordPress refuses the write.
 	 */
-	protected function save_post( array $postarr, ?\WP_Post $existing, string $operation_id ): int {
+	protected function save_post( array $postarr, ?\WP_Post $existing, string $operation_id, ?array $editor_meta = null ): int {
 		if ( null !== $existing ) {
 			$postarr['ID']          = $existing->ID;
 			$postarr['post_author'] = $existing->post_author;
-		} elseif ( '' !== $operation_id ) {
-			$postarr['meta_input'] = array( self::OPERATION_META => $operation_id );
+			foreach ( self::COLUMNS as $column ) {
+				if ( ! array_key_exists( $column, $postarr ) ) {
+					$postarr[ $column ] = $existing->$column;
+				}
+			}
+			if ( null !== $editor_meta ) {
+				// Before the row: the editor marks the revision WordPress saves with it by the post's own mark.
+				EditorText::write_meta( $existing->ID, $editor_meta );
+			}
+		} else {
+			$meta = ( '' === $operation_id ? array() : array( self::OPERATION_META => $operation_id ) ) + (array) $editor_meta;
+			if ( array() !== $meta ) {
+				$postarr['meta_input'] = $meta;
+			}
 		}
 
-		$id = wp_insert_post( wp_slash( $postarr ), true );
+		$id = EditorText::save_as_given(
+			static function () use ( $postarr ) {
+				return wp_insert_post( wp_slash( $postarr ), true );
+			}
+		);
 		if ( $id instanceof \WP_Error ) {
 			throw new \RuntimeException( $id->get_error_message() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
@@ -1440,6 +1578,26 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			$found[ (int) $row[0] ][ (string) $row[1] ][] = (int) $row[2];
 		}
 		return $found;
+	}
+
+	/**
+	 * Look up what a post is filed in and its picture before its row is written, so a database that does not answer
+	 * stops the item with nothing written yet.
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 */
+	private function ask_for_links( array $payload ): void {
+		$references = $this->site->references();
+		foreach ( isset( $payload['terms'] ) && is_array( $payload['terms'] ) ? $payload['terms'] : array() as $uuids ) {
+			foreach ( is_array( $uuids ) ? $uuids : array() as $uuid ) {
+				if ( is_string( $uuid ) ) {
+					$references->local_term( $uuid );
+				}
+			}
+		}
+		if ( isset( $payload['featured_media'] ) && is_string( $payload['featured_media'] ) ) {
+			$references->local_post( $payload['featured_media'] );
+		}
 	}
 
 	/**

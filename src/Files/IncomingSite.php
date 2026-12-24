@@ -160,6 +160,16 @@ final class IncomingSite implements FileSource {
 	}
 
 	/**
+	 * A downloaded or uploaded package gives its files no rights of their own.
+	 *
+	 * @param string $path Portable path.
+	 * @return array{int, int|null}|null
+	 */
+	public function rights( string $path ): ?array {
+		return null;
+	}
+
+	/**
 	 * Read only adapter of the package's files for the planner.
 	 *
 	 * @param TransferPolicy $policy     Transfer policy, the same as the destination's.

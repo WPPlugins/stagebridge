@@ -25,6 +25,7 @@ use StageBridge\Files\SiteFiles;
 use StageBridge\Files\TransferPolicy;
 use StageBridge\Files\ReadsPackages;
 use StageBridge\Files\UnsafePath;
+use StageBridge\Kernel\AbsentLinks;
 use StageBridge\Kernel\BringBack;
 use StageBridge\Kernel\GroupFollowers;
 use StageBridge\Kernel\Compare\Action;
@@ -50,6 +51,7 @@ use StageBridge\Kernel\Storage\UtcDatetime;
 use StageBridge\Kernel\Storage\WpdbJobStore;
 use StageBridge\Kernel\Storage\WpdbLeaseStore;
 use StageBridge\Kernel\SyncContext;
+use StageBridge\Kernel\SettingTargets;
 use StageBridge\Kernel\SyncKernel;
 use StageBridge\Kernel\SystemClock;
 use StageBridge\Kernel\Uuid;
@@ -57,6 +59,7 @@ use StageBridge\Recovery\Checkpoints;
 use StageBridge\Recovery\RecoverySettings;
 use StageBridge\Recovery\RestorePoints;
 use StageBridge\Staging\ChangeSignal;
+use StageBridge\Staging\ClosedFolders;
 use StageBridge\Staging\Configure\SafetyRefresher;
 use StageBridge\Staging\FolderSnapshot;
 use StageBridge\Staging\HtaccessRules;
@@ -804,6 +807,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		if ( null === $pair || ! self::deployable( $pair ) ) {
 			throw new Refusal( __( 'Choose an active staging site.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
+		// Refused when another live site made this staging site, as for a copy of live.
+		$this->staging->require_own( $pair );
 		if ( SyncKernel::DIRECTION_PUSH !== $direction && SyncKernel::DIRECTION_PULL !== $direction ) {
 			throw new Refusal( __( 'Choose push or pull.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
@@ -1077,6 +1082,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		}
 		$pair_id = $manifest['pair_id'];
 		$pair    = $this->require_installable( $pair_id );
+		$this->staging->require_own( $pair );
 
 		( new SafetyRefresher( $this->staging ) )->refresh( $pair );
 
@@ -1485,10 +1491,22 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 				}
 			}
 			if ( $changed > 0 ) {
-				// This update changed the folder, so only now is an older snapshot of the same folder given up.
-				foreach ( $this->jobs->latest( array( self::STAGING_UPDATE ), array( JobStatus::COMPLETED, JobStatus::FAILED ), $job->pair_id, 50 ) as $older ) {
+				// This update changed the folder, so only now is an older snapshot of the same folder given up. The snapshots
+				// are kept on the staging site: one that is gone took them along, and one that cannot be read now keeps
+				// them until they expire. Neither may hold the update open, because live waits for it.
+				$kept = null;
+				try {
+					$kept = $this->pair_exists( $job->pair_id ) ? $this->folder_snapshot( $job->pair_id ) : null;
+					if ( null !== $kept && 'unconfirmed' === $outcome && ! $kept->differs( (string) $job->scope['package'], (array) $job->scope['snapshot'] ) ) {
+						// Staging may have stopped before it replaced the folder: then the older snapshot is still the Undo that counts.
+						$kept = null;
+					}
+				} catch ( \Throwable $e ) {
+					unset( $e );
+				}
+				foreach ( null === $kept ? array() : $this->jobs->latest( array( self::STAGING_UPDATE ), array( JobStatus::COMPLETED, JobStatus::FAILED ), $job->pair_id, 50 ) as $older ) {
 					if ( $older->id < $job->id && ( $older->scope['package'] ?? '' ) === $job->scope['package'] && ! empty( $older->scope['snapshot'] ) ) {
-						$this->folder_snapshot( $job->pair_id )->delete( (array) $older->scope['snapshot'] );
+						$kept->delete( (array) $older->scope['snapshot'] );
 					}
 				}
 			}
@@ -1831,7 +1849,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			if ( empty( $item->plan['generated'] ) ) {
 				continue;
 			}
-			$same = null !== $old && ! empty( $old->plan['generated'] ) && empty( $old->plan['deferred'] );
+			// Ticked before staging closed the folder: the person did not know it, so it waits for a new tick.
+			$same = null !== $old && ! empty( $old->plan['generated'] ) && empty( $old->plan['deferred'] ) && $old->plan_string( 'closed' ) === $item->plan_string( 'closed' );
 			foreach ( array( 'source_fingerprint', 'destination_fingerprint', 'baseline_fingerprint' ) as $key ) {
 				$same = $same && $old->plan_string( $key ) === $item->plan_string( $key );
 			}
@@ -2994,6 +3013,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		$totals             = array_fill_keys( array_keys( $groups ), 0 );
 
 		$truncated = false;
+		$closed    = array();
 		$unnamed   = array();
 		$bundles   = array();
 		$generated = array();
@@ -3057,7 +3077,11 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 					$entry['files']       = 0;
 					$entry['actions']     = array();
 					$entry['deferred']    = true;
+					$entry['closed']      = array();
 					$generated[ $folder ] = $entry;
+				}
+				if ( null !== $item->plan_string( 'closed' ) && ! in_array( $item->plan_string( 'closed' ), $generated[ $folder ]['closed'], true ) ) {
+					$generated[ $folder ]['closed'][] = $item->plan_string( 'closed' );
 				}
 				++$generated[ $folder ]['files'];
 				$generated[ $folder ]['actions'][ $group ] = true;
@@ -3135,6 +3159,9 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 				// The review lists every kind but these two, which it only counts: the note
 				// about a cut list is for a list a person actually sees.
 				$truncated = $truncated || ! in_array( $group, array( 'unchanged', 'destination_only' ), true );
+				if ( null !== $item->plan_string( 'closed' ) && empty( $item->plan['deferred'] ) ) {
+					$closed[ (string) $item->plan_string( 'closed' ) ] = true;
+				}
 				continue;
 			}
 
@@ -3148,7 +3175,13 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 					$this->jobs->save_item( $item );
 				}
 			}
-			$groups[ $group ][] = self::describe( $item, $tiers );
+			$row = self::describe( $item, $tiers );
+			if ( isset( $item->plan[ SettingTargets::PLAN ] ) ) {
+				$row['target_state'] = (string) ( $item->plan[ SettingTargets::PLAN ]['state'] ?? '' );
+				$row['target_name']  = (string) ( $item->plan[ SettingTargets::PLAN ]['name'] ?? '' );
+				$row['target_waits'] = SettingTargets::waits( $this->jobs, $item );
+			}
+			$groups[ $group ][] = $row;
 			foreach ( (array) ( $item->plan[ GroupFollowers::KEEPS ] ?? array() ) as $kept_uuid ) {
 				// Named by title: translations of an offer a person linked elsewhere stay with their current translation.
 				$kept = $this->jobs->find_item( $job->id, (string) $kept_uuid );
@@ -3222,6 +3255,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			'restored_open' => $restored['open'],
 			'restored_uuid' => $restored['uuid'],
 			'truncated'     => $truncated,
+			// Folders only staging closes, of files past the end of a cut list: they have no row to say it at.
+			'closed'        => array_map( 'strval', array_keys( $closed ) ),
 			// Plugins and themes whose self made file changes a person ignores (Daniel, 2026-11-22): counted, never listed.
 			'self_ignored'  => count( (array) ( $job->metrics['self_ignored'] ?? array() ) ),
 			'ignored_list'  => self::ignored_list( $job ),
@@ -3930,7 +3965,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 	 * @param int               $job_id   Job ID.
 	 * @param int               $expected Selection version the page shows (selection()).
 	 * @param callable(): mixed $change   The change, for example a call of defer().
-	 * @return array{result: mixed, selection: int, counts: array{changes: int, choices: int, left: int, removals: int}|null, rows: array<string, array{deferred: bool, held: bool}>} Its result, the selection version after it, the button's counts and the rows that moved.
+	 * @return array{result: mixed, selection: int, counts: array{changes: int, choices: int, left: int, removals: int}|null, rows: array<string, array{deferred: bool, held: bool}>, waiting: array<string, bool>} Its result, the selection version after it, the button's counts, the rows that moved and the rows whose note shows (SettingTargets).
 	 * @throws Refusal When the check is not in review, moved since the page saw it, or another request keeps it busy.
 	 */
 	public function change_selection( int $job_id, int $expected, callable $change ): array {
@@ -3979,11 +4014,13 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			// The page learns the new version, so a refusal that changed nothing leaves its review usable.
 			throw $refused->with_selection( $version ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- A refusal already translated, returned as JSON and escaped where shown.
 		}
-		$counts = null;
-		$moved  = array();
+		$counts  = null;
+		$moved   = array();
+		$waiting = array();
 		try {
-			$after  = $this->tally( $job_id );
-			$counts = array(
+			$after   = $this->tally( $job_id );
+			$waiting = $after['waiting'];
+			$counts  = array(
 				'changes'  => $after['changes'],
 				'choices'  => $after['choices'],
 				'left'     => $after['left'],
@@ -4005,6 +4042,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			// Null when it could not be worked out: the choice is saved and the page counts for itself.
 			'counts'    => $counts,
 			'rows'      => $moved,
+			// Settings that would be left as they are, as ticked now (SettingTargets): their notes are shown or hidden.
+			'waiting'   => $waiting,
 		);
 	}
 
@@ -4240,6 +4279,11 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			'uuid'       => $item->uuid,
 			'subtype'    => (string) $item->plan_string( 'subtype' ),
 			'type_label' => (string) $item->plan_string( 'type_label' ),
+			// Why a setting or page was left as it is (SettingTargets), worded by the screen.
+			'target'     => Reason::TARGET_MISSING === $item->plan_string( 'reason' ) ? (string) ( $item->plan[ SettingTargets::PLAN ]['state'] ?? '' ) : '',
+			'names'      => (string) ( $item->plan[ SettingTargets::PLAN ]['name'] ?? '' ),
+			// Links the destination kept while the rest was written (AbsentLinks), as payload fields.
+			'kept'       => implode( ',', (array) ( $item->result[ AbsentLinks::RESULT ] ?? array() ) ),
 		);
 	}
 
@@ -4257,7 +4301,9 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 	 * page, post or product is one item with it (Daniel, 2026-12-06): counted on the owner's row, never apart.
 	 *
 	 * @param int $job_id Job in review.
-	 * @return array{changes: int, choices: int, left: int, removals: int, rows: array<string, array{deferred: bool, held: bool}>}
+	 * A setting whose page does not come along as the review is ticked now (SettingTargets) is said on its row: waiting.
+	 *
+	 * @return array{changes: int, choices: int, left: int, removals: int, rows: array<string, array{deferred: bool, held: bool}>, waiting: array<string, bool>}
 	 */
 	public function tally( int $job_id ): array {
 		$job      = $this->sync_job( $job_id );
@@ -4269,6 +4315,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		$removals = 0;
 		// Rows that remove something from live when the pull runs, by row key.
 		$removing = array();
+		$waiting  = array();
 		// Rows counted on their own, by UUID, and overlay removals that follow their owner (Planner::follow_owners()).
 		$seen      = array();
 		$followers = array();
@@ -4295,6 +4342,9 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			}
 			if ( self::hidden_converged_kit( $item ) ) {
 				continue;
+			}
+			if ( isset( $item->plan[ SettingTargets::PLAN ] ) ) {
+				$waiting[ $item->uuid ] = SettingTargets::waits( $this->jobs, $item );
 			}
 			$group = self::review_group( $item );
 			if ( self::follows_owner( $item, $group ) ) {
@@ -4419,6 +4469,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			'left'     => $left,
 			'removals' => $removals,
 			'rows'     => $rows,
+			'waiting'  => $waiting,
 		);
 	}
 
@@ -4981,6 +5032,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		$ownership = null;
 		$secrets   = array();
 		$held      = $this->held_packages( $job, $context );
+		$named     = SettingTargets::named( $context );
 		$this->forget_kept_posts();
 		foreach ( $this->jobs->each_item( $job->id ) as $item ) {
 			if ( ! empty( $item->plan['internal'] ) ) {
@@ -5053,6 +5105,10 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			if ( ThemeStateAdapter::TYPE === $item->type ) {
 				// The theme that becomes active, so the switch shows on its row.
 				$item->plan['package'] = $this->theme_package( $item, $context );
+				$this->jobs->save_item( $item );
+			}
+			if ( ( ItemStatus::PENDING === $item->status || '' !== $item->conflict_type ) && SettingTargets::note( $context, $item, $named ) ) {
+				// A setting whose page is not on the destination yet, or a page its settings name: said while it would be left as it is.
 				$this->jobs->save_item( $item );
 			}
 			$package = self::package( $item );
@@ -5143,6 +5199,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		$this->defer_generated( $job, $context );
 		$this->defer_restore_removals( $job, $context );
 		$this->group_media_files( $job, $context );
+		$this->mark_closed_folders( $job, $context );
 		$this->settle_offers( $job, $context );
 		$this->defer_removals( $job, $manifests, $context );
 		$this->defer_version_items( $job );
@@ -5159,6 +5216,58 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			$job->metrics['htaccess'] = $rules;
 		}
 		$this->jobs->save( $job );
+	}
+
+	/**
+	 * Mark the rows of a pull that would put files on live whose folder only staging closes (ClosedFolders).
+	 *
+	 * The rules of a folder are never copied, so on live those files could be opened by anyone. The review says
+	 * so at the row and asks once more before a pull that includes one. A file of an image marks the image's row.
+	 *
+	 * @param Job         $job     Job that just finished planning.
+	 * @param SyncContext $context Its context.
+	 */
+	private function mark_closed_folders( Job $job, SyncContext $context ): void {
+		$pair = SyncKernel::DIRECTION_PUSH === $job->direction && self::JOB_TYPE === $job->job_type ? $this->staging->pair( $job->pair_id ) : null;
+		if ( null === $pair ) {
+			return;
+		}
+		try {
+			$root = $this->staging->target_of( $pair )->root();
+		} catch ( \RuntimeException | \InvalidArgumentException $e ) {
+			unset( $e ); // The note is only information: a check never fails for it.
+			return;
+		}
+		$folders = new ClosedFolders( rtrim( $root, '/' ) . '/wp-content/uploads', $this->staging->live_environment()->uploads_dir(), new NativeFilesystem() );
+		$rows    = array();
+		foreach ( $this->kernel->each_item( $job->id ) as $item ) {
+			$action = ! empty( $item->plan['deferred'] ) ? (string) $item->plan_string( 'planned_action' ) : $item->action;
+			if ( FileAdapter::TYPE !== $item->type || '' !== $item->conflict_type || ! in_array( $action, array( Action::CREATE, Action::UPDATE ), true ) ) {
+				continue;
+			}
+			$path = (string) $item->plan_string( 'source_key' );
+			if ( 0 === strpos( $path, '#' ) ) {
+				$adapter = $context->source()->adapter( FileAdapter::TYPE );
+				$path    = $adapter instanceof FileAdapter ? (string) $adapter->path_of( $path ) : '';
+			}
+			$folder = $folders->of( $path );
+			if ( null === $folder ) {
+				continue;
+			}
+			$item->plan['closed'] = $folder;
+			$this->jobs->save_item( $item );
+			$owner = (string) $item->plan_string( 'media_of' );
+			if ( '' !== $owner ) {
+				$rows[ $owner ] = $folder;
+			}
+		}
+		foreach ( $rows as $uuid => $folder ) {
+			$row = $this->jobs->find_item( $job->id, (string) $uuid );
+			if ( null !== $row ) {
+				$row->plan['closed'] = $folder;
+				$this->jobs->save_item( $row );
+			}
+		}
 	}
 
 	/**
@@ -7183,6 +7292,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			'type_label'         => isset( $item->plan['type_label'] ) && is_string( $item->plan['type_label'] ) ? $item->plan['type_label'] : '',
 			'field_labels'       => array_map( 'strval', (array) ( $item->plan['field_labels'] ?? array() ) ),
 			'legend'             => isset( $item->plan['legend'] ) && is_string( $item->plan['legend'] ) ? $item->plan['legend'] : '',
+			// Folders of its files that staging closes to visitors and live does not (mark_closed_folders()).
+			'closed'             => null === $item->plan_string( 'closed' ) ? array() : array( (string) $item->plan_string( 'closed' ) ),
 			// Files of an image this row carries (group_media_files()), 0 when it is not an image row.
 			'media_files'        => (int) ( $item->plan['media_files'] ?? 0 ),
 			// A product's SKU, read only when its row shares a name with another (tell_apart()).

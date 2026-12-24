@@ -31,7 +31,7 @@ defined( 'ABSPATH' ) || exit;
  * of active plugins is written, because its code must not run inside live's
  * request. StageBridge itself is never switched on or off.
  */
-final class PluginStateAdapter implements RestoredLast, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
+final class PluginStateAdapter implements RestoredLast, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\NamesFilesInUse, \StageBridge\WordPress\ReadsStoredSettings {
 
 	public const TYPE = 'plugin_state';
 
@@ -150,6 +150,17 @@ final class PluginStateAdapter implements RestoredLast, \StageBridge\Kernel\Cont
 	}
 
 	/**
+	 * The list of plugins that are on (ReadsStoredSettings).
+	 *
+	 * @param string|null $local_key Local key.
+	 * @return list<string>
+	 */
+	public function setting_names( ?string $local_key ): array {
+		unset( $local_key );
+		return array( 'active_plugins' );
+	}
+
+	/**
 	 * The plugin's switch, when it is on here: switched on since the review, it is not this job's to switch off (D2).
 	 *
 	 * @param array<string, mixed> $payload Payload.
@@ -245,6 +256,25 @@ final class PluginStateAdapter implements RestoredLast, \StageBridge\Kernel\Cont
 			}
 		}
 		update_option( 'active_plugins', $stored );
+	}
+
+	/**
+	 * The main file of every plugin that is on, as WordPress stores its name.
+	 *
+	 * @return array<string, string>|null
+	 */
+	public function files_in_use(): ?array {
+		$active = \StageBridge\WordPress\StoredOption::get( 'active_plugins', array() );
+		if ( ! is_array( $active ) ) {
+			return null;
+		}
+		$out = array();
+		foreach ( $active as $plugin ) {
+			if ( is_string( $plugin ) && '' !== $plugin ) {
+				$out[ $plugin ] = 'plugins/' . ltrim( $plugin, '/' );
+			}
+		}
+		return $out;
 	}
 
 	/**

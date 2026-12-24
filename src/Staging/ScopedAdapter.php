@@ -7,9 +7,11 @@
 
 namespace StageBridge\Staging;
 
+use StageBridge\Kernel\Contracts\HoldsLinks;
 use StageBridge\Kernel\Contracts\KeepsPostsPerSite;
 use StageBridge\Kernel\Contracts\KeepsRemoved;
 use StageBridge\Kernel\Contracts\LinksGroupMembers;
+use StageBridge\Kernel\Contracts\NamesOtherResources;
 use StageBridge\Kernel\Contracts\SelectedFields;
 use StageBridge\Kernel\Contracts\PluginAdapter;
 use StageBridge\Kernel\Contracts\ExportsWithFingerprint;
@@ -31,7 +33,7 @@ defined( 'ABSPATH' ) || exit;
  * Use wrap() so adapters keep the contracts the kernel looks for: the
  * plugin contract, telling person changes apart and being restored last.
  */
-class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, \StageBridge\Kernel\Contracts\FillsUnsaidFields, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\ItemGuard {
+class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, \StageBridge\Kernel\Contracts\FillsUnsaidFields, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\ItemGuard, NamesOtherResources, HoldsLinks, \StageBridge\Kernel\Contracts\MissesAfterUndo, \StageBridge\Kernel\Contracts\ResumesRemoval {
 
 	/**
 	 * Staging adapter.
@@ -156,6 +158,40 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 		return (bool) $this->scope->run(
 			static function () use ( $inner, $local_key ): bool {
 				return $inner->kept_removed( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * Whether what is left of a resource is the rest of a removal that was cut off, read inside the scope.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function rest_of_removal( string $local_key ): bool {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\ResumesRemoval ) {
+			return false;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): bool {
+				return $inner->rest_of_removal( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * What a resource Undo made again on staging still misses, read inside the scope.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function missing_after_undo( string $local_key ): ?string {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\MissesAfterUndo ) {
+			return null;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): ?string {
+				return $inner->missing_after_undo( $local_key );
 			}
 		);
 	}
@@ -586,6 +622,212 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 		return $this->scope->run(
 			static function () use ( $inner, $local_key ): ?string {
 				return $inner->item_requirement( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * Why staging cannot use what a payload names, '' when it can.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 */
+	public function target_problem( array $payload ): string {
+		$inner = $this->inner;
+		if ( ! $inner instanceof NamesOtherResources ) {
+			return '';
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $payload ): string {
+				return $inner->target_problem( $payload );
+			}
+		);
+	}
+
+	/**
+	 * UUIDs a payload names that staging does not have.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return list<string>
+	 */
+	public function lacks( array $payload ): array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof NamesOtherResources ) {
+			return array();
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $payload ): array {
+				return $inner->lacks( $payload );
+			}
+		);
+	}
+
+	/**
+	 * Names of what a staging resource names, by UUID.
+	 *
+	 * @param string $local_key Local key.
+	 * @return array<string, string>
+	 */
+	public function targets( string $local_key ): array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof NamesOtherResources ) {
+			return array();
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): array {
+				return $inner->targets( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * Whether a staging resource holds a link that cannot be read.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function points_nowhere( string $local_key ): bool {
+		$inner = $this->inner;
+		if ( ! $inner instanceof NamesOtherResources ) {
+			return false;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): bool {
+				return $inner->points_nowhere( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * Whether a staging resource holds a link, readable or not.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function points( string $local_key ): bool {
+		$inner = $this->inner;
+		if ( ! $inner instanceof NamesOtherResources ) {
+			return false;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): bool {
+				return $inner->points( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * UUIDs a payload's links name that staging does not have.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return list<string>
+	 */
+	public function lacking_links( array $payload ): array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof HoldsLinks ) {
+			return array();
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $payload ): array {
+				return $inner->lacking_links( $payload );
+			}
+		);
+	}
+
+	/**
+	 * Link fields of a staging resource whose link cannot be read.
+	 *
+	 * @param string $local_key Local key.
+	 * @return list<string>
+	 */
+	public function lost_links( string $local_key ): array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof HoldsLinks ) {
+			return array();
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): array {
+				return $inner->lost_links( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * A payload with the links it would empty for no reason as staging has them.
+	 *
+	 * @param string               $local_key Local key.
+	 * @param array<string, mixed> $payload   Payload to write.
+	 * @param string[]             $absent    UUIDs that are not there and do not come.
+	 * @param string[]             $lost      Fields the source lost without a person clearing them.
+	 * @return array<string, mixed>
+	 */
+	public function keep_links( string $local_key, array $payload, array $absent, array $lost ): array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof HoldsLinks ) {
+			return $payload;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key, $payload, $absent, $lost ): array {
+				return $inner->keep_links( $local_key, $payload, $absent, $lost );
+			}
+		);
+	}
+
+	/**
+	 * The staging adapter's counterpart of a resource, '' for none.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function counterpart( string $local_key ): string {
+		$inner = $this->inner;
+		return $inner instanceof NamesOtherResources ? $inner->counterpart( $local_key ) : '';
+	}
+
+	/**
+	 * The setting a payload relies on, as staging is now, '' for none.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 */
+	public function relies_on( array $payload ): string {
+		$inner = $this->inner;
+		if ( ! $inner instanceof NamesOtherResources ) {
+			return '';
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $payload ): string {
+				return $inner->relies_on( $payload );
+			}
+		);
+	}
+
+	/**
+	 * Whether two resources would name the same thing on staging.
+	 *
+	 * @param array<string, mixed>      $payload     Payload of the one that would be written.
+	 * @param array<string, mixed>|null $counterpart Payload its counterpart will have, null when it stays as it is.
+	 */
+	public function names_same( array $payload, ?array $counterpart ): bool {
+		$inner = $this->inner;
+		if ( ! $inner instanceof NamesOtherResources ) {
+			return false;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $payload, $counterpart ): bool {
+				return $inner->names_same( $payload, $counterpart );
+			}
+		);
+	}
+
+	/**
+	 * Pages staging's settings name.
+	 *
+	 * @return array<string, list<string>>
+	 */
+	public function named_pages(): array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof NamesOtherResources ) {
+			return array();
+		}
+		return $this->scope->run(
+			static function () use ( $inner ): array {
+				return $inner->named_pages();
 			}
 		);
 	}

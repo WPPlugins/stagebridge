@@ -10,15 +10,18 @@ namespace StageBridge\Staging\Configure;
 use StageBridge\Database\Schema;
 use StageBridge\Deploy\BackgroundJobs;
 use StageBridge\Staging\Cloning\CopyPlan;
+use StageBridge\Files\FileRights;
 use StageBridge\Files\Filesystem;
 use StageBridge\Files\NativeFilesystem;
 use StageBridge\Files\UnsafePath;
+use StageBridge\Recovery\DatabaseFailure;
 use StageBridge\Staging\Database\SchemaGuard;
 use StageBridge\Staging\LiveEnvironment;
 use StageBridge\Staging\StagingFailure;
 use StageBridge\Staging\StagingFolder;
 use StageBridge\Staging\StagingTarget;
 use StageBridge\Storage\ProtectedStorage;
+use StageBridge\Storage\StorageKey;
 use StageBridge\WordPress\PersonChanges;
 
 defined( 'ABSPATH' ) || exit;
@@ -35,6 +38,16 @@ defined( 'ABSPATH' ) || exit;
  * tables. Everything here only writes the staging site and can run again.
  */
 final class StagingConfigurator {
+
+	/**
+	 * File names staging's server never hands out: copies of wp-config.php, database dumps, backups an
+	 * editor leaves behind and files with passwords. The password of a staging site is asked by WordPress,
+	 * so it does not cover files.
+	 *
+	 * A server also matches the last part of a page address. Those hold no dot, or end in .html, so every
+	 * name needs a dot or a tilde, and pages, scripts, styles, pictures and fonts are never refused.
+	 */
+	private const PRIVATE_NAMES = '(?i)^(?!.*\.(css|m?js|map|html?|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|eot)$)((?=.*[.~]).*wp[-_ ]?config(?!ur)|.*\.(sql|mysql|dump|wpress|daf|sqlite3?)([.~_-]|$)|.*\.(bak|old|orig|save|swp|swo)[0-9]*$|.*~$|\.env(\.|$)|\.htpasswd$)';
 
 	/**
 	 * First line of the StageBridge block of the staging .htaccess.
@@ -150,12 +163,16 @@ final class StagingConfigurator {
 					'pair_uuid'    => $this->target->pair_uuid(),
 					'constants'    => $this->live->constants(),
 				)
-			)
+			),
+			self::live_config_rights( $this->live, $root )
 		);
 
 		$this->write( $root . '/.htaccess', $this->htaccess() );
 		$guard          = new StagingGuard( $root, $this->fs );
 		$this->warnings = array();
+		if ( ! self::tighten_config( $this->live, $root ) ) {
+			$this->warnings[] = self::open_config_warning();
+		}
 		if ( self::on_iis() ) {
 			$this->write_web_config( $guard );
 		}
@@ -270,7 +287,13 @@ final class StagingConfigurator {
 		// It lives in live's jobs table, which the copy never takes, and staging's own tables below start empty. Rows
 		// under the names grants had before schema version 10, and the option that says one is open, are removed.
 		$this->delete_background_permissions();
-		if ( null === $this->get_option( ProtectedStorage::SECRET_OPTION ) || $this->get_option( ProtectedStorage::SECRET_OPTION ) === $this->live_secret() ) {
+		try {
+			$own  = StorageKey::stored( $this->db, $this->options_table() );
+			$live = StorageKey::stored( $this->live_db, $this->live->table_prefix() . 'options' );
+		} catch ( DatabaseFailure $e ) {
+			throw new StagingFailure( $e->getMessage(), $e->detail() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+		if ( ! StorageKey::valid( $own ) || $own === $live ) {
 			// Staging names its private files with its own secret, never live's.
 			$this->set_option( ProtectedStorage::SECRET_OPTION, bin2hex( random_bytes( 32 ) ), 'no' );
 		}
@@ -421,6 +444,23 @@ final class StagingConfigurator {
 	}
 
 	/**
+	 * Access rules that refuse everyone, for Apache 2.4 and for older servers.
+	 *
+	 * @return list<string>
+	 */
+	private static function refuse_all(): array {
+		return array(
+			'<IfModule mod_authz_core.c>',
+			"\tRequire all denied",
+			'</IfModule>',
+			'<IfModule !mod_authz_core.c>',
+			"\tOrder deny,allow",
+			"\tDeny from all",
+			'</IfModule>',
+		);
+	}
+
+	/**
 	 * Replace the StageBridge block of an .htaccess, or put it first when there is none. Nothing else changes.
 	 *
 	 * @param string $htaccess Current .htaccess.
@@ -450,15 +490,14 @@ final class StagingConfigurator {
 				array(
 					self::BLOCK_BEGIN,
 					'<Files "' . StagingFolder::MARKER . '">',
-					'<IfModule mod_authz_core.c>',
-					"\tRequire all denied",
-					'</IfModule>',
-					'<IfModule !mod_authz_core.c>',
-					"\tOrder deny,allow",
-					"\tDeny from all",
-					'</IfModule>',
-					'</Files>',
 				),
+				self::refuse_all(),
+				array(
+					'</Files>',
+					'<FilesMatch "' . self::PRIVATE_NAMES . '">',
+				),
+				self::refuse_all(),
+				array( '</FilesMatch>' ),
 				$lookup,
 				array(
 					'<IfModule mod_headers.c>',
@@ -471,25 +510,6 @@ final class StagingConfigurator {
 				)
 			)
 		);
-	}
-
-	/**
-	 * Live's protected storage secret, read from the live options table.
-	 */
-	private function live_secret(): ?string {
-		$value = get_option( ProtectedStorage::SECRET_OPTION );
-		return is_string( $value ) ? $value : null;
-	}
-
-	/**
-	 * A staging option value, or null when it is missing.
-	 *
-	 * @param string $name Option name.
-	 */
-	private function get_option( string $name ): ?string {
-		$db    = $this->db;
-		$value = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $this->options_table(), $name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
-		return is_string( $value ) ? $value : null;
 	}
 
 	/**
@@ -557,13 +577,67 @@ final class StagingConfigurator {
 	}
 
 	/**
+	 * Rights and group staging's wp-config.php may have: those of live's, in live's folder or as WordPress allows the
+	 * one above it, without the people a shut live folder keeps out.
+	 *
+	 * @param LiveEnvironment $live Live site.
+	 * @param string          $root Absolute staging folder.
+	 * @return array{int, int|null}|null Null when it cannot be found.
+	 */
+	public static function live_config_rights( LiveEnvironment $live, string $root ): ?array {
+		foreach ( array( $live->root(), dirname( $live->root() ) ) as $folder ) {
+			$file = @realpath( $folder . '/wp-config.php' ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- The folder above may be out of reach.
+			if ( false !== $file ) {
+				$rights = FileRights::with_group( $file );
+				return null === $rights ? null : FileRights::outside( $rights, dirname( $file ), $root );
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * What to say when the server refused to close staging's wp-config.php.
+	 */
+	public static function open_config_warning(): string {
+		return __( 'The server did not let StageBridge make the staging wp-config.php as private as the live one. It holds the staging database password, so please set its rights by hand.', 'stagebridge' );
+	}
+
+	/**
+	 * Close a staging wp-config.php that is open to more people than live's, as earlier versions wrote it.
+	 *
+	 * Only ever takes rights away, and only from a plain file of this PHP account in the staging folder.
+	 *
+	 * @param LiveEnvironment $live Live site.
+	 * @param string          $root Staging folder, already known to belong to this staging site.
+	 */
+	public static function tighten_config( LiveEnvironment $live, string $root ): bool {
+		$file = $root . '/wp-config.php';
+		$like = self::live_config_rights( $live, $root );
+		$now  = FileRights::with_group( $file );
+		if ( null === $like || null === $now || ! is_file( $file ) ) {
+			return true;
+		}
+		// The staging folder can be shut itself, as one made by a hosting panel often is.
+		$open = FileRights::outside( $now, $root, $live->root() );
+		if ( 0 === ( $open[0] & ~( $like[0] | 0600 ) ) && ( 0 === ( $open[0] & 0070 ) || $open[1] === $like[1] ) ) {
+			return true;
+		}
+		// Root changes nothing in a folder of another account, which could put a link in place of the file.
+		if ( FileRights::root_in_other_hands( $root ) ) {
+			return true;
+		}
+		return FileRights::place( $file, 'wp-config.php', ( $now[0] & $like[0] ) | 0600, $like[1] );
+	}
+
+	/**
 	 * Write a file atomically inside the staging folder.
 	 *
-	 * @param string $file     Absolute file.
-	 * @param string $contents Contents.
+	 * @param string                    $file     Absolute file.
+	 * @param string                    $contents Contents.
+	 * @param array{int, int|null}|null $like     Rights and group of another file this one must be as private as.
 	 * @throws UnsafePath When the file is outside the staging folder or reached through a symlink.
 	 */
-	private function write( string $file, string $contents ): void {
-		( new StagingWriter( $this->target->root(), $this->fs ) )->write( $file, $contents );
+	private function write( string $file, string $contents, ?array $like = null ): void {
+		( new StagingWriter( $this->target->root(), $this->fs ) )->write( $file, $contents, $like );
 	}
 }

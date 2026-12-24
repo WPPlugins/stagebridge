@@ -201,6 +201,7 @@ final class RestorePoints {
 	 * Selected points held by active download jobs; expired leases hold nothing.
 	 *
 	 * @return list<int>
+	 * @throws Packed\DatabaseUnavailable When the database does not answer.
 	 * @throws \RuntimeException When download holds cannot be checked.
 	 */
 	public function active_downloads(): array {
@@ -210,7 +211,7 @@ final class RestorePoints {
 		do {
 			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT j.id, j.scope FROM %i AS j INNER JOIN %i AS l ON l.job_id = j.id AND l.lease_key = CONCAT('pack-job:', j.id) AND l.expires_at > %s WHERE j.job_type = %s AND j.status = %s AND j.id > %d ORDER BY j.id LIMIT %d", $this->schema->table( 'jobs' ), $this->schema->table( 'leases' ), UtcDatetime::format( (int) $this->clock->now() ), 'restore_download', 'running', $after, 250 ), ARRAY_A );
 			if ( '' !== $wpdb->last_error || ! is_array( $rows ) ) {
-				throw new \RuntimeException( 'Active download pins cannot be checked.' );
+				throw new Packed\DatabaseUnavailable( 'Active download pins cannot be checked.' );
 			}
 			foreach ( $rows as $row ) {
 				$scope = json_decode( $row['scope'], true );
@@ -345,6 +346,15 @@ final class RestorePoints {
 		$wpdb = $this->wpdb;
 		$row  = $wpdb->get_row( $wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND snapshot_type = %s', $this->table, $job_id, self::SNAPSHOT_TYPE ), ARRAY_A );
 		return is_array( $row ) ? self::decode( $row ) : null;
+	}
+
+	/**
+	 * The database triggers of a site, noted in StageBridge's own table while a full restore replaces its tables.
+	 *
+	 * @param LocalDatabase $database Tables of the site.
+	 */
+	public function triggers( LocalDatabase $database ): TableTriggers {
+		return $database->triggers( $this->wpdb, $this->table );
 	}
 
 	/**

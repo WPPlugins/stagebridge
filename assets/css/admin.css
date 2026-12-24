@@ -1407,6 +1407,10 @@ body.stagebridge-scheme-dark,
 	color: var(--sb-muted);
 }
 
+.stagebridge .sb-item-warning[hidden] {
+	display: none;
+}
+
 .stagebridge .sb-tag {
 	flex: none;
 	min-width: 72px;

@@ -7,8 +7,11 @@
 
 namespace StageBridge\Staging\Cloning;
 
+use StageBridge\Database\CheckRules;
+use StageBridge\Database\ColumnKinds;
 use StageBridge\Database\SiteTables;
 use StageBridge\Staging\Database\DbError;
+use StageBridge\Staging\Database\MadeTables;
 use StageBridge\Staging\Database\SchemaGuard;
 use StageBridge\Staging\StagingFailure;
 use StageBridge\Staging\StagingTarget;
@@ -50,7 +53,10 @@ defined( 'ABSPATH' ) || exit;
  * differs from live: they would collide with the renamed roles option or
  * give staging users other capabilities. They are counted in "skipped".
  *
- * Cursor keys: tables, index, created, size, limit, attempt, rows, packet, after, skipped, finished.
+ * A table that is already there is only made again when this copy recorded making it and it holds no
+ * row yet, as after a request that died. Any other one is someone else's: the copy stops and leaves it.
+ *
+ * Cursor keys: made (staging tables this copy made and when, see MadeTables, saved before each is made), tables, index, created, size, limit, attempt, rows, packet, after, skipped, finished.
  */
 final class DatabaseCloner {
 
@@ -123,7 +129,7 @@ final class DatabaseCloner {
 	/**
 	 * Primary key and writable columns of each live table, read once per request.
 	 *
-	 * @var array<string, array{keys: list<string>, columns: array<string, array{charset: string, collation: string}>, row_bytes: int}>
+	 * @var array<string, array{keys: list<string>, columns: array<string, array{charset: string, collation: string}>, kinds: ColumnKinds, row_bytes: int}>
 	 */
 	private $schemas = array();
 
@@ -255,6 +261,7 @@ final class DatabaseCloner {
 
 		$c = array_merge(
 			array(
+				'made'     => array(),
 				'tables'   => null,
 				'index'    => 0,
 				'created'  => false,
@@ -291,6 +298,7 @@ final class DatabaseCloner {
 				$staging = $this->staging_name( $table );
 
 				if ( ! $c['created'] ) {
+					$this->claim( $staging, $c, $save );
 					$this->create( $table, $staging );
 					$c['created'] = true;
 					// A new table starts with at most as many rows as its average row size lets fit in the batch memory.
@@ -334,7 +342,7 @@ final class DatabaseCloner {
 				$after   = isset( $c['after'] ) && is_scalar( $c['after'] ) ? (string) $c['after'] : null;
 				$skipped = 0;
 				try {
-					$copied = $this->batch( $table, $staging, $size, (int) $c['packet'], $read, $after, $skipped, $before );
+					$copied = $this->batch_in_order( $table, $staging, $size, (int) $c['packet'], $read, $after, $skipped, $before );
 				} catch ( StagingFailure $e ) {
 					// What reached staging is unknown now: the next batch reads the position again.
 					unset( $this->positions[ $staging ], $this->lookahead[ $table ] );
@@ -380,6 +388,49 @@ final class DatabaseCloner {
 	}
 
 	/**
+	 * Record that this copy makes a staging table, unless someone else's table already has the name.
+	 *
+	 * @param string                                      $staging Staging table.
+	 * @param array<string, mixed>                        $c       Cursor, changed in place.
+	 * @param (callable(array<string, mixed>): void)|null $save    Saves the cursor with the job.
+	 * @throws StagingFailure When the table is not this copy's to make again.
+	 */
+	private function claim( string $staging, array &$c, ?callable $save ): void {
+		$db  = $this->staging;
+		$own = isset( $c['made'][ $staging ] );
+		if ( null !== $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $staging ) ) ) // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+			&& ( ! $own || null !== $db->get_var( $db->prepare( 'SELECT 1 FROM %i LIMIT 1', $staging ) ) ) // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Whether the table holds a row.
+		) {
+			throw self::prefix_taken( $staging ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+		// Recorded again for a table that is made again: its time is the time it is made.
+		$c['made'][ $staging ] = MadeTables::now( $db );
+		if ( null !== $save ) {
+			$save( $c );
+		}
+	}
+
+	/**
+	 * Why the copy stops when a table it did not make is in its way.
+	 *
+	 * @param string $table Table found.
+	 */
+	public static function prefix_taken( string $table ): StagingFailure {
+		/* translators: %s: database table name. */
+		return new StagingFailure( sprintf( __( 'The table %s appeared in the staging database after StageBridge checked it, and it is not part of this staging site. StageBridge stopped and left it alone. Clean up this unfinished staging site, then create staging again.', 'stagebridge' ), $table ) );
+	}
+
+	/**
+	 * Why a creation that goes on stops when a table it made is gone.
+	 *
+	 * @param string $table Table that is missing.
+	 */
+	public static function table_gone( string $table ): StagingFailure {
+		/* translators: %s: database table name. */
+		return new StagingFailure( sprintf( __( 'The table %s that StageBridge made in the staging database is gone, so this staging site cannot be finished. Clean it up, then create staging again.', 'stagebridge' ), $table ) );
+	}
+
+	/**
 	 * Recreate one table on staging, empty.
 	 *
 	 * @param string $table   Live table.
@@ -415,7 +466,16 @@ final class DatabaseCloner {
 	 * @throws StagingFailure When the statement is not the expected shape.
 	 */
 	private function staging_definition( string $sql, string $table, string $staging ): string {
-		return self::rewrite_definition( $sql, $table, $staging, $this->live_prefix, $this->target->prefix(), $this->target->shares_live_database() );
+		$sql = self::rewrite_definition( $sql, $table, $staging, $this->live_prefix, $this->target->prefix(), $this->target->shares_live_database() );
+		if ( ! $this->target->shares_live_database() || array() === CheckRules::of( $sql ) || ! CheckRules::named_by_database( $this->staging ) ) {
+			return $sql;
+		}
+		return CheckRules::rename(
+			$sql,
+			static function ( string $name ) use ( $table, $staging ): string {
+				return CheckRules::with_table( $name, $table, $staging ) ?? self::constraint_name( $name, $staging );
+			}
+		);
 	}
 
 	/**
@@ -449,7 +509,7 @@ final class DatabaseCloner {
 				}
 				$name = str_replace( '``', '`', $m[1] );
 				if ( $shared ) {
-					$name = substr( 'sb' . substr( md5( $staging . "\n" . $name ), 0, 12 ) . '_' . $name, 0, 64 );
+					$name = self::constraint_name( $name, $staging );
 				}
 				return 'CONSTRAINT ' . self::quote_name( $name ) . ' FOREIGN KEY ' . $m[2] . ' REFERENCES ' . self::quote_name( $referenced );
 			},
@@ -457,6 +517,46 @@ final class DatabaseCloner {
 		);
 
 		return $sql;
+	}
+
+	/**
+	 * A constraint name of its own for staging in the live database.
+	 *
+	 * @param string $name    Live name.
+	 * @param string $staging Staging table.
+	 */
+	private static function constraint_name( string $name, string $staging ): string {
+		return substr( 'sb' . substr( md5( $staging . "\n" . $name ), 0, 12 ) . '_' . $name, 0, 64 );
+	}
+
+	/**
+	 * Copy the next batch of one table. Both sides are read in UTC when the table is read in the order of a date.
+	 *
+	 * @param string                     $table   Live table.
+	 * @param string                     $staging Staging table.
+	 * @param int                        $size    See batch().
+	 * @param int                        $packet  See batch().
+	 * @param int                        $read    See batch().
+	 * @param string|null                $after   See batch().
+	 * @param int                        $skipped See batch().
+	 * @param (callable(int): void)|null $before  See batch().
+	 * @return int Rows read, written or left out.
+	 */
+	private function batch_in_order( string $table, string $staging, int &$size, int $packet, int &$read, ?string &$after, int &$skipped, ?callable $before = null ): int {
+		$schema = $this->schema( $table );
+		$kinds  = $schema['kinds'];
+		$kinds->page_by( $schema['keys'] );
+		return $kinds->read(
+			$this->live,
+			function () use ( $kinds, $table, $staging, &$size, $packet, &$read, &$after, &$skipped, $before ): int {
+				return $kinds->read(
+					$this->staging,
+					function () use ( $table, $staging, &$size, $packet, &$read, &$after, &$skipped, $before ): int {
+						return $this->batch( $table, $staging, $size, $packet, $read, $after, $skipped, $before );
+					}
+				);
+			}
+		);
 	}
 
 	/**
@@ -483,6 +583,7 @@ final class DatabaseCloner {
 		$schema  = $this->schema( $table );
 		$keys    = $schema['keys'];
 		$text    = $schema['columns'];
+		$kinds   = $schema['kinds'];
 		$columns = array_keys( $text );
 		if ( array() === $columns ) {
 			return 0;
@@ -491,16 +592,22 @@ final class DatabaseCloner {
 		$keys   = array_values( array_intersect( $keys, $columns ) );
 		$select = implode( ', ', array_fill( 0, count( $columns ), '%i' ) );
 		$skips  = false;
-		$args   = array_merge( $columns, array( $table ) );
+		$list   = array();
+		$exact  = $kinds->select( $columns, $list );
+		$args   = array_merge( $list, array( $table ) );
 
 		if ( array() !== $keys ) {
 			$order = implode( ', ', array_fill( 0, count( $keys ), '%i' ) );
-			$desc  = implode( ', ', array_fill( 0, count( $keys ), '%i DESC' ) );
+			$by    = array();
+			$sort  = $kinds->order( $table, $keys, $by );
 			if ( array_key_exists( $staging, $this->positions ) ) {
 				// This request wrote the rows before: staging ends at the last live row it read.
 				$last = $this->positions[ $staging ];
 			} else {
-				$last = $db->get_row( $db->prepare( 'SELECT ' . $order . ' FROM %i ORDER BY ' . $desc . ' LIMIT %d', array_merge( $keys, array( $staging ), $keys, array( 1 ) ) ), ARRAY_N ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the staging position.
+				$picked = array();
+				$back   = array();
+				$desc   = $kinds->order( $staging, $keys, $back, true );
+				$last   = $db->get_row( $db->prepare( 'SELECT ' . $kinds->select( $keys, $picked ) . ' FROM %i ORDER BY ' . $desc . ' LIMIT %d', array_merge( $picked, array( $staging ), $back, array( 1 ) ) ), ARRAY_N ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the staging position.
 				$this->check_read( $db, $staging );
 			}
 			// Left out rows are never on staging, so continue after the last row read when that is further.
@@ -513,13 +620,13 @@ final class DatabaseCloner {
 				$bounds = array();
 				$args   = array_merge( $args, $keys );
 				foreach ( $last as $i => $value ) {
-					$bounds[] = $this->bound_placeholder( (string) $value, $text[ $keys[ $i ] ]['collation'] ?? '', $text[ $keys[ $i ] ]['charset'] ?? '', $args );
+					$bounds[] = $kinds->cell( $keys[ $i ], (string) $value, $args ) ?? $this->bound_placeholder( (string) $value, $text[ $keys[ $i ] ]['collation'] ?? '', $text[ $keys[ $i ] ]['charset'] ?? '', $args );
 				}
 				$where = ' WHERE (' . $order . ') > (' . implode( ', ', $bounds ) . ')';
 			}
-			$size = $this->fitting( $table, $columns, ' FROM %i' . $where . ' ORDER BY ' . $order . ' LIMIT %d', array_merge( array_slice( $args, count( $columns ) ), $keys ), $size );
-			$sql  = 'SELECT ' . $select . ' FROM %i' . $where . ' ORDER BY ' . $order . ' LIMIT %d';
-			$args = array_merge( $args, $keys, array( $size ) );
+			$size = $this->fitting( $table, $columns, ' FROM %i' . $where . ' ORDER BY ' . $sort . ' LIMIT %d', array_merge( array_slice( $args, count( $list ) ), $by ), $size );
+			$sql  = 'SELECT ' . $exact . ' FROM %i' . $where . ' ORDER BY ' . $sort . ' LIMIT %d';
+			$args = array_merge( $args, $by, array( $size ) );
 		} else {
 			$offset = (int) $db->get_var( $db->prepare( 'SELECT COUNT(*) FROM %i', $staging ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the staging position.
 			$this->check_read( $db, $staging );
@@ -529,8 +636,15 @@ final class DatabaseCloner {
 				return 0;
 			}
 			$size = $this->fitting( $table, $columns, ' FROM %i ORDER BY ' . $select . ' LIMIT ' . $offset . ', %d', array_merge( array( $table ), $columns ), $size );
-			$sql  = 'SELECT ' . $select . ' FROM %i ORDER BY ' . implode( ', ', array_fill( 0, count( $columns ), '%d' ) ) . ' LIMIT %d, %d';
-			$args = array_merge( $args, range( 1, count( $columns ) ), array( $offset, $size ) );
+			$sort = array();
+			foreach ( $columns as $index => $column ) {
+				// A date is sorted as it is stored, not as it is read.
+				$time   = ColumnKinds::TIME === $kinds->kind( $column );
+				$sort[] = $time ? '%i.%i' : '%d';
+				$args   = array_merge( $args, $time ? array( $table, $column ) : array( $index + 1 ) );
+			}
+			$sql  = 'SELECT ' . $exact . ' FROM %i ORDER BY ' . implode( ', ', $sort ) . ' LIMIT %d, %d';
+			$args = array_merge( $args, array( $offset, $size ) );
 		}
 
 		if ( null !== $before ) {
@@ -554,6 +668,7 @@ final class DatabaseCloner {
 		$groups     = array();
 		$head_bytes = strlen( $db->remove_placeholder_escape( $db->prepare( $head, $names ) ) );
 		$values     = array();
+		$together   = array();
 		$bytes      = $head_bytes;
 		foreach ( $rows as $row ) {
 			foreach ( $row as $value ) {
@@ -569,7 +684,8 @@ final class DatabaseCloner {
 			$placeholders = array();
 			$row_args     = array();
 			foreach ( $this->transform( $table, $row ) as $column => $value ) {
-				$placeholders[] = $this->value_placeholder( $value, ! empty( $text[ $column ]['charset'] ), $row_args );
+				$cell           = null === $value ? null : $kinds->cell( $column, $value, $row_args );
+				$placeholders[] = $cell ?? $this->value_placeholder( $value, ! empty( $text[ $column ]['charset'] ) || ColumnKinds::TEXT === $kinds->kind( $column ), $row_args );
 			}
 			$tuple = '(' . implode( ', ', $placeholders ) . ')';
 			// Render only to measure bytes; never embed a prepared fragment in SQL.
@@ -587,18 +703,20 @@ final class DatabaseCloner {
 				// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
 			}
 			// Two bytes for the ", " between tuples.
-			if ( array() !== $values && $bytes + 2 + $tuple_bytes > $limit ) {
-				$this->insert( $staging, $head, $values, array_merge( $names, ...$groups ) );
-				$values = array();
-				$groups = array();
-				$bytes  = $head_bytes;
+			if ( array() !== $values && ( $bytes + 2 + $tuple_bytes > $limit || $kinds->is_exact( $row ) !== $kinds->is_exact( $together[0] ) ) ) {
+				$this->insert( $staging, $head, $values, array_merge( $names, ...$groups ), $kinds, $together );
+				$values   = array();
+				$groups   = array();
+				$together = array();
+				$bytes    = $head_bytes;
 			}
-			$values[] = $tuple;
-			$groups[] = $row_args;
-			$bytes   += ( count( $values ) > 1 ? 2 : 0 ) + $tuple_bytes;
+			$values[]   = $tuple;
+			$together[] = $row;
+			$groups[]   = $row_args;
+			$bytes     += ( count( $values ) > 1 ? 2 : 0 ) + $tuple_bytes;
 		}
 		if ( array() !== $values ) {
-			$this->insert( $staging, $head, $values, array_merge( $names, ...$groups ) );
+			$this->insert( $staging, $head, $values, array_merge( $names, ...$groups ), $kinds, $together );
 		}
 		if ( array() !== $keys ) {
 			// Every row of the batch is on staging or left out on purpose: the next batch starts after the last one.
@@ -709,16 +827,28 @@ final class DatabaseCloner {
 	/**
 	 * Run one INSERT on staging.
 	 *
-	 * @param string           $staging Staging table.
-	 * @param string           $head    INSERT INTO ... VALUES.
-	 * @param string[]         $values  Row placeholder tuples.
-	 * @param list<int|string> $args    Placeholder arguments.
+	 * @param string                           $staging Staging table.
+	 * @param string                           $head    INSERT INTO ... VALUES.
+	 * @param string[]                         $values  Row placeholder tuples.
+	 * @param list<int|string>                 $args    Placeholder arguments.
+	 * @param ColumnKinds                      $kinds   Columns that need care.
+	 * @param list<array<string, string|null>> $rows Rows of the batch.
 	 * @throws StagingFailure When it fails.
 	 */
-	private function insert( string $staging, string $head, array $values, array $args ): void {
-		$db = $this->staging;
-		if ( false === $db->query( $db->prepare( $head . implode( ', ', $values ), $args ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared staging rows.
-			throw new StagingFailure( __( 'Rows could not be written to the staging database.', 'stagebridge' ), self::detail( $staging, $this->staging ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+	private function insert( string $staging, string $head, array $values, array $args, ColumnKinds $kinds, array $rows ): void {
+		$db     = $this->staging;
+		$result = false;
+		$detail = '';
+		$kinds->write(
+			$db,
+			$rows,
+			static function () use ( $db, $staging, $head, $values, $args, &$result, &$detail ): void {
+				$result = $db->query( $db->prepare( $head . implode( ', ', $values ), $args ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Prepared staging rows.
+				$detail = false === $result ? self::detail( $staging, $db ) : '';
+			}
+		);
+		if ( false === $result ) {
+			throw new StagingFailure( __( 'Rows could not be written to the staging database.', 'stagebridge' ), $detail ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
 		}
 	}
 
@@ -848,16 +978,18 @@ final class DatabaseCloner {
 	 * Key, writable columns and average row size of a live table, read once per request.
 	 *
 	 * @param string $table Live table.
-	 * @return array{keys: list<string>, columns: array<string, array{charset: string, collation: string}>, row_bytes: int}
+	 * @return array{keys: list<string>, columns: array<string, array{charset: string, collation: string}>, kinds: ColumnKinds, row_bytes: int}
 	 */
 	private function schema( string $table ): array {
 		if ( ! isset( $this->schemas[ $table ] ) ) {
 			$live  = $this->live;
 			$bytes = (int) $live->get_var( $live->prepare( 'SELECT AVG_ROW_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s', $table ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the live schema once per request.
 			$this->check_read( $live, $table );
+			$kinds                   = new ColumnKinds();
 			$this->schemas[ $table ] = array(
 				'keys'      => $this->primary_key( $table ),
-				'columns'   => $this->insertable_columns( $table ),
+				'columns'   => $this->insertable_columns( $table, $kinds ),
+				'kinds'     => $kinds,
 				'row_bytes' => max( 0, $bytes ),
 			);
 		}
@@ -896,16 +1028,18 @@ final class DatabaseCloner {
 	 * Generated columns, including the row start and end of system versioning,
 	 * are computed by the database. Invisible columns are listed and so copied.
 	 *
-	 * @param string $table Live table.
+	 * @param string      $table Live table.
+	 * @param ColumnKinds $kinds Receives the columns that need care.
 	 * @return array<string, array{charset: string, collation: string}>
 	 */
-	private function insertable_columns( string $table ): array {
+	private function insertable_columns( string $table, ColumnKinds $kinds ): array {
 		$live = $this->live;
-		$rows = $live->get_results( $live->prepare( 'SELECT COLUMN_NAME, EXTRA, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION', $table ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the live schema.
+		$rows = $live->get_results( $live->prepare( 'SELECT COLUMN_NAME, COLUMN_TYPE, EXTRA, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION', $table ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the live schema.
 		$this->check_read( $live, $table );
 		$columns = array();
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
-			if ( false === stripos( (string) $row['EXTRA'], 'GENERATED' ) ) {
+			$kinds->add( (string) $row['COLUMN_NAME'], (string) $row['COLUMN_TYPE'], (string) $row['EXTRA'] );
+			if ( ! $kinds->is_computed( (string) $row['COLUMN_NAME'] ) ) {
 				$columns[ (string) $row['COLUMN_NAME'] ] = array(
 					'charset'   => (string) ( $row['CHARACTER_SET_NAME'] ?? '' ),
 					'collation' => (string) ( $row['COLLATION_NAME'] ?? '' ),

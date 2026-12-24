@@ -70,6 +70,17 @@ final class LeaseManager {
 	}
 
 	/**
+	 * Renew a lease the owner still holds. Unlike acquire() it never takes a lease that is free or someone else's.
+	 *
+	 * @param string $key   Lease key.
+	 * @param string $owner Owner token.
+	 * @param int    $ttl   Seconds until expiry.
+	 */
+	public function renew( string $key, string $owner, int $ttl ): bool {
+		return $this->store->extend( $key, $owner, (int) floor( $this->clock->now() ) + $ttl );
+	}
+
+	/**
 	 * Release a lease. Does nothing when another owner holds it.
 	 *
 	 * @param string $key   Lease key.

@@ -7,6 +7,7 @@
 
 namespace StageBridge\WordPress;
 
+use StageBridge\Database\Answered;
 use StageBridge\Kernel\Contracts\IdentityMap;
 use StageBridge\Kernel\Uuid;
 
@@ -282,7 +283,11 @@ final class References {
 	 */
 	public function local_post( string $uuid ): ?int {
 		$key  = Uuid::is_valid( $uuid ) ? $this->identities->local_key_for( $uuid ) : null;
-		$post = null === $key ? null : get_post( (int) $key );
+		$post = null === $key ? null : Answered::by(
+			static function () use ( $key ) {
+				return get_post( (int) $key );
+			}
+		);
 		if ( ! $post instanceof \WP_Post || null === $this->post_resource_type( $post ) || $this->identities->uuid_for( (string) $this->post_resource_type( $post ), (string) $post->ID ) !== $uuid ) {
 			return null;
 		}
@@ -296,7 +301,11 @@ final class References {
 	 */
 	public function local_term( string $uuid ): ?int {
 		$key  = Uuid::is_valid( $uuid ) ? $this->identities->local_key_for( $uuid ) : null;
-		$term = null === $key ? null : get_term( (int) $key );
+		$term = null === $key ? null : Answered::by(
+			static function () use ( $key ) {
+				return get_term( (int) $key );
+			}
+		);
 		if ( ! $term instanceof \WP_Term || null === $this->term_resource_type( $term ) || $this->identities->uuid_for( (string) $this->term_resource_type( $term ), (string) $term->term_id ) !== $uuid ) {
 			return null;
 		}

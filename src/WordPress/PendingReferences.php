@@ -7,6 +7,10 @@
 
 namespace StageBridge\WordPress;
 
+use StageBridge\Database\Answered;
+use StageBridge\Database\SureOption;
+use StageBridge\Kernel\Contracts\ResourceAdapter;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -155,16 +159,58 @@ final class PendingReferences {
 		$meta_key = $this->post_meta_key( $kind );
 		switch ( null === $meta_key ? $kind : self::KIND_POST ) {
 			case self::KIND_POST:
-				$refs = get_post_meta( (int) $key, $meta_key ?? self::META_KEY, true );
+				$refs = $this->meta( 'post', (int) $key, $meta_key ?? self::META_KEY );
 				break;
 			case self::KIND_TERM:
-				$refs = get_term_meta( (int) $key, self::META_KEY, true );
+				$refs = $this->meta( 'term', (int) $key, self::META_KEY );
 				break;
 			default:
-				$all  = get_option( self::OPTION, array() );
+				$all  = $this->option();
 				$refs = is_array( $all ) ? ( $all[ $key ] ?? array() ) : array();
 		}
 		return is_array( $refs ) ? $refs : array();
+	}
+
+	/**
+	 * A record kept in the meta of a post or term. WordPress keeps "no meta" when the database did not answer, so
+	 * that is dropped before the item stops.
+	 *
+	 * @param string $type     Post or term.
+	 * @param int    $id       Post or term ID.
+	 * @param string $meta_key Meta key.
+	 * @return mixed
+	 * @throws \RuntimeException When the database did not answer.
+	 */
+	private function meta( string $type, int $id, string $meta_key ) {
+		try {
+			return Answered::by(
+				static function () use ( $type, $id, $meta_key ) {
+					return get_metadata( $type, $id, $meta_key, true );
+				}
+			);
+		} catch ( \RuntimeException $e ) {
+			wp_cache_delete( (string) $id, $type . '_meta' );
+			throw $e;
+		}
+	}
+
+	/**
+	 * The records of all options, read the same way.
+	 *
+	 * @return mixed
+	 * @throws \RuntimeException When the database did not answer.
+	 */
+	private function option() {
+		try {
+			return Answered::by(
+				static function () {
+					return get_option( self::OPTION, array() );
+				}
+			);
+		} catch ( \RuntimeException $e ) {
+			SureOption::forget( self::OPTION );
+			throw $e;
+		}
 	}
 
 	/**
@@ -200,7 +246,9 @@ final class PendingReferences {
 				}
 				return;
 			default:
-				$all = get_option( self::OPTION, array() );
+				// One setting holds the records of all: an older copy would drop what others wait for.
+				StoredOption::read_again( self::OPTION );
+				$all = $this->option();
 				$all = is_array( $all ) ? $all : array();
 				if ( array() === $refs ) {
 					if ( ! isset( $all[ $key ] ) ) {
@@ -250,6 +298,10 @@ final class PendingReferences {
 				foreach ( $keys as $key ) {
 					foreach ( $this->handlers[ $kind ] ?? array() as $handler ) {
 						try {
+							if ( $handler instanceof ResourceAdapter ) {
+								// Written whole, from what is read now and without a copy: never from what a cache holds.
+								PostCaches::read_again( $handler, (string) $key );
+							}
 							if ( $handler->rewrite_pending( $key ) ) {
 								break;
 							}
@@ -315,6 +367,7 @@ final class PendingReferences {
 	 *
 	 * @param string $uuid Resource UUID.
 	 * @return array<string, list<string>> Local keys per kind.
+	 * @throws \RuntimeException When the database did not answer.
 	 */
 	private function waiting( string $uuid ): array {
 		global $wpdb;
@@ -324,9 +377,11 @@ final class PendingReferences {
 		$posts = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live sync state, never cached.
 			$wpdb->prepare( 'SELECT post_id FROM %i WHERE meta_key = %s AND meta_value LIKE %s', $wpdb->postmeta, self::META_KEY, $like )
 		);
+		Answered::check( $wpdb );
 		$terms = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live sync state, never cached.
 			$wpdb->prepare( 'SELECT term_id FROM %i WHERE meta_key = %s AND meta_value LIKE %s', $wpdb->termmeta, self::META_KEY, $like )
 		);
+		Answered::check( $wpdb );
 
 		$extra = array();
 		foreach ( $this->post_meta_kinds as $kind => $meta_key ) {
@@ -339,10 +394,11 @@ final class PendingReferences {
 					$wpdb->prepare( 'SELECT post_id FROM %i WHERE meta_key = %s AND meta_value LIKE %s', $wpdb->postmeta, $meta_key, $like )
 				)
 			);
+			Answered::check( $wpdb );
 		}
 
 		$options = array();
-		$all     = get_option( self::OPTION, array() );
+		$all     = $this->option();
 		foreach ( is_array( $all ) ? $all : array() as $name => $refs ) {
 			if ( false !== strpos( (string) wp_json_encode( $refs ), $uuid ) ) {
 				$options[] = (string) $name;

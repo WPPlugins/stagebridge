@@ -98,7 +98,11 @@ final class ScopedPostAdapter extends RuntimeSelectedAdapter implements Restores
 	 * @param string              $operation_id Operation.
 	 */
 	public function apply( string $uuid, ?string $local_key, array $payload, string $operation_id ): string {
-		$keep = null === $local_key ? array() : $this->unsupported_fields( $local_key );
+		$keep = null === $local_key ? array() : $this->scope->run(
+			function () use ( $local_key ): array {
+				return $this->seo->unreadable_fields( $local_key );
+			}
+		);
 		return $this->apply_fields( $uuid, $local_key, $payload, array_values( array_diff( array_keys( Manifest::FIELDS ), array_keys( $keep ) ) ), $operation_id );
 	}
 

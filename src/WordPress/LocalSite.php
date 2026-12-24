@@ -273,6 +273,32 @@ final class LocalSite {
 	}
 
 	/**
+	 * Import side of a reference written over one this site has. Where the payload names nothing and what the site
+	 * has cannot be read, such as a page in the trash, both read the same: the link stays as it is.
+	 *
+	 * @param int        $stored     Local post ID held now, 0 for none.
+	 * @param mixed      $uuid       UUID from the payload, or null.
+	 * @param string     $field      Payload field.
+	 * @param Unresolved $unresolved Collects references whose target is not here yet.
+	 * @return int Local ID, 0 for none or not here yet.
+	 */
+	public function import_post_over( int $stored, $uuid, string $field, Unresolved $unresolved ): int {
+		if ( ( ! is_string( $uuid ) || '' === $uuid ) && $this->post_unread( $stored ) ) {
+			return $stored;
+		}
+		return $this->import_post( $uuid, $field, $unresolved );
+	}
+
+	/**
+	 * Whether a post ID held here names a post that is there but reads as no link (post_ref()).
+	 *
+	 * @param int $id Local post ID, 0 for none.
+	 */
+	public function post_unread( int $id ): bool {
+		return $id > 0 && null === $this->references()->post_uuid( $id ) && get_post( $id ) instanceof \WP_Post;
+	}
+
+	/**
 	 * Import side of a reference to a term or menu.
 	 *
 	 * @param mixed      $uuid       UUID from the payload, or null.

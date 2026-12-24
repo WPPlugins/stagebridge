@@ -7,6 +7,8 @@
 
 namespace StageBridge\Recovery;
 
+use StageBridge\Database\CheckRules;
+use StageBridge\Files\FileRights;
 use StageBridge\Files\FileSite;
 use StageBridge\Files\Packages;
 use StageBridge\Files\UnsafePath;
@@ -98,6 +100,11 @@ final class FullRestore {
 	 * Seconds to wait after a failed try before the next.
 	 */
 	public const KEY_RETRY_SECONDS = 10;
+
+	/**
+	 * Kept files the result names one by one.
+	 */
+	public const KEPT_NAMES = 100;
 
 	/**
 	 * Restore points.
@@ -253,6 +260,7 @@ final class FullRestore {
 		switch ( $job->phase ) {
 			case 'cleanup':
 				if ( $this->work->cleanup() ) {
+					$this->points->triggers( $this->database )->forget();
 					$job->status = $cursor['completion_status'];
 					$job->phase  = 'done';
 				}
@@ -317,9 +325,14 @@ final class FullRestore {
 				break;
 			default:
 				wp_cache_flush();
-				$manifest     = $this->points->manifest( $id );
-				$restored     = (array) ( $manifest['activation'] ?? array() );
-				$current      = SiteState::activation( $this->database );
+				$manifest = $this->points->manifest( $id );
+				$restored = (array) ( $manifest['activation'] ?? array() );
+				try {
+					$current = SiteState::activation( $this->database );
+				} catch ( Packed\DatabaseUnavailable $e ) {
+					// Only for the report. Everything is restored, so an unread option never fails the restore here.
+					$current = $restored;
+				}
 				$job->metrics = array(
 					'restore_point' => $id,
 					'report'        => array(
@@ -328,6 +341,7 @@ final class FullRestore {
 						'checked_files'  => (int) ( $cursor['files_checked'] ?? 0 ),
 						'removed_files'  => (int) ( $cursor['removed'] ?? 0 ),
 						'kept_packages'  => $this->kept_packages(),
+						'kept_files'     => $this->kept( 'kept_file' ),
 						'tables'         => count( $this->table_names() ),
 						'kept_user'      => $cursor['kept_user'] ?? null,
 						'duplicates'     => (array) ( $cursor['duplicates'] ?? array() ),
@@ -347,6 +361,13 @@ final class FullRestore {
 					/* translators: 1: number of rows, 2: table name. */
 					$job->metrics['warnings'][] = sprintf( _n( '%1$d duplicated row in the backup was resolved (%2$s).', '%1$d duplicated rows in the backup were resolved (%2$s).', (int) $count, 'stagebridge' ), (int) $count, (string) $name );
 				}
+				foreach ( (array) ( $cursor['unsure_bits'] ?? array() ) as $name => $count ) {
+					/* translators: 1: number of values, 2: table name. */
+					$job->metrics['warnings'][] = sprintf( _n( '%1$d value of the type BIT in %2$s may differ from the original, because an older StageBridge did not save it exactly. StageBridge kept what the backup holds. Please check it.', '%1$d values of the type BIT in %2$s may differ from the original, because an older StageBridge did not save them exactly. StageBridge kept what the backup holds. Please check them.', (int) $count, 'stagebridge' ), (int) $count, (string) $name );
+				}
+				if ( ! empty( $cursor['kept_files'] ) ) {
+					$job->metrics['warnings'][] = self::kept_files_message( (int) $cursor['kept_files'], $this->kept( 'kept_file' ) );
+				}
 				if ( ! empty( $cursor['settle_failed'] ) ) {
 					$job->metrics['warnings'][] = __( 'The restore is complete, but StageBridge could not tidy its own list of pages and categories afterwards. Pages and categories created in the next pull or push are recorded as they are made.', 'stagebridge' );
 				}
@@ -364,6 +385,7 @@ final class FullRestore {
 					$job->metrics['detail_admin'] = FailureDetails::clean( (string) ( $cursor['key_detail'] ?? '' ) );
 					$job->status                  = JobStatus::PARTIAL;
 				}
+				$this->report_triggers( $job );
 				if ( ! empty( $cursor['restored'] ) || ! empty( $cursor['removed'] ) || array() !== $this->table_names() ) {
 					\StageBridge\Elementor\AfterChanges::run( $job );
 				}
@@ -374,6 +396,32 @@ final class FullRestore {
 		$this->save_cursor( $cursor );
 	}
 
+
+	/**
+	 * Say which database triggers the restore could not put back, or that it could not look for any.
+	 *
+	 * @param Job $job Full restore job, with its report.
+	 */
+	private function report_triggers( Job $job ): void {
+		$triggers = $this->points->triggers( $this->database )->result();
+		if ( $triggers['unread'] ) {
+			$job->metrics['warnings'][] = __( 'The database user of this site may not read database triggers, so StageBridge could not check for any. If this site uses triggers, make them again.', 'stagebridge' );
+		}
+		if ( array() === $triggers['lost'] ) {
+			return;
+		}
+		$detail = (string) ( $job->metrics['detail_admin'] ?? '' );
+		$names  = array();
+		foreach ( $triggers['lost'] as $trigger ) {
+			$names[] = $trigger['name'] . ' (' . $trigger['table'] . ')';
+			$detail .= ( '' === $detail ? '' : "\n" ) . $trigger['name'] . ': ' . $trigger['error'];
+		}
+		$job->metrics['report']['lost_triggers'] = $triggers['lost'];
+		/* translators: %s: names of database triggers, each with its table in brackets. */
+		$job->metrics['warnings'][]   = sprintf( __( 'The restore is complete, but StageBridge could not put these database triggers back: %s. Make them again.', 'stagebridge' ), implode( ', ', $names ) );
+		$job->metrics['detail_admin'] = FailureDetails::clean( $detail );
+		$job->status                  = JobStatus::PARTIAL;
+	}
 
 	/**
 	 * What the person reads when the restore has finished: what was put back, from which backup.
@@ -609,6 +657,7 @@ final class FullRestore {
 					'mtime'  => (int) ( $entry['mtime'] ?? 0 ),
 					'ctime'  => (int) ( $entry['ctime'] ?? 0 ),
 					'inode'  => (int) ( $entry['inode'] ?? 0 ),
+					'pack'   => (string) ( $entry['pack'] ?? '' ),
 				);
 			}
 			$this->work->put_many( 'safety_file', 0, $rows );
@@ -683,8 +732,8 @@ final class FullRestore {
 		if ( null === $stat || ! $stat->is_file() || $stat->signature() !== array( $safety['size'], $safety['mtime'], $safety['ctime'], $safety['inode'] ) ) {
 			return false;
 		}
-		// As for a file found matching after it was read: permissions and opcache behave the same.
-		$fs->settle( $target );
+		// As for a file found matching after it was read: its rights stay as they are.
+		FileRights::forget_code( $target );
 		return true;
 	}
 
@@ -704,7 +753,7 @@ final class FullRestore {
 			if ( null === $entry ) {
 				if ( empty( $cursor['packages_listed'] ) ) {
 					return $this->present_unit( $cursor ); }
-				return $this->prune_unit( $cursor );
+				return $this->prune_unit( $manifest, $cursor );
 			}
 			if ( ! in_array( explode( '/', $entry['path'] )[0], $cursor['parts'], true ) ) {
 				$more = true;
@@ -799,8 +848,18 @@ final class FullRestore {
 	 * @return list<string>
 	 */
 	private function kept_packages(): array {
+		return $this->kept( 'kept_package' );
+	}
+
+	/**
+	 * The first paths kept, of packages or files.
+	 *
+	 * @param string $kind Work domain.
+	 * @return list<string>
+	 */
+	private function kept( string $kind ): array {
 		$names = array();
-		foreach ( $this->work->batch( 'kept_package', 0, 250 ) as $row ) {
+		foreach ( $this->work->batch( $kind, 0, 250 ) as $row ) {
 			$names[] = $row['data']['path']; }
 		return $names;
 	}
@@ -808,12 +867,15 @@ final class FullRestore {
 	/**
 	 * Fully inventory each held package before its first unlink.
 	 *
-	 * @param array<string,mixed> $cursor Durable phase and candidate key.
+	 * Only what came after the backup goes, and only with a copy in the safety backup (see came_later()).
+	 *
+	 * @param array<string,mixed> $manifest Restore point manifest.
+	 * @param array<string,mixed> $cursor   Durable phase and candidate key.
 	 * @return array<string,mixed>
 	 * @throws UnsafePath When the bounded operation cannot continue safely.
 	 * @throws \StageBridge\Files\SourceChanged When the bounded operation cannot continue safely.
 	 */
-	private function prune_unit( array $cursor ): array {
+	private function prune_unit( array $manifest, array $cursor ): array {
 		$packages = $this->work->batch( 'package', $cursor['package_after'] ?? 0, 1 );
 		if ( array() === $packages ) {
 			$cursor['files_done'] = true;
@@ -858,10 +920,13 @@ final class FullRestore {
 						if ( $stat->signature()[3] !== $directory['data']['signature'][3] ) {
 							throw new \StageBridge\Files\SourceChanged( 'A package directory changed identity after inventory.' );
 						}
-						$this->guard->check();
-						$this->work->save( $directory['id'], $directory['data'], 'removing_dir' );
-						$this->files->fs()->remove_empty_dir( $absolute );
-						$this->work->save( $directory['id'], $directory['data'], 'done' );
+						// A folder nothing touched since the backup was there then: backups do not list empty folders.
+						if ( ! self::there_before( $manifest, $portable, $stat ) ) {
+							$this->guard->check();
+							$this->work->save( $directory['id'], $directory['data'], 'removing_dir' );
+							$this->files->fs()->remove_empty_dir( $absolute );
+							$this->work->save( $directory['id'], $directory['data'], 'done' );
+						}
 					}
 				}
 				$cursor['prune_dir_before'] = $directory['id'];
@@ -886,25 +951,124 @@ final class FullRestore {
 			$file = $this->files->locations()->absolute( $path, $this->files->fs() );
 			$now  = $this->files->fs()->stat( $file );
 			if ( null === $now ) {
-				\StageBridge\Storage\Packs\Format::check( 'deleting' === $row['status'] ); } else {
-				if ( ! $now->is_file() || $now->signature() !== $data['signature'] ) {
-					throw new \StageBridge\Files\SourceChanged( 'A package file changed after inventory.' );
+				\StageBridge\Storage\Packs\Format::check( 'deleting' === $row['status'] );
+			} else {
+				$later = $now->is_file() && $now->signature() === $data['signature'] ? $this->came_later( $manifest, $cursor, $path, $now ) : false;
+				if ( null === $later ) {
+					return $cursor; // More of the file is compared in the next step.
+				}
+				unset( $cursor['prune_compared'] );
+				$again = $later ? $this->files->fs()->stat( $file ) : null;
+				if ( null === $again || $again->signature() !== $now->signature() ) {
+					// It was there before, has no copy in the safety backup, or changed meanwhile: it stays.
+					$this->work->put( 'kept_file', $path, array( 'path' => $path ) );
+					$cursor['kept_files']  = (int) ( $cursor['kept_files'] ?? 0 ) + 1;
+					$cursor['prune_after'] = $row['id'];
+					return $cursor;
 				}
 				$this->guard->check();
 				$this->work->save( $row['id'], $data, 'deleting' );
 				$this->guard->check();
 				$this->files->fs()->delete( $file );
 				\StageBridge\Storage\Packs\Format::check( null === $this->files->fs()->stat( $file ) );
-				}
-				$this->work->save( $row['id'], $data, 'done' );
-				$cursor['removed'] = (int) ( $cursor['removed'] ?? 0 ) + 1;
+			}
+			$this->work->save( $row['id'], $data, 'done' );
+			$cursor['removed'] = (int) ( $cursor['removed'] ?? 0 ) + 1;
 		}
 		$cursor['prune_after'] = $row['id'];
 		return $cursor;
 	}
 
+	/**
+	 * Whether a file the backup does not hold may be removed: it arrived or changed after the backup listed its
+	 * folder, and the safety backup of this restore holds the same bytes, compared here. A backup can also miss a
+	 * file that was there, because its folder was away or could not be read, or because a filter left it out. Such a
+	 * file stays.
+	 *
+	 * @param array<string,mixed>         $manifest Restore point manifest.
+	 * @param array<string,mixed>         $cursor   Worker state, updated.
+	 * @param string                      $path     Portable path.
+	 * @param \StageBridge\Files\FileStat $stat     Current metadata.
+	 * @return bool|null Null when the comparison goes on in the next step.
+	 * @throws Packed\DatabaseUnavailable When the safety backup cannot be read now; the request is retried.
+	 */
+	private function came_later( array $manifest, array &$cursor, string $path, \StageBridge\Files\FileStat $stat ): ?bool {
+		if ( self::there_before( $manifest, $path, $stat ) || empty( $cursor['safety_stage']['usable'] ) ) {
+			return false;
+		}
+		$safety = $this->work->find( 'safety_file', $path );
+		$copy   = null === $safety ? array() : $safety['data'];
+		if ( array() === $copy || $stat->signature() !== array( $copy['size'], $copy['mtime'], $copy['ctime'], $copy['inode'] ) ) {
+			return false;
+		}
+		$fs   = $this->files->fs();
+		$file = $this->files->locations()->absolute( $path, $fs );
+		try {
+			$this->points->manifest( (int) $cursor['safety_stage']['point'] );
+			$held   = $this->points->packed()->resolve(
+				array(
+					'id'     => \StageBridge\Storage\Packs\Format::restore_id( 1, $copy['sha256'] ),
+					'pack'   => (string) ( $copy['pack'] ?? '' ),
+					'sha256' => $copy['sha256'],
+					'size'   => $copy['size'],
+				),
+				1
+			);
+			$offset = (int) ( $cursor['prune_compared'] ?? 0 );
+			$worked = false;
+			while ( $offset < $copy['size'] ) {
+				if ( $worked && $this->budget->exhausted() ) {
+					$cursor['prune_compared'] = $offset;
+					return null;
+				}
+				$take = min( \StageBridge\Storage\Packs\Format::PACK_CONTENT_BLOCK_BYTES, $copy['size'] - $offset );
+				if ( $fs->read( $file, $offset, $take ) !== $this->points->packed()->range( $held, $offset, $take ) ) {
+					return false;
+				}
+				$offset += $take;
+				$worked  = true;
+				$this->budget->charge( $take );
+			}
+			return true;
+		} catch ( Packed\DatabaseUnavailable $e ) {
+			throw $e;
+		} catch ( CorruptRecoveryCopy $e ) {
+			// No readable copy: the file stays.
+			return false;
+		} finally {
+			$this->points->packed()->bind_point( (int) ( $this->job->scope['restore_point'] ?? 0 ) );
+		}
+	}
 
+	/**
+	 * Whether a file or folder has not changed since before the backup listed its location. A server that reports no
+	 * change time proves nothing, so there it counts as there before.
+	 *
+	 * @param array<string,mixed>         $manifest Restore point manifest.
+	 * @param string                      $path     Portable path.
+	 * @param \StageBridge\Files\FileStat $stat     Current metadata.
+	 */
+	private static function there_before( array $manifest, string $path, \StageBridge\Files\FileStat $stat ): bool {
+		$listed_at = (int) ( $manifest['listed_at'][ explode( '/', $path )[0] ] ?? $manifest['created_at'] ?? 0 );
+		$changed   = $stat->signature()[2];
+		return $listed_at <= 0 || $changed <= 0 || $changed < $listed_at;
+	}
 
+	/**
+	 * What the person reads about files that were kept, naming the first ones.
+	 *
+	 * @param int      $count Files kept.
+	 * @param string[] $names Their paths, or the first of them.
+	 */
+	private static function kept_files_message( int $count, array $names ): string {
+		$list = implode( ', ', array_slice( $names, 0, self::KEPT_NAMES ) );
+		if ( $count > self::KEPT_NAMES ) {
+			/* translators: 1: file names, 2: number of further files. */
+			$list = sprintf( _n( '%1$s and %2$d more', '%1$s and %2$d more', $count - self::KEPT_NAMES, 'stagebridge' ), $list, $count - self::KEPT_NAMES );
+		}
+		/* translators: 1: number of files, 2: file names. */
+		return sprintf( _n( '%1$d file that is not in the backup was kept, because StageBridge could not be sure that it was added after the backup or that it has a safe copy of it. It may belong to a newer version of the plugin or theme. Check it, and delete it if you do not need it: %2$s', '%1$d files that are not in the backup were kept, because StageBridge could not be sure that they were added after the backup or that it has a safe copy of them. They may belong to a newer version of the plugin or theme. Check them, and delete those you do not need: %2$s', $count, 'stagebridge' ), $count, $list );
+	}
 
 	/**
 	 * Rebuild one chunk of one table in its working table.
@@ -946,7 +1110,7 @@ final class FullRestore {
 			$cursor['database_chunk']       = 0;
 			$cursor['loaded']               = 0;
 			// A table that starts again (a resume restarts it) counts its repeated rows afresh.
-			unset( $cursor['duplicates'][ $table ] );
+			unset( $cursor['duplicates'][ $table ], $cursor['unsure_bits'][ $table ] );
 			if ( ! isset( $cursor['ci_table'] ) && LocalDatabase::folds_keys( $this->database->definition( $shadow ) ) ) {
 				// A table whose text key an old capture could have paged wrongly: named in the note on an old backup.
 				$cursor['ci_table'] = $table;
@@ -978,8 +1142,19 @@ final class FullRestore {
 			// it wins: earlier rows with the same key are dropped here, and a repeat across chunks
 			// or on another unique key is merged by the INSERT itself.
 			$definition = $this->database->definition( $shadow );
-			$distinct   = $this->database->distinct_rows( $definition, $rows );
-			$guard      = $this->guard;
+			if ( array() !== $definition['kinds']->bits() ) {
+				$unsure = 0;
+				$proof  = (string) ( $cursor['old_bits'] ?? '' );
+				$rows   = OldBits::read( $definition['kinds'], $rows, (string) ( $manifest['versions']['mysql'] ?? '' ), $proof, $unsure );
+				if ( '' !== $proof ) {
+					$cursor['old_bits'] = $proof;
+				}
+				if ( $unsure > 0 ) {
+					$cursor['unsure_bits'][ $table ] = (int) ( $cursor['unsure_bits'][ $table ] ?? 0 ) + $unsure;
+				}
+			}
+			$distinct = $this->database->distinct_rows( $definition, $rows );
+			$guard    = $this->guard;
 			try {
 				$merged = $this->database->insert_batches(
 					$shadow,
@@ -988,7 +1163,8 @@ final class FullRestore {
 					(int) $cursor['loaded'],
 					static function () use ( $guard ): void {
 						$guard->check();
-					}
+					},
+					$definition['kinds']
 				);
 			} catch ( DatabaseFailure $failure ) {
 				// Name the real table beside its working copy for administrators.
@@ -1256,11 +1432,13 @@ final class FullRestore {
 		$retired = array();
 		$pending = false;
 		$kept    = null;
+		$probe   = '';
 		foreach ( $tables as $table ) {
 			list( $shadow, $old ) = $db->working_names( $table );
 			$retired[]            = $old;
 			if ( $db->exists( $shadow ) ) {
 				$pending = true;
+				$probe   = $shadow;
 			}
 		}
 
@@ -1269,6 +1447,8 @@ final class FullRestore {
 			$this->guard->check();
 			$db->drop_leftover_copies( $tables );
 			$this->refuse_outside_references( $tables );
+			$this->guard->check();
+			$this->points->triggers( $db )->note( $tables, $probe );
 			if ( in_array( $prefix . 'options', $tables, true ) && $db->exists( $prefix . 'options' ) ) {
 				list( $shadow ) = $db->working_names( $prefix . 'options' );
 				$this->guard->check();
@@ -1286,6 +1466,11 @@ final class FullRestore {
 			foreach ( $tables as $table ) {
 				list( $shadow, $old ) = $db->working_names( $table );
 				if ( $db->exists( $table ) ) {
+					if ( $db->exists( $old ) && $db->exists( $shadow ) ) {
+						// Left by a restore that stopped after its swap, and in the way of this one. Its triggers are in the note.
+						$this->guard->check();
+						$db->drop_working( $old );
+					}
 					$renames[ $table ] = $old;
 				}
 				$renames[ $shadow ] = $table;
@@ -1293,6 +1478,13 @@ final class FullRestore {
 			$this->guard->check();
 			$db->rename( $renames );
 		}
+		// What WordPress remembers is from the replaced tables. A lasting object cache would serve it, and a plugin would
+		// write it back, until the restore has finished, or for good when it stops before that. Also when an earlier
+		// request died right after the swap.
+		wp_cache_flush();
+
+		// The retired tables still carry the site's triggers, and dropping them removes those.
+		$this->points->triggers( $db )->put_back( array( $this->guard, 'check' ) );
 
 		foreach ( $retired as $old ) {
 			$this->guard->check();
@@ -1326,7 +1518,7 @@ final class FullRestore {
 			foreach ( $definitions as $definition ) {
 				$table  = $definition['data']['table'];
 				$create = $definition['data']['create'];
-				if ( false !== strpos( $create, ' FOREIGN KEY ' ) && $db->exists( $table ) ) {
+				if ( ( false !== strpos( $create, ' FOREIGN KEY ' ) || array() !== CheckRules::of( $create ) ) && $db->exists( $table ) ) {
 					$this->guard->check();
 					$db->restore_constraints( $create, $table, $operation );
 				}

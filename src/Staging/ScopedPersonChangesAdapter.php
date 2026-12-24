@@ -52,6 +52,19 @@ final class ScopedPersonChangesAdapter extends ScopedAdapter implements TellsPer
 	}
 
 	/**
+	 * Whether staging holds exactly what a person last saved there.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function left_by_person( string $local_key ): bool {
+		return $this->scope->run(
+			function () use ( $local_key ): bool {
+				return $this->teller->left_by_person( $local_key );
+			}
+		);
+	}
+
+	/**
 	 * Whether staging keeps the resource as it is, when the adapter says so.
 	 *
 	 * @param string $local_key Local key.

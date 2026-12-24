@@ -7,6 +7,7 @@
 
 namespace StageBridge\WordPress\Adapters;
 
+use StageBridge\Database\Answered;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\StoredOption;
 use StageBridge\WordPress\Unresolved;
@@ -36,7 +37,7 @@ defined( 'ABSPATH' ) || exit;
  * with Polylang's settings, so StageBridge never reads or writes language
  * locations here.
  */
-final class MenuAdapter extends TermRecords implements \StageBridge\Kernel\Contracts\HasNaturalKey {
+final class MenuAdapter extends TermRecords implements \StageBridge\Kernel\Contracts\HasNaturalKey, \StageBridge\WordPress\ReadsStoredSettings {
 
 	/**
 	 * Resource type.
@@ -158,6 +159,22 @@ final class MenuAdapter extends TermRecords implements \StageBridge\Kernel\Contr
 	}
 
 	/**
+	 * The settings of every theme, which hold the places of a menu and are written whole (ReadsStoredSettings).
+	 *
+	 * @param string|null $local_key Local key.
+	 * @return list<string>
+	 */
+	public function setting_names( ?string $local_key ): array {
+		unset( $local_key );
+		return array_map(
+			static function ( string $theme ): string {
+				return 'theme_mods_' . $theme;
+			},
+			self::themes()
+		);
+	}
+
+	/**
 	 * Delete an empty menu.
 	 *
 	 * Deleting a menu also deletes its items. Items that came from the source
@@ -168,8 +185,11 @@ final class MenuAdapter extends TermRecords implements \StageBridge\Kernel\Contr
 	 * @throws \RuntimeException When the menu still has items or WordPress refuses.
 	 */
 	protected function delete( \WP_Term $term ): void {
-		$items = get_objects_in_term( $term->term_id, 'nav_menu' );
-		if ( is_array( $items ) && array() !== $items ) {
+		global $wpdb;
+		// Read directly: WordPress keeps "no links" of a read that was not answered, in a lasting object cache for the next pull too.
+		$item = $wpdb->get_var( $wpdb->prepare( 'SELECT object_id FROM %i WHERE term_taxonomy_id = %d LIMIT 1', $wpdb->term_relationships, $term->term_taxonomy_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Read right before the removal, never cached.
+		Answered::check( $wpdb );
+		if ( null !== $item ) {
 			throw new \RuntimeException( 'The menu still has items that exist only on this site. It was not deleted.' );
 		}
 
@@ -232,7 +252,9 @@ final class MenuAdapter extends TermRecords implements \StageBridge\Kernel\Contr
 	 */
 	private static function themes(): array {
 		global $wpdb;
-		$names  = (array) $wpdb->get_col( $wpdb->prepare( 'SELECT option_name FROM %i WHERE option_name LIKE %s', $wpdb->options, $wpdb->esc_like( 'theme_mods_' ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Lists option names only, values are read through the option cache.
+		$names = (array) $wpdb->get_col( $wpdb->prepare( 'SELECT option_name FROM %i WHERE option_name LIKE %s', $wpdb->options, $wpdb->esc_like( 'theme_mods_' ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Lists option names only, values are read through the option cache.
+		// Never no themes in their place: the settings of each are read again by this list and written whole.
+		Answered::check( $wpdb );
 		$themes = array();
 		foreach ( $names as $name ) {
 			$theme = substr( (string) $name, strlen( 'theme_mods_' ) );

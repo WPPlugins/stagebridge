@@ -28,6 +28,8 @@ use StageBridge\Staging\Configure\StagingConfigurator;
 use StageBridge\Staging\Configure\StagingGuard;
 use StageBridge\Staging\Configure\StagingWriter;
 use StageBridge\Staging\Database\DatabaseDetector;
+use StageBridge\Staging\Database\DatabaseHost;
+use StageBridge\Staging\Database\MadeTables;
 use StageBridge\Staging\Preflight\Host;
 use StageBridge\Staging\Preflight\Preflight;
 use StageBridge\Staging\Preflight\PreflightReport;
@@ -56,6 +58,19 @@ final class Provisioner {
 	 * Phases in order.
 	 */
 	public const PHASES = array( 'preflight', 'files', 'database', 'configure', 'pair', 'seed', 'verify' );
+
+	/**
+	 * Job metric with the tables this job made in the staging database and when, each saved before
+	 * the table is made (MadeTables). The clean up of an unfinished creation drops no other table
+	 * (Remover), and a creation goes on only while they are its own. Jobs that 2.3.0 or earlier ended
+	 * do not have it.
+	 */
+	public const MADE_TABLES = 'made_tables';
+
+	/**
+	 * Job metric with the time 2.3.0 or earlier last saved a job it did not end: its tables are not newer.
+	 */
+	public const MADE_UNTIL = 'made_until';
 
 	/**
 	 * Live site.
@@ -155,6 +170,10 @@ final class Provisioner {
 		$this->save = $save;
 		$target     = StagingTarget::from_array( (array) ( $job->scope['target'] ?? array() ), $this->box );
 
+		if ( in_array( $job->phase, array( 'seed', 'verify' ), true ) ) {
+			// Once a request: the phases before these check it themselves.
+			$this->require_own_site( $job, $target );
+		}
 		while ( ! $budget->exhausted() ) {
 			if ( ! $this->phase( $job, $target, $budget ) ) {
 				continue;
@@ -207,8 +226,13 @@ final class Provisioner {
 	 * @param Job           $job    Job.
 	 * @param StagingTarget $target Staging site.
 	 * @param StepBudget    $budget Budget.
+	 * @throws StagingFailure When the live password would go to a server that is not live's own.
 	 */
 	private function preflight( Job $job, StagingTarget $target, StepBudget $budget ): bool {
+		if ( '1' === (string) ( $job->scope['request']['db_live_password'] ?? '' ) && ! DatabaseHost::same( $target->db_host(), $this->live->db_host() ) ) {
+			// A job started by an earlier version, before its first connection.
+			throw new StagingFailure( DatabaseHost::refusal( $this->live ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
 		$preflight = new Preflight( $this->live, $this->wpdb, $this->host );
 
 		if ( empty( $job->cursor['checked'] ) ) {
@@ -278,6 +302,8 @@ final class Provisioner {
 				$folder->write_marker( $target->pair_uuid(), $created );
 			}
 			$job->metrics['created_dir'] = $created;
+		} else {
+			$this->require_own_folder( $target );
 		}
 		// Before anything is copied, and again on every request until configure: no request to the
 		// staging folder may run WordPress before staging is ready (StagingGuard).
@@ -305,7 +331,31 @@ final class Provisioner {
 			'skipped'   => (array) $job->cursor['copy']['skipped'],
 			'generated' => (array) ( $job->cursor['copy']['generated'] ?? array() ),
 		);
+		$left_out                     = self::left_out_note( array_map( 'strval', (array) ( $job->cursor['copy']['left_out'] ?? array() ) ), (int) ( $job->cursor['copy']['left_out_count'] ?? 0 ) );
+		if ( '' !== $left_out ) {
+			$job->metrics['warnings'] = array_values( array_unique( array_merge( array_map( 'strval', (array) ( $job->metrics['warnings'] ?? array() ) ), array( $left_out ) ) ) );
+		}
 		return true;
+	}
+
+	/**
+	 * What to tell the person about private files on live that were not copied, or an empty string.
+	 *
+	 * @param string[] $names First names found.
+	 * @param int      $count How many were found.
+	 */
+	private static function left_out_note( array $names, int $count ): string {
+		if ( array() === $names ) {
+			return '';
+		}
+		$list = implode( ', ', $names );
+		if ( $count > count( $names ) ) {
+			$more = $count - count( $names );
+			/* translators: 1: file names, 2: how many more files. */
+			$list = sprintf( _n( '%1$s and %2$s more', '%1$s and %2$s more', $more, 'stagebridge' ), $list, number_format_i18n( $more ) );
+		}
+		/* translators: %s: file names. */
+		return sprintf( __( 'These files on live look like backups or hold passwords, so they were left out of staging: %s. Check that nobody can open them on live by their address, or move them out of the website folder.', 'stagebridge' ), $list );
 	}
 
 	/**
@@ -314,19 +364,41 @@ final class Provisioner {
 	 * @param Job           $job    Job.
 	 * @param StagingTarget $target Staging site.
 	 * @param StepBudget    $budget Budget.
+	 * @throws StagingFailure When tables with the staging prefix appeared since the preflight.
 	 */
 	private function database( Job $job, StagingTarget $target, StepBudget $budget ): bool {
+		$this->require_own_folder( $target );
+		$first = empty( $job->metrics['database_started'] );
+
 		$job->metrics['database_started'] = true;
+		if ( $first ) {
+			$job->metrics[ self::MADE_TABLES ] = array();
+		}
 		$this->install_guard( $target );
 
 		$db = $target->connect();
 		try {
-			$cloner               = new DatabaseCloner( $this->wpdb, $this->live->table_prefix(), $db, $target, $this->replacements( $target ) );
-			$save                 = $this->save;
-			$job->cursor['clone'] = $cloner->copy(
-				(array) ( $job->cursor['clone'] ?? array() ),
+			if ( $first ) {
+				// The files can take long, and a stopped job can go on much later. A table made meanwhile is not this job's.
+				$found = $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $target->prefix() ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+				if ( array() !== $found ) {
+					$taken = DatabaseCloner::prefix_taken( (string) reset( $found ) );
+					throw $taken; // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+				}
+			} else {
+				$names = array_keys( (array) $job->metrics[ self::MADE_TABLES ] );
+				// The last one was recorded, but the request may have died before making it.
+				$this->require_own_tables( $job, $target, $db, $names, empty( $job->cursor['clone']['created'] ) ? (string) end( $names ) : '' );
+			}
+			$cloner                            = new DatabaseCloner( $this->wpdb, $this->live->table_prefix(), $db, $target, $this->replacements( $target ) );
+			$save                              = $this->save;
+			$job->cursor['clone']              = $cloner->copy(
+				array_merge( (array) ( $job->cursor['clone'] ?? array() ), array( 'made' => $job->metrics[ self::MADE_TABLES ] ) ),
 				$budget,
 				null === $save ? null : static function ( array $cursor ) use ( $job, $save ): void {
+					// Not part of the position: a step that fails puts the position back, but the tables were made.
+					$job->metrics[ self::MADE_TABLES ] = (array) $cursor['made'];
+					unset( $cursor['made'] );
 					// Only the copy position changes; the job itself is saved as it stands.
 					$kept                 = $job->cursor['clone'] ?? null;
 					$job->cursor['clone'] = $cursor;
@@ -334,6 +406,8 @@ final class Provisioner {
 					$job->cursor['clone'] = $kept;
 				}
 			);
+			$job->metrics[ self::MADE_TABLES ] = (array) $job->cursor['clone']['made'];
+			unset( $job->cursor['clone']['made'] );
 		} finally {
 			$db->close();
 		}
@@ -352,6 +426,104 @@ final class Provisioner {
 	}
 
 	/**
+	 * Start the record of the tables of a job that 2.3.0 or earlier began: what its saved position tells.
+	 *
+	 * @param Job    $job         Provision job, changed in place.
+	 * @param string $live_prefix Live table prefix.
+	 * @param int    $saved       When the job was last saved.
+	 */
+	public static function note_made_tables( Job $job, string $live_prefix, int $saved ): void {
+		$clone = (array) ( $job->cursor['clone'] ?? array() );
+		$names = isset( $job->metrics['tables']['names'] )
+			? (array) $job->metrics['tables']['names']
+			: array_slice( (array) ( $clone['tables'] ?? array() ), 0, (int) ( $clone['index'] ?? 0 ) + ( empty( $clone['created'] ) ? 0 : 1 ) );
+		$made  = array();
+		foreach ( $names as $name ) {
+			$made[ (string) ( $job->scope['target']['prefix'] ?? '' ) . substr( (string) $name, strlen( $live_prefix ) ) ] = 0;
+		}
+		$job->metrics[ self::MADE_TABLES ] = $made;
+		$job->metrics[ self::MADE_UNTIL ]  = $saved;
+	}
+
+	/**
+	 * Stop a creation that goes on when tables it made are gone, or are another site's now.
+	 *
+	 * @param Job           $job    Job.
+	 * @param StagingTarget $target Staging site.
+	 * @param \wpdb         $db     Staging database.
+	 * @param string[]      $names  Tables to look at.
+	 * @param string        $unsure A table that may not have been made.
+	 * @throws StagingFailure When one is not this job's.
+	 */
+	private function require_own_tables( Job $job, StagingTarget $target, \wpdb $db, array $names, string $unsure = '' ): void {
+		if ( array() === $names ) {
+			return;
+		}
+		$tables = MadeTables::check( $db, $target->prefix(), (array) ( $job->metrics[ self::MADE_TABLES ] ?? array() ), (int) $job->started_at, (int) ( $job->metrics[ self::MADE_UNTIL ] ?? 0 ) );
+		foreach ( $names as $name ) {
+			$key = strtolower( $name );
+			if ( ! array_key_exists( $key, $tables ) ) {
+				if ( $name === $unsure ) {
+					continue;
+				}
+				$stop = DatabaseCloner::table_gone( $name );
+				throw $stop; // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+			}
+			// Null when this server never tells a table's time: the name is all there is to go by.
+			if ( false === $tables[ $key ] ) {
+				$stop = DatabaseCloner::prefix_taken( $name );
+				throw $stop; // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+			}
+		}
+	}
+
+	/**
+	 * Stop a creation that goes on when its folder is not its own any more.
+	 *
+	 * A stopped creation can go on much later. The person may have emptied the folder and put another site
+	 * there, so the marker is read again before anything is written, the guard included.
+	 *
+	 * @param StagingTarget $target Staging site.
+	 * @throws StagingFailure When the folder's marker is missing or names another staging site.
+	 */
+	private function require_own_folder( StagingTarget $target ): void {
+		$marker = ( new StagingFolder( $target->root(), $this->live, new NativeFilesystem() ) )->marker();
+		if ( null === $marker || $marker['pair_uuid'] !== $target->pair_uuid() ) {
+			throw new StagingFailure( __( 'The staging folder does not carry this staging site\'s marker any more, so StageBridge stopped and left what is there alone. Another site may be in that folder now.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+	}
+
+	/**
+	 * Stop a creation that goes on after its pair was made when the folder or the database is not its own any more.
+	 *
+	 * The row in staging's own pairs table says whose tables they are.
+	 *
+	 * @param Job           $job    Job.
+	 * @param StagingTarget $target Staging site.
+	 * @throws StagingFailure When the folder or the database is not this staging site's.
+	 */
+	private function require_own_site( Job $job, StagingTarget $target ): void {
+		$pair = $this->pairs->find( (int) ( $job->metrics['pair_id'] ?? 0 ) );
+		if ( null === $pair ) {
+			throw new StagingFailure( __( 'The new pair is missing.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+		$this->require_own_folder( $target );
+		$schema = new Schema( $target->prefix(), '' );
+		$mirror = null;
+		$db     = $target->connect();
+		try {
+			if ( null !== $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $schema->table( 'pairs' ) ) ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Looks for staging's own pairs table.
+				$mirror = ( new PairStore( $db, $schema, $this->clock ) )->find_by_uuid( $target->pair_uuid() );
+			}
+		} finally {
+			$db->close();
+		}
+		if ( null === $mirror || Pair::ROLE_STAGING !== $mirror->role || (int) ( $pair->security_meta['staging_pair_id'] ?? 0 ) !== $mirror->id ) {
+			throw new StagingFailure( __( 'The staging database does not hold this staging site any more, so StageBridge stopped and left what is there alone. Another site may be in it now.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+	}
+
+	/**
 	 * Environment transformation, safety profile and StageBridge tables on staging.
 	 *
 	 * @param Job           $job    Job.
@@ -359,11 +531,13 @@ final class Provisioner {
 	 * @param StepBudget    $budget Budget.
 	 */
 	private function configure( Job $job, StagingTarget $target, StepBudget $budget ): bool {
+		$this->require_own_folder( $target );
 		// Until configure writes wp-config.php, staging's WordPress cannot run: the guard answers every
 		// request (StagingGuard), and the copy rewrites no file in place. From this second on, code on
 		// staging may rewrite files, so only a copied file whose change time is older keeps the copy's
 		// hash (CopyHashes). The guard was written earlier and serves nothing, so it never counts here.
-		if ( ! isset( $job->metrics['served_from'] ) ) {
+		$again = isset( $job->metrics['served_from'] );
+		if ( ! $again ) {
 			$copied = (int) ( $job->metrics['copied_until'] ?? 0 );
 			if ( time() <= $copied ) {
 				// At most once and under a second: wp-config.php is written in a later second than any copied file.
@@ -373,6 +547,22 @@ final class Provisioner {
 		}
 		$db = $target->connect();
 		try {
+			$made    = (array) ( $job->metrics[ self::MADE_TABLES ] ?? array() );
+			$own     = array_values( ( new Schema( $target->prefix(), '' ) )->table_names() );
+			$options = $target->prefix() . 'options';
+			// Once staging may have run, a plugin there may have rebuilt a table of its own. The options are the site.
+			$this->require_own_tables( $job, $target, $db, $again ? array( $options ) : array_values( array_unique( array_merge( array_diff( array_keys( $made ), $own ), array( $options ) ) ) ) );
+			foreach ( $own as $table ) {
+				if ( null !== $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $table ) ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+					$this->require_own_tables( $job, $target, $db, array( $table ) );
+				} else {
+					$job->metrics[ self::MADE_TABLES ][ $table ] = MadeTables::now( $db );
+				}
+			}
+			if ( null !== $this->save ) {
+				// Before StageBridge's own tables are made there.
+				( $this->save )( $job );
+			}
 			$configurator = new StagingConfigurator( $this->live, $target, $db, $this->writer( $target ), $this->wpdb );
 			// The settings first: write_files() lifts the guard last, once everything else is in place.
 			$configurator->configure_database( SafetyProfile::settings( $target, $this->live->home() ) );
@@ -405,6 +595,16 @@ final class Provisioner {
 		$live_uuid    = (string) $job->scope['live_site_uuid'];
 		$staging_uuid = (string) $job->scope['staging_site_uuid'];
 
+		$this->require_own_folder( $target );
+		// The row written below says that these tables are this staging site.
+		$table = ( new Schema( $target->prefix(), '' ) )->table( 'pairs' );
+		$db    = $target->connect();
+		try {
+			$this->require_own_tables( $job, $target, $db, array( isset( $job->metrics[ self::MADE_TABLES ][ $table ] ) ? $table : $target->prefix() . 'options' ) );
+		} finally {
+			$db->close();
+		}
+
 		$pair                = new Pair( $target->pair_uuid(), $live_uuid, $staging_uuid, Pair::ROLE_LIVE );
 		$pair->label         = $target->label();
 		$pair->topology      = $target->topology_code();
@@ -415,7 +615,10 @@ final class Provisioner {
 			'same_host'      => true,
 			'file_locations' => array( 'uploads', 'plugins', 'themes', 'mu-plugins' ),
 		);
-		$pair->security_meta = array( 'target' => $target->to_array( $this->box ) );
+		$pair->security_meta = array(
+			'target' => $target->to_array( $this->box ),
+			'owner'  => OwnerMark::of( $this->live, $live_uuid ),
+		);
 		$pair                = $this->pairs->insert( $pair );
 
 		$db = $target->connect();

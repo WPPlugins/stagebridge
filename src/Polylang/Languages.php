@@ -7,6 +7,7 @@
 
 namespace StageBridge\Polylang;
 
+use StageBridge\Database\Answered;
 use StageBridge\WordPress\ContentLanguages;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\Unresolved;
@@ -144,7 +145,7 @@ final class Languages implements ContentLanguages {
 		$taxonomy = $term ? self::TERM_GROUPS : self::POST_GROUPS;
 		if ( $id > 0 ) {
 			// Read before the write changes its date: join() never takes an anchor out of the group it holds together.
-			$own = $this->object_term( $id, $taxonomy );
+			$own = $this->group_now( $id, $taxonomy );
 			if ( null === $own || ! $this->anchors_others( $own, $taxonomy, $id ) ) {
 				unset( $this->anchoring[ $taxonomy . ':' . $id ] );
 			} else {
@@ -156,7 +157,7 @@ final class Languages implements ContentLanguages {
 		}
 		$references = $this->site->references();
 		$local      = $term ? $references->local_term( $anchor[1] ) : $references->local_post( $anchor[1] );
-		$group      = null === $local ? null : $this->object_term( $local, $taxonomy );
+		$group      = null === $local ? null : $this->group_now( $local, $taxonomy );
 		if ( null === $local || $local === $id || null === $group ) {
 			// Not here yet, or not grouped yet: the write makes the group.
 			return;
@@ -217,7 +218,7 @@ final class Languages implements ContentLanguages {
 			return null;
 		}
 		$taxonomy = $term ? self::TERM_GROUPS : self::POST_GROUPS;
-		$group    = $this->object_term( $id, $taxonomy );
+		$group    = $this->group_now( $id, $taxonomy );
 		if ( null === $group ) {
 			return null;
 		}
@@ -507,7 +508,7 @@ final class Languages implements ContentLanguages {
 	 */
 	public function prime_terms( array $ids ): void {
 		if ( array() !== $ids ) {
-			update_object_term_cache( array_map( 'intval', $ids ), 'term' );
+			\StageBridge\WordPress\PostCaches::load_terms( $ids, 'term' );
 			$this->prime_members( array_map( 'intval', $ids ), self::TERM_GROUPS );
 		}
 	}
@@ -662,7 +663,7 @@ final class Languages implements ContentLanguages {
 	 * @throws \RuntimeException When WordPress refuses.
 	 */
 	private function join( int $id, string $taxonomy, ?string $language, ?array $anchor, ?string $date ): void {
-		$own = $this->object_term( $id, $taxonomy );
+		$own = $this->group_now( $id, $taxonomy );
 		if ( null === $anchor || null === $language || $anchor[0] === $language ) {
 			// The object carries no group: it stays only in a group it anchors here, by the rule both sites read with.
 			// One that anchors its group here now never leaves it while other members remain: they would lose
@@ -682,7 +683,7 @@ final class Languages implements ContentLanguages {
 			}
 			return;
 		}
-		$group = $this->object_term( $anchor_id, $taxonomy );
+		$group = $this->group_now( $anchor_id, $taxonomy );
 		if ( null !== $group && null !== $own && (int) $own->term_id === (int) $group->term_id ) {
 			$members = self::members( $group );
 			if ( ( $members[ $language ] ?? 0 ) === $id && ( $members[ $anchor_language ] ?? 0 ) === $anchor_id && $this->anchor( $members, $taxonomy, $id, $date ) === $anchor_id ) {
@@ -692,7 +693,7 @@ final class Languages implements ContentLanguages {
 		}
 		if ( null !== $own && ( null === $group || (int) $own->term_id !== (int) $group->term_id ) ) {
 			$this->leave_group( $id, $taxonomy );
-			$group = $this->object_term( $anchor_id, $taxonomy );
+			$group = $this->group_now( $anchor_id, $taxonomy );
 		}
 		if ( null !== $group ) {
 			// One member per language, as Polylang keeps it. check() refused a managed one: what is left is in the trash or gone.
@@ -725,6 +726,39 @@ final class Languages implements ContentLanguages {
 			self::check_result( wp_update_term( $group_id, $taxonomy, array( 'description' => $serialized ) ) );
 		}
 		self::check_result( wp_set_object_terms( $id, array( $group_id ), $taxonomy ) );
+	}
+
+	/**
+	 * An object's translation group as the database holds it now. A group is written whole, so a copy WordPress still
+	 * holds from before a person linked another translation would drop that link.
+	 *
+	 * @param int    $id       Object ID.
+	 * @param string $taxonomy Translation group taxonomy.
+	 * @throws \RuntimeException When the database did not answer.
+	 */
+	private function group_now( int $id, string $taxonomy ): ?\WP_Term {
+		wp_cache_delete( (string) $id, $taxonomy . '_relationships' );
+		wp_cache_set_terms_last_changed();
+		try {
+			$group = Answered::by(
+				function () use ( $id, $taxonomy ): ?\WP_Term {
+					return $this->object_term( $id, $taxonomy );
+				}
+			);
+			if ( null === $group ) {
+				return null;
+			}
+			wp_cache_delete( (string) $group->term_id, 'terms' );
+			$now = Answered::by(
+				static function () use ( $group, $taxonomy ) {
+					return get_term( (int) $group->term_id, $taxonomy );
+				}
+			);
+		} catch ( \RuntimeException $e ) {
+			wp_cache_delete( (string) $id, $taxonomy . '_relationships' );
+			throw $e;
+		}
+		return $now instanceof \WP_Term ? $now : null;
 	}
 
 	/**
@@ -781,7 +815,7 @@ final class Languages implements ContentLanguages {
 	 * @param string $taxonomy Translation group taxonomy.
 	 */
 	private function leave_group( int $id, string $taxonomy ): void {
-		$group = $this->object_term( $id, $taxonomy );
+		$group = $this->group_now( $id, $taxonomy );
 		if ( null === $group ) {
 			return;
 		}

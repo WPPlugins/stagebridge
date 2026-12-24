@@ -271,7 +271,7 @@ final class LayoutAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId,
 			return;
 		}
 		foreach ( array_chunk( array_map( 'intval', $keys ), 100 ) as $chunk ) {
-			_prime_post_caches( $chunk, false, true );
+			\StageBridge\WordPress\PostCaches::load_posts( $chunk, false );
 			try {
 				foreach ( $chunk as $id ) {
 					$owner = $this->eligible( (string) $id ) ? $this->site->references()->post_uuid( $id ) : null;

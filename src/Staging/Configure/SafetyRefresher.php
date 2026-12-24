@@ -7,6 +7,8 @@
 
 namespace StageBridge\Staging\Configure;
 
+use StageBridge\Deploy\Refusal;
+use StageBridge\Files\FileRights;
 use StageBridge\Files\Filesystem;
 use StageBridge\Files\FilesystemUnavailable;
 use StageBridge\Files\UnsafePath;
@@ -16,6 +18,7 @@ use StageBridge\Staging\StagingFailure;
 use StageBridge\Staging\StagingFolder;
 use StageBridge\Staging\StagingService;
 use StageBridge\Staging\StagingTarget;
+use StageBridge\Storage\ProtectedStorage;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -86,6 +89,26 @@ final class SafetyRefresher {
 	}
 
 	/**
+	 * Whether this is root on the site of another account, such as "sudo wp plugin list", which WP-CLI runs as an admin
+	 * page. A private file that root writes is closed to the site itself, so a refresh waits for the site's own account.
+	 */
+	public function is_root_for_another_account(): bool {
+		if ( ! function_exists( 'posix_geteuid' ) || 0 !== posix_geteuid() ) {
+			return false;
+		}
+		$folders = array( (string) wp_get_upload_dir()['basedir'] );
+		foreach ( $this->service->pairs() as $pair ) {
+			$folders[] = (string) ( $pair->security_meta['target']['root'] ?? '' );
+		}
+		foreach ( $folders as $folder ) {
+			if ( '' !== $folder && is_dir( $folder ) && FileRights::root_in_other_hands( $folder ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Refresh every staging site once for a new StageBridge build.
 	 *
 	 * @param string $build Key of the running build.
@@ -148,6 +171,13 @@ final class SafetyRefresher {
 		try {
 			$status = $this->write( $pair, $warning, $brought );
 			$error  = '';
+		} catch ( Refusal $e ) {
+			// Another live site made it, as far as can be told. Home says so, with what to do about it.
+			return array(
+				'status'  => self::SKIPPED,
+				'error'   => '',
+				'warning' => '',
+			);
 		} catch ( StagingFailure $e ) {
 			$status = self::FAILED;
 			$error  = $e->getMessage();
@@ -206,7 +236,7 @@ final class SafetyRefresher {
 		return null;
 	}
 
-	// phpcs:disable Squiz.Commenting.FunctionCommentThrowTag.WrongNumber -- The last two come from StagingWriter and WpFilesystem.
+	// phpcs:disable Squiz.Commenting.FunctionCommentThrowTag.WrongNumber -- The last ones come from StagingService, StagingWriter and WpFilesystem.
 	/**
 	 * Write what differs.
 	 *
@@ -214,12 +244,20 @@ final class SafetyRefresher {
 	 * @param string $warning Set to what needs saying without being a failure.
 	 * @param bool   $brought Set to whether this version of StageBridge changed something on staging: its safety code, its folder or a companion. A plugin's connection disconnected again does not count.
 	 * @return string CURRENT or UPDATED.
-	 * @throws StagingFailure When the folder does not carry this pair's marker.
+	 * @throws StagingFailure When the stored passwords cannot be read or the folder does not carry this pair's marker.
+	 * @throws Refusal When another live site made it, as far as can be told.
 	 * @throws UnsafePath When a file is a symlink or outside the staging folder.
 	 * @throws FilesystemUnavailable When WordPress would ask for FTP or SSH credentials.
 	 */
 	private function write( Pair $pair, string &$warning, bool &$brought ): string {
-		$target = $this->service->target_of( $pair );
+		try {
+			$target = $this->service->target_of( $pair );
+		} catch ( Refusal | StagingFailure $e ) {
+			throw $e;
+		} catch ( \RuntimeException $e ) {
+			// Never an error page: this runs in the first admin request after an update.
+			throw new StagingFailure( __( 'The saved staging passwords cannot be read, because the site keys in wp-config.php changed.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text, escaped where it is shown.
+		}
 		$root   = $target->root();
 		$fs     = new WpFilesystem( array( $root ) );
 		$marker = ( new StagingFolder( $root, $this->service->live_environment(), $fs ) )->marker();
@@ -229,6 +267,8 @@ final class SafetyRefresher {
 
 		$writer  = new StagingWriter( $root, $fs );
 		$changed = false;
+		ProtectedStorage::folder_in( $root . '/wp-content/uploads' )->close();
+		$closed = StagingConfigurator::tighten_config( $this->service->live_environment(), $root );
 
 		$plugin = $root . '/wp-content/mu-plugins/' . SafetyProfile::FILE;
 		$wanted = SafetyProfile::contents();
@@ -261,6 +301,9 @@ final class SafetyRefresher {
 
 		if ( $this->disconnect( $target, $warning ) ) {
 			$changed = true;
+		}
+		if ( ! $closed && '' === $warning ) {
+			$warning = StagingConfigurator::open_config_warning();
 		}
 
 		return $changed ? self::UPDATED : self::CURRENT;

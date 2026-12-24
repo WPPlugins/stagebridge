@@ -375,6 +375,7 @@ final class PackageCleanup {
 		}
 		try {
 			$fs->replace( $absolute, $vault );
+			$storage->seal( $vault );
 		} catch ( \RuntimeException $error ) {
 			$meta = $storage->meta( $vault );
 			if ( ( $meta['signature'] ?? null ) !== $stat->signature() ) {
@@ -396,6 +397,7 @@ final class PackageCleanup {
 					$charge( strlen( $bytes ) );
 				}
 				$fs->write_at( $vault, $offset, $bytes );
+				$storage->seal( $vault );
 				$offset += strlen( $bytes );
 				if ( '' === $bytes ) {
 					throw new SourceChanged( 'Retired file shortened during copying.' );

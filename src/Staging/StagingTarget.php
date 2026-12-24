@@ -63,7 +63,7 @@ final class StagingTarget {
 	 * @param LiveEnvironment $live            Live site.
 	 * @param string          $pair_uuid       UUID the new pair will have.
 	 * @param bool            $create_database Whether provisioning creates the separate database first.
-	 * @throws \LogicException When the database or the table prefix is still to be chosen.
+	 * @throws \LogicException When the database or the table prefix is still to be chosen, or the live password would go to another host.
 	 */
 	public static function resolve( StagingRequest $request, LiveEnvironment $live, string $pair_uuid, bool $create_database = false ): self {
 		if ( $request->is_automatic() || ! $request->has_prefix() ) {
@@ -72,6 +72,9 @@ final class StagingTarget {
 		$subfolder = StagingRequest::SUBFOLDER === $request->topology();
 		$separate  = Topology::DATABASE_SEPARATE === $request->database();
 		$password  = $separate && ! $request->uses_live_password() ? $request->db_password() : $live->db_password();
+		if ( $separate && $request->uses_live_password() && $request->db_host() !== $live->db_host() ) {
+			throw new \LogicException( 'The live database password is only used with the live database host.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+		}
 
 		return new self(
 			array(

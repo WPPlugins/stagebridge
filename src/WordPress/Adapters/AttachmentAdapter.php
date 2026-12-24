@@ -11,6 +11,7 @@ use StageBridge\Kernel\Contracts\FillsUnsaidFields;
 use StageBridge\Kernel\Contracts\LinksGroupMembers;
 use StageBridge\Kernel\Contracts\UserFacingFailure;
 use StageBridge\WordPress\ContentLanguages;
+use StageBridge\WordPress\EditorText;
 use StageBridge\WordPress\Portable;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\Unresolved;
@@ -27,7 +28,7 @@ defined( 'ABSPATH' ) || exit;
  * The file itself is a file resource of the file engine. Removing a record
  * moves it to the trash and never deletes files.
  */
-final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, FillsUnsaidFields {
+final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, FillsUnsaidFields, \StageBridge\Kernel\Contracts\MissesAfterUndo {
 
 	use LinksTranslations;
 
@@ -98,6 +99,15 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 	 */
 	protected function discovery_weight_keys(): array {
 		return array_merge( array( '_wp_attachment_metadata', '_wp_attached_file', '_wp_attachment_image_alt' ), $this->site->policy()->post_meta_keys( 'attachment' ) );
+	}
+
+	/**
+	 * What a picture is attached to is a link (HoldsLinks).
+	 *
+	 * @return array<string, string>
+	 */
+	protected function link_fields(): array {
+		return array( 'parent' => '' );
 	}
 
 	/**
@@ -203,7 +213,7 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 				'post_content'   => $this->site->blocks()->import( (string) ( $payload['content'] ?? '' ), $unresolved ),
 				'post_excerpt'   => (string) ( $payload['excerpt'] ?? '' ),
 				'post_name'      => (string) ( $payload['slug'] ?? '' ),
-				'post_parent'    => $this->site->import_post( $payload['parent'] ?? null, 'parent', $unresolved ),
+				'post_parent'    => $this->site->import_post_over( null === $existing ? 0 : (int) $existing->post_parent, $payload['parent'] ?? null, 'parent', $unresolved ),
 				'menu_order'     => (int) ( $payload['menu_order'] ?? 0 ),
 				'post_date'      => (string) ( $payload['date'] ?? '' ),
 				'post_date_gmt'  => (string) ( $payload['date_gmt'] ?? '' ),
@@ -242,19 +252,42 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 	 * @throws \RuntimeException When WordPress refuses.
 	 */
 	protected function deactivate( \WP_Post $post ): void {
+		// WordPress's daily clean up would delete the files for good while Undo is still offered. Noted before it is
+		// in the trash, so a request that dies in between leaves none there that the clean up deletes. Before the
+		// trash time too, so it is always the older one: a picture in the trash still holds back the categories it uses.
+		\StageBridge\WordPress\RemovedPosts::expect( (int) $post->ID );
 		add_post_meta( $post->ID, '_wp_trash_meta_status', $post->post_status );
 		add_post_meta( $post->ID, '_wp_trash_meta_time', time() );
 
-		$result = wp_update_post(
-			array(
-				'ID'          => $post->ID,
-				'post_status' => 'trash',
-			),
-			true
+		$result = EditorText::keep(
+			$post,
+			static function () use ( $post ) {
+				return wp_update_post(
+					array(
+						'ID'          => $post->ID,
+						'post_status' => 'trash',
+					),
+					true
+				);
+			}
 		);
 		if ( $result instanceof \WP_Error ) {
+			delete_post_meta( $post->ID, \StageBridge\WordPress\RemovedPosts::META );
 			throw new \RuntimeException( $result->get_error_message() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
+	}
+
+	/**
+	 * Whether the file of a record Undo made again is gone from this site.
+	 *
+	 * @param string $local_key Attachment ID.
+	 */
+	public function missing_after_undo( string $local_key ): ?string {
+		$file = (string) get_post_meta( (int) $local_key, '_wp_attached_file', true );
+		if ( '' === $file || is_file( wp_get_upload_dir()['basedir'] . '/' . self::relative_path( $file ) ) ) {
+			return null;
+		}
+		return __( 'It is back in the media library, but its file was deleted from this site after the pull or push and no copy was kept. Upload the file again.', 'stagebridge' );
 	}
 
 	/**

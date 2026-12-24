@@ -7,6 +7,7 @@
 
 namespace StageBridge\WordPress;
 
+use StageBridge\Database\SureOption;
 use StageBridge\Kernel\Uuid;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\WordPress\Adapters\PluginSettingAdapter;
@@ -465,11 +466,17 @@ final class PersonChanges {
 	/**
 	 * The record of this site, with any uncertainty from saves that could not be merged.
 	 *
+	 * Read past what WordPress remembers: with an older copy, what a person saved last would look like a change the
+	 * plugin made by itself, and would be written over without a question.
+	 *
 	 * @return array{started: int, overflowed_at: int, changes: array<string, array{t: int, s: string}>}
+	 * @throws \RuntimeException When the database did not answer.
 	 */
 	public static function load(): array {
-		$record                  = self::read( get_option( self::OPTION, null ) );
-		$record['overflowed_at'] = max( $record['overflowed_at'], (int) get_option( self::UNCERTAIN_OPTION, 0 ) );
+		global $wpdb;
+		$stored                  = SureOption::read( $wpdb, $wpdb->options, self::OPTION );
+		$record                  = self::read( null === $stored ? null : maybe_unserialize( $stored ) );
+		$record['overflowed_at'] = max( $record['overflowed_at'], (int) SureOption::read( $wpdb, $wpdb->options, self::UNCERTAIN_OPTION ) );
 		return $record;
 	}
 
@@ -606,6 +613,23 @@ final class PersonChanges {
 			'overflowed_at' => isset( $value['overflowed_at'] ) && is_numeric( $value['overflowed_at'] ) ? (int) $value['overflowed_at'] : 0,
 			'changes'       => $changes,
 		);
+	}
+
+	/**
+	 * Whether a state is exactly what a person last saved, whenever that was.
+	 *
+	 * @param array{started: int, overflowed_at: int, changes: array<string, array{t: int, s: string}>} $record  Record of the site.
+	 * @param string                                                                                    $name    Option name.
+	 * @param string                                                                                    $current Current state: state() of the value, or DELETED.
+	 * @param string[]                                                                                  $empty_states States older records gave an empty value, now DELETED.
+	 */
+	public static function is_last_saved( array $record, string $name, string $current, array $empty_states = array() ): bool {
+		$entry = $record['changes'][ $name ] ?? null;
+		if ( null === $entry || ContentPolicy::is_bookkeeping_name( $name ) ) {
+			return false;
+		}
+		$saved = in_array( $entry['s'], $empty_states, true ) ? self::DELETED : $entry['s'];
+		return $saved === $current;
 	}
 
 	/**

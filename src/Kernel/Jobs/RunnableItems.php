@@ -7,6 +7,7 @@
 
 namespace StageBridge\Kernel\Jobs;
 
+use StageBridge\Kernel\Contracts\CountsAtEnd;
 use StageBridge\Kernel\Contracts\JobStore;
 use StageBridge\Kernel\Contracts\PagesRunnableItems;
 
@@ -99,5 +100,24 @@ final class RunnableItems {
 				return $item;
 			}
 		}
+	}
+
+	/**
+	 * What a job without a next item ends with, or null when it can't end yet: an item still waits to run, or the
+	 * database did not say. The next request then goes on.
+	 *
+	 * @param JobStore $jobs   Job store.
+	 * @param int      $job_id Job ID.
+	 * @return array{items: array<string, int>, unapplied: int}|null Items by status, and the changes not applied.
+	 * @phpstan-impure
+	 */
+	public static function at_end( JobStore $jobs, int $job_id ): ?array {
+		if ( $jobs instanceof CountsAtEnd ) {
+			return $jobs->counts_at_end( $job_id );
+		}
+		return array(
+			'items'     => $jobs->count_items( $job_id ),
+			'unapplied' => $jobs->count_unapplied( $job_id ),
+		);
 	}
 }

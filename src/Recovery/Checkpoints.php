@@ -489,7 +489,7 @@ final class Checkpoints {
 			'removed'  => 0,
 			'deferred' => 0,
 		);
-		$rows   = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i WHERE snapshot_type = %s AND storage_ref = %s AND (status = %s OR LEAST(expires_at, DATE_ADD(created_at, INTERVAL %d SECOND)) <= %s) ORDER BY id LIMIT %d', $this->table, self::SNAPSHOT_TYPE, self::FORMAT_MARK, CheckpointOwner::STATUS_DELETING, RecoverySettings::retention(), UtcDatetime::format( (int) $this->clock->now() ), $limit ), ARRAY_A );
+		$rows   = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i WHERE snapshot_type = %s AND storage_ref = %s AND (status = %s OR LEAST(expires_at, DATE_ADD(created_at, INTERVAL %d SECOND)) <= %s) ORDER BY id LIMIT %d', $this->table, self::SNAPSHOT_TYPE, self::FORMAT_MARK, CheckpointOwner::STATUS_DELETING, RecoverySettings::load()->checkpoint_seconds(), UtcDatetime::format( (int) $this->clock->now() ), $limit ), ARRAY_A );
 		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
 			++$result['deferred'];
 			return $result;

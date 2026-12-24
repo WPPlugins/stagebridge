@@ -39,7 +39,7 @@ final class Plugin {
 	/**
 	 * Plugin version. Keep in sync with the stagebridge.php header.
 	 */
-	public const VERSION = '2.3.0';
+	public const VERSION = '2.3.1';
 
 	/**
 	 * Daily recovery retention event.
@@ -300,7 +300,17 @@ final class Plugin {
 		if ( defined( 'STAGEBRIDGE_STAGING' ) || ! is_admin() || wp_doing_ajax() || wp_doing_cron() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) || ! current_user_can( 'manage_options' ) || ! current_user_can( 'unfiltered_html' ) ) {
 			return;
 		}
+		if ( ( new SafetyRefresher( $this->staging() ) )->is_root_for_another_account() ) {
+			return;
+		}
 		$build = SafetyRefresher::running_build();
+		// Once per build: backups an older build left readable for other accounts of the server are shut in at once, and
+		// a clean up soon closes the files themselves.
+		$private = \StageBridge\Storage\ProtectedStorage::folder_in( (string) wp_get_upload_dir()['basedir'] );
+		if ( file_exists( $private->base() ) ) {
+			$private->close();
+			wp_schedule_single_event( time() + MINUTE_IN_SECONDS, self::CLEANUP_HOOK );
+		}
 		// Once per build: staging folders that older builds left unfinished get the guard they never had.
 		$this->staging()->guard_unfinished_provisions( $build );
 		if ( ( new SafetyRefresher( $this->staging() ) )->after_update( $build ) ) {
@@ -555,7 +565,12 @@ final class Plugin {
 					// A large backlog goes in several runs, not one a day. Planned first, in case the server cuts this one off.
 					wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::CLEANUP_HOOK );
 				}
-				$recovery()->collect_garbage();
+				try {
+					$recovery()->collect_garbage();
+				} catch ( \StageBridge\Recovery\DatabaseFailure $e ) {
+					// The database did not answer: nothing more is deleted now. The next run cleans up.
+					return;
+				}
 				if ( ! $more ) {
 					$space->rebuild();
 				}
@@ -573,14 +588,23 @@ final class Plugin {
 		add_action(
 			BackgroundCheck::HOOK,
 			static function () use ( $deployments ): void {
-				BackgroundCheck::event( $deployments(), false );
+				try {
+					BackgroundCheck::event( $deployments(), false );
+				} catch ( \StageBridge\Recovery\DatabaseFailure $e ) {
+					// The database did not answer. The next run, in five minutes, checks.
+					return;
+				}
 			}
 		);
 		add_action(
 			BackgroundCheck::NOW_HOOK,
 			static function ( $pair_id = 0 ) use ( $deployments ): void {
 				// The staging site Home asked for. An event without one (an older one, or the next planning step) takes the next in turn.
-				BackgroundCheck::event( $deployments(), true, is_numeric( $pair_id ) ? (int) $pair_id : 0 );
+				try {
+					BackgroundCheck::event( $deployments(), true, is_numeric( $pair_id ) ? (int) $pair_id : 0 );
+				} catch ( \StageBridge\Recovery\DatabaseFailure $e ) {
+					return;
+				}
 			},
 			10,
 			1

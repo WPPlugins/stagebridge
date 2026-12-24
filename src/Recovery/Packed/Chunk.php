@@ -73,7 +73,7 @@ final class Chunk {
 			$id = '';
 			foreach ( $this->keys as $key ) {
 				$value = $row[ $key ] ?? null;
-				$id   .= bin2hex( is_array( $value ) ? (string) hex2bin( (string) ( $value['x'] ?? '' ) ) : (string) $value ) . ',';
+				$id   .= bin2hex( is_array( $value ) ? (string) hex2bin( (string) ( $value['x'] ?? '' ) ) : (string) $value ) . ( is_array( $value ) && isset( $value['t'] ) ? '@' . $value['t'] : '' ) . ',';
 			}
 			if ( isset( $this->seen[ $id ] ) ) {
 				throw new \RuntimeException( function_exists( '__' ) ? __( 'The same table row was read twice while the backup was made, so the backup was stopped instead of saving a damaged copy. Try again.', 'stagebridge' ) : 'The same table row was read twice while the backup was made.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.

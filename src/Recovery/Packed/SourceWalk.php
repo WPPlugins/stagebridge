@@ -165,6 +165,7 @@ final class SourceWalk {
 	 * @param WorkBudget          $budget Shared request allowance.
 	 * @param bool                $fresh Whether this walk step began with the request's whole allowance.
 	 * @throws SourceChanged When the bounded operation cannot continue safely.
+	 * @throws UnreadableSource When the directory cannot be opened or a name cannot be saved.
 	 */
 	private function inventory( array $directory, string $absolute, WorkBudget $budget, bool $fresh ): void {
 		$data = $directory['data'];
@@ -191,7 +192,9 @@ final class SourceWalk {
 			}
 			$this->close();
 			$this->stream = opendir( $absolute );
-			Format::check( is_resource( $this->stream ) );
+			if ( ! is_resource( $this->stream ) ) {
+				throw UnreadableSource::unreadable( $data['path'] ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+			}
 			$this->hash = hash_init( 'sha256' );
 			for ( $i = 0; $i < $data['ordinal']; ++$i ) {
 				if ( $budget->exhausted() ) {
@@ -234,6 +237,9 @@ final class SourceWalk {
 			$budget->charge( 1 );
 			if ( '.' === $name || '..' === $name ) {
 				continue;
+			}
+			if ( 1 !== preg_match( '//u', $name ) ) {
+				throw UnreadableSource::name( $data['path'] . '/' . $name ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 			}
 			$entry  = array( 'path' => $data['path'] . '/' . $name );
 			$bytes += strlen( Catalogue::encode( $entry ) );

@@ -1011,10 +1011,27 @@
 				window.sessionStorage.setItem( 'stagebridge-completed-notice', 'stagingRemoved' );
 			}
 		}
+		// A removal that was paused too long was ended by the server: the next page says why staging is still there.
+		if ( 'staging_remove' === job.kind && 'cancelled' === job.status && job.error && window.sessionStorage ) {
+			window.sessionStorage.setItem( 'stagebridge-completed-warning', String( job.error ) );
+		}
+		// A new staging site says after the page changes which private files of live were left out.
+		if ( 'staging_provision' === job.kind && 'completed' === job.status && window.sessionStorage ) {
+			var provisionNotes = job.metrics && Array.isArray( job.metrics.warnings ) ? job.metrics.warnings.map( String ).filter( Boolean ) : [];
+			if ( provisionNotes.length ) {
+				window.sessionStorage.setItem( 'stagebridge-completed-warning', provisionNotes.join( ' ' ) );
+			}
+		}
 		// A finished restore says so after the page reloads, with what it put back (the progress line goes with the reload).
 		if ( 'full_restore' === job.kind && ( 'completed' === job.status || 'partial' === job.status ) && window.sessionStorage ) {
 			var report = job.metrics && job.metrics.report ? job.metrics.report : {};
-			window.sessionStorage.setItem( 'stagebridge-completed-text', String( report.message || strings.restoreFinished ) );
+			var restoreNotes = job.metrics && Array.isArray( job.metrics.warnings ) ? job.metrics.warnings.map( String ) : [];
+			if ( restoreNotes.length ) {
+				// What the person has to know, such as files that were kept, stays readable after the reload.
+				window.sessionStorage.setItem( 'stagebridge-completed-warning', [ report.message || strings.restoreFinished ].concat( restoreNotes ).join( ' ' ) );
+			} else {
+				window.sessionStorage.setItem( 'stagebridge-completed-text', String( report.message || strings.restoreFinished ) );
+			}
 		}
 
 		if ( job.waiting_for_person ) {
@@ -1053,7 +1070,7 @@
 			return;
 		}
 		if ( 'cancelled' === job.status ) {
-			notice( strings.cancelled, 'info' );
+			notice( 'staging_remove' === job.kind && job.error ? String( job.error ) : strings.cancelled, 'info' );
 		} else if ( 'partial' === job.status ) {
 			// Only conflicts left for a person to decide are not a failure.
 			var failedItems = job.metrics && job.metrics.items ? parseInt( job.metrics.items.failed || 0, 10 ) : -1;
@@ -1747,6 +1764,14 @@
 		 */
 		function takeRows( result ) {
 			var rows = result && result.rows;
+			var waiting = ( result && result.waiting ) || {};
+			Object.keys( waiting ).forEach( function ( uuid ) {
+				// A setting whose page is left out, or comes along again (SettingTargets).
+				var note = document.getElementById( 'sb-target-' + uuid );
+				if ( note ) {
+					note.hidden = ! waiting[ uuid ];
+				}
+			} );
 			if ( ! rows ) {
 				return;
 			}
@@ -2045,6 +2070,24 @@
 	}
 
 	/**
+	 * Folders that only staging closes to visitors, of the ticked rows and of files past the end of a cut list.
+	 *
+	 * @param {HTMLElement} button The button that starts the pull.
+	 * @return {string[]} Folder names, each once.
+	 */
+	function closedFolders( button ) {
+		var names = String( button.dataset.closed || '' ).split( ', ' );
+		Array.prototype.forEach.call( document.querySelectorAll( '.sb-include[data-closed]' ), function ( box ) {
+			if ( box.checked ) {
+				names = names.concat( String( box.dataset.closed ).split( ', ' ) );
+			}
+		} );
+		return names.filter( function ( name, index ) {
+			return '' !== name && index === names.indexOf( name );
+		} );
+	}
+
+	/**
 	 * Approve a reviewed pull or push and show it running on the home screen.
 	 *
 	 * @param {number} jobId Job ID.
@@ -2058,8 +2101,12 @@
 		// A pull that removes something from live asks once more, with the count (Daniel, 2026-12-06).
 		// Only a pull into live removes from live: a push to staging is a copy of live and asks nothing.
 		var removals = 'pull' === button.dataset.direction ? parseInt( button.dataset.removals, 10 ) || 0 : 0;
-		if ( removals > 0 && ! confirmed ) {
-			confirmOnPage( button, pluralText( 'removeConfirm', removals ), strings.pullAndRemove, true, function () {
+		var closed = 'pull' === button.dataset.direction ? closedFolders( button ) : [];
+		if ( ( removals > 0 || closed.length > 0 ) && ! confirmed ) {
+			// Files of a folder only staging closes to visitors could be opened on live: said in the same question.
+			var question = closed.length ? fill( strings.closedConfirm, [ closed.join( ', ' ) ] ) + ' ' : '';
+			question += removals > 0 ? pluralText( 'removeConfirm', removals ) : strings.pullNow;
+			confirmOnPage( button, question, removals > 0 ? strings.pullAndRemove : strings.pullAnyway, true, function () {
 				approve( jobId, button, true );
 			} );
 			return;
@@ -2278,6 +2325,10 @@
 						box.appendChild( document.createTextNode( ' ' ) );
 						box.appendChild( link );
 					}
+					return;
+				}
+				if ( result.shared ) {
+					notice( result.shared, 'warning' );
 					return;
 				}
 				var removed = parseInt( result.restore_points, 10 ) || 0;
@@ -2645,6 +2696,10 @@
 		}
 		var pair = parseInt( button.dataset.stagebridgeReconnectCheck || button.dataset.stagebridgeReconnectSave, 10 );
 		var body = reconnectBody( form );
+		if ( save && form.dataset.ask ) {
+			// The person just answered that this site made the staging site and moved.
+			body.same_site = true;
+		}
 		button.disabled = true;
 		reconnectSay( form, save ? strings.reconnecting : strings.reconnectChecking );
 		call( 'POST', 'staging/' + pair + '/reconnect' + ( save ? '' : '/check' ), body ).then( function ( result ) {
@@ -2653,6 +2708,11 @@
 				return;
 			}
 			button.disabled = false;
+			if ( result.ask ) {
+				form.dataset.ask = '1';
+			} else {
+				delete form.dataset.ask;
+			}
 			reconnectShow( form, result );
 		}, function ( error ) {
 			button.disabled = false;
@@ -2710,7 +2770,14 @@
 		} else if ( data.stagebridgeReconnectCheck ) {
 			reconnect( button, false );
 		} else if ( data.stagebridgeReconnectSave ) {
-			reconnect( button, true );
+			var asks = button.closest( 'form.sb-reconnect' );
+			if ( asks && asks.dataset.ask ) {
+				confirmOnPage( button, strings.confirmOwn.replace( '%s', function () { return asks.dataset.name || ''; } ), strings.own, true, function () {
+					reconnect( button, true );
+				} );
+			} else {
+				reconnect( button, true );
+			}
 		} else if ( data.stagebridgeResume ) {
 			run( parseInt( data.stagebridgeResume, 10 ) ).catch( function () {} );
 		} else if ( data.stagebridgeCreate ) {
@@ -2749,6 +2816,16 @@
 		} else if ( data.stagebridgeCleanUp ) {
 			confirmOnPage( button, strings.confirmCleanUp, strings.cleanUp, true, function () {
 				startJob( 'staging/jobs/' + data.stagebridgeCleanUp + '/clean-up', { operation_id: uuid() } ).catch( fail );
+			} );
+		} else if ( data.stagebridgeForget || data.stagebridgeOwn ) {
+			// A staging site that another site seems to have made: let go of it here, or say that this site moved.
+			var forget = !! data.stagebridgeForget;
+			confirmOnPage( button, ( forget ? strings.confirmForget : strings.confirmOwn ).replace( '%s', function () { return data.name || ''; } ), forget ? strings.forget : strings.own, true, function () {
+				call( 'POST', 'staging/' + ( forget ? data.stagebridgeForget + '/forget' : data.stagebridgeOwn + '/own' ) ).then( function () {
+					window.location.reload();
+				}, function ( error ) {
+					notice( error.message, 'error' );
+				} );
 			} );
 		} else if ( data.stagebridgeRollbackStart ) {
 			// Bring back asks once, then runs unless something needs a choice.
@@ -2813,7 +2890,7 @@
 				} );
 			}, strings.keepRunning );
 		} else if ( data.stagebridgeDeletePoint ) {
-			confirmOnPage( button, strings.confirmDelete.replace( '%s', data.name || '' ), strings.delete, true, function () {
+			confirmOnPage( button, data.question || strings.confirmDelete.replace( '%s', data.name || '' ), strings.delete, true, function () {
 				call( 'POST', 'recovery/restore-points/' + data.stagebridgeDeletePoint + '/delete' ).then( function () {
 					if ( window.sessionStorage ) { window.sessionStorage.setItem( 'stagebridge-completed-notice', 'backupDeleted' ); }
 					window.location.reload();

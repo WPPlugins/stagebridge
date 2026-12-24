@@ -67,7 +67,12 @@ final class StagingInstalledPackages implements InstalledPackages {
 		if ( null === $pair ) {
 			return null;
 		}
-		$content = rtrim( $this->staging->target_of( $pair )->root(), '/' ) . '/wp-content';
+		try {
+			$content = rtrim( $this->staging->target_of( $pair )->root(), '/' ) . '/wp-content';
+		} catch ( \RuntimeException $e ) {
+			// Out of reach, or another live site's: nothing is known to be installed there.
+			return null;
+		}
 
 		if ( Packages::THEME === $kind ) {
 			$dir = $content . '/themes/' . $slug;

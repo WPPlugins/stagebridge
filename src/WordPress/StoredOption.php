@@ -7,6 +7,10 @@
 
 namespace StageBridge\WordPress;
 
+use StageBridge\Database\Answered;
+use StageBridge\Database\SureOption;
+use StageBridge\Kernel\AlreadyThere;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -50,13 +54,77 @@ final class StoredOption {
 	}
 
 	/**
+	 * Drop what WordPress remembers of an option when the database holds something else: a person may have saved it in
+	 * another request since this one began, and a lasting object cache can keep an older value, or "no such option".
+	 *
+	 * @param string $name Option name.
+	 * @throws \RuntimeException When the database did not answer.
+	 */
+	public static function read_again( string $name ): void {
+		global $wpdb;
+		$stored = SureOption::read( $wpdb, $wpdb->options, $name );
+		$none   = wp_cache_get( 'notoptions', 'options' );
+		// Some versions of WordPress ask this list first, whatever else they remember of the option.
+		$wrong  = null !== $stored && is_array( $none ) && isset( $none[ $name ] );
+		$all    = wp_cache_get( 'alloptions', 'options' );
+		$loaded = is_array( $all ) && isset( $all[ $name ] );
+		$kept   = $loaded ? $all[ $name ] : wp_cache_get( $name, 'options' );
+		if ( false !== $kept && ( ! is_scalar( $kept ) || (string) $kept !== $stored ) ) {
+			$wrong = true;
+			if ( $loaded ) {
+				wp_cache_delete( 'alloptions', 'options' );
+			}
+		}
+		if ( $wrong ) {
+			SureOption::forget( $name );
+		}
+	}
+
+	/**
 	 * Whether the option exists.
 	 *
 	 * @param string $name Option name.
 	 */
 	public static function exists( string $name ): bool {
-		$missing = new \stdClass();
-		return self::get( $name, $missing ) !== $missing;
+		return self::answered(
+			$name,
+			static function () use ( $name ): bool {
+				$missing = new \stdClass();
+				return self::get( $name, $missing ) !== $missing;
+			}
+		);
+	}
+
+	/**
+	 * Whether an option exists, never "no" because the database did not answer. WordPress keeps that "no", with a
+	 * lasting object cache for later requests too, so it is dropped here.
+	 *
+	 * @param string           $name   Option name.
+	 * @param callable(): bool $exists Asks WordPress.
+	 * @throws \RuntimeException When the database did not answer.
+	 */
+	public static function answered( string $name, callable $exists ): bool {
+		try {
+			return Answered::by( $exists );
+		} catch ( \RuntimeException $e ) {
+			SureOption::forget( $name );
+			throw $e;
+		}
+	}
+
+	/**
+	 * Stop before an option is added that is there after all: WordPress would write over it. Its cache says "no" when
+	 * a read before was not answered, also one of another plugin.
+	 *
+	 * @param string $name Option name.
+	 * @throws AlreadyThere When the option is there.
+	 */
+	public static function sure_missing( string $name ): void {
+		global $wpdb;
+		if ( null !== SureOption::read( $wpdb, $wpdb->options, $name ) ) {
+			SureOption::forget( $name );
+			throw new AlreadyThere( 'WordPress said a setting is not there, and the database has it.' );
+		}
 	}
 
 	/**

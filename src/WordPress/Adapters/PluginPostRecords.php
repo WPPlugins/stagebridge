@@ -145,11 +145,12 @@ abstract class PluginPostRecords extends PostRecords implements PluginAdapter, S
 	/**
 	 * Save the post row of a record. The dates of an existing one stay.
 	 *
-	 * @param array<string, mixed> $fields       Post fields of the payload.
-	 * @param \WP_Post|null        $existing     Post to update.
-	 * @param string               $operation_id Operation ID.
+	 * @param array<string, mixed>       $fields       Post fields of the payload.
+	 * @param \WP_Post|null              $existing     Post to update.
+	 * @param string                     $operation_id Operation ID.
+	 * @param array<string, string>|null $editor_meta  Meta of a Markdown editor, null to leave it.
 	 */
-	protected function save_record( array $fields, ?\WP_Post $existing, string $operation_id ): int {
+	protected function save_record( array $fields, ?\WP_Post $existing, string $operation_id, ?array $editor_meta = null ): int {
 		$fields['post_type'] = $this->post_type();
 		if ( null !== $existing ) {
 			$fields['post_date']     = $existing->post_date;
@@ -159,21 +160,22 @@ abstract class PluginPostRecords extends PostRecords implements PluginAdapter, S
 				$fields += array( 'post_name' => $existing->post_name );
 			}
 		}
-		return $this->save_post( $fields, $existing, $operation_id );
+		return $this->save_post( $fields, $existing, $operation_id, $editor_meta );
 	}
 
 	/**
 	 * Save a post row exactly as the other site stored it: plugins keep serialized settings, JSON or code in it.
 	 *
-	 * @param array<string, mixed> $postarr      Post fields.
-	 * @param \WP_Post|null        $existing     Post to update.
-	 * @param string               $operation_id Operation ID.
+	 * @param array<string, mixed>       $postarr      Post fields.
+	 * @param \WP_Post|null              $existing     Post to update.
+	 * @param string                     $operation_id Operation ID.
+	 * @param array<string, string>|null $editor_meta  Meta of a Markdown editor, null to leave it.
 	 */
-	protected function save_post( array $postarr, ?\WP_Post $existing, string $operation_id ): int {
+	protected function save_post( array $postarr, ?\WP_Post $existing, string $operation_id, ?array $editor_meta = null ): int {
 		return Unfiltered::run(
 			array( 'content_save_pre', 'excerpt_save_pre', 'title_save_pre' ),
-			function () use ( $postarr, $existing, $operation_id ): int {
-				return parent::save_post( $postarr, $existing, $operation_id );
+			function () use ( $postarr, $existing, $operation_id, $editor_meta ): int {
+				return parent::save_post( $postarr, $existing, $operation_id, $editor_meta );
 			}
 		);
 	}

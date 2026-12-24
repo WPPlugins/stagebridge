@@ -34,6 +34,9 @@ final class PackageJournal {
 	 */
 	private $file;
 
+	/** Journal key: files written while a folder was away and set aside, by portable path. */
+	private const SET_ASIDE = 'set_aside';
+
 	/**
 	 * Constructor.
 	 *
@@ -167,13 +170,12 @@ final class PackageJournal {
 			foreach ( $state['renames'] as $index => $rename ) {
 				$target = $this->path( $rename['target'] );
 				$build  = $this->path( $rename['build'] );
-				if ( $rename['install'] && null === $fs->stat( $target ) ) {
-					if ( null === $fs->stat( $build ) ) {
-						throw new \RuntimeException( 'A package build is missing; the switch needs attention.' );
-					}
+				if ( $rename['install'] && null !== $fs->stat( $build ) ) {
 					$state['installing'] = $index;
 					$this->site->storage()->write_json( $this->file, $state );
-					$fs->replace( $build, $target );
+					$this->put_in_place( $build, $target, $rename['target'], $state );
+				} elseif ( $rename['install'] && null === $fs->stat( $target ) ) {
+					throw new \RuntimeException( 'A package build is missing; the switch needs attention.' );
 				}
 				$state['completed'] = $index + 1;
 				unset( $state['installing'] );
@@ -209,6 +211,9 @@ final class PackageJournal {
 		if ( false === $lock ) {
 			throw new \RuntimeException( 'Cannot open the package switch lock.' );
 		}
+		if ( null === $stat ) {
+			$storage->seal( $path );
+		}
 		try {
 			if ( ! flock( $lock, LOCK_EX ) ) {
 				throw new \RuntimeException( 'Cannot acquire the package switch lock.' );
@@ -240,13 +245,193 @@ final class PackageJournal {
 		foreach ( array_reverse( $state['renames'] ) as $rename ) {
 			$target = $this->path( $rename['target'] );
 			$old    = $this->path( $rename['old'] );
-			if ( $rename['existed'] && null !== $fs->stat( $old ) && null === $fs->stat( $target ) ) {
-				$fs->replace( $old, $target );
+			if ( $rename['existed'] && null !== $fs->stat( $old ) ) {
+				$this->put_in_place( $old, $target, $rename['target'], $state );
 			}
 		}
 		$this->invalidate( $state['renames'] );
 		$state['phase'] = 'rolled_back';
 		$this->site->storage()->write_json( $this->file, $state );
+	}
+
+	/**
+	 * Move a folder, or the file of a one file plugin, to its place on the site.
+	 *
+	 * While the place is empty, a plugin that writes a log or a cache, or a person, can make it again. What is there
+	 * then is not the package: taken for it, the site would be left without the plugin or theme. It goes into the
+	 * folder that is put in place, unless that has a file of the same name (take_in()).
+	 *
+	 * @param string              $from    Absolute folder or file.
+	 * @param string              $to      Absolute place.
+	 * @param string              $package Portable path of the place.
+	 * @param array<string,mixed> $state   Journal, which names what was set aside.
+	 * @throws \RuntimeException When it cannot be moved.
+	 */
+	private function put_in_place( string $from, string $to, string $package, array &$state ): void {
+		$fs = $this->site->fs();
+		for ( $try = 1; ; $try++ ) {
+			try {
+				if ( null !== $fs->stat( $to ) ) {
+					$this->take_in( $to, $from, $package, $state );
+				}
+				$fs->replace( $from, $to );
+				return;
+			} catch ( \RuntimeException $e ) {
+				if ( $try >= 5 || null === $fs->stat( $from ) || null === $fs->stat( $to ) ) {
+					throw $e;
+				}
+				// Made once more in between.
+			}
+		}
+	}
+
+	/**
+	 * Move what was written at an empty place into the folder that belongs there.
+	 *
+	 * A file the folder already has stays, live's own as well as a pulled one: a request that found it missing for a
+	 * moment starts it again empty, and that must never replace what a plugin collected in it. The one written in that
+	 * moment is set aside and named in the result, because nobody can tell it from a person's save. Only the file of a
+	 * one file plugin gives way to a newer one: no plugin makes itself again, and the job then says it changed.
+	 *
+	 * @param string              $written Absolute path of what was written.
+	 * @param string              $into    Absolute path in the folder that belongs there.
+	 * @param string              $path    Portable path of both on the site.
+	 * @param array<string,mixed> $state   Journal.
+	 */
+	private function take_in( string $written, string $into, string $path, array &$state ): void {
+		$fs    = $this->site->fs();
+		$new   = $fs->stat( $written );
+		$there = $fs->stat( $into );
+		if ( null === $new ) {
+			return;
+		}
+		if ( null !== $there && $new->is_dir() && $there->is_dir() ) {
+			foreach ( $fs->list_dir( $written ) as $name ) {
+				$this->take_in( $written . '/' . $name, $into . '/' . $name, $path . '/' . $name, $state );
+			}
+			$fs->remove_empty_dir( $written );
+			return;
+		}
+		if ( null !== $there && ( ! $new->is_file() || ! $there->is_file() || 2 !== count( explode( '/', $path ) ) ) ) {
+			$this->set_aside( $written, $into, $path, $state );
+			return;
+		}
+		if ( null !== $there ) {
+			$this->keep( $into, $path );
+		}
+		$fs->replace( $written, $into );
+	}
+
+	/**
+	 * Set aside what was written where the folder has a file of its own, and note its name for the result.
+	 *
+	 * @param string              $written Absolute path of what was written.
+	 * @param string              $into    Absolute path of the file that stays.
+	 * @param string              $path    Portable path of both on the site.
+	 * @param array<string,mixed> $state   Journal.
+	 */
+	private function set_aside( string $written, string $into, string $path, array &$state ): void {
+		$fs   = $this->site->fs();
+		$stat = $fs->stat( $written );
+		if ( null === $stat ) {
+			return;
+		}
+		if ( $stat->is_dir() ) {
+			foreach ( $fs->list_dir( $written ) as $name ) {
+				$this->set_aside( $written . '/' . $name, $into . '/' . $name, $path . '/' . $name, $state );
+			}
+			$fs->remove_empty_dir( $written );
+			return;
+		}
+		if ( $this->same_file( $written, $into ) ) {
+			$fs->delete( $written );
+			return;
+		}
+		$path = self::readable( $path );
+		if ( ! in_array( $path, (array) ( $state[ self::SET_ASIDE ] ?? array() ), true ) ) {
+			// Noted before the file goes, so a request that dies here still names it.
+			$state[ self::SET_ASIDE ][] = $path;
+			try {
+				$this->site->storage()->write_json( $this->file, $state );
+			} catch ( \RuntimeException $e ) {
+				unset( $e ); // A full disk: the next note of the switch has it too.
+			}
+		}
+		if ( $stat->is_file() ) {
+			$this->keep( $written, $path );
+		} else {
+			// A link is taken away itself, never what it points to.
+			$fs->delete( $written );
+		}
+	}
+
+	/**
+	 * Whether two files hold the same.
+	 *
+	 * @param string $one   Absolute path.
+	 * @param string $other Absolute path.
+	 */
+	private function same_file( string $one, string $other ): bool {
+		$fs = $this->site->fs();
+		$a  = $fs->stat( $one );
+		$b  = $fs->stat( $other );
+		if ( null === $a || null === $b || ! $a->is_file() || ! $b->is_file() || $a->size() !== $b->size() ) {
+			return false;
+		}
+		$size = $a->size();
+		for ( $offset = 0; $offset < $size; $offset += TransferPolicy::DEFAULT_CHUNK ) {
+			$length = min( TransferPolicy::DEFAULT_CHUNK, $size - $offset );
+			if ( $fs->read( $one, $offset, $length ) !== $fs->read( $other, $offset, $length ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * A path the journal can hold: a name that is not UTF-8 would stop every later note of the switch.
+	 *
+	 * @param string $path Path.
+	 */
+	public static function readable( string $path ): string {
+		return 1 === preg_match( '//u', $path ) ? $path : (string) preg_replace( '/[^\x20-\x7E]/', '?', $path );
+	}
+
+	/**
+	 * Names of the files a switch set aside.
+	 *
+	 * @param array<string,mixed> $state Journal.
+	 * @return list<string> Portable paths.
+	 */
+	public static function files_set_aside( array $state ): array {
+		return array_values( array_filter( (array) ( $state[ self::SET_ASIDE ] ?? array() ), 'is_string' ) );
+	}
+
+	/**
+	 * Keep a file that gave way in protected storage until its time is over. Without room for it, it is dropped: the
+	 * plugin or theme is needed on the site first.
+	 *
+	 * @param string $file Absolute file.
+	 * @param string $path Portable path on the site.
+	 */
+	private function keep( string $file, string $path ): void {
+		$storage = $this->site->storage();
+		try {
+			// A random name: early request recovery has no storage key to make one with.
+			$copy = $storage->path( ProtectedStorage::AREA_JOBS, bin2hex( random_bytes( 16 ) ) . '.bin' );
+			$storage->expire_after(
+				$copy,
+				$this->site->retention(),
+				array(
+					'path'            => self::readable( $path ),
+					'package_journal' => basename( $this->file ),
+				)
+			);
+			$this->site->fs()->replace( $file, $copy );
+			$storage->seal( $copy );
+		} catch ( \RuntimeException $e ) {
+			$this->site->fs()->delete( $file );
+		}
 	}
 
 	/**
@@ -280,7 +465,8 @@ final class PackageJournal {
 				$this->invalidate_tree( $from . '/' . $name, $target . '/' . $name );
 			}
 		} elseif ( $stat->is_file() ) {
-			$fs->settle( $target );
+			// Only the opcode cache: a switch never changes the rights of a file.
+			FileRights::forget_code( $target );
 		}
 	}
 

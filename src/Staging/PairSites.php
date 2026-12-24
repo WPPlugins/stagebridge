@@ -29,6 +29,7 @@ use StageBridge\Staging\Database\StagingDb;
 use StageBridge\WordPress\EventPosts;
 use StageBridge\WordPress\PluginOwnership;
 use StageBridge\Storage\ProtectedStorage;
+use StageBridge\Storage\StorageKey;
 use StageBridge\WordPress\AdapterRuntimeClient;
 use StageBridge\WordPress\ResourceAdapters;
 
@@ -481,16 +482,20 @@ final class PairSites {
 
 	/**
 	 * Staging's protected storage secret, created when missing.
+	 *
+	 * Null when staging's settings table does not exist (1146): someone deleted staging's tables by hand. Undo on live
+	 * needs nothing from staging's storage and goes on. Whatever does need it stops there. No secret is made up.
+	 *
+	 * @throws \StageBridge\Recovery\DatabaseFailure When the database did not answer.
 	 */
-	private function storage_secret(): string {
-		$db     = $this->staging_db;
-		$table  = $this->target->prefix() . 'options';
-		$secret = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $table, ProtectedStorage::SECRET_OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
-		if ( is_string( $secret ) && strlen( $secret ) >= 32 ) {
-			return $secret;
+	private function storage_secret(): ?string {
+		try {
+			return StorageKey::of( $this->staging_db, $this->target->prefix() . 'options' );
+		} catch ( \StageBridge\Recovery\DatabaseFailure $e ) {
+			if ( 1146 !== \StageBridge\Staging\Database\DbError::code( $this->staging_db ) ) {
+				throw $e;
+			}
+			return null;
 		}
-		$secret = bin2hex( random_bytes( 32 ) );
-		$db->query( $db->prepare( 'INSERT INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)', $table, ProtectedStorage::SECRET_OPTION, $secret, 'no' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
-		return $secret;
 	}
 }

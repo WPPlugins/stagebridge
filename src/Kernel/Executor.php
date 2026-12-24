@@ -27,6 +27,7 @@ use StageBridge\Kernel\Jobs\Resolution;
 use StageBridge\Kernel\Leases\LeaseManager;
 use StageBridge\Kernel\Recovery\CheckpointEntry;
 use StageBridge\Kernel\Resources\BaselineEntry;
+use StageBridge\WordPress\PostCaches;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -224,6 +225,8 @@ final class Executor {
 			return null;
 		}
 		try {
+			PostCaches::read_again( $destination, $destination_key );
+			PostCaches::read_again( $source, $source_key );
 			if ( $destination->fingerprint( $destination_key ) !== $planned || $source->fingerprint( $source_key ) !== $planned ) {
 				return null;
 			}
@@ -259,37 +262,40 @@ final class Executor {
 		}
 
 		$outcome = self::RAN;
+		$before  = clone $item;
+		$begun   = false;
 		try {
-			// A plugin may have changed version since the review. Its data then stays as it is.
-			$requirement = PluginRequirements::writes( $item ) ? $this->requirements->item( $context, $item ) : null;
-			if ( $this->excluded( $item, $context ) ) {
-				// Planned before an exclusion covered it: never read, written or removed, and never a change to report.
-				$item->action           = Action::SKIP;
-				$item->status           = ItemStatus::SKIPPED;
-				$item->plan['internal'] = true;
-				$item->plan['reason']   = Reason::EXCLUDED;
-				$this->jobs->save_item( $item );
-			} elseif ( $this->kept_per_site( $item, $context ) ) {
-				// Planned before a release made this one each site's own: left as it is, never an error.
-				$item->action           = Action::SKIP;
-				$item->status           = ItemStatus::SKIPPED;
-				$item->plan['internal'] = true;
-				$item->plan['reason']   = 'kept_per_site';
-				$this->jobs->save_item( $item );
-			} elseif ( $this->kept_post( $item, $context ) ) {
-				// A post a plugin manages by itself on one of the sites (ManagedPosts): a review planned before this
-				// was known, or an identity that names it on one site only. Never read, written or removed, never an error.
-				$item->action           = Action::SKIP;
-				$item->status           = ItemStatus::SKIPPED;
-				$item->plan['internal'] = true;
-				$item->plan['reason']   = 'kept_per_site';
-				$this->jobs->save_item( $item );
-			} elseif ( null !== $requirement ) {
-				PluginRequirements::block( $item, $requirement );
-				$item->plan['late'] = true;
-				$this->jobs->save_item( $item );
-			} else {
-				try {
+			try {
+				// A plugin may have changed version since the review. Its data then stays as it is.
+				$requirement = PluginRequirements::writes( $item ) ? $this->requirements->item( $context, $item ) : null;
+				if ( $this->excluded( $item, $context ) ) {
+					// Planned before an exclusion covered it: never read, written or removed, and never a change to report.
+					$item->action           = Action::SKIP;
+					$item->status           = ItemStatus::SKIPPED;
+					$item->plan['internal'] = true;
+					$item->plan['reason']   = Reason::EXCLUDED;
+					$this->jobs->save_item( $item );
+				} elseif ( $this->kept_per_site( $item, $context ) ) {
+					// Planned before a release made this one each site's own: left as it is, never an error.
+					$item->action           = Action::SKIP;
+					$item->status           = ItemStatus::SKIPPED;
+					$item->plan['internal'] = true;
+					$item->plan['reason']   = 'kept_per_site';
+					$this->jobs->save_item( $item );
+				} elseif ( $this->kept_post( $item, $context ) ) {
+					// A post a plugin manages by itself on one of the sites (ManagedPosts): a review planned before this
+					// was known, or an identity that names it on one site only. Never read, written or removed, never an error.
+					$item->action           = Action::SKIP;
+					$item->status           = ItemStatus::SKIPPED;
+					$item->plan['internal'] = true;
+					$item->plan['reason']   = 'kept_per_site';
+					$this->jobs->save_item( $item );
+				} elseif ( null !== $requirement ) {
+					PluginRequirements::block( $item, $requirement );
+					$item->plan['late'] = true;
+					$this->jobs->save_item( $item );
+				} else {
+					$begun = true;
 					switch ( $item->action ) {
 						case Action::CREATE:
 						case Action::UPDATE:
@@ -306,17 +312,24 @@ final class Executor {
 						default:
 							$this->fail( $item, self::ERROR_UNSUPPORTED_ACTION, $item->action );
 					}
-				} catch ( IncompleteWork $e ) {
-					$item->result['progress'] = $e->progress();
-					$this->jobs->save_item( $item );
-					$outcome = self::PAUSED;
-				} catch ( DestinationChanged $e ) {
-					$key   = $this->destination_key( $item, $context );
-					$found = null === $key ? null : $context->destination()->adapters()->get( $item->type )->fingerprint( $key );
-					$this->late_conflict( $item, ConflictType::DESTINATION_CHANGED_AFTER_REVIEW, $item->plan_string( 'destination_fingerprint' ), $found );
-				} catch ( \Exception $e ) {
-					$this->fail( $item, self::ERROR_UNEXPECTED, $e->getMessage(), $e );
 				}
+			} catch ( IncompleteWork $e ) {
+				$item->result['progress'] = $e->progress();
+				$this->jobs->save_item( $item );
+				$outcome = self::PAUSED;
+			} catch ( DestinationChanged $e ) {
+				$key   = $this->destination_key( $item, $context );
+				$found = null === $key ? null : $context->destination()->adapters()->get( $item->type )->fingerprint( $key );
+				$this->late_conflict( $item, ConflictType::DESTINATION_CHANGED_AFTER_REVIEW, $item->plan_string( 'destination_fingerprint' ), $found );
+			} catch ( \Exception $e ) {
+				if ( ! $begun && ! FailedReads::any() ) {
+					throw $e;
+				}
+				$this->fail( $item, self::ERROR_UNEXPECTED, $e->getMessage(), $e );
+			}
+			if ( FailedReads::settle( $item, $before, true ) ) {
+				$this->jobs->save_item( $item );
+				$outcome = ItemStatus::COMMITTED === $item->status ? self::RAN : self::PAUSED;
 			}
 		} catch ( \Exception $e ) {
 			// Anything thrown after the lease was taken, also from inside a handler above, frees it.
@@ -420,6 +433,8 @@ final class Executor {
 		$planned_source      = $item->plan_string( 'source_fingerprint' );
 		$planned_destination = $item->plan_string( 'destination_fingerprint' );
 		$destination_key     = $this->destination_key( $item, $context );
+		PostCaches::read_again( $destination, $destination_key );
+		PostCaches::read_again( $source, $source_key );
 		// One read gives the fingerprint checked here and the payload kept as the recovery copy.
 		$destination_read = null === $destination_key ? null : self::read( $destination, $destination_key );
 		$current          = null === $destination_key ? null : ( null === $destination_read ? $destination->fingerprint( $destination_key ) : $destination_read['fingerprint'] );
@@ -544,6 +559,39 @@ final class Executor {
 			}
 		}
 
+		if ( $destination instanceof Contracts\NamesOtherResources ) {
+			// The homepage or another setting that names one page never points at one that is not there (SettingTargets).
+			$source_read = array(
+				'payload'     => $source_read['payload'] ?? $source->export( $source_key ),
+				'fingerprint' => $source_now,
+			);
+			$problem     = SettingTargets::problem( $context, $this->jobs, $job, $item, $source_read['payload'] );
+			if ( '' !== $problem ) {
+				SettingTargets::hold( $item, $problem );
+				$this->jobs->save_item( $item );
+				return;
+			}
+		}
+
+		if ( $destination instanceof Contracts\HoldsLinks && null !== $destination_key && null !== $current ) {
+			$source_read      = array(
+				'payload'     => $source_read['payload'] ?? $source->export( $source_key ),
+				'fingerprint' => $source_now,
+			);
+			$destination_read = array(
+				'payload'     => $destination_read['payload'] ?? $destination->export( $destination_key ),
+				'fingerprint' => $current,
+			);
+			$reviewed         = Action::MERGE === $item->action ? $this->merge( $destination_read['payload'], $source_read['payload'], $item ) : $source_read['payload'];
+			$linked           = AbsentLinks::keep( $this->jobs, $job, $source, $source_key, $destination, $destination_key, $reviewed );
+			if ( $linked !== $reviewed && Fingerprint::of( $linked ) === $current ) {
+				// Only a link differs, and it leads nowhere here: nothing to write, and the next check lists it again.
+				SettingTargets::hold( $item, SettingTargets::LINK );
+				$this->jobs->save_item( $item );
+				return;
+			}
+		}
+
 		if ( $this->unread_row( $item, $context, $destination, $destination_key, $current ) ) {
 			// Still there in a state its adapter does not read: never written over, never duplicated.
 			$this->leave_unread( $item, $context );
@@ -600,6 +648,16 @@ final class Executor {
 			$item->result['target_fingerprint'] = $target;
 			$this->jobs->save_item( $item );
 		}
+		$linked       = AbsentLinks::keep( $this->jobs, $job, $source, $source_key, $destination, $destination_key, $payload );
+		$absent_links = AbsentLinks::kept( $payload, $linked );
+		if ( array() !== $absent_links ) {
+			$payload                             = $linked;
+			$target                              = Fingerprint::of( $payload );
+			$item->result['target_fingerprint']  = $target;
+			$item->result[ AbsentLinks::RESULT ] = $absent_links;
+			$exported                            = AbsentLinks::for_baseline( $context, $item, $exported, $payload, $absent_links );
+			$this->jobs->save_item( $item );
+		}
 		// Also onto one in the destination's trash: what its adapter keeps of it is there too.
 		$kept = null === $destination_key ? null : KeptLinks::prepare( $destination, $destination_key, $payload );
 		if ( null !== $kept ) {
@@ -612,7 +670,7 @@ final class Executor {
 			$this->jobs->save_item( $item );
 		}
 		if ( ResourceAdapter::MERGE_FIELDS === $source->get_merge_strategy() ) {
-			$held = $this->held_baseline( $item, $context, $exported, $payload, $relinked );
+			$held = $this->held_baseline( $item, $context, $exported, $payload, $relinked, array() !== $absent_links );
 			if ( null !== $held ) {
 				// Kept before the write, so a retry commits the same baseline.
 				$item->result['held_baseline'] = $held;
@@ -639,6 +697,12 @@ final class Executor {
 		} catch ( \Exception $e ) {
 			if ( null === $current ) {
 				$this->keep_created_before_failure( $job, $item, $context, $destination, false );
+				if ( $e instanceof AlreadyThere ) {
+					// Someone else's, and nothing was written: not begun, so neither a second run nor Undo takes it as this item's.
+					$item->attempts = max( 0, $item->attempts - 1 );
+				} else {
+					$this->mark_created_before_failure( $item, $destination, $payload, $target );
+				}
 			}
 			$this->fail( $item, self::ERROR_APPLY, $e->getMessage(), $e );
 			return;
@@ -740,7 +804,9 @@ final class Executor {
 			return false;
 		}
 		$key = $destination_key ?? $item->plan_string( 'source_key' );
-		return null !== $key && ! $destination->person_changed( $key, (int) $job->created_at );
+		// Also when a person saved it before the check: with a lasting object cache the check can have read an older
+		// value, so the review never showed what is there now.
+		return null !== $key && ! $destination->person_changed( $key, (int) $job->created_at ) && ! $destination->left_by_person( $key );
 	}
 
 	/**
@@ -848,16 +914,17 @@ final class Executor {
 	 * @param array<string, mixed> $exported The source's payload.
 	 * @param array<string, mixed> $written  The payload written.
 	 * @param bool                 $relinked Whether the link was written without some members.
+	 * @param bool                 $kept_links Whether the destination kept links of its own, which $exported then says (AbsentLinks).
 	 * @return array{fingerprint: string, fields: array<string, string>}|null
 	 */
-	private function held_baseline( JobItem $item, SyncContext $context, array $exported, array $written, bool $relinked ): ?array {
+	private function held_baseline( JobItem $item, SyncContext $context, array $exported, array $written, bool $relinked, bool $kept_links = false ): ?array {
 		$planned     = (array) ( $item->plan['held_fields'] ?? array() );
 		$source      = $context->source()->name();
 		$destination = $context->destination()->name();
 		$from        = Fingerprint::fields( $exported );
 		$to          = Fingerprint::fields( $written );
 		$copied      = Action::MERGE === $item->action ? array_map( 'strval', (array) ( $item->plan['merge_fields'] ?? array() ) ) : array_keys( $from + $to );
-		$fingerprint = (string) $item->plan_string( 'source_fingerprint' );
+		$fingerprint = $kept_links ? Fingerprint::of( $exported ) : (string) $item->plan_string( 'source_fingerprint' );
 		$fields      = $from;
 		$keep        = array();
 		if ( isset( $planned[ $source ] ) && is_array( $planned[ $source ] ) ) {
@@ -881,7 +948,7 @@ final class Executor {
 				}
 			}
 		}
-		if ( array() === $keep ) {
+		if ( array() === $keep && ! $kept_links ) {
 			return null;
 		}
 		return array(
@@ -974,6 +1041,45 @@ final class Executor {
 	}
 
 	/**
+	 * A create at a place its payload names threw: when the place holds the reviewed value now, this item wrote it,
+	 * because it was not there right before (ReadsCreateTarget). Marked, so a second run counts it as its own.
+	 *
+	 * @param JobItem              $item        Item whose create threw.
+	 * @param ResourceAdapter      $destination Destination adapter.
+	 * @param array<string, mixed> $payload     Payload written.
+	 * @param string               $target      Fingerprint it was to have.
+	 */
+	private function mark_created_before_failure( JobItem $item, ResourceAdapter $destination, array $payload, string $target ): void {
+		if ( Action::CREATE !== $item->action || ! $destination instanceof Contracts\ReadsCreateTarget ) {
+			return;
+		}
+		try {
+			$found = $destination->create_target( $payload );
+		} catch ( \Exception $e ) {
+			return;
+		}
+		if ( null !== $found && $found['fingerprint'] === $target ) {
+			$item->result[ self::CREATE_WRITTEN ] = true;
+		}
+	}
+
+	/**
+	 * Whether everything in one payload is in another too, with the same value.
+	 *
+	 * @param array<mixed> $part  Payload that may be a part.
+	 * @param array<mixed> $whole Whole payload.
+	 */
+	private static function is_part( array $part, array $whole ): bool {
+		foreach ( $part as $name => $value ) {
+			$wanted = $whole[ $name ] ?? null;
+			if ( is_array( $value ) && is_array( $wanted ) ? ! self::is_part( $value, $wanted ) : $value !== $wanted ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
 	 * Record a resource this item created but could not verify, so it is never an unknown copy.
 	 *
 	 * Browser test 2026-11-17, issue 4: a product written by a pull did not verify and stayed
@@ -1026,9 +1132,18 @@ final class Executor {
 		$destination         = $context->destination()->adapter( $item->type );
 		$destination_key     = $this->destination_key( $item, $context );
 		$planned_destination = $item->plan_string( 'destination_fingerprint' );
-		$current             = null === $destination_key ? null : $destination->fingerprint( $destination_key );
+		PostCaches::read_again( $destination, $destination_key );
+		// Its recovery copy is saved together with the start, so an item that has both died in or after the removal.
+		$rest    = null !== $destination_key && ItemStatus::APPLYING === $item->status && isset( $item->result['recovery_ref'] )
+			&& $destination instanceof \StageBridge\Kernel\Contracts\ResumesRemoval && $destination->rest_of_removal( $destination_key );
+		$current = null === $destination_key ? null : $destination->fingerprint( $destination_key );
 
-		if ( null !== $current ) {
+		if ( $rest && null !== $current ) {
+			// No new copy: the one taken before the removal is whole, what is left now is not.
+			if ( ! $this->take_away( $item, $destination, (string) $destination_key ) ) {
+				return;
+			}
+		} elseif ( null !== $current ) {
 			if ( $current !== $planned_destination && ! self::as_stored( $destination, $destination_key, $item ) ) {
 				// Only a person can confirm deleting a modified resource, and only the version they reviewed.
 				$type = empty( $item->plan['forced'] ) ? ConflictType::DELETE_VS_MODIFY : ConflictType::DESTINATION_CHANGED_AFTER_REVIEW;
@@ -1054,6 +1169,13 @@ final class Executor {
 				return;
 			}
 
+			if ( ItemStatus::APPLYING !== $item->status && isset( SettingTargets::named( $context )[ $item->type . ':' . $destination_key ] ) ) {
+				// The settings of this job ran before. One that still names the page keeps it: the trash would clear the setting.
+				SettingTargets::hold( $item, SettingTargets::IN_USE );
+				$this->jobs->save_item( $item );
+				return;
+			}
+
 			if ( ! $this->prepare_followers( $job, $item, $context ) ) {
 				return;
 			}
@@ -1066,26 +1188,41 @@ final class Executor {
 				return;
 			}
 
-			try {
-				$destination->remove( (string) $destination_key, $item->operation_id );
-			} catch ( \Exception $e ) {
-				$this->fail( $item, self::ERROR_REMOVE, $e->getMessage(), $e );
-				return;
-			}
-
-			// Which member left its group by this job (LinkOnlyChange::moved_by_job()).
-			$item->result['removed_key'] = (string) $destination_key;
-
-			$left = $destination->fingerprint( (string) $destination_key );
-			// A setting keeps the parts each site keeps for itself (ComparesEmptyAlike): what is left is its empty value, which is no value.
-			if ( null !== $left && ! ( $destination instanceof ComparesEmptyAlike && in_array( $left, $destination->empty_fingerprints_of( (string) $destination_key ), true ) ) ) {
-				$this->fail( $item, self::ERROR_ABSENCE, 'The resource is still present after removal.' );
+			if ( ! $this->take_away( $item, $destination, (string) $destination_key ) ) {
 				return;
 			}
 		}
 
 		// Absent now, either removed above, by an earlier attempt, or by someone else.
 		$this->commit_tombstone( $job, $item, $context, true );
+	}
+
+	/**
+	 * Remove a resource whose recovery copy is saved, and check that it is gone.
+	 *
+	 * @param JobItem         $item        Item.
+	 * @param ResourceAdapter $destination Adapter of the destination.
+	 * @param string          $key         Local key.
+	 * @return bool False when the item failed.
+	 */
+	private function take_away( JobItem $item, ResourceAdapter $destination, string $key ): bool {
+		try {
+			$destination->remove( $key, $item->operation_id );
+		} catch ( \Exception $e ) {
+			$this->fail( $item, self::ERROR_REMOVE, $e->getMessage(), $e );
+			return false;
+		}
+
+		// Which member left its group by this job (LinkOnlyChange::moved_by_job()).
+		$item->result['removed_key'] = $key;
+
+		$left = $destination->fingerprint( $key );
+		// A setting keeps the parts each site keeps for itself (ComparesEmptyAlike): what is left is its empty value, which is no value.
+		if ( null !== $left && ! ( $destination instanceof ComparesEmptyAlike && in_array( $left, $destination->empty_fingerprints_of( $key ), true ) ) ) {
+			$this->fail( $item, self::ERROR_ABSENCE, 'The resource is still present after removal.' );
+			return false;
+		}
+		return true;
 	}
 
 	/**
@@ -1182,7 +1319,9 @@ final class Executor {
 		$destination         = $context->destination()->adapter( $item->type );
 		$destination_key     = $this->destination_key( $item, $context );
 		$planned_destination = $item->plan_string( 'destination_fingerprint' );
-		$current             = null === $destination_key ? null : $destination->fingerprint( $destination_key );
+		PostCaches::read_again( $destination, $destination_key );
+		PostCaches::read_again( $context->source()->adapter( $item->type ), $item->plan_string( 'source_key' ) );
+		$current = null === $destination_key ? null : $destination->fingerprint( $destination_key );
 
 		// Keeping the destination accepts its current value, but never a deletion after review.
 		// The baseline still records the reviewed source.
@@ -1691,9 +1830,15 @@ final class Executor {
 	 * @param array<string, mixed> $payload   Destination payload.
 	 * @return bool False when the copy failed and the item was failed.
 	 * @throws IncompleteWork When the adapter needs another request to finish its copy.
+	 * @throws \RuntimeException Caught here: a read was refused while the copy was made, so the item failed.
 	 */
 	private function capture( JobItem $item, ResourceAdapter $adapter, string $local_key, array $payload ): bool {
 		try {
+			if ( ! isset( $item->plan['selected_fields'] ) && empty( $item->result['removed'] ) && FailedReads::any()
+				&& Fingerprint::of( $payload ) !== ( $item->result['checkpoint_fingerprint'] ?? $item->plan_string( 'destination_fingerprint' ) ) ) {
+				// A refused read left something out of the copy. Undo refuses such a copy, so nothing is written with it.
+				throw new \RuntimeException( 'The database did not answer while the recovery copy was made.' );
+			}
 			if ( $adapter instanceof RestoresSelectedFields && isset( $item->plan['selected_fields'] ) ) {
 				$material                           = $adapter->preserve_fields( $local_key, array_values( array_map( 'strval', (array) $item->plan['selected_fields'] ) ), $item->operation_id );
 				$payload[ self::RECOVERY_MATERIAL ] = $material;
@@ -1819,15 +1964,26 @@ final class Executor {
 		}
 		$key        = $this->destination_key( $item, $context );
 		$source_key = (string) $item->plan_string( 'source_key' );
+		PostCaches::read_again( $destination, $key );
+		PostCaches::read_again( $source, $source_key );
 		if ( null === $source->fingerprint( $source_key ) ) {
 			$this->late_conflict( $item, ConflictType::SOURCE_CHANGED_AFTER_REVIEW, $item->plan_string( 'source_fingerprint' ), null );
 			return;
 		}
-		$payload       = FieldSelection::values( $source->export( $source_key ), $fields );
+		$exported      = $source->export( $source_key );
+		$payload       = FieldSelection::values( $exported, $fields );
 		$source_hashes = FieldSelection::values( $source->field_fingerprints( $source_key ), $fields );
 		if ( FieldSelection::values( (array) $item->plan['source_fields'], $fields ) !== $source_hashes ) {
 			$this->late_conflict( $item, ConflictType::SOURCE_CHANGED_AFTER_REVIEW, $item->plan_string( 'source_fingerprint' ), $source->fingerprint( $source_key ) );
 			return;
+		}
+		if ( null === $key && $destination instanceof Contracts\ReadsCreateTarget ) {
+			// Nothing was there at the check, so no key leads to what a person entered since (D2). With it, the comparison below finds that.
+			$found = $destination->create_target( $exported );
+			if ( null !== $found && ( ItemStatus::APPLYING !== $item->status || ! self::is_part( $destination->export( $found['key'] ), $exported ) ) ) {
+				// Otherwise a write of this item that stopped part way: it goes on.
+				$key = $found['key'];
+			}
 		}
 		$current         = null === $key ? null : $destination->fingerprint( $key );
 		$target          = Fingerprint::of( $payload );

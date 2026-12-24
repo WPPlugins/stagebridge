@@ -190,6 +190,15 @@ final class Controller {
 					),
 				),
 			),
+			'/staging/(?P<pair_id>\d+)/own'                => array(
+				array( WP_REST_Server::CREATABLE, 'claim_staging', array( 'pair_id' => $id ) ),
+			),
+			'/staging/(?P<pair_id>\d+)/forget'             => array(
+				array( WP_REST_Server::CREATABLE, 'forget_staging', array( 'pair_id' => $id ) ),
+			),
+			'/staging/jobs/(?P<job_id>\d+)/forget'         => array(
+				array( WP_REST_Server::CREATABLE, 'forget_staging_job', array( 'job_id' => $id ) ),
+			),
 			'/staging/(?P<pair_id>\d+)/reconnect/check'    => array(
 				array( WP_REST_Server::CREATABLE, 'reconnect_check', array( 'pair_id' => $id ) + $this->reconnect_args() ),
 			),
@@ -667,7 +676,11 @@ final class Controller {
 		if ( $staging_request instanceof \WP_Error ) {
 			return $staging_request;
 		}
-		return new WP_REST_Response( $this->staging()->preflight( $staging_request )->to_array() );
+		return $this->guard(
+			function () use ( $staging_request ) {
+				return $this->staging()->preflight( $staging_request )->to_array();
+			}
+		);
 	}
 
 	/**
@@ -700,6 +713,54 @@ final class Controller {
 		return $this->guard(
 			function () use ( $request ) {
 				return $this->progress( $this->staging()->remove( (int) $request['pair_id'], (string) $request['operation_id'] ), 0, false );
+			}
+		);
+	}
+
+	/**
+	 * A person says that this live site made a staging site and moved since, so it goes on with it.
+	 *
+	 * @param WP_REST_Request $request Request.
+	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
+	 * @return WP_REST_Response|\WP_Error
+	 */
+	public function claim_staging( WP_REST_Request $request ) {
+		return $this->guard(
+			function () use ( $request ) {
+				$this->staging()->claim_pair( (int) $request['pair_id'] );
+				return array( 'own' => true );
+			}
+		);
+	}
+
+	/**
+	 * Let go of a staging site that another live site made. Only this site's own records are deleted.
+	 *
+	 * @param WP_REST_Request $request Request.
+	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
+	 * @return WP_REST_Response|\WP_Error
+	 */
+	public function forget_staging( WP_REST_Request $request ) {
+		return $this->guard(
+			function () use ( $request ) {
+				$this->staging()->forget_pair( (int) $request['pair_id'] );
+				return array( 'forgotten' => true );
+			}
+		);
+	}
+
+	/**
+	 * Let go of an unfinished staging site that another live site began.
+	 *
+	 * @param WP_REST_Request $request Request.
+	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
+	 * @return WP_REST_Response|\WP_Error
+	 */
+	public function forget_staging_job( WP_REST_Request $request ) {
+		return $this->guard(
+			function () use ( $request ) {
+				$this->staging()->forget_job( (int) $request['job_id'] );
+				return array( 'forgotten' => true );
 			}
 		);
 	}
@@ -739,7 +800,7 @@ final class Controller {
 	 *
 	 * @param WP_REST_Request $request Request.
 	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
-	 * @return array<string, string>
+	 * @return array<string, string|bool>
 	 */
 	private static function reconnect_input( WP_REST_Request $request ): array {
 		$input = array();
@@ -748,6 +809,7 @@ final class Controller {
 				$input[ $key ] = $request[ $key ];
 			}
 		}
+		$input['same_site'] = true === $request['same_site'];
 		return $input;
 	}
 
@@ -772,6 +834,8 @@ final class Controller {
 				'required'  => false,
 			);
 		}
+		// The person answered that this is the site that made the staging site, and it moved.
+		$args['same_site'] = array( 'type' => 'boolean' );
 		return $args;
 	}
 
@@ -1167,6 +1231,7 @@ final class Controller {
 					'selection' => $changed['selection'],
 					'counts'    => $changed['counts'],
 					'rows'      => $changed['rows'],
+					'waiting'   => $changed['waiting'],
 				);
 			}
 		);
@@ -1183,6 +1248,7 @@ final class Controller {
 		return $this->guard(
 			function () use ( $request ) {
 				$job = $this->deployments()->approve( (int) $request['job_id'], (int) $request['selection'] );
+				$this->note_use( $job );
 				$this->approved( $job );
 				return $this->progress( $job, 0, false );
 			}
@@ -1506,6 +1572,7 @@ final class Controller {
 					'selection' => $changed['selection'],
 					'counts'    => $changed['counts'],
 					'rows'      => $changed['rows'],
+					'waiting'   => $changed['waiting'],
 				) + (array) $changed['result'];
 			}
 		);
@@ -1934,6 +2001,19 @@ final class Controller {
 		} catch ( \Throwable $e ) {
 			// The approval stands: the job runs while its page is open.
 			return;
+		}
+	}
+
+	/**
+	 * Note on both sites that this live site works with the staging site. The approval stands without it.
+	 *
+	 * @param Job $job Approved push, pull or update.
+	 */
+	private function note_use( Job $job ): void {
+		try {
+			$this->staging()->note_use( $job->pair_id );
+		} catch ( \Exception $e ) {
+			\StageBridge\DebugLog::write( sprintf( 'StageBridge could not note the use of staging site %d (%s).', $job->pair_id, get_class( $e ) ) );
 		}
 	}
 

@@ -16,6 +16,7 @@ use StageBridge\Kernel\Contracts\KeyedByRowId;
 use StageBridge\Kernel\Contracts\OverlayAdapter;
 use StageBridge\Kernel\Contracts\PagesDiscovery;
 use StageBridge\Kernel\Contracts\ReadsAsStored;
+use StageBridge\Kernel\Contracts\ReadsCreateTarget;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Contracts\RestoresSelectedFields;
 use StageBridge\Kernel\Contracts\ReviewLabels;
@@ -60,7 +61,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * Read in ACF 6.8.13: includes/acf-value-functions.php and includes/acf-meta-functions.php.
  */
-final class ValuesAdapter implements KeyedByRowId, SelectedFields, OverlayAdapter, UnsupportedFields, AdoptsExistingResources, PagesDiscovery, InvalidatesCaches, CreatesScopedAdapter, CreationData, ReviewLabels, KeepsPostsPerSite, ReadsAsStored, RestoresSelectedFields {
+final class ValuesAdapter implements KeyedByRowId, SelectedFields, OverlayAdapter, UnsupportedFields, AdoptsExistingResources, PagesDiscovery, InvalidatesCaches, CreatesScopedAdapter, CreationData, ReviewLabels, KeepsPostsPerSite, ReadsAsStored, ReadsCreateTarget, RestoresSelectedFields {
 
 	use KeepsManagedPosts;
 
@@ -347,7 +348,7 @@ final class ValuesAdapter implements KeyedByRowId, SelectedFields, OverlayAdapte
 			return;
 		}
 		foreach ( array_chunk( array_map( 'intval', $keys ), self::PAGE ) as $chunk ) {
-			_prime_post_caches( $chunk, false, true );
+			PostCaches::load_posts( $chunk, false );
 			foreach ( $chunk as $id ) {
 				$hash = $this->fingerprint( (string) $id );
 				if ( null !== $hash ) {
@@ -671,6 +672,27 @@ final class ValuesAdapter implements KeyedByRowId, SelectedFields, OverlayAdapte
 	 */
 	public function unsupported_fields( string $local_key ): array {
 		return $this->eligible( $local_key ) ? $this->read( (int) $local_key )[1] : array();
+	}
+
+	/**
+	 * The values on the post a create writes to. Only posts that hold values are listed at the check, so the first ones
+	 * a person entered since would be written over, or taken off by Undo.
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return array{key: string, fingerprint: string|null}|null
+	 */
+	public function create_target( array $payload ): ?array {
+		$owner = $payload[ self::OWNER ] ?? null;
+		$id    = is_string( $owner ) && Uuid::is_valid( $owner ) ? $this->site->references()->local_post( $owner ) : null;
+		if ( null === $id ) {
+			return null;
+		}
+		PostCaches::read_again( $this, (string) $id );
+		$here = $this->export( (string) $id );
+		return array() === $here ? null : array(
+			'key'         => (string) $id,
+			'fingerprint' => Fingerprint::of( $here ),
+		);
 	}
 
 	/**

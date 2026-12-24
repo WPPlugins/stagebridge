@@ -127,7 +127,7 @@ final class ProductRelations {
 			}
 		}
 		$posts = array_values( array_unique( $posts ) );
-		_prime_post_caches( $posts, true, true );
+		\StageBridge\WordPress\PostCaches::load_posts( $posts, true );
 		$this->site->references()->prime( $posts, array_values( array_unique( $terms ) ) );
 	}
 

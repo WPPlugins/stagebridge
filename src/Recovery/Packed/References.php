@@ -187,6 +187,21 @@ final class References {
 	}
 
 	/**
+	 * Whether the file of a sealed pack is on disk with its full size.
+	 *
+	 * A pack that is not there is not recorded as damage: the backup only writes its own copy of the content.
+	 *
+	 * @param array<string,mixed> $pack The pack of a candidate().
+	 */
+	public function present( array $pack ): bool {
+		try {
+			return is_int( $pack['size'] ?? null ) && $this->io->size( $pack, true ) === $pack['size'];
+		} catch ( \RuntimeException $e ) {
+			return false;
+		}
+	}
+
+	/**
 	 * Record that a point uses an entry, before any descriptor names it.
 	 *
 	 * @param int                 $point Building point row.

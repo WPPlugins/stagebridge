@@ -136,7 +136,7 @@ final class ChunkCopier {
 	 */
 	private function copy_whole( callable $read, int $size, string $part ): string {
 		$this->fs->delete( $part );
-		$this->fs->write_at( $part, 0, '' );
+		$this->start_private( $part );
 
 		$hashes = array();
 		$total  = ContentHash::chunk_count( $size, $this->policy->chunk_bytes() );
@@ -144,6 +144,20 @@ final class ChunkCopier {
 			$hashes[] = $this->copy_chunk( $read, $size, $part, $index );
 		}
 		return ContentHash::of_chunks( $hashes );
+	}
+
+	/**
+	 * Start an empty partial file that others cannot read: it may become the copy of a private file. Who asked for
+	 * the copy gives it its rights once it is complete.
+	 *
+	 * @param string $part Absolute partial file.
+	 */
+	private function start_private( string $part ): void {
+		$this->fs->write_at( $part, 0, '' );
+		$now = FileRights::of( $part );
+		if ( null !== $now ) {
+			FileRights::give( $part, FileRights::private_file( $now ) );
+		}
 	}
 
 	/**
@@ -170,7 +184,7 @@ final class ChunkCopier {
 		$verified = $on_disk < 0 ? 0 : min( count( $hashes ), intdiv( $on_disk, $chunk ) );
 		$hashes   = array_slice( $hashes, 0, $verified );
 		if ( $on_disk < 0 ) {
-			$this->fs->write_at( $part, 0, '' );
+			$this->start_private( $part );
 		} elseif ( $on_disk !== $verified * $chunk ) {
 			$this->fs->truncate( $part, $verified * $chunk );
 		}

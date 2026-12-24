@@ -7,13 +7,16 @@
 
 namespace StageBridge\Kernel\Storage;
 
+use StageBridge\Database\Answered;
 use StageBridge\Database\Schema;
 use StageBridge\Kernel\Compare\Action;
 use StageBridge\Kernel\Contracts\AddsItems;
 use StageBridge\Kernel\Contracts\Clock;
 use StageBridge\Kernel\Contracts\JobStore;
+use StageBridge\Kernel\Contracts\CountsAtEnd;
 use StageBridge\Kernel\Contracts\PagesRunnableItems;
 use StageBridge\Kernel\Contracts\ResumesPlanning;
+use StageBridge\Kernel\FailedReads;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobEnds;
 use StageBridge\Kernel\Jobs\JobItem;
@@ -29,7 +32,7 @@ defined( 'ABSPATH' ) || exit;
  * Operation IDs are unique keys in both tables, so creating a job or item
  * twice returns the first one instead of a duplicate.
  */
-final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics, JobStore, PagesRunnableItems, \StageBridge\Kernel\Contracts\PagesChangedItems, AddsItems, ResumesPlanning, \StageBridge\Kernel\Contracts\ListsItemStatuses, \StageBridge\Kernel\Contracts\IteratesItems {
+final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics, JobStore, CountsAtEnd, PagesRunnableItems, \StageBridge\Kernel\Contracts\PagesChangedItems, AddsItems, ResumesPlanning, \StageBridge\Kernel\Contracts\ListsItemStatuses, \StageBridge\Kernel\Contracts\IteratesItems {
 
 	/**
 	 * Database.
@@ -665,14 +668,17 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		if ( array() === $types ) {
 			return array();
 		}
-		$wpdb  = $this->wpdb;
-		$rows  = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Planning state of one job, read in pages.
+		$wpdb = $this->wpdb;
+		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Planning state of one job, read in pages.
 			$wpdb->prepare(
 				'SELECT id, operation_id, resource_uuid, resource_type, item_action, status, conflict_type FROM %i WHERE job_id = %d AND id > %d AND resource_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ') ORDER BY id LIMIT %d', // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only placeholders are added; arguments match them.
 				array_merge( array( $this->items_table, $job_id, $after_id ), array_values( $types ), array( $limit ) )
 			),
 			ARRAY_A
 		);
+		if ( array() === (array) $rows ) {
+			Answered::check( $wpdb );
+		}
 		$items = array();
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 			$item                = new JobItem( $job_id, (string) $row['operation_id'], (string) $row['resource_uuid'], (string) $row['resource_type'], (string) $row['item_action'], (string) $row['status'], 0, array() );
@@ -703,6 +709,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 				),
 				ARRAY_A
 			);
+			if ( array() === (array) $rows ) {
+				Answered::check( $wpdb );
+			}
 			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 				$items[] = $this->item( $row );
 			}
@@ -928,6 +937,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 				),
 				ARRAY_A
 			);
+			if ( array() === (array) $rows ) {
+				Answered::check( $wpdb );
+			}
 			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 				$out[ $row['resource_uuid'] ] = (array) json_decode( $row['result'], true );
 			}
@@ -967,6 +979,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			ARRAY_A
 		);
 
+		if ( array() === (array) $rows ) {
+			Answered::check( $wpdb );
+		}
 		$items = array();
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 			$items[] = $this->item( $row );
@@ -1005,10 +1020,13 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		}
 		$page = max( 1, $page );
 		do {
-			$rows  = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live job state, read in pages; optional plan key and conflict filters add only fixed text and placeholders, and every value is a prepare() argument.
+			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live job state, read in pages; optional plan key and conflict filters add only fixed text and placeholders, and every value is a prepare() argument.
 				$wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND (seq > %d OR (seq = %d AND id > %d))' . $where . ' ORDER BY seq, id LIMIT %d', ...array_merge( array( $this->items_table, $job_id, $seq, $seq, $id ), $extra, array( $page ) ) ), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Optional plan key and conflict filters add only fixed text and placeholders, and every value is a prepare() argument.
 				ARRAY_A
 			);
+			if ( array() === (array) $rows ) {
+				Answered::check( $wpdb );
+			}
 			$rows  = is_array( $rows ) ? $rows : array();
 			$count = count( $rows );
 			$wpdb->flush();
@@ -1055,6 +1073,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			if ( $strict && ( ! is_array( $rows ) || '' !== $wpdb->last_error ) ) {
 				throw new \StageBridge\Recovery\Packed\DatabaseUnavailable( 'The items of the job could not be read.' );
 			}
+			if ( array() === (array) $rows ) {
+				Answered::check( $wpdb );
+			}
 			$rows  = is_array( $rows ) ? $rows : array();
 			$count = count( $rows );
 			$wpdb->flush();
@@ -1097,6 +1118,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 					ARRAY_A
 				);
 			}
+			if ( array() === (array) $rows ) {
+				Answered::check( $wpdb );
+			}
 			$rows  = is_array( $rows ) ? $rows : array();
 			$count = count( $rows );
 			$wpdb->flush();
@@ -1123,6 +1147,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 				$wpdb->prepare( 'SELECT resource_uuid, status FROM %i WHERE job_id = %d AND resource_uuid IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%s' ) ) . ')', ...array_merge( array( $this->items_table, $job_id ), $chunk ) ), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are added; arguments match them.
 				ARRAY_A
 			);
+			if ( array() === (array) $rows ) {
+				Answered::check( $wpdb );
+			}
 			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 				$out[ (string) $row['resource_uuid'] ] = (string) $row['status'];
 			}
@@ -1145,6 +1172,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 				$wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND resource_uuid IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%s' ) ) . ')', ...array_merge( array( $this->items_table, $job_id ), $chunk ) ), // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are added; arguments match them.
 				ARRAY_A
 			);
+			if ( array() === (array) $rows ) {
+				Answered::check( $wpdb );
+			}
 			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 				$out[ (string) $row['resource_uuid'] ] = $this->item( $row );
 			}
@@ -1270,20 +1300,41 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			ARRAY_A
 		);
 
+		if ( ! is_array( $row ) ) {
+			Answered::check( $wpdb );
+		}
 		return is_array( $row ) ? $this->item( $row ) : null;
 	}
 
 	/**
-	 * Failed items and conflicts found while the job ran, the changes it did not apply. A conflict the
+	 * Failed items and conflicts found while the job ran, the changes it did not apply, with those it could not
+	 * read back afterwards (FailedReads). A conflict the
 	 * review listed and nobody decided ("Decide later") is no such change: it waits for the next check.
 	 *
 	 * @param int $job_id Job ID.
+	 * @phpstan-impure
 	 */
 	public function count_unapplied( int $job_id ): int {
 		$wpdb = $this->wpdb;
 		return (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state, never cached.
-			$wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE job_id = %d AND ( status = %s OR ( status = %s AND conflict_data LIKE %s ) )', $this->items_table, $job_id, ItemStatus::FAILED, ItemStatus::CONFLICT, self::late_pattern( $wpdb ) )
+			$wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE job_id = %d AND ( status = %s OR ( status = %s AND conflict_data LIKE %s ) OR ( status = %s AND error_message = %s ) )', $this->items_table, $job_id, ItemStatus::FAILED, ItemStatus::CONFLICT, self::late_pattern( $wpdb ), ItemStatus::COMMITTED, FailedReads::ERROR )
 		);
+	}
+
+	/**
+	 * Items recorded as done although what they left could not be read back (FailedReads).
+	 *
+	 * @param int $job_id Job ID.
+	 * @param int $limit  Most items.
+	 * @return list<JobItem>
+	 */
+	public function not_read_back( int $job_id, int $limit ): array {
+		$wpdb = $this->wpdb;
+		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state, never cached.
+			$wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND status = %s AND error_message = %s ORDER BY seq, id LIMIT %d', $this->items_table, $job_id, ItemStatus::COMMITTED, FailedReads::ERROR, max( 1, $limit ) ),
+			ARRAY_A
+		);
+		return array_map( array( $this, 'item' ), is_array( $rows ) ? $rows : array() );
 	}
 
 	/**
@@ -1317,6 +1368,28 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	}
 
 	/**
+	 * The items of a job by status and its changes not applied, or null when an item still waits to run or the
+	 * database did not answer.
+	 *
+	 * @param int $job_id Job ID.
+	 * @return array{items: array<string, int>, unapplied: int}|null
+	 */
+	public function counts_at_end( int $job_id ): ?array {
+		$items = $this->count_items( $job_id );
+		if ( '' !== $this->wpdb->last_error || array() !== array_intersect_key( $items, array_flip( ItemStatus::RUNNABLE ) ) ) {
+			return null;
+		}
+		$unapplied = $this->count_unapplied( $job_id );
+		if ( '' !== $this->wpdb->last_error ) {
+			return null;
+		}
+		return array(
+			'items'     => $items,
+			'unapplied' => $unapplied,
+		);
+	}
+
+	/**
 	 * Failed items, and conflicts found while the job ran by conflict type, counted without loading their rows.
 	 * A conflict the review left to decide later is not counted (count_unapplied()).
 	 *
@@ -1327,13 +1400,13 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		$wpdb = $this->wpdb;
 
 		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state, never cached.
-			$wpdb->prepare( 'SELECT status, conflict_type, COUNT(*) AS total FROM %i WHERE job_id = %d AND ( status = %s OR ( status = %s AND conflict_data LIKE %s ) ) GROUP BY status, conflict_type ORDER BY MIN(seq), MIN(id)', $this->items_table, $job_id, ItemStatus::FAILED, ItemStatus::CONFLICT, self::late_pattern( $wpdb ) ),
+			$wpdb->prepare( 'SELECT status, conflict_type, COUNT(*) AS total FROM %i WHERE job_id = %d AND ( status = %s OR ( status = %s AND conflict_data LIKE %s ) OR ( status = %s AND error_message = %s ) ) GROUP BY status, conflict_type ORDER BY MIN(seq), MIN(id)', $this->items_table, $job_id, ItemStatus::FAILED, ItemStatus::CONFLICT, self::late_pattern( $wpdb ), ItemStatus::COMMITTED, FailedReads::ERROR ),
 			ARRAY_A
 		);
 
 		$counts = array();
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
-			$key            = ItemStatus::FAILED === (string) $row['status'] ? 'failed' : (string) $row['conflict_type'];
+			$key            = ItemStatus::CONFLICT === (string) $row['status'] ? (string) $row['conflict_type'] : 'failed';
 			$counts[ $key ] = ( $counts[ $key ] ?? 0 ) + (int) $row['total'];
 		}
 		return $counts;
@@ -1350,11 +1423,11 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		$counts = array();
 		foreach ( array_chunk( array_values( array_unique( array_map( 'intval', $job_ids ) ) ), 500 ) as $chunk ) {
 			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Live job state, never cached. Only generated placeholders are concatenated.
-				$wpdb->prepare( 'SELECT job_id, status, conflict_type, COUNT(*) AS total FROM %i WHERE job_id IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%d' ) ) . ') AND ( status = %s OR ( status = %s AND conflict_data LIKE %s ) ) AND resource_type <> %s GROUP BY job_id, status, conflict_type ORDER BY job_id, MIN(seq), MIN(id)', ...array_merge( array( $this->items_table ), $chunk, array( ItemStatus::FAILED, ItemStatus::CONFLICT, self::late_pattern( $wpdb ), 'file' ) ) ),
+				$wpdb->prepare( 'SELECT job_id, status, conflict_type, COUNT(*) AS total FROM %i WHERE job_id IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%d' ) ) . ') AND ( status = %s OR ( status = %s AND conflict_data LIKE %s ) OR ( status = %s AND error_message = %s ) ) AND resource_type <> %s GROUP BY job_id, status, conflict_type ORDER BY job_id, MIN(seq), MIN(id)', ...array_merge( array( $this->items_table ), $chunk, array( ItemStatus::FAILED, ItemStatus::CONFLICT, self::late_pattern( $wpdb ), ItemStatus::COMMITTED, FailedReads::ERROR, 'file' ) ) ),
 				ARRAY_A
 			);
 			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
-				$key = ItemStatus::FAILED === (string) $row['status'] ? 'failed' : (string) $row['conflict_type'];
+				$key = ItemStatus::CONFLICT === (string) $row['status'] ? (string) $row['conflict_type'] : 'failed';
 				$id  = (int) $row['job_id'];
 
 				$counts[ $id ][ $key ] = ( $counts[ $id ][ $key ] ?? 0 ) + (int) $row['total'];
@@ -1379,14 +1452,14 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		$seen   = array();
 		do {
 			$rows  = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Live job state, never cached. Only generated placeholders are concatenated.
-				$wpdb->prepare( 'SELECT id, job_id, status, conflict_type, plan_data FROM %i WHERE job_id IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%d' ) ) . ') AND ( status = %s OR ( status = %s AND conflict_data LIKE %s ) ) AND resource_type = %s AND id > %d ORDER BY id LIMIT %d', ...array_merge( array( $this->items_table ), $chunk, array( ItemStatus::FAILED, ItemStatus::CONFLICT, self::late_pattern( $wpdb ), 'file', $cursor, 500 ) ) ),
+				$wpdb->prepare( 'SELECT id, job_id, status, conflict_type, plan_data FROM %i WHERE job_id IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%d' ) ) . ') AND ( status = %s OR ( status = %s AND conflict_data LIKE %s ) OR ( status = %s AND error_message = %s ) ) AND resource_type = %s AND id > %d ORDER BY id LIMIT %d', ...array_merge( array( $this->items_table ), $chunk, array( ItemStatus::FAILED, ItemStatus::CONFLICT, self::late_pattern( $wpdb ), ItemStatus::COMMITTED, FailedReads::ERROR, 'file', $cursor, 500 ) ) ),
 				ARRAY_A
 			);
 			$rows  = is_array( $rows ) ? $rows : array();
 			$count = count( $rows );
 			foreach ( $rows as $row ) {
 				$cursor  = (int) $row['id'];
-				$reason  = ItemStatus::FAILED === (string) $row['status'] ? 'failed' : (string) $row['conflict_type'];
+				$reason  = ItemStatus::CONFLICT === (string) $row['status'] ? (string) $row['conflict_type'] : 'failed';
 				$id      = (int) $row['job_id'];
 				$plan    = self::decode( $row['plan_data'] );
 				$path    = (string) ( $plan['destination_key'] ?? $plan['source_key'] ?? '' );

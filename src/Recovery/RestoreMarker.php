@@ -8,6 +8,7 @@
 namespace StageBridge\Recovery;
 
 use StageBridge\Kernel\Jobs\Job;
+use StageBridge\WordPress\StoredOption;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -40,6 +41,9 @@ final class RestoreMarker {
 	 * @param Job $job Full restore job.
 	 */
 	public static function record( Job $job ): void {
+		// An older copy of the record, or "no record", would forget an earlier restore, and what that one took away would be
+		// offered as a removal on the other site.
+		StoredOption::read_again( self::OPTION );
 		$marker = get_option( self::OPTION );
 		if ( is_array( $marker ) && ( $marker['id'] ?? '' ) === $job->operation_id ) {
 			return;

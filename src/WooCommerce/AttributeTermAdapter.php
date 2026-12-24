@@ -202,7 +202,7 @@ final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedB
 			return;
 		}
 		$ids = AttributeTaxonomies::term_ids();
-		update_termmeta_cache( $ids );
+		\StageBridge\WordPress\PostCaches::load_meta( 'term', $ids );
 		foreach ( $ids as $id ) {
 			$payload = $this->export( (string) $id );
 			if ( array() !== $payload ) {

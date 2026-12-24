@@ -350,7 +350,7 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 			return;
 		}
 		foreach ( array_chunk( array_map( 'intval', $keys ), 100 ) as $chunk ) {
-			_prime_post_caches( $chunk, false, true );
+			PostCaches::load_posts( $chunk, false );
 			try {
 				foreach ( $chunk as $id ) {
 					if ( ! $this->owner( $id ) ) {
@@ -497,6 +497,7 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 	 * Problems: 'format' (a stored value Rank Math's formats do not allow), 'secret' (a
 	 * value that looks like a key, password, token or licence) and 'identity' (a
 	 * category or image without a StageBridge identity). Such fields are left out.
+	 * 'markup' (Manifest::hides_markup()) is one no pull or push copies, but the payload holds it.
 	 *
 	 * @param int $id Existing owner.
 	 * @return array{payload:array<string,mixed>,problems:array<string,string>}
@@ -515,6 +516,9 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 					if ( Manifest::repeated( $id, $key ) || ! Manifest::valid( $key, $value ) ) {
 						$problems[ $field ] = Manifest::secret( $value ) ? 'secret' : 'format';
 						continue 2;
+					}
+					if ( Manifest::hides_markup( $key, $value ) ) {
+						$problems[ $field ] = 'markup';
 					}
 					$values[ $key ] = $value;
 				}
@@ -572,10 +576,33 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 	 * @return array<string,string>
 	 */
 	public function unsupported_fields( string $local_key ): array {
+		return $this->notes( $local_key, true );
+	}
+	/**
+	 * Fields whose stored value this site cannot read or write at all, each with its note: those of
+	 * unsupported_fields() but for hidden markup, which an Undo removes and puts back like any other value.
+	 *
+	 * @param string $local_key Owner ID.
+	 * @return array<string,string>
+	 */
+	public function unreadable_fields( string $local_key ): array {
+		return $this->notes( $local_key, false );
+	}
+	/**
+	 * Notes about the fields of one owner that have a problem (read()).
+	 *
+	 * @param string $local_key Owner ID.
+	 * @param bool   $markup    Whether hidden markup counts.
+	 * @return array<string,string>
+	 */
+	private function notes( string $local_key, bool $markup ): array {
 		if ( ! ctype_digit( $local_key ) || ! $this->owner( (int) $local_key ) ) {
 			return array();
 		}
 		$problems = $this->read( (int) $local_key )['problems'];
+		if ( ! $markup ) {
+			$problems = array_diff( $problems, array( 'markup' ) );
+		}
 		if ( array() === $problems ) {
 			return array();
 		}
@@ -627,7 +654,7 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 	 * @param string              $operation_id Operation.
 	 */
 	public function apply( string $uuid, ?string $local_key, array $payload, string $operation_id ): string {
-		$keep = null === $local_key ? array() : $this->unsupported_fields( $local_key );
+		$keep = null === $local_key ? array() : $this->unreadable_fields( $local_key );
 		return $this->apply_fields( $uuid, $local_key, $payload, array_values( array_diff( array_keys( Manifest::FIELDS ), array_keys( $keep ) ) ), $operation_id );
 	}
 	/**
@@ -670,7 +697,7 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 			$this->invalid();
 		}
 		// A field this site cannot take part in is never written or removed.
-		$unsupported = $this->unsupported_fields( (string) $id );
+		$unsupported = $this->unreadable_fields( (string) $id );
 		foreach ( $fields as $field ) {
 			if ( isset( $unsupported[ $field ] ) ) {
 				throw new \RuntimeException( esc_html( $unsupported[ $field ] ) );
@@ -786,11 +813,13 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 			$this->invalid();
 		}
 		// Reject values Rank Math would store differently, or not at all, before touching any other field.
+		// Titles, descriptions and keywords go by the format alone (Manifest::plain_text()): newer versions clean them
+		// differently as they save, but both sites may hold what an older version stored.
 		foreach ( $writes as $key => $stored ) {
 			if ( null === $stored ) {
 				continue;
 			}
-			if ( Manifest::absent( $key, $stored ) || ! Manifest::valid( $key, $stored ) || ( is_string( $stored ) && wp_unslash( \RankMath\Rest\Sanitize::get()->sanitize( $key, $stored ) ) !== $stored ) ) {
+			if ( Manifest::absent( $key, $stored ) || ! Manifest::valid( $key, $stored ) || Manifest::hides_markup( $key, $stored ) || ( is_string( $stored ) && ! Manifest::plain_text( $key ) && wp_unslash( \RankMath\Rest\Sanitize::get()->sanitize( $key, $stored ) ) !== $stored ) ) {
 				$this->invalid();
 			}
 		}
@@ -877,7 +906,7 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 		if ( ( $material['owner'] ?? '' ) !== $uuid ) {
 			$this->invalid();
 		}
-		$unsupported = $this->unsupported_fields( (string) $id );
+		$unsupported = $this->unreadable_fields( (string) $id );
 		$before      = array();
 		foreach ( $fields as $field ) {
 			if ( 'post' === $field ) {
@@ -938,7 +967,7 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 	 */
 	public function remove( string $local_key, string $operation_id ): void {
 		// A stored value this site cannot take part in would stay, so the overlay could never be absent: write nothing.
-		$keep = $this->unsupported_fields( $local_key );
+		$keep = $this->unreadable_fields( $local_key );
 		if ( array() !== $keep ) {
 			throw new \RuntimeException( esc_html( implode( ' ', $keep ) ) );
 		}
@@ -968,7 +997,7 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 		if ( null !== $this->runtime_requirement() || ! ctype_digit( $local_key ) || ! $this->owner( (int) $local_key ) ) {
 			return false;
 		}
-		$fields = array_values( array_diff( array_keys( $this->pending_get( (int) $local_key ) ), array_keys( $this->unsupported_fields( $local_key ) ) ) );
+		$fields = array_values( array_diff( array_keys( $this->pending_get( (int) $local_key ) ), array_keys( $this->unreadable_fields( $local_key ) ) ) );
 		if ( array() === $fields ) {
 			return true;
 		}

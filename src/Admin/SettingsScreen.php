@@ -176,6 +176,11 @@ final class SettingsScreen {
 			echo '<div class="sb-row"><div class="sb-row-text">' . esc_html__( 'Setup', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html( Admin::topology( $pair->topology ) ) . '</p></div></div>';
 			echo '<div class="sb-row"><div class="sb-row-text">' . esc_html__( 'Private, hidden from search engines, emails held and payment calls blocked', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'Always on', 'stagebridge' ) . '</p></div><span class="sb-ok"><span aria-hidden="true">&#10003;</span><span class="screen-reader-text">' . esc_html__( 'On', 'stagebridge' ) . '</span></span></div>';
 			$this->cache_testing( $pair, $name, null === $problem );
+			if ( 'owner' === $problem ) {
+				// The notice above asks. Reconnect is for a site that moved together with its database: it asks the same question.
+				$this->reconnect( $pair, false );
+				continue;
+			}
 			$this->reconnect( $pair, null !== $problem );
 			if ( $this->staging->removal_blocks( $pair->id ) ) {
 				echo '<p>' . esc_html__( 'Removal is unfinished. Retry removing staging before starting another check.', 'stagebridge' ) . '</p>';
@@ -229,7 +234,7 @@ final class SettingsScreen {
 		echo '<div class="sb-row" id="stagebridge-reconnect-' . esc_attr( $id ) . '"><div class="sb-row-text">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'Use this when your site moved to a new server and StageBridge cannot reach staging any more. Nothing is copied or changed: StageBridge finds the staging site again and saves its new location.', 'stagebridge' ) . '</p></div>';
 		echo wp_kses( '<button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-reconnect-open="' . esc_attr( (string) $pair->id ) . '" aria-controls="stagebridge-reconnect-form-' . esc_attr( $id ) . '" aria-expanded="' . ( $broken ? 'true' : 'false' ) . '">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '</button>', Markup::allowed() );
 		echo '</div>';
-		echo '<form id="stagebridge-reconnect-form-' . esc_attr( $id ) . '" class="sb-form sb-reconnect" data-pair="' . esc_attr( (string) $pair->id ) . '" novalidate autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"' . ( $broken ? '' : ' hidden' ) . '>';
+		echo '<form id="stagebridge-reconnect-form-' . esc_attr( $id ) . '" class="sb-form sb-reconnect" data-pair="' . esc_attr( (string) $pair->id ) . '" data-name="' . esc_attr( HomeScreen::host( $pair->peer_url ) ) . '" novalidate autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"' . ( $broken ? '' : ' hidden' ) . '>';
 		echo '<div class="sb-field"><label class="sb-field-label" for="stagebridge-reconnect-path-' . esc_attr( $id ) . '">' . esc_html__( 'Staging folder', 'stagebridge' ) . '</label>';
 		echo '<input class="sb-input sb-reconnect-path" type="text" id="stagebridge-reconnect-path-' . esc_attr( $id ) . '" name="reconnect_path" value="' . esc_attr( $root ) . '" data-default="' . esc_attr( $root ) . '" autocomplete="off" spellcheck="false" aria-describedby="stagebridge-reconnect-path-help-' . esc_attr( $id ) . '">';
 		echo '<p class="sb-muted sb-small" id="stagebridge-reconnect-path-help-' . esc_attr( $id ) . '">' . esc_html__( 'The folder of the staging site on this server. StageBridge uses the saved folder unless you change it here.', 'stagebridge' ) . '</p></div>';

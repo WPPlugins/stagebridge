@@ -361,7 +361,11 @@ final class DocumentAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowI
 	public function create_target( array $payload ): ?array {
 		$post_uuid = isset( $payload['post'] ) && is_string( $payload['post'] ) ? $payload['post'] : '';
 		$post_id   = Uuid::is_valid( $post_uuid ) ? $this->site->references()->local_post( $post_uuid ) : null;
-		$found     = null === $post_id ? null : $this->fingerprint( (string) $post_id );
+		if ( null !== $post_id ) {
+			// A create has no key yet, so nothing read this page again: a design saved while this request runs is not in its cache.
+			PostCaches::read_again( $this, (string) $post_id );
+		}
+		$found = null === $post_id ? null : $this->fingerprint( (string) $post_id );
 		return null === $found ? null : array(
 			'key'         => (string) $post_id,
 			'fingerprint' => $found,

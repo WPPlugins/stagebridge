@@ -378,6 +378,7 @@ class PackIO {
 	 */
 	private function open( string $file, string $mode ) {
 		$this->storage->assert_safe_path( $file );
+		$new    = 'c+b' === $mode && ! file_exists( $file );
 		$handle = self::attempt(
 			static function () use ( $file, $mode ) {
 				return fopen( $file, $mode );
@@ -385,6 +386,9 @@ class PackIO {
 		);
 		if ( false === $handle ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'Cannot open protected pack storage.', 'stagebridge' ) : 'Cannot open protected pack storage.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped by the caller.
+		}
+		if ( $new ) {
+			$this->storage->seal( $file );
 		}
 		return $handle;
 	}

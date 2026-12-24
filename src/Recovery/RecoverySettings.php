@@ -7,6 +7,8 @@
 
 namespace StageBridge\Recovery;
 
+use StageBridge\Database\SureOption;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -49,6 +51,20 @@ final class RecoverySettings {
 	private $values;
 
 	/**
+	 * The time safety copies are kept, as the database gave it in this request, null before it was asked.
+	 *
+	 * @var int|null
+	 */
+	private static $retention = null;
+
+	/**
+	 * What WordPress remembered of the settings when the database gave that time.
+	 *
+	 * @var mixed
+	 */
+	private static $remembered = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param array{checkpoint_days: int, restore_points: int, restore_point_days: int, quota_mb: int} $values Valid values.
@@ -59,9 +75,17 @@ final class RecoverySettings {
 
 	/**
 	 * Settings saved for this site, or the defaults.
+	 *
+	 * Clean up deletes full backups and safety copies by these numbers. So the defaults count only when the database
+	 * answered that nothing is saved, never after a read that failed. Read past what WordPress remembers: an older,
+	 * smaller number would delete backups a person chose to keep.
+	 *
+	 * @throws DatabaseFailure When the database did not answer.
 	 */
 	public static function load(): self {
-		$saved = get_option( self::OPTION, array() );
+		global $wpdb;
+		$stored = SureOption::read( $wpdb, $wpdb->options, self::OPTION );
+		$saved  = null === $stored ? array() : maybe_unserialize( $stored );
 		return self::from_array( is_array( $saved ) ? $saved : array() );
 	}
 
@@ -82,9 +106,18 @@ final class RecoverySettings {
 
 	/**
 	 * Seconds recovery copies and checkpoints are kept, read from the saved settings.
+	 *
+	 * Screens ask this for every row, so the database is asked once in a request, and again when what WordPress
+	 * remembers changed since. Code that deletes by this time asks load().
+	 *
+	 * @throws DatabaseFailure When the database did not answer.
 	 */
 	public static function retention(): int {
-		return self::load()->checkpoint_seconds();
+		if ( null === self::$retention || get_option( self::OPTION ) !== self::$remembered ) {
+			self::$retention  = self::load()->checkpoint_seconds();
+			self::$remembered = get_option( self::OPTION );
+		}
+		return self::$retention;
 	}
 
 	/**
@@ -98,7 +131,10 @@ final class RecoverySettings {
 	 * Save the settings.
 	 */
 	public function save(): void {
+		// WordPress saves nothing when it believes the same is stored already.
+		\StageBridge\WordPress\StoredOption::read_again( self::OPTION );
 		update_option( self::OPTION, $this->values, false );
+		self::$retention = null;
 	}
 
 	/**

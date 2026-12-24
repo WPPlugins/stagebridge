@@ -7,6 +7,8 @@
 
 namespace StageBridge\Recovery;
 
+use StageBridge\Database\CheckRules;
+use StageBridge\Database\ColumnKinds;
 use StageBridge\Database\SiteTables;
 use StageBridge\Deploy\BackgroundJobs;
 use StageBridge\Files\SwitchRecovery;
@@ -127,6 +129,7 @@ final class LocalDatabase {
 	 */
 	private const EXCLUDED_OPTIONS = array(
 		ProtectedStorage::SECRET_OPTION             => false, // Storage naming key.
+		ProtectedStorage::CLOSED_OPTION             => false, // Which local storages are closed.
 		SafetyProfile::OPTION                       => false, // Hosts, URLs, email and HTTP authentication hash.
 		SwitchRecovery::OPTION                      => false, // Pending switch journal and local paths.
 		SwitchRecovery::ATTENTION                   => false, // Copy of the pending switch notice.
@@ -385,10 +388,14 @@ final class LocalDatabase {
 	 * Tables of the site, sorted.
 	 *
 	 * @return list<string>
+	 * @throws \RuntimeException When the server did not say.
 	 */
 	public function tables(): array {
-		$db     = $this->db;
-		$all    = (array) $db->get_col( $db->prepare( 'SHOW FULL TABLES WHERE Table_type = %s', 'BASE TABLE' ) );
+		$db  = $this->db;
+		$all = (array) $db->get_col( $db->prepare( 'SHOW FULL TABLES WHERE Table_type = %s', 'BASE TABLE' ) );
+		if ( '' !== $db->last_error ) {
+			throw new \RuntimeException( function_exists( '__' ) ? __( 'The site tables cannot be discovered.', 'stagebridge' ) : 'The site tables cannot be discovered.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
+		}
 		$tables = array_values( array_filter( SiteTables::of( $all, $this->prefix ), array( $this, 'owns' ) ) );
 		sort( $tables, SORT_STRING );
 		return $tables;
@@ -429,8 +436,21 @@ final class LocalDatabase {
 	 * @param string $table Table name.
 	 */
 	public function exists( string $table ): bool {
-		$db = $this->db;
-		return $table === $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $table ) ) );
+		$db   = $this->db;
+		$name = $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $table ) ) );
+		$this->answered();
+		return $table === $name;
+	}
+
+	/**
+	 * Stop when the last question went unanswered. No answer never means that there is nothing.
+	 *
+	 * @throws Packed\DatabaseUnavailable When it did.
+	 */
+	private function answered(): void {
+		if ( '' !== (string) $this->db->last_error ) {
+			throw new Packed\DatabaseUnavailable( function_exists( '__' ) ? __( 'The site tables cannot be discovered.', 'stagebridge' ) : 'The site tables cannot be discovered.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+		}
 	}
 
 	/**
@@ -453,16 +473,39 @@ final class LocalDatabase {
 	 *
 	 * @param string $table Table name.
 	 * @return list<string>
+	 * @throws \RuntimeException When the server did not say.
 	 */
 	public function primary_key( string $table ): array {
+		return array_map( 'strval', array_keys( $this->key_lengths( $table ) ) );
+	}
+
+	/**
+	 * Columns of the primary key, in order, with how many of their first characters or bytes count, such as 20 in
+	 * PRIMARY KEY (address(20)), or null when the whole value does. Empty when there is no primary key.
+	 *
+	 * A question the server did not answer is never taken for "no key" or "the whole value": a table half read
+	 * would be read on in another order, and rows passed over without a word.
+	 *
+	 * @param string $table Exact table.
+	 * @return array<string,int|null>
+	 * @throws \RuntimeException When the server did not say.
+	 */
+	private function key_lengths( string $table ): array {
 		$db   = $this->db;
 		$rows = $db->get_results( $db->prepare( 'SHOW KEYS FROM %i WHERE Key_name = %s', $table, 'PRIMARY' ), ARRAY_A );
+		if ( ! is_array( $rows ) || '' !== $db->last_error ) {
+			throw new \RuntimeException( function_exists( '__' ) ? __( 'The table definition cannot be read.', 'stagebridge' ) : 'The table definition cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+		}
 		$keys = array();
-		foreach ( (array) $rows as $row ) {
-			$keys[ (int) $row['Seq_in_index'] ] = (string) $row['Column_name'];
+		foreach ( $rows as $row ) {
+			$keys[ (int) $row['Seq_in_index'] ] = $row;
 		}
 		ksort( $keys );
-		return array_values( $keys );
+		$lengths = array();
+		foreach ( $keys as $row ) {
+			$lengths[ (string) $row['Column_name'] ] = isset( $row['Sub_part'] ) ? (int) $row['Sub_part'] : null;
+		}
+		return $lengths;
 	}
 
 	/**
@@ -594,7 +637,7 @@ final class LocalDatabase {
 	 * comes back as bytes that are not UTF-8 can still be compared exactly.
 	 *
 	 * @param string $table Exact source table.
-	 * @return array{columns:list<string>,keys:list<string>,types:array<string,string>,collations:array<string,string>,integer_key:string,keyset:bool}
+	 * @return array{columns:list<string>,keys:list<string>,types:array<string,string>,collations:array<string,string>,integer_key:string,keyset:bool,lengths:array<string,int>,kinds:ColumnKinds}
 	 * @throws \RuntimeException When the table cannot be described.
 	 */
 	public function definition( string $table ): array {
@@ -603,7 +646,9 @@ final class LocalDatabase {
 		$columns    = array();
 		$types      = array();
 		$collations = array();
+		$kinds      = new ColumnKinds();
 		foreach ( (array) $rows as $row ) {
+			$kinds->add( (string) $row['Field'], (string) $row['Type'], (string) ( $row['Extra'] ?? '' ) );
 			$columns[]                       = (string) $row['Field'];
 			$types[ (string) $row['Field'] ] = self::key_type( (string) $row['Type'] );
 			if ( 'string' === $types[ (string) $row['Field'] ] ) {
@@ -613,8 +658,9 @@ final class LocalDatabase {
 		if ( array() === $columns || '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The table columns cannot be admitted.', 'stagebridge' ) : 'The table columns cannot be admitted.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
 		}
-		$keys   = $this->primary_key( $table );
-		$keyset = array() !== $keys;
+		$lengths = $this->key_lengths( $table );
+		$keys    = array_map( 'strval', array_keys( $lengths ) );
+		$keyset  = array() !== $keys;
 		foreach ( $keys as $key ) {
 			$keyset = $keyset && '' !== ( $types[ $key ] ?? '' );
 		}
@@ -625,6 +671,8 @@ final class LocalDatabase {
 			'collations'  => $collations,
 			'integer_key' => 1 === count( $keys ) && 'integer' === ( $types[ $keys[0] ] ?? '' ) ? $keys[0] : '',
 			'keyset'      => $keyset,
+			'lengths'     => array_filter( $lengths ),
+			'kinds'       => $kinds,
 		);
 	}
 
@@ -735,7 +783,7 @@ final class LocalDatabase {
 				}
 				$select[] = 'integer' === ( $definition['types'][ $key ] ?? '' )
 					? $db->prepare( 'CAST(%i AS CHAR) AS %i', $key, $aliases[ $index ] )
-					: $db->prepare( 'CASE WHEN OCTET_LENGTH(%i) <= %d THEN HEX(%i) ELSE NULL END AS %i', $key, self::KEY_BYTES, $key, $aliases[ $index ] );
+					: 'CASE WHEN OCTET_LENGTH(' . self::counted( $definition, $key, $db->prepare( '%i', $key ) ) . $db->prepare( ') <= %d THEN HEX(', self::KEY_BYTES ) . self::counted( $definition, $key, $db->prepare( '%i', $key ) ) . $db->prepare( ') ELSE NULL END AS %i', $aliases[ $index ] );
 			}
 		}
 		$where = array();
@@ -759,27 +807,25 @@ final class LocalDatabase {
 		// the keyset predicate compares in the column collation, so on a case-insensitive key
 		// (Wordfence's wp_wfconfig) rows were staged twice and others were skipped, with no
 		// concurrent writes needed.
-		$order = $keyless
-			? " ORDER BY SHA2(CONCAT_WS(',', " . implode( ', ', array_fill( 0, count( $columns ), "COALESCE(HEX(%i.%i), 'N')" ) ) . '), 256)'
-			: ' ORDER BY ' . implode( ', ', array_fill( 0, count( $keys ), '%i.%i' ) );
-		$sql   = 'SELECT ' . implode( ', ', $select ) . ' FROM %i' . ( array() === $where ? '' : ' WHERE ' . implode( ' AND ', $where ) ) . $order . ' LIMIT %d';
-		$args  = array( $table );
+		$order = array();
 		foreach ( $keyless ? $columns : $keys as $name ) {
-			$args[] = $table;
-			$args[] = $name;
+			$column  = $db->prepare( '%i.%i', $table, $name );
+			$order[] = $keyless ? 'COALESCE(HEX(' . $column . "), 'N')" : self::ordered( $definition, $name, self::counted( $definition, $name, $column ) );
 		}
-		$args[] = $limit;
+		$order = implode( ', ', $order );
+		$sql   = 'SELECT ' . implode( ', ', $select ) . $db->prepare( ' FROM %i', $table ) . ( array() === $where ? '' : ' WHERE ' . implode( ' AND ', $where ) )
+			. ' ORDER BY ' . ( $keyless ? "SHA2(CONCAT_WS(',', " . $order . '), 256)' : $order );
+		$sql  .= $db->prepare( ' LIMIT %d', $limit );
 		if ( ! $keyset ) {
 			// OFFSET paging is only for keyless tables and keys that cannot be compared exactly in SQL.
 			// Rows inserted or deleted between two requests shift the offsets, so such a table can
 			// have a row staged twice or skipped when it is written to during the capture. The
 			// builder refuses a chunk with a repeated key, but a keyless table has no key to check.
 			// A request-long snapshot cannot cover it, because one table takes many requests.
-			$sql   .= ' OFFSET %d';
-			$args[] = (int) ( $position['offset'] ?? 0 );
+			$sql .= $db->prepare( ' OFFSET %d', (int) ( $position['offset'] ?? 0 ) );
 		}
-		$rows = $db->get_results( $db->prepare( $sql, ...$args ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Only prepared expressions and fixed placeholders.
-		if ( ! is_array( $rows ) || '' !== $db->last_error ) {
+		$rows = $db->get_results( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Only prepared expressions.
+		if ( '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The admitted table rows cannot be read.', 'stagebridge' ) : 'The admitted table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
 		}
 		$out   = array();
@@ -810,7 +856,7 @@ final class LocalDatabase {
 			}
 			$max = max( $max, (int) $size );
 			unset( $row['__stagebridge_encoded_bound'] );
-			$out[] = self::encode_row( $row );
+			$out[] = self::encode_row( $definition, $row );
 			if ( $keyset ) {
 				// Keyset paging continues after the exact stored bytes of this row's key.
 				\StageBridge\Storage\Packs\Format::check( ! in_array( null, $stored, true ) );
@@ -892,8 +938,36 @@ final class LocalDatabase {
 		return 12 + 7 * self::REFERENCE_BYTES + self::name_bytes( $column );
 	}
 
+
 	/**
-	 * One column as it is read: character columns as their stored bytes.
+	 * SQL of the part of a key column, or of a value for it, that the key counts.
+	 *
+	 * @param array<string,mixed> $definition Table definition.
+	 * @param string              $key        Key column.
+	 * @param string              $sql        Prepared column or value.
+	 */
+	private static function counted( array $definition, string $key, string $sql ): string {
+		return isset( $definition['lengths'][ $key ] ) ? 'LEFT(' . $sql . ', ' . (int) $definition['lengths'][ $key ] . ')' : $sql;
+	}
+
+	/**
+	 * What the counted part of a key is ordered and compared by while a table is read.
+	 *
+	 * MySQL 5.6 and 5.7 cut the sort form of LEFT() too short when a letter such as the sharp s
+	 * takes two places in it, so ORDER BY and the comparison disagreed and rows were passed over.
+	 * A digest always has the same length. Both sides are in the column's character set.
+	 *
+	 * @param array<string,mixed> $definition Table definition.
+	 * @param string              $key        Key column.
+	 * @param string              $sql        Prepared counted part of the column or value.
+	 */
+	private static function ordered( array $definition, string $key, string $sql ): string {
+		return isset( $definition['lengths'][ $key ] ) ? 'SHA2(' . $sql . ', 256)' : $sql;
+	}
+
+
+	/**
+	 * One column as it is read: character columns as their stored bytes, BIT as hexadecimal, FLOAT with all its digits.
 	 *
 	 * CONVERT ... USING binary reinterprets the bytes without a copy limit
 	 * (unlike CAST ... AS BINARY, which a server refuses over max_allowed_packet),
@@ -903,20 +977,59 @@ final class LocalDatabase {
 	 * @param string              $column     Column.
 	 */
 	private function value_sql( array $definition, string $column ): string {
+		$kind = self::kind( $definition, $column );
+		if ( ColumnKinds::BIT === $kind ) {
+			// A BIT inside CASE does not reach PHP as its number (see OldBits).
+			return $this->db->prepare( 'HEX(%i + 0)', $column );
+		}
+		if ( ColumnKinds::FLOAT === $kind ) {
+			return $this->db->prepare( '(%i + 0e0)', $column );
+		}
+		if ( ColumnKinds::TIME === $kind ) {
+			// The exact time comes before the text only in a row that would be written back as another moment.
+			return 'CASE WHEN ' . $definition['kinds']->moved_sql( $this->db ) . $this->db->prepare( " THEN CONCAT('@', UNIX_TIMESTAMP(%i), ' ', %i) ELSE %i END", $column, $column, $column );
+		}
 		return 'string' === ( $definition['types'][ $column ] ?? '' ) ? $this->db->prepare( 'CONVERT(%i USING binary)', $column ) : $this->db->prepare( '%i', $column );
+	}
+
+	/**
+	 * Kind of a column that needs care, or empty (see ColumnKinds).
+	 *
+	 * @param array<string,mixed> $definition Table definition.
+	 * @param string              $column     Column.
+	 */
+	private static function kind( array $definition, string $column ): string {
+		return isset( $definition['kinds'] ) ? $definition['kinds']->kind( $column ) : '';
 	}
 
 	/**
 	 * A fetched row with its values encoded for JSON.
 	 *
 	 * Text that is valid UTF-8 stays a string. Anything else becomes
-	 * {"x": hex}, so any byte survives a JSON round trip.
+	 * {"x": hex}, so any byte survives a JSON round trip. A BIT value is always
+	 * held as its bytes, which every version restores right. In backups made
+	 * before 2.3.1 it is a string (see OldBits). A date in the hour that the
+	 * clock repeats in autumn has the seconds since 1970 beside its bytes, as
+	 * "t". Older versions pass over that. A backup without it was made by one
+	 * of them, and its dates are written as the server's own time.
 	 *
-	 * @param array<string,mixed> $row Fetched values.
+	 * @param array<string,mixed> $definition Table definition.
+	 * @param array<string,mixed> $row        Fetched values.
 	 * @return array<string,mixed>
 	 */
-	private static function encode_row( array $row ): array {
+	private static function encode_row( array $definition, array $row ): array {
 		foreach ( $row as $column => $value ) {
+			if ( null !== $value && ColumnKinds::BIT === self::kind( $definition, (string) $column ) ) {
+				$row[ $column ] = array( 'x' => strtolower( ( strlen( (string) $value ) % 2 ? '0' : '' ) . $value ) );
+				continue;
+			}
+			if ( null !== $value && ColumnKinds::TIME === self::kind( $definition, (string) $column ) && 1 === preg_match( '/^@([0-9.]+) (.+)$/D', (string) $value, $match ) ) {
+				$row[ $column ] = array(
+					'x' => bin2hex( $match[2] ),
+					't' => $match[1],
+				);
+				continue;
+			}
 			$row[ $column ] = null === $value ? null : ( 1 === preg_match( '//u', (string) $value ) ? (string) $value : array( 'x' => bin2hex( (string) $value ) ) );
 		}
 		return $row;
@@ -982,9 +1095,9 @@ final class LocalDatabase {
 		foreach ( $keys as $index => $key ) {
 			$parts = array();
 			for ( $i = 0; $i < $index; ++$i ) {
-				$parts[] = $db->prepare( '%i', $keys[ $i ] ) . ' = ' . $values[ $i ];
+				$parts[] = self::ordered( $definition, $keys[ $i ], self::counted( $definition, $keys[ $i ], $db->prepare( '%i', $keys[ $i ] ) ) ) . ' = ' . self::ordered( $definition, $keys[ $i ], $values[ $i ] );
 			}
-			$parts[] = $db->prepare( '%i', $key ) . ' > ' . $values[ $index ];
+			$parts[] = self::ordered( $definition, $key, self::counted( $definition, $key, $db->prepare( '%i', $key ) ) ) . ' > ' . self::ordered( $definition, $key, $values[ $index ] );
 			$terms[] = '(' . implode( ' AND ', $parts ) . ')';
 		}
 		return '(' . implode( ' OR ', $terms ) . ')';
@@ -1001,7 +1114,8 @@ final class LocalDatabase {
 		$db    = $this->db;
 		$parts = array();
 		foreach ( $this->key_values( $definition, $key ) as $index => $value ) {
-			$parts[] = $db->prepare( '%i', $definition['keys'][ $index ] ) . ' = ' . $value;
+			$name    = $definition['keys'][ $index ];
+			$parts[] = self::counted( $definition, $name, $db->prepare( '%i', $name ) ) . ' = ' . $value;
 		}
 		return implode( ' AND ', $parts );
 	}
@@ -1038,6 +1152,9 @@ final class LocalDatabase {
 				\StageBridge\Storage\Packs\Format::check( 1 === preg_match( '/^([a-z0-9]{1,32})_[a-z0-9_]{1,64}$/D', $collation, $match ) );
 				$values[] = $db->prepare( 'CONVERT(UNHEX(%s) USING ' . $match[1] . ') COLLATE ' . $collation, bin2hex( $raw ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Character set and collation names match a strict pattern.
 			}
+		}
+		foreach ( $keys as $index => $key ) {
+			$values[ $index ] = self::counted( $definition, $key, $values[ $index ] );
 		}
 		return $values;
 	}
@@ -1081,6 +1198,7 @@ final class LocalDatabase {
 		// A column of another unique key stays inline: restoring two big rows with the value empty would collide.
 		$unique = array();
 		$found  = $db->get_results( $db->prepare( 'SHOW KEYS FROM %i WHERE Non_unique = 0', $table ), ARRAY_A );
+		$this->answered();
 		if ( ! is_array( $found ) ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The table columns cannot be admitted.', 'stagebridge' ) : 'The table columns cannot be admitted.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
 		}
@@ -1328,7 +1446,7 @@ final class LocalDatabase {
 		$fits = (float) $row['__stagebridge_encoded_bound'] <= $ceiling;
 		unset( $row['__stagebridge_encoded_bound'] );
 		return array(
-			'row'    => $fits ? self::encode_row( $row ) : null,
+			'row'    => $fits ? self::encode_row( $definition, $row ) : null,
 			'values' => $values,
 		);
 	}
@@ -1393,8 +1511,14 @@ final class LocalDatabase {
 	public function append_value( string $table, array $definition, array $key, string $column, string $bytes ): void {
 		// Only a replacement working table being filled, never a retired copy or a live table.
 		\StageBridge\Storage\Packs\Format::check( '' !== $bytes && strlen( $bytes ) <= $this->append_bytes() && 1 === preg_match( '/^' . preg_quote( $this->prefix . self::REPLACEMENT, '/' ) . '[0-9a-f]{12}$/D', $table ) );
-		$db      = $this->db;
-		$changed = $db->query( $db->prepare( 'UPDATE %i SET %i = CONCAT(%i, UNHEX(%s)) WHERE ', $table, $column, $column, bin2hex( $bytes ) ) . $this->match( $definition, $key ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
+		$db = $this->db;
+		// The statement holds part of a value, so a failure never goes to the server's error log, as in insert().
+		$previous = $db->suppress_errors( true );
+		try {
+			$changed = $db->query( $db->prepare( 'UPDATE %i SET %i = CONCAT(%i, UNHEX(%s)) WHERE ', $table, $column, $column, bin2hex( $bytes ) ) . $this->match( $definition, $key ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
+		} finally {
+			$db->suppress_errors( $previous );
+		}
 		if ( 1 !== $changed ) {
 			throw new DatabaseFailure( function_exists( '__' ) ? __( 'A large value could not be written back.', 'stagebridge' ) : 'A large value could not be written back.', DbError::of( $db ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
@@ -1424,9 +1548,6 @@ final class LocalDatabase {
 	 */
 	public function next_table( string $after ): ?string {
 		$tables = $this->tables();
-		if ( '' !== $this->db->last_error ) {
-			throw new \RuntimeException( function_exists( '__' ) ? __( 'The site tables cannot be discovered.', 'stagebridge' ) : 'The site tables cannot be discovered.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
-		}
 		foreach ( $tables as $table ) {
 			if ( strcmp( $table, $after ) > 0 ) {
 				return $table;
@@ -1474,6 +1595,15 @@ final class LocalDatabase {
 			},
 			substr( $definition, strlen( $head ) )
 		);
+		if ( array() !== CheckRules::of( $body ) && CheckRules::named_by_database( $db ) ) {
+			// Live still holds these names too, as for foreign keys.
+			$body = CheckRules::rename(
+				$body,
+				static function ( string $name ) use ( $original, $operation ): string {
+					return self::working_constraint( $original, $name, $operation );
+				}
+			);
+		}
 		$this->without_foreign_key_checks(
 			function () use ( $db, $table, $body ): void {
 				$db->query( $db->prepare( 'DROP TABLE IF EXISTS %i', $table ) );
@@ -1503,11 +1633,12 @@ final class LocalDatabase {
 		if ( 0 !== strpos( $definition, $head ) || ! $this->owns( $table ) ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The stored table definition does not match its table.', 'stagebridge' ) : 'The stored table definition does not match its table.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
+		$this->restore_checks( $definition, $table, $operation );
 		if ( 0 === preg_match_all( self::FOREIGN_KEY, $definition, $matches, PREG_SET_ORDER ) ) {
 			return;
 		}
 		$db      = $this->db;
-		$current = $this->foreign_key_names( $table );
+		$current = $this->constraint_names( $table, 'FOREIGN KEY' );
 		foreach ( $matches as $m ) {
 			$name    = str_replace( '``', '`', $m[1] );
 			$working = self::working_constraint( $table, $name, $operation );
@@ -1600,7 +1731,8 @@ final class LocalDatabase {
 			$set[ $this->name_key( (string) $table ) ] = true;
 		}
 		$rows = $db->get_results( 'SELECT CONSTRAINT_SCHEMA = DATABASE() AS here, CONSTRAINT_SCHEMA, TABLE_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE UNIQUE_CONSTRAINT_SCHEMA = DATABASE()', ARRAY_A );
-		$out  = array();
+		$this->answered();
+		$out = array();
 		foreach ( (array) $rows as $row ) {
 			if ( ! isset( $set[ $this->name_key( (string) $row['REFERENCED_TABLE_NAME'] ) ] ) ) {
 				continue;
@@ -1630,15 +1762,45 @@ final class LocalDatabase {
 	}
 
 	/**
-	 * Foreign key constraint names of a table.
+	 * Give a restored table back the names of its CHECK rules, as restore_constraints() does for keys.
+	 *
+	 * @param string $definition CREATE TABLE statement of the original table.
+	 * @param string $table      Restored table.
+	 * @param string $operation  Operation ID of the restore.
+	 * @throws DatabaseFailure When a rule cannot be renamed.
+	 */
+	private function restore_checks( string $definition, string $table, string $operation ): void {
+		$rules = CheckRules::of( $definition );
+		$db    = $this->db;
+		if ( array() === $rules || ! CheckRules::named_by_database( $db ) ) {
+			return;
+		}
+		$current = $this->constraint_names( $table, 'CHECK' );
+		foreach ( $rules as $name => $rule ) {
+			$working = self::working_constraint( $table, (string) $name, $operation );
+			if ( ! $this->has_name( $current, $working ) ) {
+				continue;
+			}
+			$sql = $db->prepare( 'ALTER TABLE %i DROP CHECK %i, ADD CONSTRAINT %i ', $table, $working, (string) $name ) . $rule;
+			if ( false === $db->query( $sql ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Names are placeholders; the rule comes from the stored SHOW CREATE TABLE statement checked by the caller.
+				throw new DatabaseFailure( function_exists( '__' ) ? __( 'A CHECK rule of a restored table could not be given back its name.', 'stagebridge' ) : 'A CHECK rule of a restored table could not be given back its name.', DbError::of( $db ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+			}
+		}
+	}
+
+	/**
+	 * Constraint names of a table.
 	 *
 	 * @param string $table Table name.
+	 * @param string $type  FOREIGN KEY or CHECK.
 	 * @return list<string>
 	 */
-	private function foreign_key_names( string $table ): array {
+	private function constraint_names( string $table, string $type ): array {
 		$db    = $this->db;
 		$where = $this->ignores_case() ? 'LOWER(TABLE_NAME) = LOWER(%s)' : 'TABLE_NAME = %s';
-		return array_map( 'strval', (array) $db->get_col( $db->prepare( 'SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND ' . $where . ' AND CONSTRAINT_TYPE = %s', $table, 'FOREIGN KEY' ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- One of two fixed conditions.
+		$names = $db->get_col( $db->prepare( 'SELECT CONSTRAINT_NAME FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND ' . $where . ' AND CONSTRAINT_TYPE = %s', $table, $type ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- One of two fixed conditions.
+		$this->answered();
+		return array_map( 'strval', (array) $names );
 	}
 
 	/**
@@ -1661,7 +1823,7 @@ final class LocalDatabase {
 	 *
 	 * @param string $name Table name.
 	 */
-	private function name_key( string $name ): string {
+	public function name_key( string $name ): string {
 		return $this->ignores_case() ? strtolower( $name ) : $name;
 	}
 
@@ -1670,7 +1832,9 @@ final class LocalDatabase {
 	 */
 	private function ignores_case(): bool {
 		if ( null === $this->ignores_case ) {
-			$this->ignores_case = '0' !== (string) $this->db->get_var( 'SELECT @@lower_case_table_names' );
+			$setting = (string) $this->db->get_var( 'SELECT @@lower_case_table_names' );
+			$this->answered();
+			$this->ignores_case = '0' !== $setting;
 		}
 		return $this->ignores_case;
 	}
@@ -1727,36 +1891,60 @@ final class LocalDatabase {
 	/**
 	 * Insert encoded rows.
 	 *
-	 * @param string                                            $table Table name.
-	 * @param list<array<string, string|array{x: string}|null>> $rows  Rows from rows().
-	 * @param bool                                              $later_wins Whether a repeated unique key takes the values of this row (ON DUPLICATE KEY UPDATE).
+	 * @param string                                                        $table Table name.
+	 * @param list<array<string, string|array{x: string, t?: string}|null>> $rows  Rows from rows().
+	 * @param bool                                                          $later_wins Whether a repeated unique key takes the values of this row (ON DUPLICATE KEY UPDATE).
+	 * @param ColumnKinds|null                                              $kinds The table's columns that need care, read when not given.
 	 * @throws \RuntimeException When the rows do not have the same columns.
 	 * @throws DatabaseFailure When the server refuses the rows.
 	 */
-	public function insert( string $table, array $rows, bool $later_wins = false ): void {
+	public function insert( string $table, array $rows, bool $later_wins = false, ?ColumnKinds $kinds = null ): void {
 		if ( array() === $rows ) {
 			return;
 		}
 		$db      = $this->db;
-		$columns = array_keys( $rows[0] );
-		$values  = array();
-		$args    = array( $table );
+		$kinds   = $kinds ?? $this->definition( $table )['kinds'];
+		$stored  = array_keys( $rows[0] );
+		$columns = array();
+		foreach ( $stored as $column ) {
+			if ( ! $kinds->is_computed( (string) $column ) ) {
+				$columns[] = $column;
+			}
+		}
+		$values = array();
+		$args   = array( $table );
 		foreach ( $columns as $column ) {
 			$args[] = $column;
 		}
 		foreach ( $rows as $row ) {
-			if ( array_keys( $row ) !== $columns ) {
+			if ( array_keys( $row ) !== $stored ) {
 				throw new \RuntimeException( function_exists( '__' ) ? __( 'The stored rows do not have the same columns.', 'stagebridge' ) : 'The stored rows do not have the same columns.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 			}
 			$cells = array();
-			foreach ( $row as $value ) {
+			foreach ( $columns as $column ) {
+				$value = $row[ $column ];
 				if ( null === $value ) {
 					$cells[] = 'NULL';
 					continue;
 				}
-				$bytes   = is_array( $value ) ? (string) hex2bin( (string) $value['x'] ) : $value;
-				$cells[] = 'UNHEX(%s)';
-				$args[]  = bin2hex( $bytes );
+				if ( is_array( $value ) ) {
+					$cell = isset( $value['t'] ) ? $kinds->cell( (string) $column, '@' . (string) $value['t'], $args ) : null;
+				} else {
+					$cell = $kinds->cell( (string) $column, (string) $value, $args );
+				}
+				if ( null !== $cell ) {
+					$cells[] = $cell;
+					continue;
+				}
+				$args[] = bin2hex( is_array( $value ) ? (string) hex2bin( (string) $value['x'] ) : (string) $value );
+				// Text of a type that is not a character column: bytes that are not UTF-8 came in the character set of the connection.
+				$charset = is_array( $value ) ? (string) $db->charset : 'utf8mb4';
+				if ( ColumnKinds::TEXT === $kinds->kind( (string) $column ) && 1 === preg_match( '/^[a-z0-9]+$/D', $charset ) ) {
+					$args[]  = $charset;
+					$cells[] = 'CONVERT(UNHEX(%s) USING %i)';
+				} else {
+					$cells[] = 'UNHEX(%s)';
+				}
 			}
 			$values[] = '(' . implode( ', ', $cells ) . ')';
 		}
@@ -1772,11 +1960,21 @@ final class LocalDatabase {
 		}
 		// The statement is full of row data: wpdb must not print or log it when the server refuses it.
 		$previous = $db->suppress_errors( true );
+		$result   = false;
+		$error    = '';
+		$code     = 0;
+		$text     = '';
 		try {
-			$result = $db->query( $db->prepare( $sql, ...$args ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Placeholders only.
-			$error  = false === $result ? DbError::of( $db ) : '';
-			$code   = false === $result ? DbError::code( $db ) : 0;
-			$text   = false === $result ? (string) $db->last_error : '';
+			$kinds->write(
+				$db,
+				$rows,
+				static function () use ( $db, $sql, $args, &$result, &$error, &$code, &$text ): void {
+					$result = $db->query( $db->prepare( $sql, ...$args ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Placeholders only.
+					$error  = false === $result ? DbError::of( $db ) : '';
+					$code   = false === $result ? DbError::code( $db ) : 0;
+					$text   = false === $result ? (string) $db->last_error : '';
+				}
+			);
 		} finally {
 			$db->suppress_errors( $previous );
 		}
@@ -1847,10 +2045,20 @@ final class LocalDatabase {
 		if ( count( $rows ) < 2 || ! self::folds_keys( $definition ) ) {
 			return $rows;
 		}
+		// A key of any other type, such as a date, has one form: its bytes decide.
+		foreach ( $keys as $key ) {
+			$definition['types'][ $key ] = '' === ( $definition['types'][ $key ] ?? '' ) ? 'binary' : $definition['types'][ $key ];
+		}
 		$db      = $this->db;
 		$selects = array();
 		foreach ( $rows as $index => $row ) {
 			$cells = array();
+			foreach ( $keys as $key ) {
+				if ( is_array( $row[ $key ] ?? null ) && isset( $row[ $key ]['t'] ) ) {
+					// Two dates that read the same are two keys: the exact time tells them apart.
+					$row[ $key ] = array( 'x' => bin2hex( '@' . (string) $row[ $key ]['t'] ) );
+				}
+			}
 			foreach ( $this->key_values( $definition, self::row_key( $definition, $row ) ) as $position => $value ) {
 				$cells[] = $value . ' AS k' . $position;
 			}
@@ -1890,7 +2098,7 @@ final class LocalDatabase {
 			$id = '';
 			foreach ( $keys as $key ) {
 				$value = $row[ $key ] ?? null;
-				$id   .= ( null === $value ? 'N' : bin2hex( is_array( $value ) ? (string) hex2bin( (string) ( $value['x'] ?? '' ) ) : (string) $value ) ) . ',';
+				$id   .= ( null === $value ? 'N' : bin2hex( is_array( $value ) ? (string) hex2bin( (string) ( $value['x'] ?? '' ) ) : (string) $value ) ) . ( is_array( $value ) && isset( $value['t'] ) ? '@' . $value['t'] : '' ) . ',';
 			}
 			$last[ $id ] = $index;
 		}
@@ -1911,11 +2119,12 @@ final class LocalDatabase {
 	 * @param int                       $max_rows Most rows of one statement.
 	 * @param int                       $loaded   Rows the table held before this call.
 	 * @param callable|null             $between  Called before every statement, to respect the request budget.
+	 * @param ColumnKinds|null          $kinds    The table's columns that need care, read when not given.
 	 * @return int Rows that merged into a row with the same unique key (the later one wins), so the table gained that many fewer.
 	 * @phpstan-param (callable(): void)|null $between
 	 * @throws DatabaseFailure When a statement is refused for another reason, a single row cannot be written, or a refused statement left rows behind.
 	 */
-	public function insert_batches( string $table, array $rows, int $max_rows, int $loaded, ?callable $between = null ): int {
+	public function insert_batches( string $table, array $rows, int $max_rows, int $loaded, ?callable $between = null, ?ColumnKinds $kinds = null ): int {
 		if ( array() === $rows ) {
 			return 0;
 		}
@@ -1925,13 +2134,17 @@ final class LocalDatabase {
 			$reserve += strlen( (string) $column ) + 4;
 		}
 		$budget  = $this->insert_budget( $reserve + strlen( $table ) );
+		$kinds   = $kinds ?? $this->definition( $table )['kinds'];
 		$batch   = array();
 		$size    = 0;
 		$written = 0;
+		$exact   = false;
 		foreach ( $rows as $row ) {
-			$cost = self::row_cost( $row );
-			if ( array() !== $batch && ( count( $batch ) >= $max_rows || $size + $cost > $budget ) ) {
-				$resolved += $this->insert_halving( $table, $batch, $loaded + $written - $resolved, $between );
+			$cost  = self::row_cost( $row ) + $kinds->extra_bytes();
+			$apart = $exact;
+			$exact = $kinds->is_exact( $row );
+			if ( array() !== $batch && ( $apart !== $exact || count( $batch ) >= $max_rows || $size + $cost > $budget ) ) {
+				$resolved += $this->insert_halving( $table, $batch, $loaded + $written - $resolved, $between, $kinds );
 				$written  += count( $batch );
 				$batch     = array();
 				$size      = 0;
@@ -1939,7 +2152,7 @@ final class LocalDatabase {
 			$batch[] = $row;
 			$size   += $cost;
 		}
-		return $resolved + $this->insert_halving( $table, $batch, $loaded + $written - $resolved, $between );
+		return $resolved + $this->insert_halving( $table, $batch, $loaded + $written - $resolved, $between, $kinds );
 	}
 
 	/**
@@ -1949,17 +2162,18 @@ final class LocalDatabase {
 	 * @param list<array<string,mixed>> $batch   Rows.
 	 * @param int                       $before  Rows the table must hold now.
 	 * @param callable|null             $between Called before every statement.
+	 * @param ColumnKinds               $kinds   The table's columns that need care.
 	 * @param bool                      $later_wins Whether a repeated unique key takes the later row.
 	 * @return int Rows that merged into an earlier row.
 	 * @phpstan-param (callable(): void)|null $between
 	 * @throws DatabaseFailure When the batch is refused and cannot be split safely.
 	 */
-	private function insert_halving( string $table, array $batch, int $before, ?callable $between, bool $later_wins = false ): int {
+	private function insert_halving( string $table, array $batch, int $before, ?callable $between, ColumnKinds $kinds, bool $later_wins = false ): int {
 		if ( null !== $between ) {
 			$between();
 		}
 		try {
-			$this->insert( $table, $batch, $later_wins );
+			$this->insert( $table, $batch, $later_wins, $kinds );
 			// Rows that merged into an earlier one: the rows sent minus the rows the table gained.
 			return $later_wins ? count( $batch ) - ( $this->count( $table ) - $before ) : 0;
 		} catch ( DatabaseFailure $failure ) {
@@ -1968,7 +2182,7 @@ final class LocalDatabase {
 				// was read later, so it wins, for the primary key and for any other unique key. The
 				// statement is repeated as an upsert, inside the same size halving: its extra bytes can
 				// need smaller statements. Rows a non-transactional engine kept are only rewritten.
-				return $this->insert_halving( $table, $batch, $before, $between, true );
+				return $this->insert_halving( $table, $batch, $before, $between, $kinds, true );
 			}
 			if ( ! $failure->size_error() || count( $batch ) < 2 ) {
 				throw $failure;
@@ -1978,8 +2192,8 @@ final class LocalDatabase {
 				throw $failure;
 			}
 			$half  = intdiv( count( $batch ), 2 );
-			$first = $this->insert_halving( $table, array_slice( $batch, 0, $half ), $before, $between, $later_wins );
-			return $first + $this->insert_halving( $table, array_slice( $batch, $half ), $before + $half - $first, $between, $later_wins );
+			$first = $this->insert_halving( $table, array_slice( $batch, 0, $half ), $before, $between, $kinds, $later_wins );
+			return $first + $this->insert_halving( $table, array_slice( $batch, $half ), $before + $half - $first, $between, $kinds, $later_wins );
 		}
 	}
 
@@ -2065,6 +2279,7 @@ final class LocalDatabase {
 			$db->prepare( "SELECT MIN(id) AS low, MAX(id) AS high FROM %i WHERE resource_type IN ($in) AND local_key <> ''", ...array_merge( array( $resources ), $types ) ),
 			ARRAY_A
 		);
+		$this->answered();
 		if ( ! is_array( $bounds ) || null === $bounds['low'] ) {
 			return 0;
 		}
@@ -2110,8 +2325,10 @@ final class LocalDatabase {
 	 * @return list<string>
 	 */
 	public function columns( string $table ): array {
-		$db = $this->db;
-		return array_map( 'strval', (array) $db->get_col( $db->prepare( 'SHOW COLUMNS FROM %i', $table ) ) );
+		$db    = $this->db;
+		$names = $db->get_col( $db->prepare( 'SHOW COLUMNS FROM %i', $table ) );
+		$this->answered();
+		return array_map( 'strval', (array) $names );
 	}
 
 	/**
@@ -2125,6 +2342,7 @@ final class LocalDatabase {
 	public function cell( string $table, string $column, string $key, string $value ): ?string {
 		$db   = $this->db;
 		$cell = $db->get_var( $db->prepare( 'SELECT %i FROM %i WHERE %i = %s LIMIT 1', $column, $table, $key, $value ) );
+		$this->answered();
 		return null === $cell ? null : (string) $cell;
 	}
 
@@ -2184,6 +2402,16 @@ final class LocalDatabase {
 	}
 
 	/**
+	 * The triggers of the site's tables, for a full restore. See RestorePoints::triggers().
+	 *
+	 * @param \wpdb  $own       Connection of StageBridge's own tables.
+	 * @param string $snapshots StageBridge's snapshots table.
+	 */
+	public function triggers( \wpdb $own, string $snapshots ): TableTriggers {
+		return new TableTriggers( $this->db, $this, $own, $snapshots );
+	}
+
+	/**
 	 * An option value read straight from the options table, or null.
 	 *
 	 * @param string $name Option name.
@@ -2191,6 +2419,7 @@ final class LocalDatabase {
 	public function option( string $name ): ?string {
 		$db    = $this->db;
 		$value = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $this->prefix . 'options', $name ) );
+		$this->answered();
 		return null === $value ? null : (string) $value;
 	}
 

@@ -17,6 +17,7 @@ use StageBridge\Deploy\LiveCache;
 use StageBridge\Deploy\Refusal;
 use StageBridge\Deploy\RequestBudget;
 use StageBridge\Files\FileAdapter;
+use StageBridge\Files\FileRights;
 use StageBridge\Files\FileSite;
 use StageBridge\Files\FilesystemUnavailable;
 use StageBridge\Files\UnsafePath;
@@ -42,6 +43,7 @@ use StageBridge\Kernel\Recovery\KeptByUndo;
 use StageBridge\Kernel\SyncContext;
 use StageBridge\Kernel\SyncKernel;
 use StageBridge\Kernel\SystemClock;
+use StageBridge\Kernel\Storage\UtcDatetime;
 use StageBridge\Kernel\Uuid;
 use StageBridge\Staging\StagingService;
 use StageBridge\Storage\ProtectedStorage;
@@ -181,6 +183,27 @@ final class RecoveryService {
 	private const LEASE_EXPIRED_KEY = 'lease_expiries';
 
 	/**
+	 * Seconds without a request after which a full restore that has not replaced the database yet never goes on.
+	 *
+	 * Longer than a server that hangs, a browser tab in the background or a page opened again needs. What people save
+	 * on the site in the meantime is neither in the backup nor in the safety backup, so it would be lost.
+	 */
+	public const RESTORE_PAUSE = 900;
+
+	/**
+	 * Seconds without a request after which a full backup that is not complete yet never goes on.
+	 *
+	 * What it has read and what it would still read would be of two times: a page with the design of another day, or
+	 * rows of a table that has other columns by now, which no restore can put back.
+	 */
+	public const BACKUP_PAUSE = 3600;
+
+	/**
+	 * Cursor key of the time of a job's last request that did work.
+	 */
+	private const WORKED_KEY = 'worked_at';
+
+	/**
 	 * Most checkpoints read for the Deleted items list.
 	 */
 	private const DELETED_CHECKPOINTS = 20;
@@ -194,6 +217,16 @@ final class RecoveryService {
 	 * Copies History checks together once the first ones are gone.
 	 */
 	private const CHECK_BATCH = 100;
+
+	/**
+	 * Newest full restores looked at for one that stopped part way.
+	 */
+	private const RESTORES_READ = 100;
+
+	/**
+	 * Seconds the backups made before tries that stopped stay after a restore has finished, for a person who regrets it.
+	 */
+	private const REGRET = 7 * 86400;
 
 	/**
 	 * Committed items of a deployment read and compared at a time when its checkpoint is listed.
@@ -828,13 +861,25 @@ final class RecoveryService {
 		} catch ( Packed\DatabaseUnavailable $e ) {
 			$held = null;
 		}
+		try {
+			$tries = $this->stopped_restores();
+			$back  = $this->ways_back( $tries );
+			$tried = self::tried( $tries );
+		} catch ( Packed\DatabaseUnavailable $e ) {
+			$back  = array();
+			$tried = array();
+		}
 		$described = array();
 		foreach ( $points as $point ) {
 			$row = $this->describe_point( $point );
 			if ( null !== $held && 2 === ( $point['summary']['format'] ?? null ) && empty( $point['summary']['damage'] ) ) {
 				$row['new_bytes'] = (int) ( $held[ (int) $point['id'] ] ?? 0 );
 			}
-			$described[] = $row;
+			$id              = (int) $point['id'];
+			$row['way_back'] = isset( $back[ $id ] ) ? ( $back[ $id ]['oldest'] ? 'oldest' : 'later' ) : '';
+			$row['until']    = (int) ( $back[ $id ]['until'] ?? 0 );
+			$row['tried']    = in_array( $id, $tried, true );
+			$described[]     = $row;
 		}
 		return array(
 			'restore_points' => $described,
@@ -1562,6 +1607,8 @@ final class RecoveryService {
 		}
 		$this->refuse_on_multisite();
 		$this->refuse_during_reset();
+		// An update staging never finished settles now. Otherwise a restore would wait for it as for an open job.
+		$this->deployments->settle_staging_updates( 5 );
 		$this->checkpoints->cancel_expired_reviews( $this->rollback );
 		if ( array() !== $this->jobs->latest( array( Rollback::JOB_TYPE ), array( JobStatus::REVIEW ), 0, 1 ) ) {
 			throw new Refusal( __( 'An undo is waiting for review in History. Finish or cancel it first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
@@ -1594,6 +1641,7 @@ final class RecoveryService {
 			'user'           => get_current_user_id(),
 			'storage_format' => StorageReset::FORMAT,
 		);
+		$job->cursor   = array( self::WORKED_KEY => (int) $this->clock->now() );
 		return $this->jobs->create( $job );
 	}
 
@@ -1601,7 +1649,7 @@ final class RecoveryService {
 	 * Delete a restore point.
 	 *
 	 * @param int $id Restore point row ID.
-	 * @throws Refusal When it does not exist or a restore uses it.
+	 * @throws Refusal When it does not exist, a restore uses it, or a brief database problem hides whether one does.
 	 */
 	public function delete_restore_point( int $id ): void {
 		$point = $this->points->get( $id );
@@ -1610,7 +1658,16 @@ final class RecoveryService {
 			throw new Refusal( __( 'This full backup does not exist.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		$this->refuse_during_reset();
-		if ( in_array( $id, $this->restores_using(), true ) ) {
+		$shared = $this->shared_storage_note();
+		if ( null !== $shared ) {
+			throw new Refusal( $shared, Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+		try {
+			$in_use = $this->restores_using();
+		} catch ( Packed\DatabaseUnavailable $e ) {
+			throw new Refusal( self::retry_message(), Refusal::RETRY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+		if ( in_array( $id, $in_use, true ) ) {
 			throw new Refusal( __( 'A restore is using this full backup. Wait until it has finished.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		// The download pin check is made again under catalogue admission, where pins are registered.
@@ -1805,6 +1862,30 @@ final class RecoveryService {
 	}
 
 	/**
+	 * Whether live's private folder is known to be this site's. Nothing there is cleaned up or deleted otherwise.
+	 *
+	 * @param bool $search Whether to look for a copy of this site on the whole database server when the folder has no
+	 *                     mark yet. That can take long on a crowded server, so a step of a job never does it.
+	 */
+	public function storage_is_own( bool $search = true ): bool {
+		return \StageBridge\Storage\StorageOwner::OWN === \StageBridge\Storage\StorageOwner::state(
+			$this->files->storage()->base(),
+			\StageBridge\Staging\LiveEnvironment::for_current_site(),
+			$this->staging->live_db(),
+			$search ? function (): bool {
+				return ! $this->staging->seems_a_copy();
+			} : null
+		);
+	}
+
+	/**
+	 * Where the private folder is and that StageBridge deletes nothing there, or null when it is this site's.
+	 */
+	public function shared_storage_note(): ?string {
+		return $this->storage_is_own() ? null : \StageBridge\Storage\StorageOwner::message( $this->files->storage()->base() );
+	}
+
+	/**
 	 * Remove what retention no longer keeps.
 	 *
 	 * Skipped while an approved sync, rollback or restore is open, or a rollback
@@ -1813,11 +1894,25 @@ final class RecoveryService {
 	 * Sync review holds only plans: approve() opens the checkpoint, and Executor
 	 * captures recovery copies only when approved items are executed.
 	 *
-	 * @return array{skipped: bool, checkpoints: int, copies: int, restore_points: int, files: int, unreadable_point: int, deferred: int, blocking?: array{job_id: int, kind: string, name: string, status: string}|null}
+	 * @return array{skipped: bool, checkpoints: int, copies: int, restore_points: int, files: int, unreadable_point: int, deferred: int, note?: string, shared?: string, blocking?: array{job_id: int, kind: string, name: string, status: string}|null}
 	 */
 	public function collect_garbage(): array {
+		if ( ! $this->storage_is_own() ) {
+			return array(
+				'unreadable_point' => 0,
+				'deferred'         => 0,
+				'skipped'          => true,
+				'checkpoints'      => 0,
+				'copies'           => 0,
+				'restore_points'   => 0,
+				'files'            => 0,
+				'shared'           => \StageBridge\Storage\StorageOwner::message( $this->files->storage()->base() ),
+			);
+		}
 		$this->fresh_reads();
-		$result   = array(
+		// The daily clean up also runs when nobody opens StageBridge, so an update staging never finished settles here too.
+		$this->deployments->settle_staging_updates( 5 );
+		$result = array(
 			'unreadable_point' => 0,
 			'deferred'         => 0,
 			'skipped'          => false,
@@ -1826,6 +1921,12 @@ final class RecoveryService {
 			'restore_points'   => 0,
 			'files'            => 0,
 		);
+		if ( ! $this->files->storage()->can_be_opened() ) {
+			// Another account of the server, for example of a server cron, runs this. The site's own account cleans up.
+			$result['skipped'] = true;
+			$result['note']    = __( 'This request runs under a server account that may not open the StageBridge storage folder.', 'stagebridge' );
+			return $result;
+		}
 		$storages = array( $this->files->storage() );
 		\StageBridge\Files\PackageCleanup::collect( $this->files, $this->leases, $this->jobs );
 		foreach ( $this->deployments->pairs() as $pair ) {
@@ -1837,6 +1938,7 @@ final class RecoveryService {
 				continue;
 			}
 		}
+		$this->seal_storages( $storages );
 		if ( ! $this->checkpoints->cancel_expired_reviews( $this->rollback ) ) {
 			$result['skipped'] = true;
 			return $result;
@@ -1868,7 +1970,13 @@ final class RecoveryService {
 		}
 		$this->points->release_expired_pins();
 		$settings = RecoverySettings::load();
-		foreach ( array_merge( $this->points->abandoned( array() ), $this->points->expired( $settings, $this->in_use() ) ) as $id ) {
+		try {
+			$in_use = $this->in_use();
+		} catch ( Packed\DatabaseUnavailable $e ) {
+			$result['skipped'] = true;
+			return $result;
+		}
+		foreach ( array_merge( $this->points->abandoned( array() ), $this->points->expired( $settings, $in_use ) ) as $id ) {
 			// A live download pin keeps its point; the decision is made under catalogue admission.
 			if ( $this->points->delete_unless_held( $id ) && null === $this->points->get( $id ) ) {
 				++$result['restore_points'];
@@ -1878,6 +1986,40 @@ final class RecoveryService {
 		$result['files']           += $sweep['files'];
 		$result['unreadable_point'] = $sweep['unreadable_point'];
 		return $result;
+	}
+
+	/**
+	 * Close the files earlier versions left readable for other accounts of the server, some in each clean up.
+	 *
+	 * @param ProtectedStorage[] $storages Storage of live and of each staging site.
+	 */
+	private function seal_storages( array $storages ): void {
+		$done  = get_option( ProtectedStorage::CLOSED_OPTION );
+		$done  = is_array( $done ) ? $done : array();
+		$known = array();
+		$more  = false;
+		foreach ( $storages as $storage ) {
+			$key = hash( 'sha256', $storage->base() );
+			if ( isset( $done[ $key ] ) ) {
+				$known[ $key ] = 1;
+				continue;
+			}
+			if ( FileRights::root_in_other_hands( $storage->base() ) || ! $storage->close() || $more ) {
+				// Root leaves it to the site's own account. Home says when the folder stays open. The next clean up tries again.
+				continue;
+			}
+			if ( $storage->seal_older( 1000, 2.0 ) ) {
+				$known[ $key ] = 1;
+			} else {
+				$more = true;
+			}
+		}
+		if ( $known !== $done ) {
+			update_option( ProtectedStorage::CLOSED_OPTION, $known, false );
+		}
+		if ( $more ) {
+			wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, \StageBridge\Plugin::CLEANUP_HOOK );
+		}
 	}
 
 	/**
@@ -2202,6 +2344,7 @@ final class RecoveryService {
 		// Local exclusion precedes fresh server-attempt admission and all cursor reads.
 		try {
 			$job   = $this->jobs->find( $job->id ) ?? $job;
+			$since = $this->worked_at( $job );
 			$guard = $this->open_guard( $job );
 		} catch ( \StageBridge\Storage\Packs\WriterBusy $error ) {
 			return array(
@@ -2252,7 +2395,23 @@ final class RecoveryService {
 			$started      = $this->clock->now();
 			$renewed      = $started;
 			$phase_before = $job->phase;
-			while ( JobStatus::RUNNING === $job->status && ( 0 === $processed || ! $budget->is_exhausted( $this->clock->now() - $started, $processed ) ) ) {
+			if ( 'cleanup_failed' === $job->phase ) {
+				$since = null; // Cancelled just now.
+			}
+			if ( null !== $since && RestorePoints::JOB_CREATE === $job->job_type ) {
+				if ( $started - $since <= self::BACKUP_PAUSE || $this->backup_is_complete( $job ) ) {
+					$job->cursor[ self::WORKED_KEY ] = (int) $started;
+				} else {
+					$this->fail_point( $job, __( 'This backup was paused for more than an hour, so StageBridge stopped it. Going on would have mixed the site as it was then with the site as it is now. Nothing on the site was changed. Make the backup again.', 'stagebridge' ), new \RuntimeException( 'The full backup was paused too long before it was complete.' ) );
+				}
+			} elseif ( null !== $since ) {
+				if ( $started - $since <= self::RESTORE_PAUSE || ! $this->would_lose_changes( $job ) ) {
+					$job->cursor[ self::WORKED_KEY ] = (int) $started;
+				} elseif ( ! $this->stop_paused( $job ) ) {
+					$waiting = true;
+				}
+			}
+			while ( ! $waiting && JobStatus::RUNNING === $job->status && ( 0 === $processed || ! $budget->is_exhausted( $this->clock->now() - $started, $processed ) ) ) {
 				if ( RestorePoints::JOB_CREATE !== $job->job_type && $processed > 0 && ( 'finish' === $job->phase || ( 'keys' === $job->phase && ( 'keys' !== $phase_before || (float) ( $job->cursor['key_retry_at'] ?? 0 ) > $this->clock->now() ) ) ) ) {
 					// Renaming keys back gets a request of its own, so one failed try ends it and the next waits.
 					break;
@@ -2389,7 +2548,7 @@ final class RecoveryService {
 			$fresh->cursor = $cursor;
 			$message       = RestorePoints::JOB_CREATE === $fresh->job_type
 				? __( 'One step of this backup needed longer than your server allows for one request (its time limit), several times in a row, so StageBridge stopped the backup. Nothing on the site was changed. Ask your host for a longer PHP time limit, or leave out large folders, then try again.', 'stagebridge' )
-				: __( 'One step of this restore needed longer than your server allows for one request (its time limit), several times in a row, so StageBridge stopped the restore. If it had already started changing the site, the backup made just before it can put the site back. Ask your host for a longer PHP time limit, then try again.', 'stagebridge' );
+				: __( 'One step of this restore needed longer than your server allows for one request (its time limit), several times in a row, so StageBridge stopped the restore. Ask your host for a longer PHP time limit, then try again.', 'stagebridge' );
 			$cause         = new \StageBridge\Storage\Packs\LeaseExpired( 'The same step outlived the request lease in consecutive requests.' );
 			if ( $count >= 2 * self::LEASE_EXPIRIES ) {
 				// Even its failure clean up does not fit one request: it ends now, and clean up removes what is left later.
@@ -2456,8 +2615,107 @@ final class RecoveryService {
 	 * @return array<string,mixed>
 	 */
 	private static function without_markers( array $cursor ): array {
-		unset( $cursor[ \StageBridge\Storage\Packs\RequestGuard::CURSOR_KEY ], $cursor[ self::LEASE_EXPIRED_KEY ], $cursor[ self::ROW_CHANGES_KEY ] );
+		unset( $cursor[ \StageBridge\Storage\Packs\RequestGuard::CURSOR_KEY ], $cursor[ self::LEASE_EXPIRED_KEY ], $cursor[ self::ROW_CHANGES_KEY ], $cursor[ self::WORKED_KEY ] );
 		return $cursor;
+	}
+
+	/**
+	 * When a running full restore or full backup last did work, or null for any other job, for one that is stopping and
+	 * for the backup inside a full restore, which only runs and ends with its restore.
+	 *
+	 * Asked before the request opens its guard, which already counts as a change of the job's row.
+	 *
+	 * @param Job $job Job as saved.
+	 * @throws Packed\DatabaseUnavailable When the database did not answer.
+	 */
+	private function worked_at( Job $job ): ?int {
+		if ( ! in_array( $job->job_type, array( RestorePoints::JOB_RESTORE, RestorePoints::JOB_CREATE ), true )
+			|| ( RestorePoints::JOB_CREATE === $job->job_type && ! empty( $job->scope['parent'] ) ) || 'cleanup_failed' === $job->phase
+			|| ! in_array( $job->status, array( JobStatus::READY, JobStatus::RUNNING ), true ) ) {
+			return null;
+		}
+		if ( isset( $job->cursor[ self::WORKED_KEY ] ) ) {
+			return (int) $job->cursor[ self::WORKED_KEY ];
+		}
+		// Started by an earlier version, which kept no time of its own.
+		$wpdb  = $this->wpdb;
+		$saved = $wpdb->get_var( $wpdb->prepare( 'SELECT updated_at FROM %i WHERE id = %d', $this->schema->table( 'jobs' ), $job->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state, never cached.
+		$this->answered();
+		return (int) UtcDatetime::parse( (string) $saved );
+	}
+
+	/**
+	 * Whether going on with a full restore would still replace what was saved on the site since it paused.
+	 *
+	 * After the database was swapped it must finish: the site already is the backup, only half tidied.
+	 *
+	 * @param Job $job Guarded full restore.
+	 */
+	private function would_lose_changes( Job $job ): bool {
+		if ( in_array( $job->phase, array( 'verify', 'safety', 'files' ), true ) ) {
+			return true;
+		}
+		if ( ! in_array( $job->phase, array( RestorePoints::DATABASE, 'swap' ), true ) || ! in_array( RestorePoints::DATABASE, (array) ( $job->cursor['parts'] ?? array() ), true ) ) {
+			return false;
+		}
+		if ( RestorePoints::DATABASE === $job->phase ) {
+			return true;
+		}
+		// The tables change places in one statement, and the request may have died right after it. A table still waiting says it has not run.
+		$work = $this->points->work( $job );
+		$work->bind( $this->guards[ $job->id ] );
+		$after = 0;
+		do {
+			$rows = $work->batch( 'table', $after );
+			foreach ( $rows as $row ) {
+				if ( $this->database->exists( $this->database->working_names( (string) $row['data']['table'] )[0] ) ) {
+					return true;
+				}
+				$after = $row['id'];
+			}
+		} while ( array() !== $rows );
+		return false;
+	}
+
+	/**
+	 * Stop a full restore that was paused too long, through its usual failure clean up. A new one makes a new safety backup first.
+	 *
+	 * @param Job $job Guarded full restore.
+	 * @return bool False when another request still works on its safety backup, so this one tries again later.
+	 */
+	private function stop_paused( Job $job ): bool {
+		$message = sprintf(
+			/* translators: %d: number of minutes. */
+			__( 'It was paused for more than %d minutes, so StageBridge stopped it. Going on would have replaced what was saved on this site since then.', 'stagebridge' ),
+			(int) ( self::RESTORE_PAUSE / MINUTE_IN_SECONDS )
+		) . ' ' . (
+			in_array( $job->phase, array( 'verify', 'safety' ), true ) || array( RestorePoints::DATABASE ) === ( $job->cursor['parts'] ?? null )
+				? __( 'Nothing was restored.', 'stagebridge' )
+				: __( 'The database was not changed, but some files may already be from the backup.', 'stagebridge' )
+		) . ' ' . __( 'To restore this backup, start the restore again. StageBridge then makes a new backup of the site first.', 'stagebridge' );
+		// Its open safety backup goes first: left open by a restore that has ended, it would keep every later backup waiting.
+		$ending        = clone $job;
+		$ending->error = $message;
+		$this->close_safety_point( $ending );
+		$child = $this->jobs->find_by_operation( Uuid::derive( $job->operation_id, 'safety' ) );
+		$this->answered();
+		if ( null !== $child && in_array( $child->status, array( JobStatus::READY, JobStatus::RUNNING ), true ) ) {
+			return false;
+		}
+		$this->fail_restore( $job, $message, new \RuntimeException( 'The full restore was paused too long before the database was replaced.' ), true );
+		return true;
+	}
+
+	/**
+	 * Whether a backup job has published its backup and only its own work rows are left to remove.
+	 *
+	 * @param Job $job Guarded backup.
+	 * @throws Packed\DatabaseUnavailable When the database did not answer. No answer never means that it is not complete.
+	 */
+	private function backup_is_complete( Job $job ): bool {
+		$row = $this->points->for_job( $job->id );
+		$this->answered();
+		return null !== $row && RestorePoints::STATUS_COMPLETE === $row['status'];
 	}
 
 	/**
@@ -2658,7 +2916,7 @@ final class RecoveryService {
 		if ( in_array( $job->phase, array( 'verify', 'safety' ), true ) ) {
 			return __( 'This directory cannot be resumed within the host request budget. The backup made just before the restore is still incomplete, so nothing was restored.', 'stagebridge' );
 		}
-		return __( 'This directory cannot be resumed within the host request budget, so the restore stopped part way and some files may already be restored. Use the backup made just before the restore to go back.', 'stagebridge' );
+		return __( 'This directory cannot be resumed within the host request budget, so the restore stopped part way and some files may already be restored. Full backups names the backup to go back to.', 'stagebridge' );
 	}
 
 	/**
@@ -2721,6 +2979,12 @@ final class RecoveryService {
 	 * @return array{files: int, unreadable_point: int}
 	 */
 	private function sweep_points(): array {
+		if ( ! $this->storage_is_own( false ) ) {
+			return array(
+				'files'            => 0,
+				'unreadable_point' => 0,
+			);
+		}
 		try {
 			// reclaim() saves its result and inspection progress for the Full backups tab.
 			return $this->points->reclaim();
@@ -2737,9 +3001,18 @@ final class RecoveryService {
 	 * Apply restore point retention after a new one is complete.
 	 */
 	private function retain(): void {
-		foreach ( $this->points->expired( RecoverySettings::load(), $this->in_use() ) as $id ) {
-			// A point pinned after in_use() was read is skipped under catalogue admission, never an error.
-			$this->points->delete_unless_held( $id );
+		// Without a mark the daily clean up does this: it may search for a copy of the site, a backup step may not.
+		if ( ! $this->storage_is_own( false ) ) {
+			return;
+		}
+		try {
+			$in_use = $this->in_use();
+			foreach ( $this->points->expired( RecoverySettings::load(), $in_use ) as $id ) {
+				// A point pinned after in_use() was read is skipped under catalogue admission, never an error.
+				$this->points->delete_unless_held( $id );
+			}
+		} catch ( Packed\DatabaseUnavailable | DatabaseFailure $e ) {
+			return; // Nothing is removed before it is known what must stay. The daily clean up looks again.
 		}
 		if ( array() === $this->jobs->latest( array( RestorePoints::JOB_CREATE, RestorePoints::JOB_RESTORE ), DeploymentService::OPEN, 0, 1 ) ) {
 			$this->sweep_points();
@@ -2817,7 +3090,7 @@ final class RecoveryService {
 			$this->fail_restore(
 				$job,
 				$changed
-					? __( 'The restore stopped part way because of a temporary database problem. Try the restore again, or use the backup made just before the restore to go back.', 'stagebridge' )
+					? __( 'The restore stopped part way because of a temporary database problem. Try the restore again.', 'stagebridge' )
 					: __( 'The restore could not continue because of a temporary database problem. Nothing was changed. Try the restore again.', 'stagebridge' ),
 				$e
 			);
@@ -2828,13 +3101,13 @@ final class RecoveryService {
 			$this->fail_restore(
 				$job,
 				$changed
-					? __( 'The full backup is damaged, so the restore stopped part way. Use the backup made just before the restore to go back.', 'stagebridge' )
+					? __( 'The full backup is damaged, so the restore stopped part way.', 'stagebridge' )
 					: __( 'The full backup is damaged, so it was not restored. Nothing was changed.', 'stagebridge' ),
 				$e
 			);
 			return;
 		} catch ( StorageFull $e ) {
-			$this->fail_restore( $job, __( 'There is not enough space for the backup made just before the restore, so nothing was restored. Free some disk space or raise the storage limit.', 'stagebridge' ), $e );
+			$this->fail_restore( $job, $changed ? __( 'There is not enough space, so the restore stopped part way. Free some disk space or raise the storage limit.', 'stagebridge' ) : __( 'There is not enough space for the backup made just before the restore, so nothing was restored. Free some disk space or raise the storage limit.', 'stagebridge' ), $e );
 			return;
 		} catch ( UnsafePath $e ) {
 			$this->fail_restore( $job, __( 'StageBridge stopped because a path was unsafe, for example a symlink.', 'stagebridge' ), $e );
@@ -2843,7 +3116,7 @@ final class RecoveryService {
 			$this->fail_restore( $job, __( 'WordPress needs FTP or SSH credentials to write these files, so StageBridge stopped.', 'stagebridge' ), $e );
 			return;
 		} catch ( \RuntimeException $e ) {
-			$this->fail_restore( $job, $changed ? __( 'The restore stopped part way. Use the backup made just before the restore to go back.', 'stagebridge' ) : __( 'The restore could not be completed. Nothing was changed.', 'stagebridge' ), $e );
+			$this->fail_restore( $job, $changed ? __( 'The restore stopped part way.', 'stagebridge' ) : __( 'The restore could not be completed. Nothing was changed.', 'stagebridge' ), $e );
 			return;
 		}
 
@@ -2865,8 +3138,9 @@ final class RecoveryService {
 	 * @param Job        $job     Job.
 	 * @param string     $message Translated message.
 	 * @param \Exception $e       Cause.
+	 * @param bool       $paused  Whether the site was used on since, so that going back is about the files only.
 	 */
-	private function fail_restore( Job $job, string $message, \Exception $e ): void {
+	private function fail_restore( Job $job, string $message, \Exception $e, bool $paused = false ): void {
 		if ( isset( $this->guards[ $job->id ] ) ) {
 			$this->guards[ $job->id ]->check();
 		}
@@ -2876,6 +3150,30 @@ final class RecoveryService {
 		if ( '' !== $detail && $detail !== $message ) {
 			/* translators: 1: restore guidance, 2: specific failure reason. */
 			$message = sprintf( __( '%1$s %2$s', 'stagebridge' ), $message, $detail );
+		}
+		if ( ! empty( $job->cursor['safety_job'] ) && ( ! $paused || array( RestorePoints::DATABASE ) !== ( $job->cursor['parts'] ?? null ) ) ) {
+			try {
+				$back = $this->ways_back( $this->stopped_restores( $job ) );
+			} catch ( Packed\DatabaseUnavailable $unread ) {
+				$back = array();
+			}
+			$named = array_filter( array_column( $back, 'oldest' ) );
+			foreach ( $back as $row ) {
+				if ( ! $row['oldest'] ) {
+					continue;
+				}
+				$point = $this->describe_point( $row );
+				if ( $paused ) {
+					/* translators: 1: name of a full backup, 2: date and time it was made. */
+					$message .= ' ' . sprintf( __( 'To put the files back as they were, restore the full backup "%1$s" made on %2$s without its database.', 'stagebridge' ), $point['label'], \StageBridge\Admin\Admin::date( $point['created_at'] ) );
+					continue;
+				}
+				/* translators: 1: name of a full backup, 2: date and time it was made. */
+				$message .= ' ' . sprintf( __( 'To go back, restore the full backup "%1$s" made on %2$s. It is the oldest one left from before a restore that stopped.', 'stagebridge' ), $point['label'], \StageBridge\Admin\Admin::date( $point['created_at'] ) );
+			}
+			if ( array() !== $named && count( $back ) > count( $named ) ) {
+				$message .= ' ' . __( 'The backups made before later tries are kept too. They hold what was changed on the site since, and may hold a half restored site.', 'stagebridge' );
+			}
 		}
 		$this->fail_after_cleanup( $job, $message );
 	}
@@ -2923,7 +3221,28 @@ final class RecoveryService {
 			}
 		}
 		if ( $work->cleanup() ) {
+			if ( RestorePoints::JOB_RESTORE === $job->job_type ) {
+				$this->keep_triggers( $guard );
+			}
 			$this->stop( $job, $job->error );
+		}
+	}
+
+	/**
+	 * Triggers of a restore that failed: back on the restored tables when it had swapped them. What
+	 * cannot be put back stays noted for the next restore.
+	 *
+	 * @param \StageBridge\Storage\Packs\RequestGuard $guard Guard of the restore.
+	 */
+	private function keep_triggers( \StageBridge\Storage\Packs\RequestGuard $guard ): void {
+		$triggers = $this->points->triggers( $this->database );
+		try {
+			$triggers->put_back( array( $guard, 'check' ) );
+			if ( array() === $triggers->result()['lost'] ) {
+				$triggers->forget();
+			}
+		} catch ( \RuntimeException $e ) {
+			return; // The note stays.
 		}
 	}
 
@@ -2995,6 +3314,9 @@ final class RecoveryService {
 			'parent'         => $restore,
 			'storage_format' => StorageReset::FORMAT,
 		);
+		if ( 0 === $restore ) {
+			$job->cursor = array( self::WORKED_KEY => (int) $this->clock->now() );
+		}
 		if ( null !== $base && '' !== $base ) {
 			// The original point's name, so the next safety name never depends on this one's wording.
 			$job->scope['base_label'] = sanitize_text_field( $base );
@@ -3016,25 +3338,138 @@ final class RecoveryService {
 	}
 
 	/**
-	 * Restore point IDs held by live download pins and by open full restores.
+	 * Restore point IDs held by live download pins, by open full restores and by those that stopped part way.
 	 *
 	 * @return list<int>
 	 */
 	private function in_use(): array {
-		return array_merge( $this->points->active_downloads(), $this->restores_using() );
+		$tries = $this->stopped_restores();
+		return array_merge( $this->points->active_downloads(), $this->restores_using(), array_keys( $this->ways_back( $tries ) ), self::tried( $tries ) );
+	}
+
+	/**
+	 * The full restores that stopped after they changed the site, oldest first, with the parts still held for them.
+	 *
+	 * A part is held until a later restore has finished it, and for REGRET after that.
+	 *
+	 * An open restore has not stopped: restores_using() holds what it needs.
+	 *
+	 * @param Job|null $only Only for the parts of this restore that none has finished. It counts even while it is still open.
+	 * @return list<array{job: Job, parts: array<string, int>}> Each part with the end of its hold, or 0 when no restore has finished it.
+	 * @throws Packed\DatabaseUnavailable When the database does not answer. No answer never means that nothing is kept.
+	 */
+	private function stopped_restores( ?Job $only = null ): array {
+		$now   = (int) $this->clock->now();
+		$ends  = array();
+		$tries = array();
+		$jobs  = $this->jobs->latest( array( RestorePoints::JOB_RESTORE ), array(), 0, self::RESTORES_READ );
+		$this->answered();
+		foreach ( $jobs as $job ) {
+			$parts = array_map( 'strval', (array) ( $job->cursor['parts'] ?? $job->scope['parts'] ?? array() ) );
+			if ( in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::PARTIAL ), true ) ) {
+				// Newest first, so the first restore that finished after a try decides.
+				$ends = array_fill_keys( $parts, (int) $job->finished_at + self::REGRET ) + $ends;
+				continue;
+			}
+			if ( null !== $only ) {
+				$parts = array_intersect( $parts, array_map( 'strval', (array) ( $only->cursor['parts'] ?? array() ) ) );
+			}
+			$held = array();
+			foreach ( $parts as $part ) {
+				$end = $ends[ $part ] ?? 0;
+				if ( 0 === $end || ( null === $only && $end > $now ) ) {
+					$held[ $part ] = $end;
+				}
+			}
+			$open = in_array( $job->status, DeploymentService::OPEN, true ) && ( null === $only || $only->id !== $job->id );
+			if ( array() !== $held && ! $open && ! empty( $job->cursor['safety_job'] ) ) {
+				$tries[] = array(
+					'job'   => $job,
+					'parts' => $held,
+				);
+			}
+		}
+		return array_reverse( $tries );
+	}
+
+	/**
+	 * The backups made just before the full restores that stopped part way.
+	 *
+	 * The oldest one holds the site as it was before the first try. A later one may hold a half restored
+	 * site, or work a person did after an earlier try, and nothing tells the two apart. So all of them stay
+	 * until a restore of those parts has finished, and some days more. The limit and the age of full backups never remove them.
+	 * A person may.
+	 *
+	 * @param list<array{job: Job, parts: array<string, int>}> $tries stopped_restores().
+	 * @return array<int, array<string, mixed>> Rows by ID, with oldest: whether it is the oldest whole one for a part, and until: the end of the hold, or 0 when no restore has finished.
+	 * @throws Packed\DatabaseUnavailable When the database does not answer.
+	 */
+	private function ways_back( array $tries ): array {
+		$rows  = array();
+		$found = array();
+		foreach ( $tries as $try ) {
+			$row = $this->points->for_job( (int) $try['job']->cursor['safety_job'] );
+			$this->answered();
+			if ( null === $row || RestorePoints::STATUS_COMPLETE !== $row['status'] || ! empty( $row['summary']['damage'] ) ) {
+				continue; // A damaged one can't be restored, so it is no way back.
+			}
+			$oldest = false;
+			foreach ( $try['parts'] as $part => $end ) {
+				// Tries before and after a restore that finished each have their own oldest one.
+				$oldest                 = $oldest || ! isset( $found[ $part ][ $end ] );
+				$found[ $part ][ $end ] = true;
+			}
+			$rows[ (int) $row['id'] ] = $row + array(
+				'oldest' => $oldest,
+				'until'  => in_array( 0, $try['parts'], true ) ? 0 : (int) max( $try['parts'] ),
+			);
+		}
+		return $rows;
+	}
+
+	/**
+	 * The backups that restores which stopped part way were restoring, so they can be tried again until one has finished.
+	 *
+	 * @param list<array{job: Job, parts: array<string, int>}> $tries stopped_restores().
+	 * @return list<int> Restore point IDs.
+	 */
+	private static function tried( array $tries ): array {
+		$ids = array();
+		foreach ( $tries as $try ) {
+			if ( in_array( 0, $try['parts'], true ) ) {
+				$ids[] = (int) ( $try['job']->scope['restore_point'] ?? 0 );
+			}
+		}
+		return $ids;
+	}
+
+	/**
+	 * Stop when the last query failed.
+	 *
+	 * @throws Packed\DatabaseUnavailable When it did.
+	 */
+	private function answered(): void {
+		if ( '' !== (string) $this->wpdb->last_error ) {
+			throw new Packed\DatabaseUnavailable( 'The full restores of the site could not be read.' );
+		}
 	}
 
 	/**
 	 * Restore point IDs an open full restore uses: the one it restores and its safety restore point.
 	 *
 	 * @return list<int>
+	 * @throws Packed\DatabaseUnavailable When the database does not answer. No answer never means that nothing is used.
 	 */
 	private function restores_using(): array {
-		$ids = array();
-		foreach ( $this->jobs->latest( array( RestorePoints::JOB_RESTORE ), DeploymentService::OPEN, 0, 20 ) as $job ) {
+		$ids  = array();
+		$jobs = $this->jobs->latest( array( RestorePoints::JOB_RESTORE ), DeploymentService::OPEN, 0, 20 );
+		$this->answered();
+		foreach ( $jobs as $job ) {
 			$ids[] = (int) ( $job->scope['restore_point'] ?? 0 );
 			$child = $this->jobs->find_by_operation( Uuid::derive( $job->operation_id, 'safety' ) );
-			$row   = null === $child ? null : $this->points->for_job( $child->id );
+			$this->answered();
+			$row = null === $child ? null : $this->points->for_job( $child->id );
+			$this->answered();
 			if ( null !== $row ) {
 				$ids[] = (int) $row['id'];
 			}
@@ -3505,7 +3940,7 @@ final class RecoveryService {
 	private function failures( Job $job ): array {
 		$failures = array();
 		$context  = null;
-		foreach ( $this->jobs->items( $job->id, array( ItemStatus::FAILED ), 20 ) as $item ) {
+		foreach ( array_merge( $this->jobs->items( $job->id, array( ItemStatus::FAILED ), 20 ), $this->jobs->not_read_back( $job->id, 5 ) ) as $item ) {
 			$message = ! empty( $item->result['user_facing'] ) && isset( $item->result['error_message'] ) && is_string( $item->result['error_message'] ) ? $item->result['error_message'] : self::plain_failure( $item );
 			if ( PluginSettingAdapter::TYPE !== $item->type && '' === (string) $item->plan_string( 'label' ) ) {
 				// Name the item as the review did, once: read from the site only for a failed item without a saved name.
@@ -3536,6 +3971,11 @@ final class RecoveryService {
 	private static function plain_failure( JobItem $item ): string {
 		switch ( $item->error ) {
 			case \StageBridge\Kernel\Executor::ERROR_VERIFICATION:
+			case \StageBridge\Kernel\FailedReads::ERROR:
+				if ( Action::DELETE === $item->action ) {
+					$message = __( 'Something unexpected stopped it.', 'stagebridge' );
+					break;
+				}
 				$message = __( 'It was saved here but did not read back the same as on the other site, for example because another plugin changed it while it was saved. Copy it again: the copy here is finished then, never made twice. If it fails again, open it here and check it.', 'stagebridge' );
 				break;
 			case \StageBridge\Kernel\Executor::ERROR_APPLY:
@@ -3938,6 +4378,8 @@ final class RecoveryService {
 			'comments_only'    => ! empty( $item->plan['comments_conflict'] ),
 			'resolution'       => (string) $item->plan_string( 'resolution' ),
 			'error'            => $item->error,
+			// Only a sentence written for people, such as a picture that came back without its file.
+			'message'          => ItemStatus::FAILED === $item->status && ! empty( $item->result['user_facing'] ) ? (string) ( $item->result['error_message'] ?? '' ) : '',
 			'attempts'         => $item->attempts,
 		);
 	}

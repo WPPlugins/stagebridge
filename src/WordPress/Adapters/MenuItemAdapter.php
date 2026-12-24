@@ -18,7 +18,7 @@ defined( 'ABSPATH' ) || exit;
  * The menu, the parent item and the linked post or term travel as UUIDs.
  * Custom links keep their URL, with the site URL replaced by a token.
  */
-final class MenuItemAdapter extends PostRecords implements \StageBridge\Kernel\Contracts\NeedsParent {
+final class MenuItemAdapter extends PostRecords implements \StageBridge\Kernel\Contracts\NeedsParent, \StageBridge\Kernel\Contracts\ResumesRemoval {
 
 	/**
 	 * Meta keys and payload fields of scalar item settings.
@@ -211,6 +211,22 @@ final class MenuItemAdapter extends PostRecords implements \StageBridge\Kernel\C
 		$menu   = $this->site->import_term( $payload['menu'] ?? null, 'menu', $unresolved );
 		$parent = $this->site->import_post( $payload['parent'] ?? null, 'parent', $unresolved );
 
+		// Before the row is written: a link is never left without what it opens.
+		$type = (string) ( $payload['item_type'] ?? '' );
+		switch ( $type ) {
+			case 'post_type':
+				$object_id = $this->site->import_post( $payload['object_ref'] ?? null, 'object_ref', $unresolved );
+				break;
+			case 'taxonomy':
+				$object_id = $this->site->import_term( $payload['object_ref'] ?? null, 'object_ref', $unresolved );
+				break;
+			case 'custom':
+				$object_id = null;
+				break;
+			default:
+				$object_id = 0;
+		}
+
 		$id = $this->save_post(
 			array(
 				'post_type'    => 'nav_menu_item',
@@ -224,26 +240,11 @@ final class MenuItemAdapter extends PostRecords implements \StageBridge\Kernel\C
 			$operation_id
 		);
 
-		$type = (string) ( $payload['item_type'] ?? '' );
-		switch ( $type ) {
-			case 'post_type':
-				$object_id = $this->site->import_post( $payload['object_ref'] ?? null, 'object_ref', $unresolved );
-				break;
-			case 'taxonomy':
-				$object_id = $this->site->import_term( $payload['object_ref'] ?? null, 'object_ref', $unresolved );
-				break;
-			case 'custom':
-				$object_id = $id;
-				break;
-			default:
-				$object_id = 0;
-		}
-
 		foreach ( self::SCALAR_META as $field => $key ) {
 			update_post_meta( $id, $key, wp_slash( (string) ( $payload[ $field ] ?? '' ) ) );
 		}
 		update_post_meta( $id, '_menu_item_menu_item_parent', (string) $parent );
-		update_post_meta( $id, '_menu_item_object_id', (string) $object_id );
+		update_post_meta( $id, '_menu_item_object_id', (string) ( $object_id ?? $id ) );
 		$classes = isset( $payload['classes'] ) && is_array( $payload['classes'] ) ? array_values( array_map( 'strval', $payload['classes'] ) ) : array();
 		update_post_meta( $id, '_menu_item_classes', wp_slash( array() === $classes ? array( '' ) : $classes ) );
 
@@ -272,5 +273,21 @@ final class MenuItemAdapter extends PostRecords implements \StageBridge\Kernel\C
 		if ( ! wp_delete_post( $post->ID, true ) ) {
 			throw new \RuntimeException( 'WordPress did not delete the menu item.' );
 		}
+	}
+
+	/**
+	 * Whether a link is there but in no menu: WordPress's delete takes it out of its menu before anything else.
+	 *
+	 * @param string $local_key Menu item ID.
+	 * @throws DiscoveryUnreadable When the database reported an error.
+	 */
+	public function rest_of_removal( string $local_key ): bool {
+		global $wpdb;
+		wp_cache_delete( $local_key, 'posts' );
+		$menus = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Read right before the removal goes on, never cached.
+			$wpdb->prepare( 'SELECT COUNT(*) FROM %i r INNER JOIN %i t ON t.term_taxonomy_id = r.term_taxonomy_id WHERE r.object_id = %d AND t.taxonomy = %s', $wpdb->term_relationships, $wpdb->term_taxonomy, (int) $local_key, 'nav_menu' )
+		);
+		self::check_read( $wpdb );
+		return '0' === (string) $menus;
 	}
 }

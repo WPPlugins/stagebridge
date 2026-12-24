@@ -44,6 +44,7 @@ final class Installer {
 	public const OPTIONS = array(
 		self::VERSION_OPTION,
 		ProtectedStorage::SECRET_OPTION,
+		ProtectedStorage::CLOSED_OPTION,
 		// The background check's switch, last Home visit, last seen staging change and ticket signing key.
 		\StageBridge\Deploy\BackgroundCheck::ENABLED_OPTION,
 		\StageBridge\Deploy\BackgroundCheck::HOME_OPTION,

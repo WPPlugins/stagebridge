@@ -166,6 +166,20 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 	}
 
 	/**
+	 * Rights and group a planned file has on the other site.
+	 *
+	 * Null means WordPress's usual ones: for a file from a recovery copy, which records none, and for a file every
+	 * visitor of a page needs, so a picture or style sheet that is new here is never closed to the web server.
+	 *
+	 * @param array<string,mixed> $payload Planned payload.
+	 * @return array{int, int|null}|null
+	 */
+	public function original_rights( array $payload ): ?array {
+		$path = self::described( $payload )[0];
+		return isset( $payload[ Executor::RECOVERY_MATERIAL ] ) || FileRights::served( $path ) ? null : $this->peer->rights( $path );
+	}
+
+	/**
 	 * Adapters for both sites of a same host pair.
 	 *
 	 * @param FileSite       $first  One site.
@@ -411,7 +425,8 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 			'transfer:' . $operation_id . "\n" . $path,
 			static function ( int $offset, int $length ) use ( $peer, $path ): string {
 				return $peer->read( $path, $offset, $length );
-			}
+			},
+			$this->original_rights( $payload )
 		);
 	}
 
@@ -476,7 +491,7 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 		}
 
 		$fs->delete( $target );
-		$fs->settle( $target );
+		FileRights::forget_code( $target );
 		$this->files->forget( $path );
 
 		list( $location ) = $this->site->locations()->split( $path );
@@ -729,12 +744,14 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 	 * @param string|null $local_key Existing local key, or null to create.
 	 * @param string      $purpose   Stable purpose, so a retry resumes the same partial file.
 	 * @param callable    $read      Reads (offset, length) of the source.
+	 * @param array|null  $rights    Rights and group of the original, or null when unknown.
 	 * @phpstan-param callable(int, int): string $read
+	 * @phpstan-param array{int, int|null}|null $rights
 	 * @throws UnsafePath When the path is not allowed here.
 	 * @throws SourceChanged When the copied bytes do not match the hash.
 	 * @throws \RuntimeException When the copy fails. IncompleteWork when a large file needs another request.
 	 */
-	private function transfer( string $path, int $size, string $hash, ?string $local_key, string $purpose, callable $read ): string {
+	private function transfer( string $path, int $size, string $hash, ?string $local_key, string $purpose, callable $read, ?array $rights = null ): string {
 		$target = $this->writable( $path );
 		$key    = self::key_for( $path );
 		if ( null !== $local_key && $local_key !== $key ) {
@@ -763,6 +780,8 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 			throw new SourceChanged( 'The source file changed during the transfer.' );
 		}
 
+		FileRights::settle_copy( $part, $target, $rights );
+
 		if ( null !== $this->before_move ) {
 			// The copy is the file the move puts at the target, so a retry can tell it from one put there by someone else.
 			$moving = $fs->stat( $part );
@@ -773,7 +792,7 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 		}
 
 		$fs->replace( $part, $target );
-		$fs->settle( $target );
+		FileRights::forget_code( $target );
 
 		$stat = $fs->stat( $target );
 		if ( null === $stat || ! $stat->is_file() ) {

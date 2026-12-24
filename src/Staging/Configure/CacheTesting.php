@@ -188,9 +188,8 @@ final class CacheTesting {
 			},
 			static function () use ( $writer, $config, $current, $wanted ): void {
 				if ( $wanted !== $current ) {
-					// It holds the database password: rights someone tightened stay tight.
-					$mode = fileperms( $config );
-					$writer->write( $config, $wanted, false === $mode ? null : $mode & 0777 );
+					// It holds the database password: the writer keeps the rights it has.
+					$writer->write( $config, $wanted );
 				}
 			},
 		);

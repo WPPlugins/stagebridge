@@ -19,6 +19,7 @@ use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobItem;
 use StageBridge\Kernel\Recovery\CheckpointEntry;
+use StageBridge\Kernel\Recovery\KeptInUse;
 use StageBridge\Kernel\Recovery\Rollback;
 use StageBridge\Kernel\SyncContext;
 use StageBridge\Storage\ProtectedStorage;
@@ -35,7 +36,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * @phpstan-import-type Rename from PackageJournal
  * @phpstan-type Entry array{payload:array<string,mixed>,local:bool}
- * @phpstan-type State array{phase:string,late_files?:bool,map?:string,job_id?:int,journal?:string,expires_at?:int,chunk_bytes?:int,hash_path?:string,renames:list<Rename>,files:array<string,Entry>,built:array<string,mixed>,verified:array<string,mixed>,hashes:list<string>,offset:int,before:array<string,array<string,mixed>>,captured:array<string,mixed>,error:string,pending:list<string>,deleted:list<string>,directories:list<string>,made:array<string,mixed>}
+ * @phpstan-type State array{phase:string,late_files?:bool,written_over?:list<string>,built_until?:int,map?:string,job_id?:int,journal?:string,expires_at?:int,chunk_bytes?:int,hash_path?:string,renames:list<Rename>,files:array<string,Entry>,built:array<string,mixed>,verified:array<string,mixed>,hashes:list<string>,offset:int,before:array<string,array<string,mixed>>,captured:array<string,mixed>,error:string,pending:list<string>,deleted:list<string>,directories:list<string>,made:array<string,mixed>}
  */
 final class PackageChanges {
 
@@ -237,6 +238,7 @@ final class PackageChanges {
 					( new PackageJournal( $this->site, $this->journal ) )->recover( $receipt );
 					return 'waiting';
 				}
+				self::name_set_aside( $receipt, $job );
 				if ( 'rolled_back' === $receipt['phase'] ) {
 					throw new \RuntimeException( 'The package switch failed and was rolled back.' );
 				}
@@ -268,14 +270,16 @@ final class PackageChanges {
 					}
 					$jobs->save( $job );
 				}
+				$this->name_written_over( $state, $job );
+				$jobs->save( $job );
 				$state['phase'] = 'done';
 				$this->save( $state );
 				return 'done';
 			}
 			if ( 'verified' === $state['phase'] ) {
-				$this->recheck = function () use ( $state, $job, $jobs, $context ): void {
+				$this->recheck = function () use ( $state, $job, $jobs, $recovery, $context ): void {
 					try {
-						$this->recheck( $state, $job, $jobs, $context );
+						$this->recheck( $state, $job, $jobs, $recovery, $context );
 					} catch ( SourceChanged $error ) {
 						$state['phase'] = 'aborted';
 						$state['error'] = FailureDetails::clean( $error->getMessage() );
@@ -302,6 +306,11 @@ final class PackageChanges {
 					}
 					$this->pause();
 					$this->site->fs()->mkdir_p( $this->build_path( $path, $state ) );
+					$folder = FileRights::with_group( $this->absolute( $path ) );
+					if ( null !== $folder ) {
+						// The new folder is as open as the one it replaces, and PHP can always work in it.
+						FileRights::place( $this->build_path( $path, $state ), '', $folder[0] | 0700, $folder[1] );
+					}
 					$state['made'][ $path ] = true;
 					$this->budget->charge( 1 );
 				}
@@ -353,13 +362,7 @@ final class PackageChanges {
 						throw new SourceChanged( 'A package file changed during preparation.' );
 					}
 				}
-				$fs->settle( $target );
-				if ( $entry['local'] ) {
-					$mode = fileperms( $source ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fileperms -- Preserve contained destination file permissions.
-					if ( false === $mode || ! chmod( $target, $mode & 0777 ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Local build must retain destination permissions.
-						throw new \RuntimeException( 'Cannot preserve destination file permissions.' );
-					}
-				}
+				FileRights::settle_copy( $target, $this->absolute( $path ), $entry['local'] ? null : $adapter->original_rights( $payload ) );
 				$state['built'][ $path ] = true;
 				$this->budget->charge( 1 );
 			}
@@ -374,6 +377,7 @@ final class PackageChanges {
 				if ( null === $stat || ! $stat->is_file() || $stat->size() !== $size ) {
 					throw new SourceChanged( 'A completed package file is missing or has changed size.' );
 				}
+				$state['built_until'] = max( $state['built_until'] ?? 0, $stat->changed_at() );
 				if ( $entry['local'] && '' === $entry['payload']['hash'] ) {
 					$state['verified'][ $path ] = true;
 					continue;
@@ -402,6 +406,7 @@ final class PackageChanges {
 			return 'waiting';
 		} catch ( \Exception $e ) {
 			if ( null !== $state && 'switched' === $state['phase'] ) {
+				$this->name_written_over( $state, $job );
 				$job->metrics['package_cleanup_retry_admin'] = FailureDetails::clean( $e->getMessage() );
 				$jobs->save( $job );
 				return 'done';
@@ -458,6 +463,52 @@ final class PackageChanges {
 			}
 			return 'done';
 		}
+	}
+
+	/**
+	 * Name the files a switch set aside in the result of the job, once (PackageJournal::take_in()).
+	 *
+	 * @param array<string,mixed> $receipt Ended switch journal.
+	 * @param Job                 $job     Job.
+	 */
+	private static function name_set_aside( array $receipt, Job $job ): void {
+		$files = PackageJournal::files_set_aside( $receipt );
+		if ( array() === $files ) {
+			return;
+		}
+		$text = function_exists( '__' )
+			/* translators: %s: list of files, such as "plugins/shop/data.json, plugins/shop/log.txt". */
+			? __( 'While StageBridge replaced plugin or theme folders, something wrote these files again at the same moment: %s. StageBridge put the files that belong there back, and what was written in that moment is not on the site. If someone was editing one of them, please make that change again.', 'stagebridge' )
+			: 'While StageBridge replaced plugin or theme folders, something wrote these files again at the same moment: %s. StageBridge put the files that belong there back, and what was written in that moment is not on the site. If someone was editing one of them, please make that change again.';
+		self::warn( $job, sprintf( $text, implode( ', ', $files ) ) );
+	}
+
+	/**
+	 * Name the files of the site that something wrote over right after the switch (written_over()).
+	 *
+	 * @param array<string,mixed> $state Transaction.
+	 * @param Job                 $job   Job.
+	 */
+	private function name_written_over( array $state, Job $job ): void {
+		$files = array_map( 'strval', (array) ( $state['written_over'] ?? array() ) );
+		if ( array() === $files ) {
+			return;
+		}
+		$text = function_exists( '__' )
+			/* translators: %s: list of files, such as "plugins/shop/data.json, plugins/shop/log.txt". */
+			? __( 'Something changed these files right after StageBridge replaced their plugin or theme folder: %s. Please check that nothing is missing in them. StageBridge keeps the copies from before for a while in its private folder on the server.', 'stagebridge' )
+			: 'Something changed these files right after StageBridge replaced their plugin or theme folder: %s. Please check that nothing is missing in them. StageBridge keeps the copies from before for a while in its private folder on the server.';
+		self::warn( $job, sprintf( $text, implode( ', ', array_map( array( PackageJournal::class, 'readable' ), $files ) ) ) );
+	}
+
+	/**
+	 * Add a text to the result of the job, once.
+	 *
+	 * @param Job    $job  Job.
+	 * @param string $text Text.
+	 */
+	private static function warn( Job $job, string $text ): void {
+		$job->metrics['warnings'] = array_values( array_unique( array_merge( array_map( 'strval', (array) ( $job->metrics['warnings'] ?? array() ) ), array( $text ) ) ) );
 	}
 
 	/**
@@ -684,6 +735,9 @@ final class PackageChanges {
 				$jobs->save_item( $item );
 			}
 		}
+		if ( $undo ) {
+			$changes = $this->without_used( $changes, $job, $jobs, $recovery, $context );
+		}
 		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id ) as $item ) {
 			if ( FileAdapter::TYPE !== $item->type || ! in_array( $item->status, array( ItemStatus::CONFLICT, ItemStatus::FAILED, ItemStatus::SKIPPED ), true ) ) {
 				continue;
@@ -722,6 +776,76 @@ final class PackageChanges {
 			);
 		}
 		return $state;
+	}
+
+	/**
+	 * What an Undo changes without the new themes and plugins the site uses by now: those it would remove stay
+	 * whole, with the settings that came with them, and say so (KeptInUse).
+	 *
+	 * @param array<string, array<string, array{item: JobItem, payload: array<string, mixed>|null}>> $changes Changes by package and path.
+	 * @param Job                                                                                    $job     The Undo.
+	 * @param JobStore                                                                               $jobs    Items.
+	 * @param RecoveryStore                                                                          $recovery Kept copies.
+	 * @param SyncContext                                                                            $context Sites.
+	 * @return array<string, array<string, array{item: JobItem, payload: array<string, mixed>|null}>>
+	 */
+	private function without_used( array $changes, Job $job, JobStore $jobs, RecoveryStore $recovery, SyncContext $context ): array {
+		$removed = array();
+		$changed = array();
+		foreach ( $changes as $package => $files ) {
+			foreach ( $files as $path => $change ) {
+				if ( null === $change['payload'] ) {
+					$removed[ $package ][] = $path;
+				} else {
+					$changed[ $package ] = true;
+				}
+			}
+		}
+		if ( array() === $removed ) {
+			return $changes;
+		}
+		$used = KeptInUse::used( KeptInUse::brought( $removed, $changed ), $context, $jobs, $recovery, $job );
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, array( ItemStatus::SKIPPED ), array( FileAdapter::TYPE ) ) as $item ) {
+			$package = $item->plan_string( KeptInUse::PLAN );
+			if ( null !== $package && isset( $changes[ $package ] ) ) {
+				// Part of it was found in use while the Undo was planned: never removed in part.
+				$used[ $package ] = true;
+			}
+		}
+		if ( array() === $used ) {
+			return $changes;
+		}
+		// Its settings first: a request that dies in between finds the files again and goes on.
+		self::hold_settings( $used, $job, $jobs );
+		foreach ( array_keys( $used ) as $package ) {
+			foreach ( $changes[ $package ] as $change ) {
+				KeptInUse::hold( $change['item'], $package );
+				$jobs->save_item( $change['item'] );
+			}
+			unset( $changes[ $package ] );
+		}
+		return $changes;
+	}
+
+	/**
+	 * Leave the settings a pull or push brought with themes and plugins that stay because the site uses them.
+	 *
+	 * @param array<string, true> $used Packages that stay.
+	 * @param Job                 $job  The Undo.
+	 * @param JobStore            $jobs Items.
+	 */
+	private static function hold_settings( array $used, Job $job, JobStore $jobs ): void {
+		foreach ( \StageBridge\Kernel\Jobs\ItemPages::of( $jobs, $job->id, ItemStatus::RUNNABLE, array( PluginSettingAdapter::TYPE ) ) as $item ) {
+			if ( Rollback::REMOVE !== $item->plan_string( 'rollback' ) ) {
+				continue;
+			}
+			$deployed = $jobs->find_item( (int) ( $job->scope['deployment'] ?? 0 ), $item->uuid );
+			$package  = null === $deployed ? '' : KeptInUse::setting_package( $deployed );
+			if ( isset( $used[ $package ] ) ) {
+				KeptInUse::hold( $item, $package );
+				$jobs->save_item( $item );
+			}
+		}
 	}
 
 	/**
@@ -988,11 +1112,11 @@ final class PackageChanges {
 	 * @phpstan-param State $state
 	 * @param Job                 $job Job.
 	 * @param JobStore            $jobs Items.
+	 * @param RecoveryStore       $recovery Kept copies.
 	 * @param SyncContext         $context Sites.
 	 * @throws SourceChanged When reviewed material changed during preparation.
-	 * @throws \RuntimeException When credential permissions cannot be preserved.
 	 */
-	private function recheck( array $state, Job $job, JobStore $jobs, SyncContext $context ): void {
+	private function recheck( array $state, Job $job, JobStore $jobs, RecoveryStore $recovery, SyncContext $context ): void {
 		$this->rechecked = array();
 		foreach ( $state['renames'] as $rename ) {
 			$actual   = $this->check_tree( $rename['target'] );
@@ -1042,10 +1166,7 @@ final class PackageChanges {
 				if ( null === $fs->stat( $source ) || $fs->stat( $source )->signature() !== $stat->signature() ) {
 					throw new SourceChanged( 'Destination secret changed while being carried.' );
 				}
-				$mode = fileperms( $source ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fileperms -- Retain destination credential permissions.
-				if ( false === $mode || ! chmod( $build, $mode & 0777 ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Retain destination credential permissions.
-					throw new \RuntimeException( 'Cannot preserve destination credential permissions.' );
-				}
+				FileRights::settle_copy( $build, $source, null );
 				$storage->write_json(
 					$marker,
 					array(
@@ -1098,6 +1219,29 @@ final class PackageChanges {
 			}
 		}
 		if ( $undo ) {
+			$removed = array();
+			$changed = array();
+			foreach ( $state['deleted'] as $path ) {
+				$removed[ Packages::of( $path ) ][] = $path;
+			}
+			foreach ( $state['files'] as $path => $entry ) {
+				if ( ! $entry['local'] ) {
+					$changed[ Packages::of( $path ) ] = true;
+				}
+			}
+			$brought = KeptInUse::brought( $removed, $changed );
+			if ( array() !== $brought && function_exists( 'wp_cache_delete' ) ) {
+				// Read from the database, not from what this request read before it hashed the folders.
+				foreach ( array( 'alloptions', 'active_plugins', 'stylesheet', 'template' ) as $name ) {
+					wp_cache_delete( $name, 'options' );
+				}
+			}
+			$used = KeptInUse::used( $brought, $context, $jobs, $recovery, $job );
+			if ( array() !== $used ) {
+				// Someone switched to it while the folders were prepared. Nothing is moved, and its settings stay too.
+				self::hold_settings( $used, $job, $jobs );
+				throw new SourceChanged( 'A theme or plugin this undo removes is in use now.' );
+			}
 			return;
 		}
 		$source = $context->source()->adapter( FileAdapter::TYPE );
@@ -1120,7 +1264,7 @@ final class PackageChanges {
 	 * and before the move saves it into the folder the switch moves aside. Left there, the save would only be kept
 	 * in protected storage (PackageCleanup::retire()) while live gets the folder without it, and Undo would put back
 	 * the state from before the save. So the moved aside folders must hold exactly the files recheck() read, each
-	 * unchanged, or the switch is rolled back and the save stays on live. Excluded files are left out as in
+	 * unchanged (only_moved() for a plugin of one file), or the switch is rolled back and the save stays on live. Excluded files are left out as in
 	 * recheck(): logs grow all the time, and secrets are carried by PackageCleanup::retire(). A non-regular file in an
 	 * old folder throws UnsafePath (check_tree()), which rolls back too.
 	 *
@@ -1159,11 +1303,42 @@ final class PackageChanges {
 					continue;
 				}
 				$stat = $this->site->fs()->stat( $this->absolute( $rename['old'] . substr( $path, strlen( $target ) ) ) );
-				if ( null === $stat || $stat->signature() !== $signature ) {
+				if ( null === $stat || ( $stat->signature() !== $signature && ! ( $path === $target && $this->only_moved( $rename['old'], $signature, (string) ( $state['before'][ $path ]['hash'] ?? '' ) ) ) ) ) {
 					throw new SourceChanged( 'The destination package changed while it was switched.' );
 				}
 			}
 		}
+	}
+
+	/**
+	 * Whether a moved aside plugin of one file differs from what recheck() read only by its change time.
+	 *
+	 * The move renames the file itself, which sets its change time. In a folder only the folder is renamed, and its
+	 * files keep theirs. A save can leave size and modification time as they were, so the content decides.
+	 *
+	 * @param string                    $old       Portable path the file was moved to.
+	 * @param array{int, int, int, int} $signature Signature recheck() read.
+	 * @param string                    $hash      Content hash of the reviewed file, empty when unknown.
+	 */
+	private function only_moved( string $old, array $signature, string $hash ): bool {
+		$fs       = $this->site->fs();
+		$absolute = $this->absolute( $old );
+		$stat     = $fs->stat( $absolute );
+		if ( null === $stat || ! $stat->is_file() ) {
+			return false;
+		}
+		$moved = $stat->signature();
+		if ( array( $moved[0], $moved[1], $moved[3] ) !== array( $signature[0], $signature[1], $signature[3] ) ) {
+			return false;
+		}
+		$chunk  = $this->policy->chunk_bytes();
+		$hashes = array();
+		$total  = ContentHash::chunk_count( $stat->size(), $chunk );
+		for ( $index = 0; $index < $total; $index++ ) {
+			$hashes[] = ContentHash::chunk( $fs->read( $absolute, $index * $chunk, min( $chunk, $stat->size() - $index * $chunk ) ) );
+		}
+		$after = $fs->stat( $absolute );
+		return ContentHash::of_chunks( $hashes ) === $hash && null !== $after && $after->signature() === $moved;
 	}
 
 	/**
@@ -1225,6 +1400,7 @@ final class PackageChanges {
 	 * @param string              $target Original destination path.
 	 * @param array<string,mixed> $state Preparation inventory and hash cursor.
 	 * @phpstan-param State $state
+	 * @throws IncompleteWork When the budget is spent.
 	 * @throws UnsafePath When retired material is not regular.
 	 * @throws SourceChanged When a directory receives another late arrival.
 	 */
@@ -1244,19 +1420,41 @@ final class PackageChanges {
 				throw new SourceChanged( 'New destination data remains in the old package folder; keep it for recovery.' );
 			}
 		} elseif ( $stat->is_file() ) {
-
-			$kept = PackageCleanup::retire(
-				$this->site,
-				$path,
-				$target,
-				$this->journal,
-				$state['before'],
-				function ( int $bytes ): void {
-					$this->pause();
-					$this->budget->charge( $bytes );
-				},
-				$this->policy->chunk_bytes()
-			);
+			$noted = in_array( $target, $state['written_over'] ?? array(), true );
+			$over  = $noted || $this->written_over( $absolute, $stat, $target, $state );
+			if ( $over && ! $noted ) {
+				// Noted first, so a request that dies here still names it.
+				$state['written_over'][] = $target;
+				$this->save( $state );
+			}
+			try {
+				$kept = PackageCleanup::retire(
+					$this->site,
+					$path,
+					$target,
+					$this->journal,
+					// A file that is not known is kept, whatever is in it.
+					$over ? array() : $state['before'],
+					function ( int $bytes ): void {
+						$this->pause();
+						$this->budget->charge( $bytes );
+					},
+					$this->policy->chunk_bytes()
+				);
+			} catch ( IncompleteWork $e ) {
+				throw $e;
+			} catch ( \Exception $e ) {
+				if ( $over ) {
+					// Not kept, so the result does not say it is.
+					$state['written_over'] = array_values( array_diff( $state['written_over'] ?? array(), array( $target ) ) );
+					try {
+						$this->save( $state );
+					} catch ( \RuntimeException $full ) {
+						unset( $full ); // The first problem is the one to tell.
+					}
+				}
+				throw $e;
+			}
 			if ( $kept ) {
 				$state['late_files'] = true;
 				$this->save( $state );
@@ -1265,6 +1463,51 @@ final class PackageChanges {
 			throw new UnsafePath( 'A retired package contains a non-regular file.' );
 		}
 		$this->budget->charge( 1 );
+	}
+
+	/**
+	 * Whether something wrote over a file of the site since the switch put it back.
+	 *
+	 * A request that looks for a plugin's data file while the folder is away, and starts it again only when the folder
+	 * is back, replaces the real one. The old folder has the last copy of it. Only files the switch took over from the
+	 * site are asked: the job looks after the others itself. A stat finds those nothing touched since they were built.
+	 * Of the rest the first and the last part of the old file decide, so a large file costs no more than a small one:
+	 * a log that only grew holds both where they were. A file that is gone was removed on purpose.
+	 *
+	 * @param string              $absolute Old file.
+	 * @param FileStat            $old      Its state.
+	 * @param string              $target   Its portable path on the site.
+	 * @param array<string,mixed> $state    Transaction.
+	 * @phpstan-param State $state
+	 */
+	private function written_over( string $absolute, FileStat $old, string $target, array $state ): bool {
+		if ( empty( $state['files'][ $target ]['local'] ) || 0 === $old->size() || Exclusions::SECRET === Exclusions::defaults()->reason( $target, false ) ) {
+			return false; // A secret is looked after in PackageCleanup::retire().
+		}
+		$fs = $this->site->fs();
+		try {
+			$live = $this->absolute( $target );
+			$new  = $fs->stat( $live );
+			if ( null === $new || $new->changed_at() < ( $state['built_until'] ?? 0 ) ) {
+				return false;
+			}
+			if ( ! $new->is_file() || $new->size() < $old->size() ) {
+				return true;
+			}
+			if ( $new->size() === $old->size() && ( $state['built_until'] ?? 0 ) === $new->changed_at() && '' === $state['files'][ $target ]['payload']['hash'] ) {
+				return false; // As it was built, within that second. Excluded files are not read for a guess.
+			}
+			$length = min( $this->policy->chunk_bytes(), $old->size() );
+			foreach ( array_unique( array( 0, $old->size() - $length ) ) as $offset ) {
+				$this->budget->charge( 2 * $length );
+				if ( $fs->read( $absolute, $offset, $length ) !== $fs->read( $live, $offset, $length ) ) {
+					return true;
+				}
+			}
+			return false;
+		} catch ( \RuntimeException $e ) {
+			return true; // A link, or a file PHP cannot read: the old copy is kept.
+		}
 	}
 
 	/**

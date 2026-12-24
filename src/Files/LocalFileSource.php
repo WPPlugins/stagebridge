@@ -54,4 +54,15 @@ final class LocalFileSource implements FileSource {
 
 		return $this->site->fs()->read( $file, $offset, $length );
 	}
+
+	/**
+	 * Rights and group of a file.
+	 *
+	 * @param string $path Portable path.
+	 * @return array{int, int|null}|null
+	 * @throws UnsafePath When the path is not allowed.
+	 */
+	public function rights( string $path ): ?array {
+		return FileRights::with_group( $this->site->locations()->absolute( $path, $this->site->fs() ) );
+	}
 }
