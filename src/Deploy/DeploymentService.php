@@ -9,7 +9,9 @@ namespace StageBridge\Deploy;
 
 defined( 'ABSPATH' ) || exit;
 
+use StageBridge\Database\Answered;
 use StageBridge\Database\Installer;
+use StageBridge\Database\Unanswered;
 use StageBridge\Elementor\Adapters\DocumentAdapter;
 use StageBridge\Elementor\Adapters\KitAdapter;
 use StageBridge\Elementor\Adapters\TemplateAdapter;
@@ -51,6 +53,7 @@ use StageBridge\Kernel\Storage\UtcDatetime;
 use StageBridge\Kernel\Storage\WpdbJobStore;
 use StageBridge\Kernel\Storage\WpdbLeaseStore;
 use StageBridge\Kernel\SyncContext;
+use StageBridge\Kernel\PictureFiles;
 use StageBridge\Kernel\SettingTargets;
 use StageBridge\Kernel\SyncKernel;
 use StageBridge\Kernel\SystemClock;
@@ -180,6 +183,12 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 	 * Most items per review group in one response.
 	 */
 	public const REVIEW_LIMIT = 500;
+
+	/**
+	 * Metric that is set from the start of a check until its review is complete: what looks secret left out, the notes
+	 * of each row and the choices carried from the check before. A check that still has it is never approved.
+	 */
+	private const UNSETTLED = 'unsettled';
 
 	/**
 	 * Most names in one list of what a finished pull or push did (results()).
@@ -860,6 +869,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			// The new check keeps the conflict choices of the one it replaces where nothing changed since.
 			$job->scope['replaces'] = $replaced->id;
 		}
+		$job->metrics[ self::UNSETTLED ] = 1;
 		return $this->jobs->create( $job );
 	}
 
@@ -1101,6 +1111,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		);
 		$job->phase  = 'plan';
 		$job->status = JobStatus::PLANNING;
+
+		$job->metrics[ self::UNSETTLED ] = 1;
 		return $this->jobs->create( $job );
 	}
 
@@ -2564,7 +2576,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 				'busy'      => false,
 			);
 		}
-		if ( JobStatus::PLANNING === $job->status ) {
+		if ( JobStatus::PLANNING === $job->status || self::unsettled( $job ) ) {
 			return $this->plan_step( $job, $owner );
 		}
 		if ( LiveCache::pending( $job ) ) {
@@ -4082,6 +4094,10 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 			CheckpointOwner::PURPOSE_UNDO,
 			$this->destination_of( $job->pair_id, $job->direction ),
 			function ( Job $job ) use ( $kernel, $selection ): Job {
+				if ( self::unsettled( $job ) ) {
+					$refusal = new Refusal( __( 'The check stopped before its review was complete, so nothing was changed. Check again.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+					throw $refusal->needing_check();
+				}
 				// Another staging site's pull changed live after this check began: the review would mislead.
 				$changed = $this->outdated_by_other_pair( $job, true );
 				if ( null !== $changed ) {
@@ -4809,6 +4825,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 	 * @param string $owner Coordinator token.
 	 * @return array{job: Job, processed: int, busy: bool}
 	 * @throws \StageBridge\WordPress\Adapters\DiscoveryUnreadable When a site's list could not be read; the step is tried again.
+	 * @throws \RuntimeException When the database refused a part of the review; the next step stops the check.
 	 */
 	private function plan_step( Job $job, string $owner ): array {
 		$started = microtime( true );
@@ -4825,6 +4842,10 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		PlanningFatal::watch( $this->jobs, $job->id );
 		try {
 			$job = $this->sync_job( $job->id );
+			if ( self::unsettled( $job ) ) {
+				// Its last request was cut off, or the database did not answer: what it had still to leave out or to say is not known.
+				return $this->stop( $job, __( 'The check stopped before its review was complete, so nothing was changed. Check again.', 'stagebridge' ) );
+			}
 			if ( JobStatus::PLANNING !== $job->status ) {
 				return array(
 					'job'       => $job,
@@ -4850,8 +4871,14 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 				// Stops after a resource type once the request budget is spent; the next step continues.
 				$job = $this->kernel->plan( $context, $job->operation_id, $job->direction, array(), RequestBudget::kernel(), $started, $owner );
 				if ( JobStatus::REVIEW === $job->status ) {
+					$refused = $this->jobs->refused();
 					$this->summarize( $job, $context );
 					$this->carry_decisions( $job );
+					if ( $this->jobs->refused() !== $refused ) {
+						// A row may be ticked that was to be left out. The mark stays, so the next request stops the check.
+						throw new \RuntimeException( 'The database refused a part of the review.' );
+					}
+					$this->settle( $job );
 					$this->label_review( $job, $context, $started );
 				}
 				try {
@@ -4886,6 +4913,38 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		} finally {
 			PlanningFatal::clear();
 			$this->leases->release( $lease, $owner );
+		}
+	}
+
+	/**
+	 * Whether a check is in review without all that belongs to its review.
+	 *
+	 * @param Job $job Job.
+	 */
+	private static function unsettled( Job $job ): bool {
+		return JobStatus::REVIEW === $job->status && ! empty( $job->metrics[ self::UNSETTLED ] );
+	}
+
+	/**
+	 * Note that a check's review is complete, so it may be approved.
+	 *
+	 * @param Job $job Job in review.
+	 * @throws \RuntimeException When it could not be saved: the next request stops the check.
+	 */
+	private function settle( Job $job ): void {
+		if ( empty( $job->metrics[ self::UNSETTLED ] ) ) {
+			return;
+		}
+		$job->metrics[ self::UNSETTLED ] = 0;
+		for ( $try = 0; $try < 3; $try++ ) {
+			// Only this metric, and only over what was read: a page that is open may save its count at the same moment.
+			if ( $this->jobs->merge_metrics( $job->id, array( self::UNSETTLED => 0 ), JobStatus::REVIEW ) ) {
+				return;
+			}
+		}
+		$now = $this->sync_job( $job->id );
+		if ( self::unsettled( $now ) ) {
+			throw new \RuntimeException( 'The end of the check could not be saved.' );
 		}
 	}
 
@@ -5029,6 +5088,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 
 		// Rows that are never listed and never run: counted on the job, then dropped (drop_never_listed()).
 		$dropped = $this->settle_own_changes( $job, $context );
+		// At most a quarter of a request: the rest is decided right before a file would go.
+		PictureFiles::keep_used( $this->jobs, $job, $context, microtime( true ) + RequestBudget::values()['seconds'] / 4 );
 
 		$ownership = null;
 		$secrets   = array();
@@ -6374,6 +6435,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 	 * @param JobItem     $item    Item of a plugin setting.
 	 * @param SyncContext $context Context.
 	 * @return mixed
+	 * @throws Unanswered When the database did not answer.
 	 */
 	private function setting_value( JobItem $item, SyncContext $context ) {
 		$writes = in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::MERGE ), true ) || '' !== $item->conflict_type;
@@ -6383,7 +6445,12 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 		}
 		try {
 			return $context->source()->adapter( PluginSettingAdapter::TYPE )->export( $key )['value'] ?? null;
+		} catch ( Unanswered $e ) {
+			// It may be a secret, so the check stops. Staging has a connection of its own, so the error names it.
+			throw $e;
 		} catch ( \RuntimeException $e ) {
+			// Gone is no secret. Not read may be one.
+			Answered::check( $GLOBALS['wpdb'] );
 			return null;
 		}
 	}

@@ -11,6 +11,8 @@
 
 namespace StageBridge\RankMath;
 
+use StageBridge\WordPress\CharacterForms;
+
 defined( 'ABSPATH' ) || exit;
 
 /** Exact allowlist; schema, scores, analysis, links and term inputs stay local. */
@@ -245,7 +247,8 @@ final class Manifest {
 			return true;
 		}
 		if ( in_array( $key, self::TEXT_KEYS, true ) ) {
-			return wp_unslash( wp_filter_nohtml_kses( $value ) ) === $value;
+			// The version of WordPress decides how a character is written by its number, which is no other text.
+			return CharacterForms::numbered( (string) wp_unslash( wp_filter_nohtml_kses( $value ) ) ) === CharacterForms::numbered( $value );
 		}
 		if ( 'rank_math_canonical_url' === $key ) {
 			return esc_url_raw( $value ) === $value;

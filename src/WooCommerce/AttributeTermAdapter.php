@@ -16,6 +16,7 @@ use StageBridge\Kernel\FieldSelection;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
 use StageBridge\Kernel\Uuid;
+use StageBridge\WordPress\CharacterForms;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\PersonChanges;
 
@@ -311,10 +312,14 @@ final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedB
 			throw new CatalogFailure( esc_html__( 'A product attribute term cannot move to another attribute. Nothing was written.', 'stagebridge' ) );
 		}
 		AttributeTaxonomies::register( $taxonomy );
-		$name = (string) ( $values['name'] ?? '' );
-		$args = array(
+		$name  = (string) ( $values['name'] ?? '' );
+		$args  = array(
 			'slug'        => (string) ( $values['slug'] ?? '' ),
 			'description' => (string) ( $values['description'] ?? '' ),
+		);
+		$texts = array(
+			'name'        => $name,
+			'description' => $args['description'],
 		);
 		// Our own check: WordPress would accept a second term with the same name in this taxonomy.
 		foreach ( array( AttributeTaxonomies::term_by_slug( $taxonomy, $args['slug'] ), AttributeTaxonomies::term_by_name( $taxonomy, $name ) ) as $other ) {
@@ -340,12 +345,22 @@ final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedB
 				};
 				add_action( 'created_term', $record, PHP_INT_MIN, 3 );
 				try {
-					$result = wp_insert_term( wp_slash( $name ), $taxonomy, wp_slash( $args ) );
+					$result = CharacterForms::kept(
+						$texts,
+						static function () use ( $name, $taxonomy, $args ) {
+							return wp_insert_term( wp_slash( $name ), $taxonomy, wp_slash( $args ) );
+						}
+					);
 				} finally {
 					remove_action( 'created_term', $record, PHP_INT_MIN );
 				}
 			} else {
-				$result = wp_update_term( $existing->term_id, $taxonomy, wp_slash( array_merge( $args, array( 'name' => $name ) ) ) );
+				$result = CharacterForms::kept(
+					$texts,
+					static function () use ( $existing, $taxonomy, $args, $texts ) {
+						return wp_update_term( $existing->term_id, $taxonomy, wp_slash( array_merge( $args, $texts ) ) );
+					}
+				);
 			}
 			if ( ! is_array( $result ) ) {
 				throw new CatalogFailure( esc_html__( 'WordPress refused this product attribute term, for example because another term of the attribute has the same name. Nothing was written.', 'stagebridge' ) );

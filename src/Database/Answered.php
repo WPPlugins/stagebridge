@@ -39,11 +39,11 @@ final class Answered {
 	 * Stop when the last query was not answered.
 	 *
 	 * @param \wpdb $db Connection that made the query.
-	 * @throws \RuntimeException When the database did not answer.
+	 * @throws Unanswered When the database did not answer.
 	 */
 	public static function check( \wpdb $db ): void {
 		if ( '' !== (string) $db->last_error ) {
-			throw new \RuntimeException( 'The database did not answer a question about what is on this site.' );
+			throw new Unanswered( 'The database did not answer a question about what is on this site.' );
 		}
 	}
 }

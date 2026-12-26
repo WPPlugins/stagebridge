@@ -84,6 +84,12 @@ final class StagingDb extends \wpdb {
 		$this->dbhost     = (string) $dbhost;
 		$this->hide_errors();
 		$this->suppress_errors( true );
+		// WordPress tells only live's connection which columns are numbers. Without it a number is written in quotes
+		// here, and whoever knows a statement by its text (ExactFields) does not find it.
+		global $wpdb;
+		if ( $wpdb instanceof \wpdb ) {
+			$this->field_types = $wpdb->field_types;
+		}
 	}
 
 	/**

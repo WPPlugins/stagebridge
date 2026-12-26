@@ -304,7 +304,7 @@ final class StagingValues {
 			return $term;
 		}
 		$term              = clone $term;
-		$term->description = (string) StandIns::text( $term->description );
+		$term->description = StandIns::described( $term->description );
 		return $term;
 	}
 

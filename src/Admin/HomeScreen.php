@@ -1159,6 +1159,7 @@ final class HomeScreen {
 					: sprintf( _n( '%s item exists only on staging. It is kept as it is.', '%s items exist only on staging. They are kept as they are.', $kept, 'stagebridge' ), number_format_i18n( $kept ) )
 			) . '</p>';
 		}
+		self::kept_files( (array) ( $job->metrics[ \StageBridge\Kernel\PictureFiles::KEPT ] ?? array() ), $push );
 		if ( '' !== (string) ( $review['htaccess'] ?? '' ) ) {
 			echo '<p class="sb-muted sb-small sb-htaccess">' . esc_html( (string) $review['htaccess'] ) . '</p>';
 		}
@@ -1732,7 +1733,7 @@ final class HomeScreen {
 	 * @param bool                 $push Whether live is written to.
 	 */
 	private static function target_note( array $item, bool $push ): void {
-		$text = TargetNotes::text( (string) ( $item['target_state'] ?? '' ), (string) ( $item['target_name'] ?? '' ), $push );
+		$text = TargetNotes::text( (string) ( $item['target_state'] ?? '' ), (string) ( $item['target_name'] ?? '' ), $push, (string) ( $item['type'] ?? '' ) );
 		if ( '' !== $text ) {
 			echo ' <span class="sb-item-warning sb-small" id="sb-target-' . esc_attr( (string) $item['uuid'] ) . '"' . ( empty( $item['target_waits'] ) ? ' hidden' : '' ) . '>' . esc_html( $text ) . '</span>';
 		}
@@ -1759,7 +1760,7 @@ final class HomeScreen {
 			// In words for people, never the stored error text.
 			echo ' <span class="sb-item-warning sb-small sb-item-failure">' . esc_html( DeploymentService::failure_note( $row['error'] ) ) . '</span>';
 		} elseif ( '' !== ( $row['target'] ?? '' ) ) {
-			echo ' <span class="sb-item-warning sb-small">' . esc_html( TargetNotes::text( $row['target'], $row['names'] ?? '', $push ) ) . '</span>';
+			echo ' <span class="sb-item-warning sb-small">' . esc_html( TargetNotes::text( $row['target'], $row['names'] ?? '', $push, $row['type'] ?? '' ) ) . '</span>';
 		} elseif ( '' !== $row['late'] ) {
 			$text = 'part' === $row['late']
 				? __( 'Something changed after the check, so only a part of this was copied. Check again to see the rest.', 'stagebridge' )
@@ -2074,6 +2075,27 @@ final class HomeScreen {
 	 */
 	public static function is_stale( Job $job ): bool {
 		return JobStatus::REVIEW === $job->status && time() - $job->created_at >= self::PREPARED_TTL;
+	}
+
+	/**
+	 * Name the files deleted on the other site that stay, because a picture here uses them.
+	 *
+	 * @param array<string, mixed> $kept How many, and names of some (PictureFiles::KEPT).
+	 * @param bool                 $push Whether live is written to.
+	 */
+	private static function kept_files( array $kept, bool $push ): void {
+		$count = (int) ( $kept['count'] ?? 0 );
+		if ( $count < 1 ) {
+			return;
+		}
+		$names = implode( ', ', array_map( 'strval', (array) ( $kept['names'] ?? array() ) ) ) . ( $count > count( (array) ( $kept['names'] ?? array() ) ) ? ', …' : '' );
+		echo '<p class="sb-muted sb-small">' . esc_html(
+			$push
+				/* translators: 1: number of files, 2: their names. */
+				? sprintf( _n( '%1$s file deleted on staging stays on live, because a picture there still uses it: %2$s', '%1$s files deleted on staging stay on live, because pictures there still use them: %2$s', $count, 'stagebridge' ), number_format_i18n( $count ), $names )
+				/* translators: 1: number of files, 2: their names. */
+				: sprintf( _n( '%1$s file deleted on live stays on staging, because a picture there still uses it: %2$s', '%1$s files deleted on live stay on staging, because pictures there still use them: %2$s', $count, 'stagebridge' ), number_format_i18n( $count ), $names )
+		) . '</p>';
 	}
 
 	/**

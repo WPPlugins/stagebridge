@@ -1420,7 +1420,11 @@ final class Rollback {
 					$item->type,
 					function () use ( $job, $item, $context ): void {
 						$restore = function () use ( $job, $item, $context ): void {
-							$this->restore( $job, $item, $context );
+							\StageBridge\WordPress\ExactFields::during(
+								function () use ( $job, $item, $context ): void {
+									$this->restore( $job, $item, $context );
+								}
+							);
 						};
 						empty( $item->plan['older_form'] ) ? $restore() : OlderForm::run( $restore );
 					}

@@ -7,6 +7,7 @@
 
 namespace StageBridge\Admin;
 
+use StageBridge\Files\FileAdapter;
 use StageBridge\Kernel\SettingTargets;
 
 defined( 'ABSPATH' ) || exit;
@@ -22,8 +23,14 @@ final class TargetNotes {
 	 * @param string $state One of the SettingTargets states.
 	 * @param string $name  Name of what it points at, '' when unknown.
 	 * @param bool   $push  Whether live is written to.
+	 * @param string $type  Resource type of the item.
 	 */
-	public static function text( string $state, string $name, bool $push ): string {
+	public static function text( string $state, string $name, bool $push, string $type = '' ): string {
+		if ( SettingTargets::IN_USE === $state && FileAdapter::TYPE === $type ) {
+			return $push
+				? __( 'Something on live still uses this, so it stays.', 'stagebridge' )
+				: __( 'Something on staging still uses this, so it stays.', 'stagebridge' );
+		}
 		switch ( $state ) {
 			case SettingTargets::MISSING:
 				if ( '' === $name ) {

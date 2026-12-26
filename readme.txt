@@ -4,7 +4,7 @@ Tags: staging, clone, backup, rollback, deployment
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.3.2
+Stable tag: 2.3.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -231,6 +231,18 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 
 == Changelog ==
 
+= 2.3.3 =
+* Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
+* Fix: a full restore changes nothing until its safety backup is complete. Before, when the database refused to save the end of that backup, the restore could go on without a way back.
+* Fix: a full restore that stopped while its safety backup was made no longer blocks later backups and restores.
+* Fix: a check that was cut off, or that the database did not answer, can no longer be approved. StageBridge asks you to check again. Before, a page you had left out, or a setting that looks like a key or password, could be ticked again.
+* Fix: a pull or push keeps every file that a picture on the receiving site still uses. Before, a picture that was deleted on both sites and uploaded again could lose its file, and so could a picture edited in WordPress.
+* Fix: a pull, push or Undo keeps both custom fields when two names differ only in capital letters or accents, such as "Color" and "color". Before, the second one could be changed or lost.
+* Fix: when the database does not answer for a moment, Undo of a push still gives a page in the trash of staging its custom fields back.
+* Fix: on WordPress 7.2, a pull or push copies categories, tags, menus, product attributes and Rank Math titles whose text holds an apostrophe or another character written as a code. Before, such an item could fail or be left out.
+* Fix: a check no longer stops each time because a category was deleted, on a staging site made while WooCommerce was switched off.
+* Fix: with Polylang, a pull or push keeps translations linked also when another plugin stored data of its own in that link.
+
 = 2.3.2 =
 * Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
 * Security: StageBridge is stricter with the data it copies to staging and reads from staging. Please update soon.
@@ -357,16 +369,9 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Security: staging's block on outgoing requests now checks every address exactly as WordPress will send it, so an unusually written address can no longer pass it.
 * Fix: after a full restore, a pull or push no longer writes over a different post, page, term, menu or Elementor template that was given the number of an item from before the restore.
 * Fix: a post in a status added by a plugin, chosen from the other site, was written over without a recovery copy, and Undo then moved it to the trash. StageBridge now changes nothing in that case and says why. The same applies to any item that is in a state StageBridge does not read.
-* Fix: pushing a page whose Elementor Template widget names a template that is still on live no longer empties the widget on live.
-* Fix: when an item a page's Elementor design names does not arrive, StageBridge no longer leaves its own placeholder in that design. The page keeps its design until the item arrives.
-* Fix: Elementor query widgets that name categories or tags keep the right terms on sites where term numbers and term taxonomy numbers differ.
-* Fix: Elementor Pro's display conditions list is no longer offered in a pull or push. Each site keeps its own, because the list holds that site's own template numbers.
-* Fix: a post in one site's trash that differs on the other site is now shown as a conflict for you to choose, not as an unticked offer to bring it back.
-* Removing staging no longer stops when staging does not answer the last call before removal. When staging's database cannot be reached, the message now says so instead of calling it unsafe.
-* Staging sites made earlier now pick up changes to the outside services live lets staging reach.
-* Clearer wording for backups, safety copies, Undo and the steps of making staging.
-* Settings name, in one line, what StageBridge Pro adds. There is no link to a paid version.
-* For add-on developers: module contract 1.4.1. An adapter can opt in to pairing items that existed before its module was added to a pair, and can declare the database table whose row numbers its items use, so a full restore settles them.
+* Fix: Elementor template widgets and query widgets keep the right templates, categories and tags, and display conditions of Elementor Pro stay on each site.
+* Fix: a post in one site's trash that differs on the other site is shown as a conflict for you to choose.
+* Smaller fixes and clearer wording. For add-on developers: module contract 1.4.1.
 
 = 2.0.0 =
 * StageBridge 2.0 is a new engine, a complete rewrite of StageBridge for staging on your own server. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
@@ -383,6 +388,9 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Reconnect staging finds staging again after your site moves to another server.
 
 == Upgrade Notice ==
+
+= 2.3.3 =
+Data safety fixes for full restores, pictures and custom fields. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 
 = 2.3.2 =
 Security update, update soon. See the changelog about older staging sites. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.

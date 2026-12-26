@@ -259,7 +259,14 @@ final class AdapterRuntimeController {
 			if ( ! $adapter instanceof DestinationRuntime || $adapter->get_type() !== $record['type'] ) {
 				return self::refused();
 			}
-			return $this->dispatch( $adapter, (string) $record['method'], (array) ( $record['args'] ?? array() ) );
+			$response = null;
+			// This request writes for the pull or push, which cannot reach its statements from live.
+			ExactFields::during(
+				function () use ( $adapter, $record, &$response ): void {
+					$response = $this->dispatch( $adapter, (string) $record['method'], (array) ( $record['args'] ?? array() ) );
+				}
+			);
+			return $response;
 		} catch ( DestinationChanged $error ) {
 			return self::changed();
 		} catch ( \Exception $error ) {

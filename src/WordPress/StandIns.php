@@ -7,6 +7,8 @@
 
 namespace StageBridge\WordPress;
 
+use StageBridge\Database\Answered;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -42,6 +44,13 @@ final class StandIns {
 	 * @var array<string, string>
 	 */
 	private static $given = array();
+
+	/**
+	 * Raw descriptions that got one stand-in as a whole.
+	 *
+	 * @var array<string, bool>
+	 */
+	private static $whole = array();
 
 	/**
 	 * Type of the fields each filter is for.
@@ -83,6 +92,7 @@ final class StandIns {
 		foreach ( self::DELETES as $filter ) {
 			add_filter( $filter, array( self::class, 'removed' ), PHP_INT_MIN, 4 );
 		}
+		add_action( 'pre_delete_term', array( self::class, 'deleted' ), PHP_INT_MIN, 2 );
 		foreach ( StagingValues::SERIALIZED_TERMS as $taxonomy ) {
 			// Last: Polylang 3.9 empties a description with an object in it.
 			add_filter( 'pre_' . $taxonomy . '_description', array( self::class, 'description' ), PHP_INT_MAX );
@@ -100,6 +110,7 @@ final class StandIns {
 		foreach ( self::DELETES as $filter ) {
 			remove_filter( $filter, array( self::class, 'removed' ), PHP_INT_MIN );
 		}
+		remove_action( 'pre_delete_term', array( self::class, 'deleted' ), PHP_INT_MIN );
 		foreach ( StagingValues::SERIALIZED_TERMS as $taxonomy ) {
 			remove_filter( 'pre_' . $taxonomy . '_description', array( self::class, 'description' ), PHP_INT_MAX );
 		}
@@ -139,8 +150,62 @@ final class StandIns {
 		$whole = ! is_array( $value ) || StagingValues::unreadable( $raw ) || 1 === preg_match( '/[rR]:\+?[0-9]+;/', $raw );
 		$text  = serialize( $whole ? self::stand_in( $raw ) : self::without( $value ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- As WordPress stores it, and what is in it is plain.
 
+		if ( $text !== $raw ) {
+			// A value that needs no stand-in is not one: written again as this very text, field() would call itself without end.
+			self::$given[ $text ] = $raw;
+		}
+		return $text;
+	}
+
+	/**
+	 * The description of a language or translation group, with stand-ins for its objects.
+	 *
+	 * With only one stand-in for all of it nobody would find a language in it, and Polylang and StageBridge would delete
+	 * the group as an empty one. So its plain members stay beside that stand-in. Written back unchanged it is the stored
+	 * text again, and changed it is refused, because object() allows no other member.
+	 *
+	 * @param string $raw Raw description.
+	 */
+	public static function described( string $raw ): string {
+		$text = (string) self::text( $raw );
+		$name = StagingValues::plain( $text );
+		if ( $text === $raw || ! is_array( $name ) || null === self::object( $name ) ) {
+			return $text;
+		}
+		self::$whole[ $raw ] = true;
+
+		$members = array();
+		$value   = StagingValues::plain( $raw );
+		foreach ( is_array( $value ) ? $value : array() as $key => $member ) {
+			if ( null === $member || is_scalar( $member ) ) {
+				$members[ $key ] = $member;
+			}
+		}
+		// The stand-in first: a member with its name never takes its place.
+		$text = serialize( $name + $members ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- As WordPress stores it, and what is in it is plain.
+
 		self::$given[ $text ] = $raw;
 		return $text;
+	}
+
+	/**
+	 * A language or translation group about to be deleted: one whose description could not be read whole may only look
+	 * empty, so the work stops, and it stays. Public for the action only.
+	 *
+	 * @param int    $term     Term.
+	 * @param string $taxonomy Taxonomy.
+	 * @throws \RuntimeException When its description got one stand-in as a whole, or the database did not answer.
+	 */
+	public static function deleted( $term, $taxonomy ): void {
+		global $wpdb;
+		if ( array() === self::$whole || ! in_array( $taxonomy, StagingValues::SERIALIZED_TERMS, true ) ) {
+			return;
+		}
+		$raw = $wpdb->get_var( $wpdb->prepare( 'SELECT description FROM %i WHERE term_id = %d AND taxonomy = %s', $wpdb->term_taxonomy, $term, $taxonomy ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- As it is stored now.
+		Answered::check( $wpdb );
+		if ( isset( self::$whole[ (string) $raw ] ) ) {
+			throw new \RuntimeException( self::REFUSED ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Fixed text.
+		}
 	}
 
 	/**

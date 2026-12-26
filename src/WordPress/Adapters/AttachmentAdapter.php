@@ -28,7 +28,7 @@ defined( 'ABSPATH' ) || exit;
  * The file itself is a file resource of the file engine. Removing a record
  * moves it to the trash and never deletes files.
  */
-final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, FillsUnsaidFields, \StageBridge\Kernel\Contracts\MissesAfterUndo {
+final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, FillsUnsaidFields, \StageBridge\Kernel\Contracts\MissesAfterUndo, \StageBridge\Kernel\Contracts\KnowsLibraryFiles {
 
 	use LinksTranslations;
 
@@ -288,6 +288,23 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 			return null;
 		}
 		return __( 'It is back in the media library, but its file was deleted from this site after the pull or push and no copy was kept. Upload the file again.', 'stagebridge' );
+	}
+
+	/**
+	 * Every record that names one of these files, without those StageBridge itself put in the trash.
+	 *
+	 * @param string[] $paths Portable paths under uploads/.
+	 * @param bool     $trashed Whether a record a person put in the trash counts.
+	 * @return array<string, list<string>>
+	 */
+	public function library_files( array $paths, bool $trashed = true ): array {
+		global $wpdb;
+		return array_map(
+			static function ( array $ids ): array {
+				return array_map( 'strval', $ids );
+			},
+			\StageBridge\Files\LibraryFiles::owners( $wpdb, $paths, (string) wp_get_upload_dir()['basedir'], $trashed )
+		);
 	}
 
 	/**

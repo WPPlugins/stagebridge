@@ -300,10 +300,14 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 *
 	 * @param string $local_key Post ID.
 	 * @return array<string, mixed>|null
+	 * @throws \RuntimeException When the database did not answer: a copy without the fields would take them away in Undo.
 	 */
 	public function export_removed( string $local_key ): ?array {
 		if ( ! $this->kept_removed( $local_key ) ) {
 			return null;
+		}
+		if ( ! PostCaches::load_meta( 'post', array( (int) $local_key ) ) ) {
+			throw new \RuntimeException( 'The database did not answer a question about what is on this site.' );
 		}
 		$post = $this->post( $local_key );
 		if ( null === $post ) {

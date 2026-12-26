@@ -11,6 +11,7 @@ use StageBridge\Database\Answered;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
+use StageBridge\WordPress\CharacterForms;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\PendingReferences;
 use StageBridge\WordPress\PostCaches;
@@ -250,7 +251,7 @@ abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 
 		$unresolved = new Unresolved();
 		$payload    = (array) $this->site->tokens()->detokenize( $payload );
-		$id         = $this->write( $existing, $payload, $unresolved );
+		$id         = $this->write_as_stored( $existing, $payload, $unresolved );
 
 		if ( null === $existing ) {
 			update_term_meta( $id, self::OPERATION_META, $operation_id );
@@ -263,6 +264,22 @@ abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		$this->site->pending()->resolve( $uuid );
 
 		return (string) $id;
+	}
+
+	/**
+	 * Write a payload so that its name and description are stored as the source stored them.
+	 *
+	 * @param \WP_Term|null        $existing   Term to replace, or null to create.
+	 * @param array<string, mixed> $payload    Payload with this site's URLs.
+	 * @param Unresolved           $unresolved Collects references not here yet.
+	 */
+	private function write_as_stored( ?\WP_Term $existing, array $payload, Unresolved $unresolved ): int {
+		return CharacterForms::kept(
+			$payload,
+			function () use ( $existing, $payload, $unresolved ): int {
+				return $this->write( $existing, $payload, $unresolved );
+			}
+		);
 	}
 
 	/**
@@ -319,7 +336,7 @@ abstract class TermRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		}
 
 		$unresolved = new Unresolved();
-		$this->write( $term, $this->read( $term, $this->site->pending()->get( PendingReferences::KIND_TERM, $local_key ) ), $unresolved );
+		$this->write_as_stored( $term, $this->read( $term, $this->site->pending()->get( PendingReferences::KIND_TERM, $local_key ) ), $unresolved );
 		$this->site->pending()->set( PendingReferences::KIND_TERM, $local_key, $unresolved->all() );
 		clean_term_cache( $term->term_id );
 

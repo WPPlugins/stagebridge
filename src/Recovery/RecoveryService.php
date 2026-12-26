@@ -917,6 +917,8 @@ final class RecoveryService {
 				continue;
 			}
 			if ( ! empty( $job->scope['parent'] ) ) {
+				// Read with the others already, so a safety backup left behind ends here without a query of its own.
+				$this->close_if_left( $job );
 				continue;
 			}
 			if ( StorageReset::JOB_TYPE === $job->job_type ) {
@@ -1444,6 +1446,7 @@ final class RecoveryService {
 		}
 		$this->refuse_on_multisite();
 		$this->refuse_during_reset();
+		$this->close_left_points();
 		if ( array() !== $this->jobs->latest( array( RestorePoints::JOB_CREATE, RestorePoints::JOB_RESTORE ), DeploymentService::OPEN, 0, 1 ) ) {
 			throw new Refusal( __( 'Another full backup is being made or restored. Wait until it has finished.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
@@ -1607,6 +1610,7 @@ final class RecoveryService {
 		}
 		$this->refuse_on_multisite();
 		$this->refuse_during_reset();
+		$this->close_left_points();
 		// An update staging never finished settles now. Otherwise a restore would wait for it as for an open job.
 		$this->deployments->settle_staging_updates( 5 );
 		$this->checkpoints->cancel_expired_reviews( $this->rollback );
@@ -1910,6 +1914,7 @@ final class RecoveryService {
 			);
 		}
 		$this->fresh_reads();
+		$this->close_left_points();
 		// The daily clean up also runs when nobody opens StageBridge, so an update staging never finished settles here too.
 		$this->deployments->settle_staging_updates( 5 );
 		$result = array(
@@ -2484,6 +2489,9 @@ final class RecoveryService {
 			// Only once its guard is closed: removing the point checks its work rows under a guard of its own.
 			$this->remove_cancelled_point( $job );
 		}
+		if ( JobStatus::FAILED === $job->status && RestorePoints::JOB_RESTORE === $job->job_type ) {
+			$this->close_safety_point( $job );
+		}
 		if ( $waiting ) {
 			return array(
 				// The job as saved, including the stopped unit's saved cursor.
@@ -2728,15 +2736,66 @@ final class RecoveryService {
 	 */
 	private function close_safety_point( Job $restore ): void {
 		$child = $this->jobs->find_by_operation( Uuid::derive( $restore->operation_id, 'safety' ) );
-		if ( null === $child || ! in_array( $child->status, array( JobStatus::READY, JobStatus::RUNNING ), true ) ) {
+		if ( null !== $child ) {
+			$this->close_left_point( $child, $restore->error );
+		}
+	}
+
+	/**
+	 * End safety backups whose restore has ended or is gone. A request that died at the wrong moment can leave one
+	 * open: no screen shows it, nobody can cancel it, and it would keep every later backup, restore and clean up
+	 * waiting. A safety backup whose restore is still open, and a backup a person asked for, are left alone.
+	 */
+	private function close_left_points(): void {
+		foreach ( $this->jobs->latest( array( RestorePoints::JOB_CREATE ), DeploymentService::OPEN, 0, 20 ) as $job ) {
+			$this->close_if_left( $job );
+		}
+	}
+
+	/**
+	 * End one open job if it is a safety backup whose restore has ended or is gone.
+	 *
+	 * @param Job $job Open job.
+	 */
+	private function close_if_left( Job $job ): void {
+		$parent = (int) ( $job->scope['parent'] ?? 0 );
+		if ( RestorePoints::JOB_CREATE !== $job->job_type || $parent < 1 || ! StorageReset::is_current( $job ) ) {
 			return;
 		}
+		$restore = $this->jobs->find( $parent );
+		if ( null === $restore && '' !== (string) $this->wpdb->last_error ) {
+			// The read failed: that says nothing about the restore, which may be running.
+			return;
+		}
+		if ( null === $restore || in_array( $restore->status, \StageBridge\Kernel\Jobs\JobEnds::STATUSES, true ) ) {
+			// No screen shows this job, so without a reason of its restore it needs none of its own.
+			$this->close_left_point( $job, null === $restore ? '' : $restore->error );
+		}
+	}
+
+	/**
+	 * End one safety backup that nothing runs any more. A request that still works on it holds its guard: then nothing is done.
+	 *
+	 * @param Job    $child Safety backup's job.
+	 * @param string $error Why it ended.
+	 */
+	private function close_left_point( Job $child, string $error ): void {
+		if ( ! in_array( $child->status, array( JobStatus::READY, JobStatus::RUNNING ), true ) ) {
+			return;
+		}
+		// A builder of this request still holds the guard it worked under, which is closed.
+		unset( $this->builders[ $child->id ], $this->pending_jobs[ $child->id ] );
 		try {
 			$guard = $this->open_guard( $child );
-		} catch ( \StageBridge\Storage\Packs\WriterBusy | \StageBridge\Storage\Packs\RowChanged $error ) {
+		} catch ( \Exception $e ) {
+			// Busy, or its storage or cursor cannot be used now: the next visit tries again. The screens open either way.
 			return;
 		}
 		try {
+			if ( ! in_array( $child->status, array( JobStatus::READY, JobStatus::RUNNING ), true ) ) {
+				// Opening the guard read the job again: it ended meanwhile, so it stays as it ended.
+				return;
+			}
 			$row = $this->points->for_job( $child->id );
 			if ( null !== $row && RestorePoints::STATUS_COMPLETE !== $row['status'] ) {
 				$this->points->fail( (int) $row['id'] );
@@ -2745,10 +2804,10 @@ final class RecoveryService {
 			$child->status                       = JobStatus::FAILED;
 			$child->phase                        = 'done';
 			$child->finished_at                  = (int) $this->clock->now();
-			$child->error                        = $restore->error;
+			$child->error                        = $error;
 			$child->metrics['error_user_facing'] = true;
 			$this->save_guarded( $child );
-		} catch ( \StageBridge\Storage\Packs\RowChanged | \StageBridge\Storage\Packs\WriterBusy $error ) {
+		} catch ( \Exception $e ) {
 			return;
 		} finally {
 			$guard->close();
@@ -2803,17 +2862,20 @@ final class RecoveryService {
 			}
 			$guard->save( $cursor );
 			$fresh->cursor = $guard->cursor();
-			return array(
-				'job'       => $fresh,
-				'processed' => $processed,
-				'busy'      => JobStatus::FAILED !== $fresh->status,
-			);
 		} catch ( \StageBridge\Storage\Packs\RowChanged | \StageBridge\Storage\Packs\WriterBusy $error ) {
 			return $busy;
 		} finally {
 			$guard->close();
 			unset( $this->guards[ $fresh->id ] );
 		}
+		if ( JobStatus::FAILED === $fresh->status && RestorePoints::JOB_RESTORE === $fresh->job_type ) {
+			$this->close_safety_point( $fresh );
+		}
+		return array(
+			'job'       => $fresh,
+			'processed' => $processed,
+			'busy'      => JobStatus::FAILED !== $fresh->status,
+		);
 	}
 
 	/**
@@ -2935,6 +2997,10 @@ final class RecoveryService {
 		$builder = $this->builders[ $job->id ] ?? new RestorePointBuilder( $this->points, $this->files->for_backups(), $this->database, RequestBudget::kernel()->memory_bytes() );
 		if ( ! isset( $this->builders[ $job->id ] ) ) {
 			$guard = $this->guards[ $job->id ] ?? $this->open_guard( $job );
+			if ( 'start' === $job->phase && null === $this->points->for_job( $job->id ) ) {
+				// The request that made this job died before it stored the restore point (create_point_job()).
+				$this->points->open( $job->id, $job->operation_id, (string) ( $job->scope['label'] ?? '' ), (array) ( $job->scope['parts'] ?? array() ) );
+			}
 			$builder->bind( $job, $guard, $this->pack_budget ?? RequestBudget::files( $this->clock ) );
 		}
 		$this->builders[ $job->id ] = $builder;
@@ -3027,15 +3093,20 @@ final class RecoveryService {
 	 * @param \Exception $e       Cause.
 	 */
 	private function fail_point( Job $job, string $message, \Exception $e ): void {
+		if ( JobStatus::COMPLETED === $job->status ) {
+			// The backup's last save was refused: the job stops as a failed one, never "completed" with a backup nobody can see.
+			$job->status = JobStatus::RUNNING;
+		}
 		if ( isset( $this->guards[ $job->id ] ) ) {
 			$this->guards[ $job->id ]->check();
 		}
+		// The job first. When this save is refused too, the backup keeps its mark and the next request finishes it.
+		FailureDetails::record( $job, $e, $message, $e instanceof DatabaseFailure ? $e->detail() : '' );
+		$this->fail_after_cleanup( $job, FailureDetails::message( $e, $message ) );
 		$row = $this->points->for_job( $job->id );
 		if ( null !== $row ) {
 			$this->points->fail( (int) $row['id'] );
 		}
-		FailureDetails::record( $job, $e, $message, $e instanceof DatabaseFailure ? $e->detail() : '' );
-		$this->fail_after_cleanup( $job, FailureDetails::message( $e, $message ) );
 	}
 
 	/**
@@ -3288,10 +3359,28 @@ final class RecoveryService {
 			throw new DatabaseFailure( __( 'The backup made just before the restore could not be saved, so nothing was restored.', 'stagebridge' ), FailureDetails::clean( $child->error . ' ' . $detail ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		if ( JobStatus::COMPLETED === $child->status ) {
+			if ( ! $this->is_way_back( $child ) ) {
+				throw new DatabaseFailure( __( 'The backup made just before the restore could not be saved, so nothing was restored.', 'stagebridge' ), 'The safety backup is not marked complete in the database.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			}
 			$restore->cursor['safety_job'] = $child->id;
 			return true;
 		}
 		return false;
+	}
+
+	/**
+	 * Whether the safety backup is in the database as a complete backup that the list offers, whatever its job says.
+	 *
+	 * A full restore changes nothing before this holds: after it, the safety backup is the only way back.
+	 *
+	 * @param Job $child Safety backup's job.
+	 * @throws Packed\DatabaseUnavailable When the database did not answer. The restore then stops with nothing changed.
+	 */
+	private function is_way_back( Job $child ): bool {
+		$row = $this->points->for_job( $child->id );
+		$this->answered();
+		// What RestorePoints::all() lists as whole, and manifest() opens.
+		return null !== $row && RestorePoints::STATUS_COMPLETE === $row['status'] && 2 === ( $row['summary']['format'] ?? null ) && empty( $row['summary']['damage'] );
 	}
 
 	/**

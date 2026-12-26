@@ -35,6 +35,13 @@ defined( 'ABSPATH' ) || exit;
 final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics, JobStore, CountsAtEnd, PagesRunnableItems, \StageBridge\Kernel\Contracts\PagesChangedItems, AddsItems, ResumesPlanning, \StageBridge\Kernel\Contracts\ListsItemStatuses, \StageBridge\Kernel\Contracts\IteratesItems {
 
 	/**
+	 * Reads of a job and saves of items this request made that the database refused.
+	 *
+	 * @var int
+	 */
+	private $refused = 0;
+
+	/**
 	 * Database.
 	 *
 	 * @var \wpdb
@@ -134,6 +141,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			$wpdb->prepare( 'SELECT * FROM %i WHERE id = %d', $this->jobs_table, $job_id ),
 			ARRAY_A
 		);
+		if ( ! is_array( $row ) && '' !== $wpdb->last_error ) {
+			++$this->refused;
+		}
 
 		return is_array( $row ) ? $this->job( $row ) : null;
 	}
@@ -751,7 +761,18 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	public function save_item( JobItem $item ): void {
 		$wpdb = $this->wpdb;
 
-		$wpdb->update( $this->items_table, $this->item_row( $item ), array( 'id' => $item->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
+		$saved = $wpdb->update( $this->items_table, $this->item_row( $item ), array( 'id' => $item->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
+		if ( false === $saved || '' !== $wpdb->last_error ) {
+			++$this->refused;
+		}
+	}
+
+	/**
+	 * How many reads of a job (find()) and saves of items (save_item()) the database refused so far. Most callers go on
+	 * without them: one that must not compares this before and after its work.
+	 */
+	public function refused(): int {
+		return $this->refused;
 	}
 
 	/**

@@ -33,7 +33,7 @@ defined( 'ABSPATH' ) || exit;
  * Use wrap() so adapters keep the contracts the kernel looks for: the
  * plugin contract, telling person changes apart and being restored last.
  */
-class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, \StageBridge\Kernel\Contracts\FillsUnsaidFields, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\ItemGuard, NamesOtherResources, HoldsLinks, \StageBridge\Kernel\Contracts\MissesAfterUndo, \StageBridge\Kernel\Contracts\ResumesRemoval {
+class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, \StageBridge\Kernel\Contracts\FillsUnsaidFields, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\ItemGuard, NamesOtherResources, HoldsLinks, \StageBridge\Kernel\Contracts\MissesAfterUndo, \StageBridge\Kernel\Contracts\ResumesRemoval, \StageBridge\Kernel\Contracts\KnowsLibraryFiles {
 
 	/**
 	 * Staging adapter.
@@ -175,6 +175,25 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 		return $this->scope->run(
 			static function () use ( $inner, $local_key ): bool {
 				return $inner->rest_of_removal( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * Which records of staging's media library name these files, read inside the scope.
+	 *
+	 * @param string[] $paths Portable paths under uploads/.
+	 * @param bool     $trashed Whether a record a person put in the trash counts.
+	 * @return array<string, list<string>>
+	 */
+	public function library_files( array $paths, bool $trashed = true ): array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\KnowsLibraryFiles ) {
+			return array();
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $paths, $trashed ): array {
+				return $inner->library_files( $paths, $trashed );
 			}
 		);
 	}

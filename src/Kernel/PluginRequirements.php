@@ -196,7 +196,12 @@ final class PluginRequirements {
 				if ( null === $key ) {
 					continue;
 				}
-				$needs = $declarer->identity_coverage( $item->type, $site->adapter( $item->type )->export( $key ) );
+				$adapter = $site->adapter( $item->type );
+				if ( null === $adapter->fingerprint( $key ) ) {
+					// Deleted here. What the other site still holds is asked, and without either there is nothing to match.
+					continue;
+				}
+				$needs = $declarer->identity_coverage( $item->type, $adapter->export( $key ) );
 				$kind  = $needs[ RequiresIdentityCoverage::RESOURCE ] ?? null;
 				if ( null !== $kind && in_array( $kind, $missing, true ) ) {
 					return $declarer->coverage_note( $kind );

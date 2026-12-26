@@ -9,6 +9,7 @@ namespace StageBridge\Kernel;
 
 use StageBridge\Kernel\Contracts\ComparesEmptyAlike;
 use StageBridge\Kernel\Contracts\SelectedFields;
+use StageBridge\Files\FileAdapter;
 use StageBridge\Kernel\Compare\Action;
 use StageBridge\Kernel\Compare\ConflictType;
 use StageBridge\Kernel\Compare\Reason;
@@ -65,6 +66,11 @@ final class Executor {
 	 * Resource lease lifetime in seconds.
 	 */
 	public const RESOURCE_LEASE_TTL = 60;
+
+	/**
+	 * How many files about to be removed are asked about at once (file_used()).
+	 */
+	private const FILES_ASKED = 500;
 
 	public const ERROR_RECOVERY_CAPTURE   = 'recovery_capture_failed';
 	public const ERROR_APPLY              = 'apply_failed';
@@ -154,10 +160,18 @@ final class Executor {
 	private $kept_posts = array();
 
 	/**
+	 * Whether a picture needs a file of the destination's uploads folder, by path, asked in this request (file_used()).
+	 *
+	 * @var array<string, bool>
+	 */
+	private $files_asked = array();
+
+	/**
 	 * Start a new request: plugin requirements are read again from both sites.
 	 */
 	public function begin_request(): void {
-		$this->kept_posts = array();
+		$this->kept_posts  = array();
+		$this->files_asked = array();
 		$this->requirements->forget();
 	}
 
@@ -296,22 +310,26 @@ final class Executor {
 					$this->jobs->save_item( $item );
 				} else {
 					$begun = true;
-					switch ( $item->action ) {
-						case Action::CREATE:
-						case Action::UPDATE:
-						case Action::MERGE:
-							$this->write( $job, $item, $context );
-							break;
-						case Action::DELETE:
-							$this->delete( $job, $item, $context );
-							break;
-						case Action::ADOPT:
-						case Action::TOMBSTONE:
-							$this->record( $job, $item, $context );
-							break;
-						default:
-							$this->fail( $item, self::ERROR_UNSUPPORTED_ACTION, $item->action );
-					}
+					\StageBridge\WordPress\ExactFields::during(
+						function () use ( $job, $item, $context ): void {
+							switch ( $item->action ) {
+								case Action::CREATE:
+								case Action::UPDATE:
+								case Action::MERGE:
+									$this->write( $job, $item, $context );
+									break;
+								case Action::DELETE:
+									$this->delete( $job, $item, $context );
+									break;
+								case Action::ADOPT:
+								case Action::TOMBSTONE:
+									$this->record( $job, $item, $context );
+									break;
+								default:
+									$this->fail( $item, self::ERROR_UNSUPPORTED_ACTION, $item->action );
+							}
+						}
+					);
 				}
 			} catch ( IncompleteWork $e ) {
 				$item->result['progress'] = $e->progress();
@@ -1176,6 +1194,19 @@ final class Executor {
 				return;
 			}
 
+			try {
+				$used = ItemStatus::APPLYING !== $item->status && $this->file_used( $job, $item, $context, (string) $destination_key );
+			} catch ( \RuntimeException $e ) {
+				$this->fail( $item, self::ERROR_REMOVE, $e->getMessage(), $e );
+				return;
+			}
+			if ( $used ) {
+				// A picture on the destination needs the file.
+				SettingTargets::hold( $item, SettingTargets::IN_USE );
+				$this->jobs->save_item( $item );
+				return;
+			}
+
 			if ( ! $this->prepare_followers( $job, $item, $context ) ) {
 				return;
 			}
@@ -1196,6 +1227,38 @@ final class Executor {
 		// Absent now, either removed above, by an earlier attempt, or by someone else.
 		$this->commit_tombstone( $job, $item, $context, true );
 	}
+
+	/**
+	 * Whether a picture on the destination needs the file that is about to be removed (PictureFiles).
+	 *
+	 * The files removed next are asked about together and the answers kept for the rest of the request: while a file is
+	 * there, WordPress gives a new upload another name.
+	 *
+	 * @param Job         $job     Job.
+	 * @param JobItem     $item    Item about to be removed.
+	 * @param SyncContext $context Context.
+	 * @param string      $key     Local key on the destination.
+	 * @throws \RuntimeException When a media library cannot be read.
+	 */
+	private function file_used( Job $job, JobItem $item, SyncContext $context, string $key ): bool {
+		$path = FileAdapter::TYPE === $item->type ? PictureFiles::upload_path( $context->destination(), $key ) : '';
+		if ( '' === $path ) {
+			return false;
+		}
+		if ( ! isset( $this->files_asked[ $path ] ) ) {
+			$paths = array( $path );
+			foreach ( $this->jobs->items( $job->id, array( ItemStatus::PENDING ), self::FILES_ASKED, array( $item->type ) ) as $next ) {
+				if ( Action::DELETE === $next->action ) {
+					$paths[] = PictureFiles::upload_path( $context->destination(), (string) $next->plan_string( 'destination_key' ) );
+				}
+			}
+			$paths = array_values( array_unique( array_filter( $paths ) ) );
+
+			$this->files_asked = array_merge( $this->files_asked, array_fill_keys( $paths, false ), PictureFiles::used( $context, $paths ) );
+		}
+		return $this->files_asked[ $path ];
+	}
+
 
 	/**
 	 * Remove a resource whose recovery copy is saved, and check that it is gone.
