@@ -505,6 +505,6 @@ final class PostCaches {
 	 * @return mixed '' when the key has no value.
 	 */
 	public static function single( array $rows, string $key ) {
-		return isset( $rows[ $key ][0] ) ? maybe_unserialize( $rows[ $key ][0] ) : '';
+		return isset( $rows[ $key ][0] ) ? StagingValues::read( $rows[ $key ][0] ) : '';
 	}
 }

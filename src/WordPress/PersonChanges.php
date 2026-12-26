@@ -444,7 +444,7 @@ final class PersonChanges {
 				}
 				$row    = $wpdb->get_row( $wpdb->prepare( 'SELECT option_value, MD5(option_value) AS guard FROM %i WHERE option_name = %s', $wpdb->options, self::OPTION ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read fresh for the compare and swap.
 				$raw    = is_array( $row ) ? (string) $row['option_value'] : null;
-				$record = self::merge( self::read( null === $raw ? null : maybe_unserialize( $raw ) ), $found );
+				$record = self::merge( self::read( null === $raw ? null : StagingValues::read( $raw ) ), $found );
 				if ( null === $raw ) {
 					$done = $wpdb->query( $wpdb->prepare( 'INSERT IGNORE INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s)', $wpdb->options, self::OPTION, maybe_serialize( $record ), self::autoload_off() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Insert only: another request's record is never replaced.
 				} else {
@@ -475,7 +475,7 @@ final class PersonChanges {
 	public static function load(): array {
 		global $wpdb;
 		$stored                  = SureOption::read( $wpdb, $wpdb->options, self::OPTION );
-		$record                  = self::read( null === $stored ? null : maybe_unserialize( $stored ) );
+		$record                  = self::read( null === $stored ? null : StagingValues::read( $stored ) );
 		$record['overflowed_at'] = max( $record['overflowed_at'], (int) SureOption::read( $wpdb, $wpdb->options, self::UNCERTAIN_OPTION ) );
 		return $record;
 	}
@@ -514,7 +514,7 @@ final class PersonChanges {
 	private static function stored_state( string $name ): string {
 		global $wpdb;
 		$raw = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, $name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- The stored value now, not a cached one.
-		return null === $raw ? self::DELETED : self::state( $name, maybe_unserialize( (string) $raw ) );
+		return null === $raw ? self::DELETED : self::state( $name, StagingValues::read( (string) $raw ) );
 	}
 
 	/**

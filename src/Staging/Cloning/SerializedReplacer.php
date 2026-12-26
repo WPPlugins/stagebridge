@@ -20,9 +20,15 @@ defined( 'ABSPATH' ) || exit;
  * are kept as they are, the same way URL tokens leave keys alone.
  *
  * Custom serialized objects (C:) hold data only their class can read; they
- * are copied untouched. Values that only look serialized are plain text.
- * Values nested deeper than MAX_DEPTH are left completely untouched, because
- * rewriting them as text would corrupt their lengths.
+ * are copied untouched. Values nested deeper than MAX_DEPTH are left
+ * completely untouched, because rewriting them as text would corrupt their
+ * lengths.
+ *
+ * A value that is not serialized never comes out as serialized data: only a
+ * value that follows the format exactly is rebuilt, and one that begins like
+ * serialized data without following it is left completely untouched, because
+ * a text replacement could make a wrong length right. All other values are
+ * plain text.
  */
 final class SerializedReplacer {
 
@@ -40,6 +46,11 @@ final class SerializedReplacer {
 	 * Serialized data nested too deeply.
 	 */
 	private const TOO_DEEP = 2;
+
+	/**
+	 * Start of a value PHP may read as serialized data holding text, also behind the spaces WordPress cuts off.
+	 */
+	private const BEGINS_SERIALIZED = '/^[ \n\r\t\x0B\0]*[aOCEsS]:\+?[0-9]+:["{]/';
 
 	/**
 	 * Text replacement.
@@ -91,6 +102,10 @@ final class SerializedReplacer {
 			}
 		}
 
+		if ( 1 === preg_match( self::BEGINS_SERIALIZED, $value ) ) {
+			return $value;
+		}
+
 		return ( $this->callback )( $value );
 	}
 
@@ -132,11 +147,11 @@ final class SerializedReplacer {
 			case 'i':
 			case 'r':
 			case 'R':
-				$number = $this->until( $data, $offset, ';', '/^-?[0-9]+$/' );
+				$number = $this->until( $data, $offset, ';', '/^-?[0-9]+$/D' );
 				return $type . ':' . $number . ';';
 
 			case 'd':
-				$number = $this->until( $data, $offset, ';', '/^(-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?|-?INF|NAN)$/' );
+				$number = $this->until( $data, $offset, ';', '/^(-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?|-?INF|NAN)$/D' );
 				return 'd:' . $number . ';';
 
 			case 's':
@@ -151,20 +166,20 @@ final class SerializedReplacer {
 				return 'E:' . strlen( $name ) . ':"' . $name . '";';
 
 			case 'a':
-				$count = (int) $this->until( $data, $offset, ':', '/^[0-9]+$/' );
+				$count = (int) $this->until( $data, $offset, ':', '/^[0-9]+$/D' );
 				return 'a:' . $count . ':{' . $this->members( $data, $offset, $count, $depth ) . '}';
 
 			case 'O':
 				$class = $this->string( $data, $offset );
 				$this->expect( $data, $offset, ':' );
-				$count = (int) $this->until( $data, $offset, ':', '/^[0-9]+$/' );
+				$count = (int) $this->until( $data, $offset, ':', '/^[0-9]+$/D' );
 				return 'O:' . strlen( $class ) . ':"' . $class . '":' . $count . ':{' . $this->members( $data, $offset, $count, $depth ) . '}';
 
 			case 'C':
 				$start = $offset - 2;
 				$this->string( $data, $offset );
 				$this->expect( $data, $offset, ':' );
-				$length = (int) $this->until( $data, $offset, ':', '/^[0-9]+$/' );
+				$length = (int) $this->until( $data, $offset, ':', '/^[0-9]+$/D' );
 				$this->expect( $data, $offset, '{' );
 				if ( $offset + $length >= strlen( $data ) || '}' !== $data[ $offset + $length ] ) {
 					throw new \UnexpectedValueException( 'Bad custom object.', self::NOT_SERIALIZED ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
@@ -198,7 +213,7 @@ final class SerializedReplacer {
 			$start = $offset;
 			$this->expect( $data, $offset, $type . ':' );
 			if ( 'i' === $type ) {
-				$this->until( $data, $offset, ';', '/^-?[0-9]+$/' );
+				$this->until( $data, $offset, ';', '/^-?[0-9]+$/D' );
 			} else {
 				$this->string( $data, $offset );
 				$this->expect( $data, $offset, ';' );
@@ -219,7 +234,7 @@ final class SerializedReplacer {
 	 * @throws \UnexpectedValueException When the data is not serialized.
 	 */
 	private function string( string $data, int &$offset ): string {
-		$length = (int) $this->until( $data, $offset, ':', '/^[0-9]+$/' );
+		$length = (int) $this->until( $data, $offset, ':', '/^[0-9]+$/D' );
 		$this->expect( $data, $offset, '"' );
 		if ( $offset + $length + 1 > strlen( $data ) || '"' !== $data[ $offset + $length ] ) {
 			throw new \UnexpectedValueException( 'Bad string length.', self::NOT_SERIALIZED ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
@@ -231,6 +246,8 @@ final class SerializedReplacer {
 
 	/**
 	 * Read up to a delimiter, check the text and move past the delimiter.
+	 *
+	 * Patterns need the D flag: without it "$" also matches before a line break at the end.
 	 *
 	 * @param string $data      Serialized data.
 	 * @param int    $offset    Offset.

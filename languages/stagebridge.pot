@@ -8,8 +8,8 @@ msgstr ""
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "MIME-Version: 1.0\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
-"POT-Creation-Date: 2026-12-24T12:08:48+00:00\n"
-"Project-Id-Version: StageBridge 2.3.1\n"
+"POT-Creation-Date: 2026-12-25T00:47:07+00:00\n"
+"Project-Id-Version: StageBridge 2.3.2\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/stagebridge\n"
 "X-Domain: stagebridge\n"
 "X-Generator: WP-CLI 3.0.1\n"
@@ -91,76 +91,76 @@ msgstr ""
 msgid "Key"
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:183
+#: src/Acf/ValuesAdapter.php:184
 msgid "ACF field values are not copied, because Advanced Custom Fields is not switched on on the receiving site. Switch it on there, then check again."
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:195
 #: src/Acf/ValuesAdapter.php:196
-#: src/Acf/ValuesAdapter.php:239
+#: src/Acf/ValuesAdapter.php:197
+#: src/Acf/ValuesAdapter.php:240
 #: src/Admin/Admin.php:958
 #: src/Deploy/PlanningLabels.php:48
 msgid "ACF field values"
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:213
+#: src/Acf/ValuesAdapter.php:214
 msgid "ACF fields of posts, pages and products are copied. Fields of categories, users, comments, media and options pages stay as they are on each site."
 msgstr ""
 
 #. translators: %s: page or post title.
-#: src/Acf/ValuesAdapter.php:234
+#: src/Acf/ValuesAdapter.php:235
 #, php-format
 msgid "Custom fields: %s"
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:248
+#: src/Acf/ValuesAdapter.php:249
 msgid "Page or post"
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:253
+#: src/Acf/ValuesAdapter.php:254
 msgid "Custom fields to copy"
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:493
+#: src/Acf/ValuesAdapter.php:494
 msgid "it names something StageBridge does not copy"
 msgstr ""
 
 #. translators: 1: field name, 2: page or post title, 3: reason.
-#: src/Acf/ValuesAdapter.php:497
+#: src/Acf/ValuesAdapter.php:498
 #, php-format
 msgid "The custom field %1$s of “%2$s” stays as it is on each site, because %3$s."
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:514
+#: src/Acf/ValuesAdapter.php:515
 msgid "no field group on one of the sites describes it"
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:517
+#: src/Acf/ValuesAdapter.php:518
 msgid "it looks like a password or key"
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:520
+#: src/Acf/ValuesAdapter.php:521
 msgid "it names a user, and users are not copied"
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:522
+#: src/Acf/ValuesAdapter.php:523
 msgid "its value cannot be read safely"
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:584
+#: src/Acf/ValuesAdapter.php:585
 msgid "A custom field was not copied, because it is of another type on this site. Copy its field group first, then check again."
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:748
+#: src/Acf/ValuesAdapter.php:749
 msgid "The page or post these custom fields belong to is not on this site yet. Copy it first, then check again."
 msgstr ""
 
-#: src/Acf/ValuesAdapter.php:760
+#: src/Acf/ValuesAdapter.php:761
 msgid "A custom field that stays on its site was selected. Nothing was changed."
 msgstr ""
 
 #. translators: %s: field name.
-#: src/Acf/ValuesAdapter.php:902
+#: src/Acf/ValuesAdapter.php:903
 #, php-format
 msgid "The custom field %s was not copied, because no field group on this site describes it. Copy its field group first, then check again."
 msgstr ""
@@ -1149,7 +1149,7 @@ msgid "Theme"
 msgstr ""
 
 #: src/Admin/Admin.php:927
-#: src/Deploy/DeploymentService.php:7315
+#: src/Deploy/DeploymentService.php:7316
 #: src/Recovery/PartNames.php:30
 #: src/Recovery/RecoveryService.php:391
 msgid "Must use plugins"
@@ -1939,7 +1939,7 @@ msgstr ""
 #: src/Admin/HomeScreen.php:1963
 #: src/Admin/StagingDashboard.php:90
 #: src/Admin/StagingDashboard.php:109
-#: src/Deploy/DeploymentService.php:3375
+#: src/Deploy/DeploymentService.php:3376
 msgid "Staging"
 msgstr ""
 
@@ -2639,7 +2639,7 @@ msgstr ""
 #: src/Admin/HomeScreen.php:1422
 #: src/Admin/HomeScreen.php:1945
 #: src/Admin/StagingDashboard.php:95
-#: src/Deploy/DeploymentService.php:3375
+#: src/Deploy/DeploymentService.php:3376
 msgid "Live"
 msgstr ""
 
@@ -4245,9 +4245,9 @@ msgstr[1] ""
 
 #: src/Deploy/DeploymentService.php:536
 #: src/Deploy/DeploymentService.php:546
-#: src/Deploy/DeploymentService.php:4071
-#: src/Deploy/DeploymentService.php:4110
-#: src/Deploy/DeploymentService.php:4116
+#: src/Deploy/DeploymentService.php:4072
+#: src/Deploy/DeploymentService.php:4111
+#: src/Deploy/DeploymentService.php:4117
 #: src/Recovery/RecoveryService.php:1331
 #: src/Recovery/RecoveryService.php:1350
 #: src/Recovery/RecoveryService.php:1387
@@ -4306,7 +4306,7 @@ msgid "The operation ID belongs to another job."
 msgstr ""
 
 #: src/Deploy/DeploymentService.php:808
-#: src/Deploy/DeploymentService.php:2088
+#: src/Deploy/DeploymentService.php:2089
 msgid "Choose an active staging site."
 msgstr ""
 
@@ -4438,337 +4438,337 @@ msgstr ""
 msgid "The check to replace belongs to another staging site."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2599
-#: src/Deploy/DeploymentService.php:4873
+#: src/Deploy/DeploymentService.php:2600
+#: src/Deploy/DeploymentService.php:4874
 msgid "The package is no longer available. Start the update again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2619
-#: src/Deploy/DeploymentService.php:4875
+#: src/Deploy/DeploymentService.php:2620
+#: src/Deploy/DeploymentService.php:4876
 #: src/Recovery/RecoveryService.php:2171
 #: src/Recovery/RecoveryService.php:3113
 msgid "StageBridge stopped because a path was unsafe, for example a symlink."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2621
+#: src/Deploy/DeploymentService.php:2622
 #: src/Recovery/RecoveryService.php:2173
 #: src/Recovery/RecoveryService.php:3116
 msgid "WordPress needs FTP or SSH credentials to write these files, so StageBridge stopped."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2722
+#: src/Deploy/DeploymentService.php:2723
 msgid "StageBridge stopped because a plugin table could not be copied. Nothing else was changed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3378
+#: src/Deploy/DeploymentService.php:3379
 #, php-format
 msgid "%1$s was restored from the backup \"%2$s\" on %3$s, so every difference since is shown as a choice and nothing is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3380
+#: src/Deploy/DeploymentService.php:3381
 #, php-format
 msgid "%1$s was restored from a backup on %2$s, so every difference since is shown as a choice and nothing is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3383
+#: src/Deploy/DeploymentService.php:3384
 msgid "database"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3384
+#: src/Deploy/DeploymentService.php:3385
 msgid "uploads"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3385
+#: src/Deploy/DeploymentService.php:3386
 #: src/Deploy/PlanningLabels.php:33
 msgid "plugins"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3386
+#: src/Deploy/DeploymentService.php:3387
 #: src/Deploy/PlanningLabels.php:34
 msgid "themes"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3387
+#: src/Deploy/DeploymentService.php:3388
 msgid "must-use plugins"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3400
+#: src/Deploy/DeploymentService.php:3401
 #, php-format
 msgid "Live's %s"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3402
+#: src/Deploy/DeploymentService.php:3403
 #, php-format
 msgid "Staging's %s"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3406
+#: src/Deploy/DeploymentService.php:3407
 #, php-format
 msgid "%1$s was restored from the backup \"%2$s\" on %3$s, so every difference in it since is shown as a choice and nothing in it is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3408
+#: src/Deploy/DeploymentService.php:3409
 #, php-format
 msgid "%1$s was restored from a backup on %2$s, so every difference in it since is shown as a choice and nothing in it is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3412
+#: src/Deploy/DeploymentService.php:3413
 #, php-format
 msgid "%1$s were restored from the backup \"%2$s\" on %3$s, so every difference in them since is shown as a choice and nothing in them is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3414
+#: src/Deploy/DeploymentService.php:3415
 #, php-format
 msgid "%1$s were restored from a backup on %2$s, so every difference in them since is shown as a choice and nothing in them is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3431
-#: src/Deploy/DeploymentService.php:3484
-#: src/Deploy/DeploymentService.php:3495
+#: src/Deploy/DeploymentService.php:3432
+#: src/Deploy/DeploymentService.php:3485
+#: src/Deploy/DeploymentService.php:3496
 #: src/Recovery/RecoveryService.php:1311
 msgid "This conflict does not exist."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3480
+#: src/Deploy/DeploymentService.php:3481
 msgid "Choose keep source, keep destination or skip."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3487
+#: src/Deploy/DeploymentService.php:3488
 msgid "The receiving site already has another one with the same name. Putting this one there would make a second one, so it is not offered. Rename or remove one of the two and check again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3550
-#: src/Deploy/DeploymentService.php:3757
+#: src/Deploy/DeploymentService.php:3551
+#: src/Deploy/DeploymentService.php:3758
 msgid "This change does not exist."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3556
+#: src/Deploy/DeploymentService.php:3557
 msgid "A plugin or theme moves with its files, settings and switch together, so they cannot be left out one by one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3576
+#: src/Deploy/DeploymentService.php:3577
 msgid "This item comes back with the page, post or product it belongs to. Tick that one instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3578
+#: src/Deploy/DeploymentService.php:3579
 msgid "This removal goes with the page, post or product it belongs to. It follows that one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3580
+#: src/Deploy/DeploymentService.php:3581
 msgid "This change relinks translations without an item this check removes. Tick that removal instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3582
+#: src/Deploy/DeploymentService.php:3583
 msgid "This change links a translation to an item brought back. Tick that item instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3584
+#: src/Deploy/DeploymentService.php:3585
 msgid "This item goes with the menu it belongs to. Decide the menu instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3586
+#: src/Deploy/DeploymentService.php:3587
 msgid "This change cannot be left out. Items changed on both sites are decided instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3590
-#: src/Deploy/DeploymentService.php:3609
-#: src/Deploy/DeploymentService.php:3628
-#: src/Deploy/DeploymentService.php:3702
-#: src/Deploy/DeploymentService.php:3993
-#: src/Deploy/DeploymentService.php:6087
+#: src/Deploy/DeploymentService.php:3591
+#: src/Deploy/DeploymentService.php:3610
+#: src/Deploy/DeploymentService.php:3629
+#: src/Deploy/DeploymentService.php:3703
+#: src/Deploy/DeploymentService.php:3994
+#: src/Deploy/DeploymentService.php:6088
 msgid "Only a check waiting for review can change what it includes."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3607
+#: src/Deploy/DeploymentService.php:3608
 msgid "Select only the independent fields offered in this review."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3625
-#: src/Deploy/DeploymentService.php:7138
+#: src/Deploy/DeploymentService.php:3626
+#: src/Deploy/DeploymentService.php:7139
 #: src/Rest/Controller.php:1180
 msgid "This push or pull does not exist."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3637
-#: src/Deploy/DeploymentService.php:3650
+#: src/Deploy/DeploymentService.php:3638
+#: src/Deploy/DeploymentService.php:3651
 msgid "This plugin or theme has no changes of its own in this check."
 msgstr ""
 
 #. translators: %s: number of files.
-#: src/Deploy/DeploymentService.php:3655
+#: src/Deploy/DeploymentService.php:3656
 #, php-format
 msgid "This plugin or theme changed %s files by itself, too many to ignore one by one. They stay left out of the pull or push."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3665
-#: src/Deploy/DeploymentService.php:3715
-#: src/Deploy/DeploymentService.php:3775
+#: src/Deploy/DeploymentService.php:3666
+#: src/Deploy/DeploymentService.php:3716
+#: src/Deploy/DeploymentService.php:3776
 msgid "This plugin or theme cannot be left out right now. Reload the page and try again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3709
+#: src/Deploy/DeploymentService.php:3710
 msgid "This plugin or theme is new here, so it can only be switched on together with its files. Tick its files first."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3743
+#: src/Deploy/DeploymentService.php:3744
 msgid "This plugin or theme changed on both sites, so it is decided instead of left out."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3895
+#: src/Deploy/DeploymentService.php:3896
 msgid "Live would be left without a working theme. Its theme can only be removed together with the theme live switches to, its files and the switch."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3978
+#: src/Deploy/DeploymentService.php:3979
 msgid "Another request is still saving a choice for this check. Try again in a moment."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3997
+#: src/Deploy/DeploymentService.php:3998
 msgid "This check was changed somewhere else, for example in another tab, so this screen no longer shows what is saved. Nothing was changed. Reload the review."
 msgstr ""
 
 #. translators: %s: name or address of the other staging site.
-#: src/Deploy/DeploymentService.php:4088
+#: src/Deploy/DeploymentService.php:4089
 #, php-format
 msgid "Live changed since this check because a pull from staging site %s, or its undo, finished. Check again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4093
+#: src/Deploy/DeploymentService.php:4094
 msgid "The parts of the site chosen in Settings changed since this check. Check again before pulling."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4097
+#: src/Deploy/DeploymentService.php:4098
 msgid "This check was made before StageBridge was updated. Check again before pulling."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4102
+#: src/Deploy/DeploymentService.php:4103
 msgid "What is ticked on this screen is not what StageBridge saved, so nothing was started. Reload the review, check the ticks and try again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4565
+#: src/Deploy/DeploymentService.php:4566
 msgid "This staging site is being removed or no longer exists."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4576
+#: src/Deploy/DeploymentService.php:4577
 msgid "Staging is being reconnected right now. Try again in a minute."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4588
+#: src/Deploy/DeploymentService.php:4589
 msgid "A full restore is in progress. Wait until it has finished."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4614
+#: src/Deploy/DeploymentService.php:4615
 #: src/Recovery/RecoveryService.php:2106
 #: src/Recovery/RecoveryService.php:2110
 msgid "This job is no longer ready to run."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4698
+#: src/Deploy/DeploymentService.php:4699
 msgid "Another staging site has a push, pull, update or undo approved or running. Approve this one when it has finished."
 msgstr ""
 
 #. translators: %s: name or address of the other staging site.
-#: src/Deploy/DeploymentService.php:4701
+#: src/Deploy/DeploymentService.php:4702
 #, php-format
 msgid "Staging site %1$s has a push, pull, update or undo approved or running. Approve this one when it has finished. If it seems stuck, open StageBridge Home for %1$s so it can go on."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4779
-#: src/Deploy/DeploymentService.php:4788
+#: src/Deploy/DeploymentService.php:4780
+#: src/Deploy/DeploymentService.php:4789
 msgid "Only a job that has not been approved can be cancelled."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4877
+#: src/Deploy/DeploymentService.php:4878
 #: src/Recovery/RecoveryService.php:2959
 msgid "WordPress needs FTP or SSH credentials to read these files, so StageBridge stopped."
 msgstr ""
 
 #. translators: %s: what the check was reading, for example "Elementor page designs".
-#: src/Deploy/DeploymentService.php:4962
+#: src/Deploy/DeploymentService.php:4963
 #, php-format
 msgid "The check stopped because StageBridge ran out of memory while reading %s. Start the check again. If it stops here again, ask your host to raise the PHP memory limit (memory_limit)."
 msgstr ""
 
 #. translators: %s: what the check was reading, for example "Elementor page designs".
-#: src/Deploy/DeploymentService.php:4965
+#: src/Deploy/DeploymentService.php:4966
 #, php-format
 msgid "The check stopped while reading %s because one step of it did not finish in three tries in a row. Start the check again. If it stops here again, send the technical details to StageBridge support."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5087
+#: src/Deploy/DeploymentService.php:5088
 msgid "Shares usage data with the plugin maker. This is a choice for each site, so it is left out unless you tick it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5087
-#: src/Deploy/DeploymentService.php:5098
+#: src/Deploy/DeploymentService.php:5088
+#: src/Deploy/DeploymentService.php:5099
 msgid "Looks like or holds a key, password or licence, so it is left out unless you tick it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5305
+#: src/Deploy/DeploymentService.php:5306
 msgid "StageBridge never copies .htaccess. If live needs them, add them there by hand."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5307
+#: src/Deploy/DeploymentService.php:5308
 msgid "The .htaccess file on staging has rules that live does not have."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5310
+#: src/Deploy/DeploymentService.php:5311
 msgid "other rules"
 msgstr ""
 
 #. translators: %s: names of rule blocks, such as "WP Super Cache, other rules".
-#: src/Deploy/DeploymentService.php:5313
+#: src/Deploy/DeploymentService.php:5314
 #, php-format
 msgid "The .htaccess file on staging has rules that live does not have: %s."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6084
+#: src/Deploy/DeploymentService.php:6085
 msgid "Choose a generated files folder from this check."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6106
+#: src/Deploy/DeploymentService.php:6107
 msgid "This generated files folder cannot be changed right now. Reload the page and try again."
 msgstr ""
 
 #. translators: %d: number of products.
-#: src/Deploy/DeploymentService.php:6510
+#: src/Deploy/DeploymentService.php:6511
 #, php-format
 msgid "%d product has different stock on the two sites; stock is not copied in this version"
 msgid_plural "%d products have different stock on the two sites; stock is not copied in this version"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Deploy/DeploymentService.php:6651
+#: src/Deploy/DeploymentService.php:6652
 msgid "Users, comments, WordPress core files and wp-config.php are never copied. A plugin new to the destination brings its own tables. A plugin the destination already has keeps its tables as they are, because they may hold orders, entries and other records."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6657
+#: src/Deploy/DeploymentService.php:6658
 msgid "The source Media Library could not be checked, so these possibly generated files were left unticked."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6664
+#: src/Deploy/DeploymentService.php:6665
 msgid "Media library records are included without files. New images will be missing until their files are copied too."
 msgstr ""
 
 #. translators: 1: plugin or theme name, 2: version now, 3: version after the deployment.
-#: src/Deploy/DeploymentService.php:6679
+#: src/Deploy/DeploymentService.php:6680
 #, php-format
 msgid "%1$s changes from version %2$s to %3$s."
 msgstr ""
 
 #. translators: %s: plugin or theme name.
-#: src/Deploy/DeploymentService.php:6682
+#: src/Deploy/DeploymentService.php:6683
 #, php-format
 msgid "Files of %s change."
 msgstr ""
 
 #. translators: %s: file path inside wp-content, for example uploads/2026/11/feed.csv.
-#: src/Deploy/DeploymentService.php:6695
+#: src/Deploy/DeploymentService.php:6696
 #, php-format
 msgid "%s was left out because it kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: %s: number of files.
-#: src/Deploy/DeploymentService.php:6703
+#: src/Deploy/DeploymentService.php:6704
 #, php-format
 msgid "%s more file was left out because it kept changing while StageBridge looked at it. It will be checked again next time."
 msgid_plural "%s more files were left out because they kept changing while StageBridge looked at them. They will be checked again next time."
@@ -4776,31 +4776,31 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: plugin folder, for example plugins/my-addon, 2: folder of the plugin it needs, 3: file path inside the folder held for it.
-#: src/Deploy/DeploymentService.php:6712
+#: src/Deploy/DeploymentService.php:6713
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is switched on), because it needs %2$s, which is left as it is because its file %3$s kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: 1: child theme folder, for example themes/astra-child, 2: its parent theme folder, 3: file path inside the parent.
-#: src/Deploy/DeploymentService.php:6715
+#: src/Deploy/DeploymentService.php:6716
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is the active theme), because its parent theme %2$s has a file %3$s that kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: 1: theme folder, for example themes/astra, 2: file path inside it.
-#: src/Deploy/DeploymentService.php:6718
+#: src/Deploy/DeploymentService.php:6719
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is the active theme), because its file %2$s kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: 1: plugin folder, for example plugins/akismet, 2: file path inside it.
-#: src/Deploy/DeploymentService.php:6721
+#: src/Deploy/DeploymentService.php:6722
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is switched on), because its file %2$s kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: %d: number of Elementor pages or templates.
-#: src/Deploy/DeploymentService.php:6755
+#: src/Deploy/DeploymentService.php:6756
 #, php-format
 msgid "%d Elementor page or template has widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The item is marked in the list below."
 msgid_plural "%d Elementor pages or templates have widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The items are marked in the list below."
@@ -4808,7 +4808,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of settings.
-#: src/Deploy/DeploymentService.php:6764
+#: src/Deploy/DeploymentService.php:6765
 #, php-format
 msgid "%s setting was left as it is on both sites, because a plugin changed it by itself."
 msgid_plural "%s settings were left as they are on both sites, because plugins changed them by themselves."
@@ -4816,84 +4816,84 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: database table name, 2: plugin folder, for example plugins/wordfence, 3: comma separated setting names.
-#: src/Deploy/DeploymentService.php:6773
+#: src/Deploy/DeploymentService.php:6774
 #, php-format
 msgid "Settings in the table %1$s of %2$s that look like keys, passwords, tokens or licences are not copied, for example %3$s. Enter them on the other site if the plugin needs them."
 msgstr ""
 
 #. translators: 1: database table name, 2: plugin folder, for example plugins/akismet.
-#: src/Deploy/DeploymentService.php:6783
+#: src/Deploy/DeploymentService.php:6784
 #, php-format
 msgid "The table %1$s of %2$s is not copied, because it has no primary or unique key StageBridge can copy it by safely. The plugin may create it again when it is switched on."
 msgstr ""
 
 #. translators: %d: number of files.
-#: src/Deploy/DeploymentService.php:6797
+#: src/Deploy/DeploymentService.php:6798
 #, php-format
 msgid "%d file was left out by the safety exclusions, for example caches, backups and executable uploads."
 msgid_plural "%d files were left out by the safety exclusions, for example caches, backups and executable uploads."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Deploy/DeploymentService.php:6812
+#: src/Deploy/DeploymentService.php:6813
 msgid "portable"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6814
+#: src/Deploy/DeploymentService.php:6815
 msgid "structurally understood"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6816
+#: src/Deploy/DeploymentService.php:6817
 msgid "semantically supported"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6818
+#: src/Deploy/DeploymentService.php:6819
 msgid "transactionally certified"
 msgstr ""
 
 #. translators: 1: plugin name, 2: compatibility tier, such as structurally understood.
-#: src/Deploy/DeploymentService.php:6831
+#: src/Deploy/DeploymentService.php:6832
 #, php-format
 msgid "Compatibility tier of %1$s data: %2$s."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6833
+#: src/Deploy/DeploymentService.php:6834
 msgid "StageBridge understands its fields and structure and translates the IDs inside it, but does not check how the plugin behaves with it. Check the changed pages after the deployment."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7207
+#: src/Deploy/DeploymentService.php:7208
 msgid "Failed: it was written but did not read back the same, for example because a plugin changed it while it was saved. Copy it again: the copy already there is finished then, never made twice. If it fails again, open it there and check it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7209
+#: src/Deploy/DeploymentService.php:7210
 msgid "Failed: it was still there after it was removed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7211
+#: src/Deploy/DeploymentService.php:7212
 msgid "Failed: StageBridge could not keep a copy of the current version first, so it was left as it is."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7213
+#: src/Deploy/DeploymentService.php:7214
 msgid "Failed: it could not be saved."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7215
+#: src/Deploy/DeploymentService.php:7216
 msgid "Failed: it could not be removed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7217
+#: src/Deploy/DeploymentService.php:7218
 msgid "Failed: something unexpected stopped it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7617
+#: src/Deploy/DeploymentService.php:7618
 msgid "(no title)"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7760
+#: src/Deploy/DeploymentService.php:7761
 msgid "Yes"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7760
+#: src/Deploy/DeploymentService.php:7761
 msgid "No"
 msgstr ""
 
@@ -7241,7 +7241,7 @@ msgstr ""
 msgid "StageBridge could not write the link between live and staging."
 msgstr ""
 
-#: src/Staging/PairSites.php:175
+#: src/Staging/PairSites.php:176
 msgid "StageBridge could not check whether this site was restored from a backup, so it planned nothing. Try again in a moment."
 msgstr ""
 

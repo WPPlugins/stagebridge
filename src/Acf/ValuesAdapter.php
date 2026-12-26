@@ -40,6 +40,7 @@ use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\ManagedPosts;
 use StageBridge\WordPress\Portable;
 use StageBridge\WordPress\PostCaches;
+use StageBridge\WordPress\StagingValues;
 use StageBridge\WordPress\Unresolved;
 
 defined( 'ABSPATH' ) || exit;
@@ -412,9 +413,9 @@ final class ValuesAdapter implements KeyedByRowId, SelectedFields, OverlayAdapte
 	 * @return array<string, array<string, array{value: mixed, key: string, field: array{key: string, type: string, name: string, parent: string}|null}>> Entries by meta key, by field.
 	 */
 	private function stored( int $id ): array {
-		$meta  = get_post_meta( $id );
+		$meta  = StagingValues::raw( $id );
 		$pairs = array();
-		foreach ( is_array( $meta ) ? $meta : array() as $name => $values ) {
+		foreach ( $meta as $name => $values ) {
 			$name = (string) $name;
 			$key  = $meta[ '_' . $name ][0] ?? null;
 			// A key that names itself ("_x" with "__x") is found under its own name.
@@ -422,7 +423,7 @@ final class ValuesAdapter implements KeyedByRowId, SelectedFields, OverlayAdapte
 				continue;
 			}
 			$pairs[ $name ] = array(
-				'value' => maybe_unserialize( $values[0] ),
+				'value' => StagingValues::read( $values[0] ),
 				'key'   => $key,
 				'field' => $this->definitions->get( $key ),
 			);

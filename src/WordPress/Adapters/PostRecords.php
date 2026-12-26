@@ -20,6 +20,7 @@ use StageBridge\WordPress\PendingReferences;
 use StageBridge\WordPress\Portable;
 use StageBridge\WordPress\PostCaches;
 use StageBridge\WordPress\RewritesPending;
+use StageBridge\WordPress\StagingValues;
 use StageBridge\WordPress\Unresolved;
 
 defined( 'ABSPATH' ) || exit;
@@ -963,13 +964,14 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			if ( ! isset( $read['rows'][ $id ][ $meta_key ] ) ) {
 				return $single ? array( get_metadata_default( 'post', $id, $meta_key, true ) ) : get_metadata_default( 'post', $id, $meta_key, false );
 			}
-			return array_map( 'maybe_unserialize', $read['rows'][ $id ][ $meta_key ] );
+			return array_map( array( StagingValues::class, 'read' ), $read['rows'][ $id ][ $meta_key ] );
 		};
-		add_filter( 'get_post_metadata', $answer, PHP_INT_MAX, 4 );
+		// Before StagingValues::meta(), which would read the rows from the database.
+		add_filter( 'get_post_metadata', $answer, PHP_INT_MAX - 1, 4 );
 		try {
 			return $this->payload( $post );
 		} finally {
-			remove_filter( 'get_post_metadata', $answer, PHP_INT_MAX );
+			remove_filter( 'get_post_metadata', $answer, PHP_INT_MAX - 1 );
 		}
 	}
 

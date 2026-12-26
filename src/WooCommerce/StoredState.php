@@ -9,6 +9,7 @@ namespace StageBridge\WooCommerce;
 
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\WordPress\PersonChanges;
+use StageBridge\WordPress\StagingValues;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -190,7 +191,7 @@ final class StoredState {
 	 */
 	private static function choices( int $id ): array {
 		$choices = array();
-		foreach ( (array) get_post_meta( $id ) as $key => $values ) {
+		foreach ( StagingValues::raw( $id ) as $key => $values ) {
 			if ( 0 === strpos( (string) $key, 'attribute_' ) ) {
 				$value                                  = array_map( 'strval', (array) $values );
 				$choices[ substr( (string) $key, 10 ) ] = 1 === count( $value ) ? $value[0] : $value;

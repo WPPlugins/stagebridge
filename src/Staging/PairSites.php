@@ -32,6 +32,7 @@ use StageBridge\Storage\ProtectedStorage;
 use StageBridge\Storage\StorageKey;
 use StageBridge\WordPress\AdapterRuntimeClient;
 use StageBridge\WordPress\ResourceAdapters;
+use StageBridge\WordPress\StagingValues;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -174,7 +175,7 @@ final class PairSites {
 			if ( '' !== $db->last_error ) {
 				throw new \StageBridge\Deploy\Refusal( __( 'StageBridge could not check whether this site was restored from a backup, so it planned nothing. Try again in a moment.', 'stagebridge' ), \StageBridge\Deploy\Refusal::RETRY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 			}
-			$marker           = null === $value ? null : maybe_unserialize( (string) $value );
+			$marker           = null === $value ? null : StagingValues::plain( (string) $value );
 			$markers[ $site ] = is_array( $marker ) && isset( $marker['id'] ) ? $marker : null;
 		}
 		return array(
@@ -451,7 +452,7 @@ final class PairSites {
 		if ( null === $this->ownership ) {
 			$db     = $this->staging_db;
 			$stored = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $this->target->prefix() . 'options', PluginOwnership::LEDGER_OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
-			$ledger = is_string( $stored ) ? maybe_unserialize( $stored ) : array();
+			$ledger = is_string( $stored ) ? StagingValues::plain( $stored ) : array();
 			if ( is_object( $ledger ) ) {
 				$ledger = array();
 			}

@@ -11,6 +11,7 @@ use StageBridge\Files\FileAdapter;
 use StageBridge\Files\GeneratedFiles;
 use StageBridge\Recovery\Packed\DatabaseUnavailable;
 use StageBridge\WordPress\References;
+use StageBridge\WordPress\StagingValues;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -106,7 +107,7 @@ final class ProductUses {
 				if ( '_wp_attached_file' === $row['name'] ) {
 					$files[ (int) $row['id'] ] = (string) $row['value'];
 				} else {
-					$metadata                  = maybe_unserialize( $row['value'] );
+					$metadata                  = StagingValues::read( $row['value'] );
 					$sizes[ (int) $row['id'] ] = is_array( $metadata ) ? $metadata : array();
 				}
 			}

@@ -53,7 +53,7 @@ final class EventPosts {
 	 */
 	public static function events_manager_active_in( \wpdb $db, string $table ): bool {
 		$value = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $table, 'active_plugins' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- One indexed read of the plugin list, only while planning.
-		$list  = null === $value ? array() : maybe_unserialize( (string) $value );
+		$list  = null === $value ? array() : StagingValues::plain( (string) $value );
 		return is_array( $list ) && in_array( self::EVENTS_MANAGER, $list, true );
 	}
 

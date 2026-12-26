@@ -12,6 +12,7 @@ use StageBridge\WordPress\Adapters\PluginPostRecords;
 use StageBridge\WordPress\CodeSecrets;
 use StageBridge\WordPress\ContentPolicy;
 use StageBridge\WordPress\Portable;
+use StageBridge\WordPress\StagingValues;
 use StageBridge\WordPress\Unresolved;
 
 defined( 'ABSPATH' ) || exit;
@@ -224,7 +225,7 @@ final class SnippetAdapter extends PluginPostRecords {
 	 */
 	private static function setting_keys( int $id ): array {
 		$keys = array();
-		foreach ( array_keys( (array) get_post_meta( $id ) ) as $key ) {
+		foreach ( array_keys( StagingValues::raw( $id ) ) as $key ) {
 			if ( self::RULES !== $key && self::carries_meta( (string) $key ) ) {
 				$keys[] = (string) $key;
 			}

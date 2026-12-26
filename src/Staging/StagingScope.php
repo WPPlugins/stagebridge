@@ -7,6 +7,8 @@
 
 namespace StageBridge\Staging;
 
+use StageBridge\WordPress\StagingValues;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -17,7 +19,8 @@ defined( 'ABSPATH' ) || exit;
  * staging prefix, the object cache is a private in memory cache (live's
  * cache, persistent or not, is neither read, written nor flushed), upload
  * folders and URLs point into the staging site, and WP_HOME or WP_SITEURL
- * constants of live no longer override the staging URLs.
+ * constants of live no longer override the staging URLs. No plugin's class
+ * is built from what staging stored (WordPress\StagingValues).
  *
  * Constants such as ABSPATH and WP_CONTENT_DIR still name live, so only
  * code that reads the database and the upload folders, like the resource
@@ -217,6 +220,7 @@ final class StagingScope {
 			remove_filter( 'option_siteurl', '_config_wp_siteurl', (int) $this->saved['siteurl_filter'] );
 		}
 		add_filter( 'upload_dir', array( $this, 'upload_dir' ), PHP_INT_MAX );
+		StagingValues::begin();
 		self::switched( true );
 	}
 
@@ -297,6 +301,7 @@ final class StagingScope {
 			}
 		}
 		$this->saved = array();
+		StagingValues::end();
 		self::switched( false );
 	}
 }

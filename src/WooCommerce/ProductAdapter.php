@@ -18,6 +18,7 @@ use StageBridge\Kernel\Uuid;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\OlderForm;
 use StageBridge\WordPress\PersonChanges;
+use StageBridge\WordPress\StagingValues;
 use StageBridge\WordPress\Unresolved;
 
 defined( 'ABSPATH' ) || exit;
@@ -626,7 +627,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		global $wpdb;
 		$cache_key = Catalog::site_key() . ':' . $id . ':' . (int) $this->create_identities . ':' . (int) OlderForm::is_on();
 		$global    = $parent > 0 || '' !== get_post_meta( $id, '_product_attributes', true ) || '' !== get_post_meta( $id, '_default_attributes', true );
-		$stamp     = hash( 'sha256', (string) wp_json_encode( array( $post, get_post_meta( $id ), $parent > 0 ? get_post_meta( $parent ) : null, $parent > 0 ? get_the_terms( $parent, 'product_type' ) : null, $global ? AttributeTaxonomies::all() : null, get_the_terms( $id, 'product_type' ), get_the_terms( $id, 'product_cat' ), get_the_terms( $id, 'product_tag' ), get_the_terms( $id, 'product_shipping_class' ), wp_cache_get_last_changed( 'terms' ), wp_cache_get_last_changed( 'posts' ) ) ) );
+		$stamp     = hash( 'sha256', (string) wp_json_encode( array( $post, StagingValues::raw( $id ), $parent > 0 ? StagingValues::raw( $parent ) : null, $parent > 0 ? get_the_terms( $parent, 'product_type' ) : null, $global ? AttributeTaxonomies::all() : null, get_the_terms( $id, 'product_type' ), get_the_terms( $id, 'product_cat' ), get_the_terms( $id, 'product_tag' ), get_the_terms( $id, 'product_shipping_class' ), wp_cache_get_last_changed( 'terms' ), wp_cache_get_last_changed( 'posts' ) ) ) );
 		if ( isset( $this->exports[ $cache_key ] ) && $this->exports[ $cache_key ]['stamp'] === $stamp ) {
 			return $this->exports[ $cache_key ]['read'];
 		}

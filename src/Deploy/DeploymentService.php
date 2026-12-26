@@ -1905,8 +1905,9 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates {
 				continue;
 			}
 			if ( ! empty( $item->plan['secret'] ) && ! empty( $item->plan['deferred'] ) ) {
-				// A setting that looks secret starts unticked. One ticked in the replaced check stays ticked.
-				if ( null !== $old && empty( $old->plan['deferred'] ) && '' === $old->conflict_type && self::same_sides( $old, $item ) ) {
+				// A setting that looks secret starts unticked. One a person ticked in the replaced check stays ticked.
+				// A row without the mark, or held with its plugin, was never asked about, so it is not carried.
+				if ( null !== $old && ! empty( $old->plan['secret'] ) && empty( $old->plan['deferred'] ) && '' === $old->conflict_type && ItemStatus::PENDING === $old->status && self::same_sides( $old, $item ) ) {
 					$ticked[] = $item->uuid;
 				}
 				continue;

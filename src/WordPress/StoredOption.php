@@ -179,6 +179,10 @@ final class StoredOption {
 				unset( $wp_filter[ $hook ] );
 			}
 		}
+		if ( $read ) {
+			// Not a plugin's filter: live builds no object out of what staging stored.
+			StagingValues::guard_options();
+		}
 		try {
 			return $callback();
 		} finally {
