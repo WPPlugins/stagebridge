@@ -4,7 +4,7 @@ Tags: staging, clone, backup, rollback, deployment
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.3.3
+Stable tag: 2.3.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -189,6 +189,7 @@ Sites with Polylang work. Posts, pages, categories, tags, menus and the front pa
 * Polylang Pro's synchronized posts feature is not paused while StageBridge writes.
 * Undo of a pull or push that removed the first category of a translation group, or that brought back translated posts from the trash, can leave those translations unlinked. Nothing is lost, and the next pull links them again or you relink them in Polylang.
 * Undo puts a post back in the trash with its original trash date. WordPress empties posts from the trash once they have been there for its set period, so a post that was already in the trash for a long time can be emptied soon after, as it would have been without the pull.
+* When a picture was deleted and uploaded again under the same name, a pull or push can leave the old one in the trash, because Undo needs it. If you then delete the new picture, its file stays reachable at its address until the old one leaves the trash. That is when the undo period is over and WordPress has emptied its trash, about a month with the normal settings. To remove the file at once, open wp-admin/upload.php?mode=list&attachment-filter=trash on that site and delete the old picture permanently.
 * A pull or Undo keeps a category or tag that a post, child category or menu item on live still uses. It then ends as partly done, with that category or tag shown as a failed item. The message does not say that it was kept because it is still in use.
 * Data of Elementor Pro and other page builders is left untouched and listed in the review.
 * StageBridge's own screens make one staging site. An add-on can make more, and a live site can have at most 5 of them on the same server. Each one is paired with live on its own: staging sites never sync with each other, and only one pull, push or Undo runs on live at a time, whichever staging site it belongs to.
@@ -230,6 +231,12 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 8. StageBridge follows your system's dark or light mode.
 
 == Changelog ==
+
+= 2.3.4 =
+* Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
+* Fix: a picture that was deleted and uploaded again under the same name keeps its file when the old one is deleted, by you or by WordPress emptying the trash. Before, the new picture could lose its file after a pull or push. This also protects pictures from earlier pulls and pushes.
+* Fix: such a file also stays when WordPress empties the trash while StageBridge is switched off or deleted.
+* A picture that already lost its file is not repaired by this update. The other site, live or staging, usually still has the file.
 
 = 2.3.3 =
 * Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
@@ -375,7 +382,7 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 
 = 2.0.0 =
 * StageBridge 2.0 is a new engine, a complete rewrite of StageBridge for staging on your own server. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
-* Same host staging in a subfolder or on a subdomain, with a separate database or a table prefix, a preflight and a staging safety profile. Plugins that connect to outside services, such as payment gateways, email services and Site Kit by Google, are disconnected on staging.
+* Same host staging in a subfolder or on a subdomain. Plugins that connect to outside services, such as payment gateways and email services, are disconnected on staging.
 * Pull and push one direction at a time, with a review of every addition, change, deletion and conflict before anything is written. Only changes a person made count. Changes a plugin makes by itself are never copied.
 * Deletions are confirmed. Removals from live start unticked and are made only when you tick them. Items deleted on live can be brought back from staging. A post that is only in the trash keeps its identity. A pull never leaves live without a working theme.
 * Plugins and themes move with their activation, settings and tables. Settings that look like keys, passwords, tokens or licences are listed unticked, and tables holding live data such as orders and form entries are never overwritten on live.
@@ -383,11 +390,14 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Full backups of the whole site, with restore and download.
 * Live prepares the pull check in the background with WP-Cron, so Home is ready when opened. This can be switched off in Settings.
 * Supports Elementor (page designs, templates and the global kit, with its CSS rebuilt after a pull or push), Polylang (languages and translation links on posts, pages, categories and tags), WooCommerce (products and attributes), Yoast SEO and Rank Math (post SEO fields) and Astra (layouts).
-* Menu locations are carried for each theme, so a pull that switches the theme brings the new theme's menu locations and the old theme keeps its own. Parts of a theme's settings that hold this site's own numbers (menu locations, logo, Additional CSS, header image) stay as each site has them.
+* Menu locations are carried for each theme.
 * Built for shared hosting: every job runs in short steps, resumes after an interruption and works without SSH.
 * Reconnect staging finds staging again after your site moves to another server.
 
 == Upgrade Notice ==
+
+= 2.3.4 =
+Data safety fix for pictures uploaded again under the same name, update soon. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 
 = 2.3.3 =
 Data safety fixes for full restores, pictures and custom fields. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.

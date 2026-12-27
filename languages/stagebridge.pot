@@ -8,8 +8,8 @@ msgstr ""
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "MIME-Version: 1.0\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
-"POT-Creation-Date: 2026-12-26T12:04:34+00:00\n"
-"Project-Id-Version: StageBridge 2.3.3\n"
+"POT-Creation-Date: 2026-12-26T20:08:11+00:00\n"
+"Project-Id-Version: StageBridge 2.3.4\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/stagebridge\n"
 "X-Domain: stagebridge\n"
 "X-Generator: WP-CLI 3.0.1\n"
@@ -5155,7 +5155,7 @@ msgstr ""
 
 #: src/Files/GeneratedFiles.php:77
 #: src/Files/GeneratedFiles.php:128
-#: src/Files/LibraryFiles.php:229
+#: src/Files/LibraryFiles.php:334
 msgid "Could not check the source Media Library."
 msgstr ""
 
@@ -5579,7 +5579,7 @@ msgid "A packed job must be saved under its current request guard."
 msgstr ""
 
 #. translators: 1: module ID, 2: error code.
-#: src/Plugin.php:662
+#: src/Plugin.php:670
 #, php-format
 msgid "StageBridge module \"%1$s\" was not registered (%2$s)."
 msgstr ""

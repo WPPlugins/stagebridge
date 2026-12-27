@@ -39,7 +39,7 @@ final class Plugin {
 	/**
 	 * Plugin version. Keep in sync with the stagebridge.php header.
 	 */
-	public const VERSION = '2.3.3';
+	public const VERSION = '2.3.4';
 
 	/**
 	 * Daily recovery retention event.
@@ -109,6 +109,8 @@ final class Plugin {
 			\StageBridge\WordPress\PostCaches::watch();
 			// Posts StageBridge trashed: kept through WordPress's daily clean up while Undo can bring them back.
 			\StageBridge\WordPress\RemovedPosts::watch();
+			// A file two pictures name stays while one of them is there.
+			\StageBridge\Files\SharedFiles::watch();
 			add_action( 'plugins_loaded', array( self::$instance, 'boot' ) );
 		}
 
@@ -132,16 +134,20 @@ final class Plugin {
 		// Activating a newer copy over an older schema is an upgrade; a reactivation is not.
 		$installer->install( $installer->upgrading() );
 		self::stop_background_jobs();
+		\StageBridge\WordPress\HeldTrash::give_back();
 	}
 
 	/**
 	 * Deactivation hook: stop the daily clean up, the background check and every job running in the background.
-	 * Tables, options and storage stay until uninstall.
+	 * Tables, options and storage stay until uninstall. Pictures StageBridge trashed whose file another one uses stay
+	 * out of WordPress's clean up while StageBridge is off.
 	 */
 	public static function deactivate(): void {
 		wp_clear_scheduled_hook( self::CLEANUP_HOOK );
 		BackgroundCheck::unschedule();
 		self::stop_background_jobs();
+		// Last: it reads the media library when StageBridge trashed a picture, and may be cut off at any point.
+		\StageBridge\WordPress\HeldTrash::hold();
 	}
 
 	/**
@@ -559,6 +565,8 @@ final class Plugin {
 		add_action(
 			self::CLEANUP_HOOK,
 			static function () use ( $recovery ): void {
+				// Left by a switch off that was cut off, or when StageBridge came back without its activation.
+				\StageBridge\WordPress\HeldTrash::give_back();
 				$space = \StageBridge\Database\TableSpace::for_current_site();
 				$more  = $space->prune()['more'];
 				if ( $more ) {

@@ -33,16 +33,34 @@ final class LibraryFiles {
 	private const RECORDS = 200;
 
 	/**
-	 * Every attachment that names each uploads path, without those StageBridge itself put in the trash.
+	 * Where WordPress puts the name of a single file in an attachment's metadata: the attached file, the upload before it
+	 * was made smaller or turned into another format, the video made from a moving picture. The thumbnail of old versions,
+	 * "thumb", is not here: WordPress's edit page stores any text there for the author of an upload.
+	 */
+	private const FILES = array( 'file', 'original_image', 'source_image', 'animated_video', 'animated_video_poster' );
+
+	/**
+	 * Lists of files there: WordPress's sizes, EWWW's own sizes, and the copies in other formats of Modern Image Formats,
+	 * which stand beside the sizes as well as in each of them.
+	 */
+	private const LISTS = array( 'sizes', 'custom_sizes', 'sources' );
+
+	/**
+	 * Every attachment that names each uploads path, normally without those StageBridge itself put in the trash.
 	 *
 	 * @param \wpdb    $db      Database of the side the paths are on.
 	 * @param string[] $paths   Portable paths under uploads/.
 	 * @param string   $base    Uploads folder of that side, for attachments that hold a full path.
 	 * @param bool     $trashed Whether an attachment a person put in the trash counts.
+	 * @param bool     $removed Whether one StageBridge put in the trash counts as well.
+	 * @param float    $until   Time to give up at, 0 for never.
+	 * @param bool     $strict  Whether a name counts only where WordPress and picture plugins put one. Before a file a
+	 *                          pull or push removes, every text counts, so that no plugin's file goes unseen. When a
+	 *                          person deletes a file, a tag somebody wrote into a song must not keep it.
 	 * @return array<string, list<int>> Attachment IDs per portable path that belongs to one.
-	 * @throws \RuntimeException When the media library cannot be read.
+	 * @throws \RuntimeException When the media library cannot be read, or not in time.
 	 */
-	public static function owners( \wpdb $db, array $paths, string $base, bool $trashed = true ): array {
+	public static function owners( \wpdb $db, array $paths, string $base, bool $trashed = true, bool $removed = false, float $until = 0.0, bool $strict = false ): array {
 		$base    = rtrim( $base, '/' ) . '/';
 		$wanted  = array();
 		$folders = array();
@@ -69,7 +87,7 @@ final class LibraryFiles {
 		$group = array();
 		$after = 0;
 		do {
-			$rows = self::names( $db, $after, array() === $top ? array_map( 'strval', array_keys( $folders ) ) : array(), $base, $trashed );
+			$rows = self::names( $db, $after, array() === $top ? array_map( 'strval', array_keys( $folders ) ) : array(), $base, $trashed, $removed );
 			foreach ( $rows as $row ) {
 				$after = (int) $row['meta_id'];
 				$file  = (string) $row['file'];
@@ -82,17 +100,76 @@ final class LibraryFiles {
 				}
 				$id = (int) $row['id'];
 				if ( count( $group ) >= self::RECORDS || ( isset( $group[ $id ] ) && $file !== $group[ $id ] ) ) {
-					self::look( $db, $group, $wanted, $found );
+					self::look( $db, $group, $wanted, $found, $strict );
 					$group = array();
+					self::in_time( $until );
 				}
 				$group[ $id ] = $file;
 			}
 			$full = count( $rows ) >= self::NAMES;
+			self::in_time( $until );
 		} while ( $full );
 		if ( array() !== $group ) {
-			self::look( $db, $group, $wanted, $found );
+			self::look( $db, $group, $wanted, $found, $strict );
 		}
 		return array_map( 'array_keys', $found );
+	}
+
+	/**
+	 * Stop when the time is over.
+	 *
+	 * @param float $until Time to give up at, 0 for never.
+	 * @throws \RuntimeException When it is over.
+	 */
+	private static function in_time( float $until ): void {
+		if ( $until > 0 && microtime( true ) > $until ) {
+			throw new \RuntimeException( 'Out of time.' );
+		}
+	}
+
+	/**
+	 * The files one attachment names, as portable paths.
+	 *
+	 * @param int    $id   Attachment ID.
+	 * @param string $base Uploads folder.
+	 * @return list<string>
+	 */
+	public static function named_by( int $id, string $base ): array {
+		$file = self::portable( (string) get_attached_file( $id, true ), $base );
+		if ( '' === $file ) {
+			return array();
+		}
+		$names = array( $file );
+		foreach ( array( '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) as $key ) {
+			$value = get_post_meta( $id, $key, true );
+			if ( is_array( $value ) ) {
+				$names = array_merge( $names, self::files_in( dirname( $file ), $value, '_wp_attachment_backup_sizes' === $key ) );
+				if ( isset( $value['thumb'] ) && is_string( $value['thumb'] ) ) {
+					// WordPress deletes this one too, whoever wrote it.
+					$names = array_merge( $names, self::names_in( dirname( $file ), array( $value['thumb'] ) ) );
+				}
+			}
+		}
+		return array_values( array_unique( $names ) );
+	}
+
+	/**
+	 * A path in the uploads folder as uploads/..., empty for one elsewhere.
+	 *
+	 * @param string $file Full path.
+	 * @param string $base Uploads folder.
+	 */
+	public static function portable( string $file, string $base ): string {
+		// Without month folders WordPress asks for uploads/./picture.jpg when it deletes what an edited picture was before.
+		$file = str_replace( '/./', '/', wp_normalize_path( $file ) );
+		// A plugin can name the real path where the folder is reached through a symlink, as EWWW does.
+		foreach ( array( $base, (string) realpath( $base ) ) as $root ) {
+			$root = str_replace( '/./', '/', rtrim( wp_normalize_path( $root ), '/' ) . '/' );
+			if ( '/' !== $root && 0 === strpos( $file, $root ) ) {
+				return 'uploads/' . substr( $file, strlen( $root ) );
+			}
+		}
+		return '';
 	}
 
 	/**
@@ -103,10 +180,11 @@ final class LibraryFiles {
 	 * @param string[] $folders Folders to look in, empty for the whole library.
 	 * @param string   $base    Uploads folder with a slash at its end.
 	 * @param bool     $trashed Whether an attachment a person put in the trash counts.
+	 * @param bool     $removed Whether one StageBridge put in the trash counts as well.
 	 * @return list<array<string, string|null>> Meta ID, ID, file and whether the picture editor changed it.
 	 * @throws \RuntimeException When the media library cannot be read.
 	 */
-	private static function names( \wpdb $db, int $after, array $folders, string $base, bool $trashed ): array {
+	private static function names( \wpdb $db, int $after, array $folders, string $base, bool $trashed, bool $removed ): array {
 		$args  = array( $db->postmeta, $db->posts, $db->postmeta, $db->postmeta, RemovedPosts::META, $after );
 		$where = '';
 		if ( array() !== $folders && count( $folders ) <= 50 ) {
@@ -115,10 +193,11 @@ final class LibraryFiles {
 				$args[] = $db->esc_like( rtrim( $folder, '/' ) . '/' ) . '%';
 			}
 		}
+		$args[] = $removed ? 1 : 0;
 		$args[] = $trashed ? 1 : 0;
 		$args[] = self::NAMES;
 		// STRAIGHT_JOIN: in the order of the meta IDs from an index. Else the database sorts the whole library for each page.
-		$sql = "SELECT STRAIGHT_JOIN a.meta_id, p.ID AS id, a.meta_value AS file, b.meta_id AS edited FROM %i a INNER JOIN %i p ON p.ID = a.post_id AND p.post_type = 'attachment' LEFT JOIN %i b ON b.post_id = p.ID AND b.meta_key = '_wp_attachment_backup_sizes' LEFT JOIN %i r ON r.post_id = p.ID AND r.meta_key = %s WHERE a.meta_key = '_wp_attached_file' AND a.meta_id > %d" . $where . " AND ( p.post_status <> 'trash' OR ( r.meta_id IS NULL AND 1 = %d ) ) ORDER BY a.meta_id LIMIT %d";
+		$sql = "SELECT STRAIGHT_JOIN a.meta_id, p.ID AS id, a.meta_value AS file, b.meta_id AS edited FROM %i a INNER JOIN %i p ON p.ID = a.post_id AND p.post_type = 'attachment' LEFT JOIN %i b ON b.post_id = p.ID AND b.meta_key = '_wp_attachment_backup_sizes' LEFT JOIN %i r ON r.post_id = p.ID AND r.meta_key = %s WHERE a.meta_key = '_wp_attached_file' AND a.meta_id > %d" . $where . " AND ( p.post_status <> 'trash' OR ( ( r.meta_id IS NULL OR 1 = %d ) AND 1 = %d ) ) ORDER BY a.meta_id LIMIT %d";
 		return self::read( $db, $sql, $args );
 	}
 
@@ -157,20 +236,22 @@ final class LibraryFiles {
 	 * @param non-empty-array<int, string>    $group  Attached file by attachment ID.
 	 * @param array<string, bool>             $wanted Portable paths asked about.
 	 * @param array<string, array<int, bool>> $found  Attachment IDs per portable path, added to.
+	 * @param bool                            $strict Whether a name counts only where one belongs.
 	 * @throws \RuntimeException When the media library cannot be read.
 	 */
-	private static function look( \wpdb $db, array $group, array $wanted, array &$found ): void {
+	private static function look( \wpdb $db, array $group, array $wanted, array &$found, bool $strict ): void {
 		$names = array();
 		foreach ( $group as $id => $file ) {
 			$names[ $id ] = array( $file );
 		}
-		$sql  = "SELECT post_id AS id, meta_value AS value FROM %i WHERE meta_key IN ( '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) AND post_id IN ( " . implode( ', ', array_fill( 0, count( $group ), '%d' ) ) . ' )';
+		$sql  = "SELECT meta_key AS kind, post_id AS id, meta_value AS value FROM %i WHERE meta_key IN ( '_wp_attachment_metadata', '_wp_attachment_backup_sizes' ) AND post_id IN ( " . implode( ', ', array_fill( 0, count( $group ), '%d' ) ) . ' )';
 		$rows = self::read( $db, $sql, array_merge( array( $db->postmeta ), array_keys( $group ) ) );
 		foreach ( $rows as $row ) {
 			$id    = (int) $row['id'];
 			$value = is_serialized( $row['value'] ) ? unserialize( (string) $row['value'], array( 'allowed_classes' => false ) ) : array(); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize -- WordPress attachment metadata; objects are disabled.
 			if ( is_array( $value ) ) {
-				$names[ $id ] = array_merge( $names[ $id ], self::names_in( dirname( $group[ $id ] ), $value ) );
+				$folder       = dirname( $group[ $id ] );
+				$names[ $id ] = array_merge( $names[ $id ], $strict ? self::files_in( $folder, $value, '_wp_attachment_backup_sizes' === $row['kind'] ) : self::names_in( $folder, $value ) );
 			}
 		}
 		foreach ( $names as $id => $files ) {
@@ -183,10 +264,34 @@ final class LibraryFiles {
 	}
 
 	/**
+	 * The files an attachment's metadata names where WordPress and picture plugins put a name: a few single ones, and
+	 * those under "file" in the lists. The other texts can come from anybody who may upload: the title of a picture, the
+	 * tags of a song, the kind of file a browser sends with a size it made.
+	 *
+	 * @param string       $folder Folder of the attached file.
+	 * @param array<mixed> $value  Metadata, or the sizes the picture editor keeps for "Restore original image".
+	 * @param bool         $backup Whether it is the latter.
+	 * @return list<string>
+	 */
+	private static function files_in( string $folder, array $value, bool $backup ): array {
+		$names = $backup ? array() : array_values( array_intersect_key( $value, array_flip( self::FILES ) ) );
+		$lists = $backup ? $value : array_intersect_key( $value, array_flip( self::LISTS ) );
+		array_walk_recursive(
+			$lists,
+			static function ( $text, $key ) use ( &$names ): void {
+				if ( 'file' === $key ) {
+					$names[] = $text;
+				}
+			}
+		);
+		return self::names_in( $folder, $names );
+	}
+
+	/**
 	 * Every text in an attachment's metadata, as a file beside its attached file. Most are no names: they match nothing.
 	 *
 	 * @param string       $folder Folder of the attached file.
-	 * @param array<mixed> $value  Metadata.
+	 * @param array<mixed> $value  Metadata, or names from it.
 	 * @return list<string>
 	 */
 	private static function names_in( string $folder, array $value ): array {

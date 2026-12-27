@@ -11,7 +11,8 @@
  * folder too (StorageOwner). Nothing else is touched: posts,
  * media, other plugins' data, StageBridge 1.x options, tables and backups,
  * staging sites with their databases and files, and StageBridge's markers in
- * post meta all stay.
+ * post meta all stay. One of those markers keeps a picture StageBridge moved to
+ * the trash out of WordPress's clean up while its file is used (HeldTrash).
  *
  * On multisite only the current site is cleaned: there is no network wide
  * clean up, other sites keep their StageBridge data, and user meta (shared by
@@ -27,6 +28,9 @@ if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
 require_once __DIR__ . '/src/Autoloader.php';
 
 ( new StageBridge\Autoloader( 'StageBridge\\', __DIR__ . '/src' ) )->register();
+
+// WordPress would delete a file still in use together with a picture StageBridge moved to the trash. Usually done when it was switched off.
+StageBridge\WordPress\HeldTrash::hold();
 
 // Storage first: whose it is can only be told while the options are there. A symlinked folder is refused and left as
 // it is, and so is one that another site may use, for example the site this one was copied from.
