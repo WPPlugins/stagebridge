@@ -119,7 +119,9 @@ final class HmacPairLink implements PairLink {
 	 * @return array{pair_uuid: string, secret: string}|null
 	 */
 	public static function option_credentials(): ?array {
-		$value = get_option( PairLinkSecret::OPTION );
+		global $wpdb;
+		// Live writes the row directly, also when Reconnect makes a new secret. An object cache of staging can still hold the old one.
+		$value = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, PairLinkSecret::OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read past the object cache on purpose.
 		$value = is_string( $value ) ? json_decode( $value, true ) : null;
 		if ( ! is_array( $value ) || ! is_string( $value['pair_uuid'] ?? null ) || ! is_string( $value['secret'] ?? null ) ) {
 			return null;
@@ -256,9 +258,9 @@ final class HmacPairLink implements PairLink {
 	}
 
 	/**
-	 * One refusal for every reason, so a caller learns nothing about which check failed.
+	 * One refusal for every reason, so a caller learns nothing about which check failed. Staging shows it to the person who updates a plugin there.
 	 */
 	private static function refused(): Refusal {
-		return new Refusal( __( 'This request is not signed by a linked staging site.', 'stagebridge' ), 403 );
+		return new Refusal( __( 'Live does not recognise this staging site. Open the StageBridge settings on live and press Reconnect staging, then try again.', 'stagebridge' ), 403 );
 	}
 }

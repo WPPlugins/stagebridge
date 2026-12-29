@@ -39,7 +39,7 @@ final class Plugin {
 	/**
 	 * Plugin version. Keep in sync with the stagebridge.php header.
 	 */
-	public const VERSION = '2.4.0';
+	public const VERSION = '2.4.1';
 
 	/**
 	 * Daily recovery retention event.

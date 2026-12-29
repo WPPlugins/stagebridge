@@ -930,6 +930,7 @@ body.stagebridge-scheme-dark,
 
 /* A job that failed on this page is no longer offered here. */
 .stagebridge [data-stagebridge-open-job][hidden],
+.stagebridge [data-stagebridge-reconnect-save][hidden],
 .stagebridge [data-stagebridge-resume][hidden] {
 	display: none;
 }

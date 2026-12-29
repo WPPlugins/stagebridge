@@ -160,7 +160,11 @@ final class SettingsScreen {
 		}
 		// Back from a successful Reconnect.
 		if ( isset( $_GET['reconnected'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks a message to show.
-			echo '<div class="notice notice-success inline" role="status"><p>' . esc_html__( 'Staging is reconnected. Home checks for changes again now.', 'stagebridge' ) . '</p></div>';
+			if ( isset( $_GET['link'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only picks a message to show.
+				echo '<div class="notice notice-warning inline" role="alert"><p>' . esc_html__( 'Staging is reconnected, but its new secret key did not reach it. Until it does, live refuses plugin and theme updates made on staging. Press Reconnect staging once more.', 'stagebridge' ) . '</p></div>';
+			} else {
+				echo '<div class="notice notice-success inline" role="status"><p>' . esc_html__( 'Staging is reconnected. Home checks for changes again now.', 'stagebridge' ) . '</p></div>';
+			}
 		}
 		foreach ( $pairs as $pair ) {
 			$name    = Admin::pair_name( $pair );
@@ -235,7 +239,7 @@ final class SettingsScreen {
 	private function reconnect( Pair $pair, bool $broken ): void {
 		$root = (string) ( $pair->security_meta['target']['root'] ?? '' );
 		$id   = (string) $pair->id;
-		echo '<div class="sb-row" id="stagebridge-reconnect-' . esc_attr( $id ) . '"><div class="sb-row-text">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'Use this when your site moved to a new server and StageBridge cannot reach staging any more. Nothing is copied or changed: StageBridge finds the staging site again and saves its new location.', 'stagebridge' ) . '</p></div>';
+		echo '<div class="sb-row" id="stagebridge-reconnect-' . esc_attr( $id ) . '"><div class="sb-row-text">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'Use this when your site moved to a new server and StageBridge cannot reach staging any more. Nothing is copied: StageBridge finds the staging site again and saves its new location. It also gives both sites a new secret key and ends plugin and theme updates of staging that are still open, so use it too when such an update keeps pull and push waiting.', 'stagebridge' ) . '</p></div>';
 		echo wp_kses( '<button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-reconnect-open="' . esc_attr( (string) $pair->id ) . '" aria-controls="stagebridge-reconnect-form-' . esc_attr( $id ) . '" aria-expanded="' . ( $broken ? 'true' : 'false' ) . '">' . esc_html__( 'Reconnect staging', 'stagebridge' ) . '</button>', Markup::allowed() );
 		echo '</div>';
 		echo '<form id="stagebridge-reconnect-form-' . esc_attr( $id ) . '" class="sb-form sb-reconnect" data-pair="' . esc_attr( (string) $pair->id ) . '" data-name="' . esc_attr( HomeScreen::host( $pair->peer_url ) ) . '" novalidate autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"' . ( $broken ? '' : ' hidden' ) . '>';

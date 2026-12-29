@@ -158,13 +158,22 @@ final class Reconnect {
 			// The target is saved. What follows must not undo that, whatever it meets.
 			try {
 				$saved = $this->staging->pair( $pair_id ) ?? $fresh;
-				$this->staging->reconnected( $saved );
-				StagingLocation::remember( $this->staging->target_of( $saved ) );
-				// A link secret sealed with older site keys is made again and written to staging, so signed requests work.
-				$this->staging->ensure_pair_link( $saved );
+				// A new link secret, sealed with the current site keys, is made and written to staging, so signed requests
+				// work and any old secret (leaked, or held by a staging site that is no longer trusted) stops signing.
+				$this->staging->ensure_pair_link( $saved, true );
 			} catch ( \Exception $e ) {
 				$notes[] = 'link_not_written';
 			}
+			try {
+				$saved = $this->staging->pair( $pair_id ) ?? $fresh;
+				$this->staging->reconnected( $saved );
+				StagingLocation::remember( $this->staging->target_of( $saved ) );
+			} catch ( \Exception $e ) {
+				\StageBridge\DebugLog::write( sprintf( 'StageBridge could not note the reconnected staging site %d (%s).', $pair_id, get_class( $e ) ) );
+			}
+			// With a new secret on live no further signed update can start. End the ones that were already open,
+			// keeping each whole backup as an Undo. Staging's own folders are not touched.
+			$ended = $this->deployments->end_open_staging_updates( $pair_id );
 			$this->staging->forget_problem( $fresh );
 		} finally {
 			$this->staging->release_reconnect( $pair, $owner );
@@ -186,6 +195,7 @@ final class Reconnect {
 			'changes'     => $proof['changes'],
 			'password'    => $proof['password'],
 			'dropped'     => $this->deployments->drop_planned_for_reconnect( $pair_id ),
+			'ended'       => $ended,
 			'notes'       => $notes,
 		);
 	}
@@ -329,6 +339,7 @@ final class Reconnect {
 			// Only when wp-config.php itself names the database and prefix that were proven, not a person who typed them.
 			'mark'         => array() === array_intersect( array( 'db_name', 'table_prefix' ), $config['manual'] ) && null === ( new StagingFolder( $folder, $this->staging->live_environment(), new NativeFilesystem() ) )->marker(),
 			'will_drop'    => count( $state['droppable'] ),
+			'will_end'     => count( $state['endable'] ),
 			'new'          => $values,
 			'new_password' => $values['db_password'],
 		);

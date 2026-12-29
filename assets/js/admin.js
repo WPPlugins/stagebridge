@@ -2880,6 +2880,9 @@
 		if ( result.will_drop > 0 ) {
 			out.appendChild( reconnectElement( 'p', strings.reconnectDrops, 'sb-muted sb-small' ) );
 		}
+		if ( result.will_end > 0 ) {
+			out.appendChild( reconnectElement( 'p', strings.reconnectEnds, 'sb-muted sb-small' ) );
+		}
 		reconnectReady( form, true );
 	}
 
@@ -2898,7 +2901,7 @@
 		reconnectSay( form, save ? strings.reconnecting : strings.reconnectChecking );
 		call( 'POST', 'staging/' + pair + '/reconnect' + ( save ? '' : '/check' ), body ).then( function ( result ) {
 			if ( save ) {
-				window.location.href = config.settingsUrl + ( config.settingsUrl.indexOf( '?' ) === -1 ? '?' : '&' ) + 'reconnected=1';
+				window.location.href = config.settingsUrl + ( config.settingsUrl.indexOf( '?' ) === -1 ? '?' : '&' ) + 'reconnected=1' + ( ( result.notes || [] ).indexOf( 'link_not_written' ) === -1 ? '' : '&link=missing' );
 				return;
 			}
 			button.disabled = false;

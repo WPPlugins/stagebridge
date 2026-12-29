@@ -125,6 +125,14 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 	public const STAGING_UPDATE_EXPIRY = 600;
 
 	/**
+	 * Most staging updates of one pair that may be open (being backed up) at once. One open update per folder, so this
+	 * bounds how many folders staging can have live backing up at the same time. WordPress updates plugins and themes
+	 * in small batches, so an ordinary update session never reaches it; it stops a holder of the pair link secret from
+	 * opening an unbounded number of backups at once.
+	 */
+	public const STAGING_UPDATE_OPEN_MAX = 10;
+
+	/**
 	 * Job metric holding what a planning request could not read from the database (DiscoveryUnreadable).
 	 * SyncKernel clears it with the other per request planning notes.
 	 */
@@ -1206,7 +1214,9 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 	 * came from the pair's staging site and nothing more, so this writes only StageBridge records on live
 	 * and the snapshot in staging's protected storage. It never changes live's content or files.
 	 *
-	 * Idempotent: the same pair, kind, slug, new version and request nonce return the same job.
+	 * Idempotent: the same pair, kind, slug, new version and request nonce return the same job. While an update of
+	 * the same folder is open, any request for that folder gets that job, so no second copy is made and no check or
+	 * Undo is dropped. A check nobody approved and a waiting Undo of the folder are dropped only once the copy is whole and the update starts.
 	 *
 	 * @param int    $pair_id     Live pair ID.
 	 * @param string $kind        plugin or theme.
@@ -1242,8 +1252,17 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			if ( JobStatus::RUNNING !== $existing->status ) {
 				throw new Refusal( __( 'This update request was already used. Start the update again.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 			}
-			return $existing;
+			return self::backed_up( $existing );
 		}
+		// One open update per folder. A request with a nonce of its own gets that update, so no second copy is made and nothing else is dropped.
+		$running = $this->open_staging_update( $pair_id, $folder . '/' . $slug );
+		if ( null !== $running ) {
+			$joined = $this->join_staging_update( self::backed_up( $running ) );
+			if ( null !== $joined ) {
+				return $joined;
+			}
+		}
+		$this->refuse_too_many_staging_updates( $pair_id );
 
 		$this->require_no_removal( $pair_id );
 		$pair = $this->staging->pair( $pair_id );
@@ -1252,23 +1271,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 		}
 		$this->require_no_full_restore();
 		$this->checkpoints->cancel_expired_reviews( $this->rollback, $pair_id );
-		$this->drop_unapproved_checks( $pair_id );
-		$this->drop_waiting_undos( $pair_id, $folder . '/' . $slug );
-		// A pull, push, install or undo of staging's files must not run beside this. Other staging updates may: each keeps its own folder.
-		$open = $this->jobs->latest( array( self::JOB_TYPE, self::PACKAGE_INSTALL ), self::OPEN, $pair_id, 1 );
-		if ( array() === $open ) {
-			foreach ( $this->jobs->latest( array( Rollback::JOB_TYPE ), self::OPEN, $pair_id, 20 ) as $undo ) {
-				// A folder Undo of another plugin or theme that only waits for review does not touch this folder.
-				if ( ! empty( $undo->scope['folder'] ) && in_array( $undo->status, array( JobStatus::PLANNING, JobStatus::REVIEW ), true ) ) {
-					continue;
-				}
-				$open = array( $undo );
-				break;
-			}
-		}
-		if ( array() !== $open ) {
-			throw new Refusal( self::busy_message( $open[0] ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
-		}
+		// A check nobody approved and a waiting Undo of this folder make way below, but only once the update really starts.
+		$this->refuse_busy_for_staging_update( $pair_id, true );
 
 		$job             = new Job( $operation_id, $pair_id, SyncKernel::DIRECTION_PULL, (int) $this->clock->now() );
 		$job->job_type   = self::STAGING_UPDATE;
@@ -1294,7 +1298,14 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 		$this->preflight_staging_folder( $job );
 		$job = $this->jobs->create( $job );
 		try {
+			$this->refuse_staging_update_beside( $job );
 			$this->snapshot_staging_folder( $job );
+			// The copy is whole, so the update starts now. A check nobody approved and a waiting Undo of this folder only
+			// planned, so they make way, each only when nothing else stands in the way.
+			$this->drop_unapproved_checks( $pair_id );
+			$this->refuse_busy_for_staging_update( $pair_id, false );
+			$this->drop_waiting_undos( $pair_id, $folder . '/' . $slug );
+			$this->refuse_busy_for_staging_update( $pair_id, false );
 		} catch ( Refusal $e ) {
 			$this->fail_staging_update( $job, $e->getMessage() );
 			throw $e;
@@ -1305,6 +1316,175 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 		}
 		$found = $this->jobs->find( $job->id );
 		return null === $found ? $job : $found;
+	}
+
+	/**
+	 * The open update of a staging folder, if there is one. An overdue one settles first, so it no longer counts.
+	 *
+	 * @param int    $pair_id Pair ID.
+	 * @param string $package Folder, such as plugins/slug.
+	 * @throws Refusal When another request is settling the overdue update.
+	 */
+	private function open_staging_update( int $pair_id, string $package ): ?Job {
+		$old = (int) $this->clock->now() - self::STAGING_UPDATE_EXPIRY;
+		foreach ( $this->jobs->latest( array( self::STAGING_UPDATE ), array( JobStatus::RUNNING ), $pair_id, 20 ) as $job ) {
+			if ( (string) ( $job->scope['package'] ?? '' ) !== $package ) {
+				continue;
+			}
+			if ( $job->created_at <= $old ) {
+				$this->settle_staging_update( $job, 'unconfirmed', '' );
+				continue;
+			}
+			return $job;
+		}
+		return null;
+	}
+
+	/**
+	 * An open update staging may go ahead with: only one whose copy of the folder is whole.
+	 *
+	 * @param Job $job Open staging update.
+	 * @throws Refusal While another request is still writing the copy.
+	 */
+	private static function backed_up( Job $job ): Job {
+		if ( empty( $job->metrics['staging_update']['backup'] ) ) {
+			throw self::still_copying();
+		}
+		return $job;
+	}
+
+	/**
+	 * Let one more request go ahead with the open update of its folder, and note that more than one relies on its copy.
+	 *
+	 * What one of them says about the end may then not remove the copy: the other one may still be replacing the folder.
+	 *
+	 * @param Job $job Open staging update whose copy is whole.
+	 * @return Job|null The update, or null when it ended in between.
+	 * @throws Refusal While another request is settling it.
+	 */
+	private function join_staging_update( Job $job ): ?Job {
+		$lease = 'job:' . $job->id;
+		$owner = Uuid::v4();
+		if ( ! $this->leases->acquire( $lease, $owner, SyncKernel::JOB_LEASE_TTL, $job->id ) ) {
+			throw new Refusal( $this->lease_busy_message( $lease ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+		try {
+			$job = $this->jobs->find( $job->id );
+			if ( null === $job || JobStatus::RUNNING !== $job->status ) {
+				return null;
+			}
+			if ( ! empty( $job->metrics['staging_update']['shared'] ) ) {
+				return $job;
+			}
+			$job->metrics['staging_update']['shared'] = true;
+			return $this->jobs->save_if_status( $job, JobStatus::RUNNING ) ? $job : null;
+		} finally {
+			$this->leases->release( $lease, $owner );
+		}
+	}
+
+	/**
+	 * Refuse a staging update that was stored beside an older open one of the same folder, or beyond the limit.
+	 *
+	 * Requests that arrive at the same moment all pass the checks made before the job is stored. The oldest goes ahead.
+	 *
+	 * @param Job $job Staging update, just stored.
+	 * @throws Refusal When it has to make way.
+	 */
+	private function refuse_staging_update_beside( Job $job ): void {
+		// A Reconnect that began after the first look ends what is stored, so nothing may be stored behind its back.
+		$this->require_not_reconnecting();
+		$old   = (int) $this->clock->now() - self::STAGING_UPDATE_EXPIRY;
+		$older = 0;
+		foreach ( $this->jobs->latest( array( self::STAGING_UPDATE ), array( JobStatus::RUNNING ), $job->pair_id, 50 ) as $open ) {
+			if ( $open->id >= $job->id || $open->created_at <= $old ) {
+				continue;
+			}
+			if ( (string) ( $open->scope['package'] ?? '' ) === $job->scope['package'] ) {
+				throw self::still_copying();
+			}
+			++$older;
+		}
+		if ( $older >= self::staging_update_open_max() ) {
+			throw self::too_many_staging_updates();
+		}
+	}
+
+	/**
+	 * What a second request reads while the copy of its folder is being written.
+	 */
+	private static function still_copying(): Refusal {
+		return new Refusal( __( 'Live is still keeping a copy of this plugin or theme. Try the update again in a minute.', 'stagebridge' ), Refusal::CONFLICT );
+	}
+
+	/**
+	 * What a request beyond the limit reads. An update nobody finished counts until it is overdue, so it names the longest wait.
+	 */
+	private static function too_many_staging_updates(): Refusal {
+		return new Refusal( __( 'Too many plugin or theme updates of this staging site are still open. Wait until they have finished, 10 minutes at most, then start this update again.', 'stagebridge' ), Refusal::CONFLICT );
+	}
+
+	/**
+	 * Most staging updates of one staging site open at once.
+	 */
+	private static function staging_update_open_max(): int {
+		/**
+		 * Most staging updates of one staging site open at once. The default suits a site that updates in small batches.
+		 *
+		 * @param int $max Cap.
+		 */
+		return max( 1, (int) apply_filters( 'stagebridge_staging_update_open_max', self::STAGING_UPDATE_OPEN_MAX ) );
+	}
+
+	/**
+	 * Refuse a staging update while a pull, push, install or undo of staging's files is open. Other staging updates may run: each keeps its own folder.
+	 *
+	 * @param int  $pair_id   Pair ID.
+	 * @param bool $droppable Whether a check nobody approved still counts as making way, before the update starts and drops it.
+	 * @throws Refusal When something open stands in the way.
+	 */
+	private function refuse_busy_for_staging_update( int $pair_id, bool $droppable ): void {
+		$open = null;
+		foreach ( $this->jobs->latest( array( self::JOB_TYPE, self::PACKAGE_INSTALL ), self::OPEN, $pair_id, 10 ) as $job ) {
+			if ( $droppable && self::JOB_TYPE === $job->job_type && in_array( $job->status, array( JobStatus::PLANNING, JobStatus::REVIEW ), true ) ) {
+				continue;
+			}
+			$open = $job;
+			break;
+		}
+		if ( null === $open ) {
+			foreach ( $this->jobs->latest( array( Rollback::JOB_TYPE ), self::OPEN, $pair_id, 20 ) as $undo ) {
+				// A folder Undo that only waits for review does not touch this folder, or is dropped when it is of this folder.
+				if ( ! empty( $undo->scope['folder'] ) && in_array( $undo->status, array( JobStatus::PLANNING, JobStatus::REVIEW ), true ) ) {
+					continue;
+				}
+				$open = $undo;
+				break;
+			}
+		}
+		if ( null !== $open ) {
+			throw new Refusal( self::busy_message( $open ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+	}
+
+	/**
+	 * Refuse a new staging update when this pair already has the most open updates allowed. Only non-overdue running
+	 * updates count: an overdue one is dead and is settled by {@see open_staging_update()} or the background settler.
+	 *
+	 * @param int $pair_id Pair ID.
+	 * @throws Refusal When the pair is at the cap.
+	 */
+	private function refuse_too_many_staging_updates( int $pair_id ): void {
+		$old  = (int) $this->clock->now() - self::STAGING_UPDATE_EXPIRY;
+		$open = 0;
+		foreach ( $this->jobs->latest( array( self::STAGING_UPDATE ), array( JobStatus::RUNNING ), $pair_id, 50 ) as $job ) {
+			if ( $job->created_at > $old ) {
+				++$open;
+			}
+		}
+		if ( $open >= self::staging_update_open_max() ) {
+			throw self::too_many_staging_updates();
+		}
 	}
 
 	/**
@@ -1408,7 +1588,11 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 		}
 		$whole->scope['snapshot']                   = $record;
 		$whole->metrics['staging_update']['backup'] = 'complete';
-		$this->jobs->save( $whole );
+		if ( JobStatus::RUNNING !== $whole->status || ! $this->jobs->save_if_status( $whole, JobStatus::RUNNING ) ) {
+			// Reconnect, or the time limit, ended this update while the copy was written. Without a record there is no Undo, so staging may not go ahead.
+			$snapshot->delete( $record );
+			throw new Refusal( __( 'This update was ended on live before its copy was complete, so it was not started. Start the update again.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
 	}
 
 	/**
@@ -1473,6 +1657,9 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 		$job = $this->jobs->find( $job->id ) ?? $job;
 		if ( in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::FAILED, JobStatus::PARTIAL ), true ) ) {
 			return;
+		}
+		if ( ! empty( $job->scope['snapshot'] ) ) {
+			$this->folder_snapshot( $job->pair_id )->delete( (array) $job->scope['snapshot'] );
 		}
 		$job->status                    = JobStatus::FAILED;
 		$job->phase                     = 'failed';
@@ -1558,6 +1745,11 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			if ( JobStatus::RUNNING !== $job->status ) {
 				return $job;
 			}
+			$shared = ! empty( $job->metrics['staging_update']['shared'] );
+			if ( $shared && 'mismatch' === $outcome ) {
+				// Another request goes ahead with this copy too, so it stays. Undo puts the whole folder back, whoever replaced it.
+				$outcome = 'unconfirmed';
+			}
 			if ( empty( $job->metrics['staging_update']['backup'] ) || 'mismatch' === $outcome ) {
 				// A backup that stopped halfway, or an update that landed in another folder: no entry may be made, so Undo never deletes or restores on a guess.
 				$why                            = 'mismatch' === $outcome ? __( 'WordPress wrote the update into another folder than the one StageBridge backed up.', 'stagebridge' ) : __( 'The backup did not finish.', 'stagebridge' );
@@ -1576,31 +1768,32 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 				}
 				return $this->jobs->find( $job->id ) ?? $job;
 			}
-			// The outcome only labels the job: what Undo puts back is the whole snapshot, never taken from the caller.
-			$changed = 1;
-			if ( 'failed' === $outcome ) {
-				// A failed update that left the folder as it was needs no Undo: one cheap look at counts, sizes and times decides.
-				$changed = $this->folder_snapshot( $job->pair_id )->differs( (string) $job->scope['package'], (array) $job->scope['snapshot'] ) ? 1 : 0;
-				if ( 0 === $changed ) {
-					$this->folder_snapshot( $job->pair_id )->delete( (array) $job->scope['snapshot'] );
-				}
-			}
-			if ( $changed > 0 ) {
-				// This update changed the folder, so only now is an older snapshot of the same folder given up. The snapshots
-				// are kept on the staging site: one that is gone took them along, and one that cannot be read now keeps
-				// them until they expire. Neither may hold the update open, because live waits for it.
+			// The outcome only labels the job: what Undo puts back is the whole snapshot, and whether the folder changed is
+			// read from the folder with one cheap look at counts, sizes and times, never taken from the caller.
+			$kept    = null;
+			$differs = true;
+			try {
+				$kept    = $this->pair_exists( $job->pair_id ) ? $this->folder_snapshot( $job->pair_id ) : null;
+				$differs = null === $kept || $kept->differs( (string) $job->scope['package'], (array) $job->scope['snapshot'] );
+			} catch ( \Throwable $e ) {
+				// The snapshots are kept on the staging site: one that is gone took them along, and one that cannot be read
+				// now keeps them until they expire. Neither may hold the update open, because live waits for it.
 				$kept = null;
-				try {
-					$kept = $this->pair_exists( $job->pair_id ) ? $this->folder_snapshot( $job->pair_id ) : null;
-					if ( null !== $kept && 'unconfirmed' === $outcome && ! $kept->differs( (string) $job->scope['package'], (array) $job->scope['snapshot'] ) ) {
-						// Staging may have stopped before it replaced the folder: then the older snapshot is still the Undo that counts.
-						$kept = null;
+			}
+			// An update that ended and left the folder as it was needs no Undo. One that never said so, or whose copy another
+			// request relies on, may still replace the folder, so its copy stays.
+			$changed = $differs || $shared || 'unconfirmed' === $outcome ? 1 : 0;
+			if ( 0 === $changed && null !== $kept ) {
+				$kept->delete( (array) $job->scope['snapshot'] );
+			}
+			if ( $changed > 0 && null !== $kept ) {
+				// Only an update that changed the folder gives up the older snapshots of it. Until then the older one is the
+				// Undo that counts, and only a copy that holds the very same folder as this one is one too many.
+				foreach ( $this->jobs->latest( array( self::STAGING_UPDATE ), array( JobStatus::COMPLETED, JobStatus::FAILED ), $job->pair_id, 200 ) as $older ) {
+					if ( $older->id > $job->id || ( $older->scope['package'] ?? '' ) !== $job->scope['package'] || empty( $older->scope['snapshot'] ) ) {
+						continue;
 					}
-				} catch ( \Throwable $e ) {
-					unset( $e );
-				}
-				foreach ( null === $kept ? array() : $this->jobs->latest( array( self::STAGING_UPDATE ), array( JobStatus::COMPLETED, JobStatus::FAILED ), $job->pair_id, 50 ) as $older ) {
-					if ( $older->id < $job->id && ( $older->scope['package'] ?? '' ) === $job->scope['package'] && ! empty( $older->scope['snapshot'] ) ) {
+					if ( $differs || hash_equals( (string) ( $job->scope['snapshot']['signature'] ?? '' ), (string) ( $older->scope['snapshot']['signature'] ?? '-' ) ) ) {
 						$kept->delete( (array) $older->scope['snapshot'] );
 					}
 				}
@@ -1692,13 +1885,15 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 	 *
 	 * A pull, push, update, undo, backup or restore that was approved or is running blocks it, and so does a
 	 * restore of the whole site or a staging site being made or removed. A check or an update or undo still
-	 * waiting for review only planned: it never changed anything and is dropped after the reconnect.
+	 * waiting for review only planned: it never changed anything and is dropped after the reconnect. An open
+	 * staging update does not block: Reconnect ends it (endable) once it has made a new secret.
 	 *
 	 * @param int $pair_id Live pair ID.
-	 * @return array{blocking: ?Job, droppable: list<Job>}
+	 * @return array{blocking: ?Job, droppable: list<Job>, endable: list<Job>}
 	 */
 	public function reconnect_state( int $pair_id ): array {
 		$droppable = array();
+		$endable   = array();
 		$types     = array_merge( self::JOB_TYPES, \StageBridge\Recovery\RecoveryService::JOB_TYPES );
 		foreach ( $this->jobs->latest( $types, self::OPEN, 0, 50 ) as $job ) {
 			if ( $job->pair_id !== $pair_id && 0 !== $job->pair_id ) {
@@ -1708,11 +1903,18 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 				// An update waiting for review keeps the package that was uploaded for it: left as it is.
 				continue;
 			}
+			if ( self::STAGING_UPDATE === $job->job_type ) {
+				// An open staging update only waits for a signed request that will not come once Reconnect makes a new
+				// secret, so Reconnect ends it instead of being blocked by it. Its backup copy is kept as an Undo.
+				$endable[] = $job;
+				continue;
+			}
 			$only_planned = in_array( $job->status, array( JobStatus::PLANNING, JobStatus::REVIEW ), true ) && in_array( $job->job_type, array( self::JOB_TYPE, self::PACKAGE_INSTALL, Rollback::JOB_TYPE ), true );
 			if ( ! $only_planned ) {
 				return array(
 					'blocking'  => $job,
 					'droppable' => array(),
+					'endable'   => array(),
 				);
 			}
 			$droppable[] = $job;
@@ -1720,7 +1922,30 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 		return array(
 			'blocking'  => null,
 			'droppable' => $droppable,
+			'endable'   => $endable,
 		);
+	}
+
+	/**
+	 * End every open staging update of a pair, keeping each whole backup as an Undo. Reconnect calls this after it has
+	 * made a new secret, so a signed update in flight can no longer finish. Staging's own plugin or theme folder is
+	 * never touched here: only live's record of the update ends. A copy that was finished stays as the Undo, so the
+	 * folder can still be put back; a copy that never finished is dropped, and the request that writes it refuses the update.
+	 *
+	 * @param int $pair_id Pair ID.
+	 * @return int How many updates were ended.
+	 */
+	public function end_open_staging_updates( int $pair_id ): int {
+		$ended = 0;
+		foreach ( $this->jobs->latest( array( self::STAGING_UPDATE ), array( JobStatus::RUNNING ), $pair_id, 50 ) as $job ) {
+			try {
+				$this->settle_staging_update( $job, 'unconfirmed', '' );
+				++$ended;
+			} catch ( \Throwable $e ) {
+				continue; // A later request or the background settler takes it.
+			}
+		}
+		return $ended;
 	}
 
 	/**

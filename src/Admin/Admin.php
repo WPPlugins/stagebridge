@@ -407,7 +407,7 @@ final class Admin {
 			'reconnectSuggested'         => __( 'This folder looks like the new place. Check that it is right.', 'stagebridge' ),
 			'reconnectValues'            => __( 'The staging site\'s wp-config.php does not give these as plain text. Enter them, then check again.', 'stagebridge' ),
 			'reconnectUnreadable'        => __( 'StageBridge could not read the staging site\'s wp-config.php as plain text. Enter the database details, then check again.', 'stagebridge' ),
-			'reconnectReady'             => __( 'This is the staging site of this pair. Reconnecting saves these details. Nothing else changes.', 'stagebridge' ),
+			'reconnectReady'             => __( 'This is the staging site of this pair. Reconnecting saves these details and gives both sites a new secret key. Nothing else changes.', 'stagebridge' ),
 			'reconnectDetail'            => __( 'Detail', 'stagebridge' ),
 			'reconnectSaved'             => __( 'Saved now', 'stagebridge' ),
 			'reconnectNew'               => __( 'After reconnecting', 'stagebridge' ),
@@ -415,6 +415,7 @@ final class Admin {
 			'reconnectPasswordChanged'   => __( 'Database password: changed', 'stagebridge' ),
 			'reconnectPasswordUnchanged' => __( 'Database password: unchanged', 'stagebridge' ),
 			'reconnectDrops'             => __( 'A check that was waiting for review only looked at the old details. It is dropped and Home checks again.', 'stagebridge' ),
+			'reconnectEnds'              => __( 'A plugin or theme update of this staging site is still open. If somebody is updating staging right now, wait until that has finished. Reconnecting ends the update on live. A finished backup is kept, so you can still undo the update in History.', 'stagebridge' ),
 			'reconnectFields'            => array(
 				'db_host'      => __( 'Database host', 'stagebridge' ),
 				'db_name'      => __( 'Database name', 'stagebridge' ),
