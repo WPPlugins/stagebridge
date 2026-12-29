@@ -22,6 +22,8 @@ use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\RecoveryMaterial;
 use StageBridge\Kernel\Storage\WpdbResourceTable;
 use StageBridge\Kernel\SystemClock;
+use StageBridge\Kernel\Jobs\MemoryRelief;
+use StageBridge\Kernel\Regeneration;
 use StageBridge\Kernel\Uuid;
 use StageBridge\Plugin;
 
@@ -108,6 +110,16 @@ final class AdapterRuntimeController {
 	public const SAVE_EVENTS_MAX = 20;
 
 	/**
+	 * Share of the memory limit above which a group of save events starts no further post.
+	 */
+	private const GROUP_MEMORY = 0.6;
+
+	/**
+	 * Seconds after the start of a write up to which the request still checks what it wrote (check_at_end()).
+	 */
+	private const CHECK_WITHIN = 8.0;
+
+	/**
 	 * Generic error codes.
 	 */
 	public const ERROR_FORBIDDEN   = 'stagebridge_runtime_forbidden';
@@ -121,6 +133,13 @@ final class AdapterRuntimeController {
 	 * @var array<string,mixed>
 	 */
 	private $record = array();
+
+	/**
+	 * Nonce of the claimed ticket.
+	 *
+	 * @var string
+	 */
+	private $nonce = '';
 
 	/**
 	 * Finds the module adapter of a type for the running site.
@@ -220,6 +239,7 @@ final class AdapterRuntimeController {
 		}
 
 		$this->record = $record;
+		$this->nonce  = $nonce;
 		return true;
 	}
 
@@ -259,6 +279,7 @@ final class AdapterRuntimeController {
 			if ( ! $adapter instanceof DestinationRuntime || $adapter->get_type() !== $record['type'] ) {
 				return self::refused();
 			}
+			$began    = microtime( true );
 			$response = null;
 			// This request writes for the pull or push, which cannot reach its statements from live.
 			ExactFields::during(
@@ -266,6 +287,9 @@ final class AdapterRuntimeController {
 					$response = $this->dispatch( $adapter, (string) $record['method'], (array) ( $record['args'] ?? array() ) );
 				}
 			);
+			if ( true === ( $record['args']['check'] ?? null ) && in_array( $record['method'], array( 'apply', 'restore' ), true ) && $response instanceof \WP_REST_Response ) {
+				$this->check_at_end( $record, (string) ( $response->get_data()['result'] ?? '' ), $began );
+			}
 			return $response;
 		} catch ( DestinationChanged $error ) {
 			return self::changed();
@@ -276,6 +300,98 @@ final class AdapterRuntimeController {
 			PersonChanges::resume();
 			wp_set_current_user( $original );
 		}
+	}
+
+	/**
+	 * Name of the option that says a write was checked. Only the caller that holds the nonce can name it, and it is
+	 * no ticket: no nonce has this form.
+	 *
+	 * @param string $nonce Nonce of the write.
+	 */
+	public static function checked_name( string $nonce ): string {
+		return self::ticket_name( 'checked:' . $nonce );
+	}
+
+	/**
+	 * Check a write in the request that made it, once everything else of this request is over.
+	 *
+	 * The check is the "verify" method, run as a call of its own would run it, after WordPress's shutdown
+	 * hooks and what plugins registered during them, and with the request's object cache emptied. So it reads
+	 * what is stored, not what the write left in memory.
+	 *
+	 * Only a check that passed says so, in a row of staging's options the caller takes away when it has the
+	 * answer. The answer itself is never touched: a server may have compressed it, or told its length, and a
+	 * written product must not count as failed because of its check. Whenever anything is unusual (the check did
+	 * not pass, the request was slow or ended early, the answer is not out yet, a transaction is open, the
+	 * cache cannot be emptied) there is no row, and the caller asks with a call of its own.
+	 *
+	 * @param array<string,mixed> $record Ticket of the write.
+	 * @param string              $key    Local key it returned.
+	 * @param float               $began  microtime(true) when the write began.
+	 */
+	private function check_at_end( array $record, string $key, float $began ): void {
+		$name             = self::checked_name( $this->nonce );
+		$record['method'] = 'verify';
+		$record['args']   = array(
+			'key'     => $key,
+			'payload' => $record['args']['payload'] ?? array(),
+			'fields'  => $record['args']['fields'] ?? array(),
+		);
+		$check            = function () use ( $record, $name, $began ): void {
+			// Before the answer is out, a check that dies would turn it into an error.
+			if ( ! headers_sent() || microtime( true ) - $began > self::CHECK_WITHIN || self::in_transaction() || ! MemoryRelief::drop() ) {
+				return;
+			}
+			// Whatever stops the check halfway, nothing it prints may follow the answer. A fatal error (out of memory)
+			// is printed past every buffer where a server shows errors, so only that kind is left out until the end.
+			$shown = error_reporting(); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.prevent_path_disclosure_error_reporting,WordPress.PHP.DiscouragedPHPFunctions.runtime_configuration_error_reporting,PluginCheck.CodeAnalysis.PHPErrorReporting -- Read to put it back.
+			error_reporting( $shown & ~E_ERROR ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.prevent_path_disclosure_error_reporting,WordPress.PHP.DiscouragedPHPFunctions.runtime_configuration_error_reporting,PluginCheck.CodeAnalysis.PHPErrorReporting -- The request is over but for this check.
+			ob_start(
+				static function (): string {
+					return '';
+				}
+			);
+			try {
+				$this->record = $record;
+				$answer       = $this->execute();
+				if ( $answer instanceof \WP_REST_Response && array( 'result' => true ) === $answer->get_data() && ! self::in_transaction() ) {
+					global $wpdb;
+					$wpdb->query( $wpdb->prepare( 'INSERT IGNORE INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s)', $wpdb->options, $name, sprintf( '%010d:', time() + self::TTL ), 'no' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Read once by live, never through a cache, and swept like a ticket.
+				}
+			} catch ( \Throwable $error ) {
+				unset( $error ); // Not checked: the caller asks for itself.
+			}
+			ob_end_clean();
+			error_reporting( $shown ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.prevent_path_disclosure_error_reporting,WordPress.PHP.DiscouragedPHPFunctions.runtime_configuration_error_reporting,PluginCheck.CodeAnalysis.PHPErrorReporting -- As it was.
+		};
+		// Only a request that WordPress serves over HTTP has an end of its own.
+		add_filter(
+			'rest_pre_serve_request',
+			static function ( $served ) use ( $check ) {
+				// Twice: what a plugin registers during WordPress's shutdown hooks runs before the second.
+				register_shutdown_function(
+					static function () use ( $check ): void {
+						register_shutdown_function( $check );
+					}
+				);
+				return $served;
+			}
+		);
+	}
+
+	/**
+	 * Whether this request may still have a transaction open. The database undoes it when the request ends, so what is
+	 * read here says nothing about what stays. A savepoint can only be found again inside a transaction, so asking
+	 * for one neither stores nor undoes anything.
+	 *
+	 * @phpstan-impure
+	 */
+	private static function in_transaction(): bool {
+		global $wpdb;
+		$hidden = $wpdb->suppress_errors( true );
+		$open   = false === $wpdb->query( 'SAVEPOINT stagebridge_check' ) || false !== $wpdb->query( 'ROLLBACK TO SAVEPOINT stagebridge_check' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Asks the connection, not a table.
+		$wpdb->suppress_errors( $hidden );
+		return $open;
 	}
 
 	/**
@@ -360,8 +476,12 @@ final class AdapterRuntimeController {
 	/**
 	 * Fire the save events for a few posts, named by numeric ID only.
 	 *
+	 * With "run", the ID of a group, the posts run one after another for as long as the group's record
+	 * (SaveEventsRun) can be moved on, there is time for one more before "until" and memory is left. The answer
+	 * then says how many ended.
+	 *
 	 * @param string       $type Ticket type; only posts.
-	 * @param array<mixed> $args Approved arguments: "keys".
+	 * @param array<mixed> $args Approved arguments: "keys", and for a group "run" and "until", the time live stops waiting. Both sites share one clock.
 	 * @return \WP_REST_Response|\WP_Error
 	 */
 	private static function save_events( string $type, array $args ) {
@@ -374,7 +494,31 @@ final class AdapterRuntimeController {
 				return self::refused();
 			}
 		}
-		return self::result( ( new SaveEvents() )->rebuild( $keys ) );
+		if ( ! isset( $args['run'] ) ) {
+			return self::result( ( new SaveEvents() )->rebuild( $keys ) );
+		}
+		if ( ! is_string( $args['run'] ) || ! Uuid::is_valid( $args['run'] ) ) {
+			return self::refused();
+		}
+		global $wpdb;
+		$run    = new SaveEventsRun( $wpdb, $wpdb->options, $args['run'] );
+		$until  = (float) ( $args['until'] ?? 0 ) - Regeneration::UNIT_SECONDS;
+		$limit  = wp_convert_hr_to_bytes( (string) ini_get( 'memory_limit' ) );
+		$result = ( new SaveEvents() )->rebuild_while(
+			$keys,
+			static function ( int $ended, array $failed ) use ( $run, $until, $limit ): bool {
+				// A post that is not the first one starts only with the time and memory it would have in a call of its own.
+				if ( $ended > 0 && ( microtime( true ) >= $until || ( $limit > 0 && memory_get_usage( true ) >= $limit * self::GROUP_MEMORY ) ) ) {
+					return false;
+				}
+				return $run->move( $ended + 1, false, $failed );
+			}
+		);
+		if ( $result['ended'] > 0 ) {
+			// For a caller that never gets the answer below.
+			$run->move( $result['ended'], true, $result['failed'] );
+		}
+		return self::result( $result );
 	}
 
 	/**

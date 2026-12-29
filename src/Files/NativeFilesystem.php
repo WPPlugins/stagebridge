@@ -125,7 +125,7 @@ final class NativeFilesystem implements Filesystem {
 	 * @throws \RuntimeException When not every byte was written.
 	 */
 	public function write_at( string $file, int $offset, string $bytes ): void {
-		$handle = $this->open( $file, 'cb' );
+		$handle = $this->open_to_write( $file );
 		try {
 			if ( 0 !== fseek( $handle, $offset ) ) {
 				throw new \RuntimeException( function_exists( '__' ) ? __( 'Cannot seek in the file.', 'stagebridge' ) : 'Cannot seek in the file.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
@@ -155,7 +155,7 @@ final class NativeFilesystem implements Filesystem {
 	 * @throws \RuntimeException On failure.
 	 */
 	public function truncate( string $file, int $size ): void {
-		$handle = $this->open( $file, 'cb' );
+		$handle = $this->open_to_write( $file );
 		try {
 			if ( ! ftruncate( $handle, $size ) ) {
 				throw new \RuntimeException( function_exists( '__' ) ? __( 'Cannot truncate the file.', 'stagebridge' ) : 'Cannot truncate the file.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
@@ -319,6 +319,36 @@ final class NativeFilesystem implements Filesystem {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'Cannot open the file.', 'stagebridge' ) : 'Cannot open the file.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
 		return $handle;
+	}
+
+	/**
+	 * Open a file to write in it, never through a link, so nobody can lead a write to another file.
+	 *
+	 * Looked at again after opening: then the name must still hold the very file that is open. A platform that
+	 * numbers no files has only the first part of that check. The device number is left out on purpose, as some
+	 * layered file systems give two of them for one file.
+	 *
+	 * @param string $file Absolute file.
+	 * @return resource
+	 * @throws \RuntimeException When the file cannot be opened, or a link or something else has the name.
+	 */
+	private function open_to_write( string $file ) {
+		clearstatcache( true, $file );
+		$handle = is_link( $file ) ? null : $this->open( $file, 'cb' );
+		if ( null !== $handle ) {
+			clearstatcache( true, $file );
+			$named = self::attempt(
+				static function () use ( $file ) {
+					return lstat( $file );
+				}
+			);
+			$open  = fstat( $handle );
+			if ( is_array( $named ) && is_array( $open ) && 0100000 === ( $named['mode'] & 0170000 ) && ( $named['ino'] <= 0 || $open['ino'] <= 0 || $named['ino'] === $open['ino'] ) ) {
+				return $handle;
+			}
+			fclose( $handle );
+		}
+		throw new \RuntimeException( function_exists( '__' ) ? __( 'Symlinks are never followed.', 'stagebridge' ) : 'Symlinks are never followed.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 	}
 
 	/**

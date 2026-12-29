@@ -53,6 +53,17 @@ interface ChecksLinkedFiles {
 	public function recent( int $limit ): array;
 
 	/**
+	 * Open a few pages at the same time and keep them for the check() of each. A page that did not open well is not
+	 * kept, so its check() opens it alone and decides about it as if this had never been tried.
+	 *
+	 * @param string[] $urls     Page URLs from page().
+	 * @param float    $deadline microtime(true) by which the requests must have ended.
+	 * @return bool False when pages should be opened one at a time from now on: the server was slow or answered one
+	 *              with an error, or this cannot be done here.
+	 */
+	public function open( array $urls, float $deadline ): bool;
+
+	/**
 	 * Open a page and check its local files.
 	 *
 	 * @param string              $url   Page URL from page().

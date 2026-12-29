@@ -11,6 +11,8 @@ use StageBridge\Kernel\Compare\Action;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\JobItem;
 use StageBridge\Kernel\Jobs\Resolution;
+use StageBridge\Kernel\Resources\BaselineEntry;
+use StageBridge\Kernel\TakenAddress;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -53,6 +55,41 @@ final class CheckpointEntry {
 	public const ALREADY_SAME = 'already_same';
 
 	/**
+	 * Result key of a created plugin or theme file: how many folders right above it the deployment made
+	 * (PackageChanges::plan()). Undo removes no folder that is not counted here.
+	 */
+	public const MADE_FOLDERS = 'made_folders';
+
+	/** Result and plan key: links the replaced resource had that its copy cannot name, local IDs by field (HoldsLinks::unread_links()). */
+	public const UNREAD_LINKS = 'unread_links';
+
+	/** Result key of a removal: how many fields StageBridge does not know its copy holds (KeepsUnknownFields). None recorded: the copy is older than that. */
+	public const KEPT_FIELDS = 'kept_fields';
+
+	/** Plan key: it is gone for good, so Undo makes it again. What other plugins keep about it elsewhere stays with the old one. */
+	public const MAKES_AGAIN = 'makes_again';
+
+	/** Plan key: Undo would make it again without such fields, and why the copy does not hold them, one of the next two. */
+	public const FIELDS_UNKNOWN    = 'fields_unknown';
+	public const FIELDS_OLDER_COPY = 'older_copy';
+	public const FIELDS_DELETED    = 'deleted';
+
+	/**
+	 * Result key of a failed item that changed its resource before it failed. What is there now is not what the
+	 * deployment meant to leave, and a person may have saved in between, so Undo offers it and asks first.
+	 */
+	public const PART_WRITTEN = 'part_written';
+
+	/** Result key of such an item: what was there when it ended, so that Undo says "edited again" only when it was. */
+	public const LEFT_FINGERPRINT = 'left_fingerprint';
+
+	/**
+	 * Result key of such an item whose request died part way, and that read as changed when the job went on. What the
+	 * job left and what a person did since can't be told apart.
+	 */
+	public const CUT_OFF = 'cut_off';
+
+	/**
 	 * Deployment item.
 	 *
 	 * @var JobItem
@@ -87,7 +124,7 @@ final class CheckpointEntry {
 	 * @param JobItem $item Deployment item.
 	 */
 	public static function of( JobItem $item ): ?self {
-		if ( ItemStatus::COMMITTED !== $item->status ) {
+		if ( ! self::changed( $item ) ) {
 			return null;
 		}
 		if ( self::reopens( $item->action, $item->conflict_type, $item->plan, $item->result ) ) {
@@ -103,8 +140,32 @@ final class CheckpointEntry {
 			return new self( $item, Rollback::RECREATE );
 		}
 
+		if ( self::half_removed( $item ) ) {
+			// Still there, without a part of it: put back, not brought back.
+			return new self( $item, Rollback::RESTORE );
+		}
+
 		$actions = self::actions( $copied );
 		return isset( $actions[ $item->action ] ) ? new self( $item, $actions[ $item->action ] ) : null;
+	}
+
+	/**
+	 * Whether an item ended with a change of its own on the destination: committed, or failed with its resource left
+	 * there under a free address (TakenAddress), which Undo takes back like any other, or changed only in part.
+	 *
+	 * @param JobItem $item Deployment item.
+	 */
+	public static function changed( JobItem $item ): bool {
+		return ItemStatus::COMMITTED === $item->status || ( ItemStatus::FAILED === $item->status && ( isset( $item->result[ TakenAddress::LEFT ] ) || ! empty( $item->result[ self::PART_WRITTEN ] ) ) );
+	}
+
+	/**
+	 * Whether an item is a removal that failed part way and left the resource there.
+	 *
+	 * @param JobItem $item Deployment item.
+	 */
+	private static function half_removed( JobItem $item ): bool {
+		return Action::DELETE === $item->action && ItemStatus::FAILED === $item->status && isset( $item->result[ self::LEFT_FINGERPRINT ] );
 	}
 
 	/**
@@ -184,6 +245,31 @@ final class CheckpointEntry {
 	}
 
 	/**
+	 * How many folders right above a created plugin or theme file the deployment made, 0 when none were recorded.
+	 */
+	public function made_folders(): int {
+		return Rollback::REMOVE === $this->action ? max( 0, (int) ( $this->item->result[ self::MADE_FOLDERS ] ?? 0 ) ) : 0;
+	}
+
+	/**
+	 * How many fields StageBridge does not know the copy holds, or null when it was made without looking for them.
+	 */
+	public function kept_fields(): ?int {
+		$kept = $this->item->result[ self::KEPT_FIELDS ] ?? null;
+		return is_int( $kept ) ? $kept : null;
+	}
+
+	/**
+	 * Links the copy cannot name, local IDs by field.
+	 *
+	 * @return array<string, int>
+	 */
+	public function unread_links(): array {
+		$links = $this->item->result[ self::UNREAD_LINKS ] ?? null;
+		return is_array( $links ) ? array_map( 'intval', $links ) : array();
+	}
+
+	/**
 	 * Restore, recreate or remove.
 	 */
 	public function action(): string {
@@ -248,7 +334,7 @@ final class CheckpointEntry {
 			// The baseline the choice recorded: the source state, or a tombstone of the previous baseline.
 			return Action::TOMBSTONE === $this->item->action ? $this->item->plan_string( 'baseline_fingerprint' ) : $this->item->plan_string( 'source_fingerprint' );
 		}
-		if ( Rollback::REMOVE === $this->action && isset( $this->item->result['deployed_fingerprint'] ) ) {
+		if ( ( Rollback::REMOVE === $this->action || isset( $this->item->result[ TakenAddress::LEFT ] ) ) && isset( $this->item->result['deployed_fingerprint'] ) ) {
 			return (string) $this->item->result['deployed_fingerprint'];
 		}
 		$target = $this->item->result['target_fingerprint'] ?? null;
@@ -257,6 +343,34 @@ final class CheckpointEntry {
 		}
 		// A write linked without a member the destination keeps in another group (GroupFollowers::LINKS_WITHOUT).
 		return is_string( $target ) ? $target : $this->item->plan_string( 'source_fingerprint' );
+	}
+
+	/**
+	 * Whether the deployment meant to leave nothing here. A removal that failed part way left something all the same, so
+	 * what is there now was not made again since.
+	 */
+	public function removed_it(): bool {
+		return null === $this->deployed_fingerprint() && ! self::half_removed( $this->item );
+	}
+
+	/**
+	 * Whether the request that wrote it died part way (CUT_OFF).
+	 */
+	public function cut_off(): bool {
+		return ! empty( $this->item->result[ self::CUT_OFF ] );
+	}
+
+	/**
+	 * Whether the resource still is as an item that failed after its write left it, so nothing was edited since.
+	 * Undo asks all the same, because a person may have saved while the item ran.
+	 *
+	 * @param string|null        $current  Fingerprint now.
+	 * @param BaselineEntry|null $baseline Its baseline now. One of a later job owns what is there.
+	 */
+	public function still_as_left( ?string $current, ?BaselineEntry $baseline ): bool {
+		return Rollback::RESTORE === $this->action && null !== $current && ItemStatus::FAILED === $this->item->status
+			&& ! empty( $this->item->result[ self::PART_WRITTEN ] ) && ( $this->item->result[ self::LEFT_FINGERPRINT ] ?? null ) === $current
+			&& ( null === $baseline || $baseline->job_id() <= $this->item->job_id );
 	}
 
 	/**

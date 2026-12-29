@@ -9,6 +9,7 @@ namespace StageBridge\Staging\Cloning;
 
 use StageBridge\Database\CheckRules;
 use StageBridge\Database\ColumnKinds;
+use StageBridge\Database\LeftOutTables;
 use StageBridge\Database\SiteTables;
 use StageBridge\Staging\Database\DbError;
 use StageBridge\Staging\Database\MadeTables;
@@ -213,7 +214,7 @@ final class DatabaseCloner {
 		}
 		$tables = array();
 		foreach ( SiteTables::of( $names, $live_prefix ) as $table ) {
-			if ( 0 === strpos( $table, $live_prefix . 'stagebridge_' ) ) {
+			if ( 0 === strpos( $table, $live_prefix . 'stagebridge_' ) || ! self::can_copy( $table ) ) {
 				continue;
 			}
 			if ( $target->shares_live_database() && 0 === strpos( $table, $target->prefix() ) ) {
@@ -223,6 +224,30 @@ final class DatabaseCloner {
 		}
 		sort( $tables, SORT_STRING );
 		return $tables;
+	}
+
+	/**
+	 * Sentences for what of the live database a staging site does not get.
+	 *
+	 * @param \wpdb  $live        Live database.
+	 * @param string $live_prefix Live table prefix.
+	 * @return list<string>
+	 */
+	public static function left_out_notes( \wpdb $live, string $live_prefix ): array {
+		return LeftOutTables::staging_notes( LeftOutTables::find( LeftOutTables::read( $live ), $live_prefix, array( self::class, 'can_copy' ) ) );
+	}
+
+	/**
+	 * Whether WordPress runs queries on a table with this name.
+	 *
+	 * It looks for the table in every query that holds other than English letters, and its pattern knows only
+	 * letters of one or two bytes. With any other, such as Chinese or Japanese, it refuses the query, so one such
+	 * table would stop the whole copy.
+	 *
+	 * @param string $table Table name.
+	 */
+	public static function can_copy( string $table ): bool {
+		return 1 === preg_match( '/^(?:[\x20-\x7E]|[\xC2-\xDF][\x80-\xBF])+$/D', $table );
 	}
 
 	/**
@@ -241,9 +266,11 @@ final class DatabaseCloner {
 	 * rows it asks for is saved through $save. If PHP dies during the batch
 	 * (memory or time), that marker is the last thing saved, so the next
 	 * request finds it at its own start position: it asks for half as many
-	 * rows, and never again as many on this table. A batch of one row that
-	 * died stops the job with a message naming the table instead of trying
-	 * the same row forever. This costs at most one job save per batch.
+	 * rows, and never again as many on this table. A batch of one row is tried
+	 * once more, since a table with a single row dies there whatever the reason,
+	 * and the row may be on staging already. When that dies too, the job stops
+	 * with a message naming the table instead of trying the same row forever.
+	 * This costs at most one job save per batch.
 	 *
 	 * @param array<string, mixed>                        $cursor Cursor from the last request, empty to start.
 	 * @param StepBudget                                  $budget Budget of this request.
@@ -298,8 +325,8 @@ final class DatabaseCloner {
 				$staging = $this->staging_name( $table );
 
 				if ( ! $c['created'] ) {
-					$this->claim( $staging, $c, $save );
-					$this->create( $table, $staging );
+					$again = $this->claim( $staging, $c, $save );
+					$this->create( $table, $staging, $again );
 					$c['created'] = true;
 					// A new table starts with at most as many rows as its average row size lets fit in the batch memory.
 					$c['size']  = min( (int) $c['size'], max( 1, intdiv( self::BATCH_MEMORY, max( 1, $this->schema( $table )['row_bytes'] ) ) ) );
@@ -307,15 +334,17 @@ final class DatabaseCloner {
 					unset( $c['attempt'] );
 				}
 
-				$limit = max( 1, min( self::BATCH_ROWS, (int) ( $c['limit'] ?? self::BATCH_ROWS ) ) );
-				$size  = max( 1, min( $limit, (int) $c['size'] ) );
+				$limit   = max( 1, min( self::BATCH_ROWS, (int) ( $c['limit'] ?? self::BATCH_ROWS ) ) );
+				$size    = max( 1, min( $limit, (int) $c['size'] ) );
+				$retried = false;
 				if ( null !== $save ) {
 					$start   = self::start_of( $c );
 					$attempt = is_array( $c['attempt'] ?? null ) ? $c['attempt'] : null;
 					if ( null !== $attempt && ( $attempt['start'] ?? null ) === $start ) {
 						// The request before this one died in the batch that starts here.
-						$died = max( 1, (int) ( $attempt['size'] ?? $size ) );
-						if ( 1 === $died ) {
+						$died    = max( 1, (int) ( $attempt['size'] ?? $size ) );
+						$retried = 1 === $died;
+						if ( $retried && ! empty( $attempt['retried'] ) ) {
 							throw new StagingFailure(
 								sprintf(
 									/* translators: %s: table name. */
@@ -324,18 +353,21 @@ final class DatabaseCloner {
 								)
 							);
 						}
-						$limit      = intdiv( $died, 2 );
-						$size       = min( $size, $limit );
+						$limit      = $retried ? $limit : intdiv( $died, 2 );
+						$size       = $retried ? 1 : min( $size, $limit );
 						$c['limit'] = $limit;
 						$c['size']  = $size;
 					}
 				}
-				$before  = null === $save ? null : static function ( int $rows ) use ( &$c, $save ): void {
+				$before  = null === $save ? null : static function ( int $rows ) use ( &$c, $save, $retried ): void {
 					// Durable before the rows are read: if this request dies in the batch, the next one knows.
 					$c['attempt'] = array(
 						'start' => self::start_of( $c ),
 						'size'  => $rows,
 					);
+					if ( $retried ) {
+						$c['attempt']['retried'] = true;
+					}
 					$save( $c );
 				};
 				$read    = 0;
@@ -393,12 +425,14 @@ final class DatabaseCloner {
 	 * @param string                                      $staging Staging table.
 	 * @param array<string, mixed>                        $c       Cursor, changed in place.
 	 * @param (callable(array<string, mixed>): void)|null $save    Saves the cursor with the job.
+	 * @return bool Whether an earlier request of this copy made the table and left it empty.
 	 * @throws StagingFailure When the table is not this copy's to make again.
 	 */
-	private function claim( string $staging, array &$c, ?callable $save ): void {
-		$db  = $this->staging;
-		$own = isset( $c['made'][ $staging ] );
-		if ( null !== $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $staging ) ) ) // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+	private function claim( string $staging, array &$c, ?callable $save ): bool {
+		$db    = $this->staging;
+		$own   = isset( $c['made'][ $staging ] );
+		$there = null !== $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $staging ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
+		if ( $there
 			&& ( ! $own || null !== $db->get_var( $db->prepare( 'SELECT 1 FROM %i LIMIT 1', $staging ) ) ) // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Whether the table holds a row.
 		) {
 			throw self::prefix_taken( $staging ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
@@ -408,6 +442,7 @@ final class DatabaseCloner {
 		if ( null !== $save ) {
 			$save( $c );
 		}
+		return $there;
 	}
 
 	/**
@@ -417,7 +452,7 @@ final class DatabaseCloner {
 	 */
 	public static function prefix_taken( string $table ): StagingFailure {
 		/* translators: %s: database table name. */
-		return new StagingFailure( sprintf( __( 'The table %s appeared in the staging database after StageBridge checked it, and it is not part of this staging site. StageBridge stopped and left it alone. Clean up this unfinished staging site, then create staging again.', 'stagebridge' ), $table ) );
+		return new StagingFailure( sprintf( __( 'StageBridge cannot tell whether the table %s belongs to this staging site, so it stopped and left the table alone. Clean up this unfinished staging site, then create staging again. If you typed a table prefix yourself, choose another one.', 'stagebridge' ), $table ) );
 	}
 
 	/**
@@ -435,9 +470,11 @@ final class DatabaseCloner {
 	 *
 	 * @param string $table   Live table.
 	 * @param string $staging Staging table.
+	 * @param bool   $again   Whether an empty one of an earlier request is there. Otherwise nothing is dropped: a
+	 *                        table that appears now is another site's, and stops the copy.
 	 * @throws StagingFailure When the table cannot be created, or staging may be the live database.
 	 */
-	private function create( string $table, string $staging ): void {
+	private function create( string $table, string $staging, bool $again ): void {
 		$this->guard( $staging );
 
 		$live = $this->live;
@@ -448,8 +485,10 @@ final class DatabaseCloner {
 		$sql = $this->staging_definition( (string) $row[1], $table, $staging );
 
 		$db = $this->staging;
-		$this->guard( $staging );
-		$db->query( $db->prepare( 'DROP TABLE IF EXISTS %i', $staging ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Recreates a staging table this job owns.
+		if ( $again ) {
+			$this->guard( $staging );
+			$db->query( $db->prepare( 'DROP TABLE IF EXISTS %i', $staging ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Recreates a staging table this job owns.
+		}
 		$this->guard( $staging );
 		// SHOW CREATE TABLE returns SQL syntax, which cannot be supplied as a prepare placeholder.
 		if ( false === $db->query( $sql ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange,WordPress.DB.PreparedSQL.NotPrepared -- Definition read from live; names rewritten and checked.
@@ -500,18 +539,20 @@ final class DatabaseCloner {
 		$sql = 'CREATE TABLE ' . self::quote_name( $staging ) . substr( $sql, strlen( $head ) );
 
 		// Point foreign keys at the staging tables, and give their constraints unique names in a shared database.
+		// Each one has a line of its own, so the same text in a column's comment or default is left alone.
 		$sql = (string) preg_replace_callback(
-			'/CONSTRAINT `((?:[^`]|``)+)` FOREIGN KEY (\([^)]*\)) REFERENCES `((?:[^`]|``)+)`/',
+			'/^  \KCONSTRAINT `((?:[^`]|``)+)` FOREIGN KEY (\([^)]*\)) REFERENCES ((?:`(?:[^`]|``)+`\.)?)`((?:[^`]|``)+)`/m',
 			static function ( array $m ) use ( $live_prefix, $staging_prefix, $shared, $staging ): string {
-				$referenced = str_replace( '``', '`', $m[3] );
-				if ( 0 === strpos( $referenced, $live_prefix ) ) {
+				$referenced = str_replace( '``', '`', $m[4] );
+				// A table of another database is not copied, so a key to it stays as it is.
+				if ( '' === $m[3] && 0 === strpos( $referenced, $live_prefix ) ) {
 					$referenced = $staging_prefix . substr( $referenced, strlen( $live_prefix ) );
 				}
 				$name = str_replace( '``', '`', $m[1] );
 				if ( $shared ) {
 					$name = self::constraint_name( $name, $staging );
 				}
-				return 'CONSTRAINT ' . self::quote_name( $name ) . ' FOREIGN KEY ' . $m[2] . ' REFERENCES ' . self::quote_name( $referenced );
+				return 'CONSTRAINT ' . self::quote_name( $name ) . ' FOREIGN KEY ' . $m[2] . ' REFERENCES ' . $m[3] . self::quote_name( $referenced );
 			},
 			$sql
 		);

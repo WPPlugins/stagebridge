@@ -7,15 +7,18 @@
 
 namespace StageBridge\WooCommerce;
 
+use StageBridge\Kernel\ChangedWhileStopped;
 use StageBridge\Kernel\Contracts\CreationData;
 use StageBridge\Kernel\Contracts\InvalidatesCaches;
 use StageBridge\Kernel\Contracts\ResourceGuard;
+use StageBridge\Kernel\Contracts\SaysWhyItStays;
 use StageBridge\Kernel\Contracts\ReviewLabels;
 use StageBridge\Kernel\Contracts\SelectedFields;
 use StageBridge\Kernel\FieldSelection;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
 use StageBridge\Kernel\Uuid;
+use StageBridge\WordPress\Adapters\TermRecords;
 use StageBridge\WordPress\CharacterForms;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\PersonChanges;
@@ -35,7 +38,7 @@ defined( 'ABSPATH' ) || exit;
  * Fields: attribute (definition UUID), name, slug, description and order
  * (WooCommerce's custom term order). Counts and other term meta stay local.
  */
-final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, SelectedFields, ResourceGuard, CreationData, ReviewLabels, InvalidatesCaches, \StageBridge\Contracts\CreatesScopedAdapter {
+final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KnowsUnregistered, \StageBridge\Kernel\Contracts\KeyedByRowId, SelectedFields, ResourceGuard, SaysWhyItStays, CreationData, \StageBridge\Kernel\Contracts\FindsOwnCreation, ReviewLabels, InvalidatesCaches, \StageBridge\Contracts\CreatesScopedAdapter {
 	public const TYPE = 'woocommerce_attribute_term';
 
 	/** Portable fields of a term. */
@@ -192,6 +195,10 @@ final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedB
 	public function resource_requirement( string $local_key, bool $deleting ): ?string {
 		return $deleting ? __( 'Removing product attribute terms is not supported in this version yet', 'stagebridge' ) : null;
 	}
+	/** Why it stays after an Undo. */
+	public function stays_note(): string {
+		return __( 'Stays: StageBridge does not remove product attribute terms. You can delete it yourself.', 'stagebridge' );
+	}
 	/** Every term of every definition, read without registered taxonomies.
 	 *
 	 * @return iterable<DiscoveredResource>
@@ -283,6 +290,7 @@ final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedB
 	 * @throws \RuntimeException When the runtime is missing.
 	 * @throws \InvalidArgumentException When a field is not a term field.
 	 * @throws CatalogFailure When the definition is missing or the term collides.
+	 * @throws ChangedWhileStopped When a person changed the term an attempt that died had made.
 	 */
 	public function apply_fields( string $uuid, ?string $local_key, array $payload, array $fields, string $operation_id ): string {
 		$problem = $this->runtime_requirement();
@@ -295,8 +303,10 @@ final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedB
 		// Writes read the definitions afresh.
 		AttributeTaxonomies::forget();
 		$intent = self::INTENT_PREFIX . hash( 'sha256', $uuid );
+		$began  = false;
 		if ( null === $local_key || null === $this->load( $local_key ) ) {
 			$local_key = $this->created( $intent, $operation_id );
+			$began     = null !== $local_key;
 		}
 		if ( null === $local_key && array() !== array_diff( self::FIELDS, $fields ) ) {
 			throw new CatalogFailure( esc_html__( 'A new product attribute term needs all of its fields. Tick every field of this term and plan again.', 'stagebridge' ) );
@@ -310,6 +320,9 @@ final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedB
 		$existing = null === $local_key ? null : $this->load( $local_key );
 		if ( null !== $existing && $existing->taxonomy !== $taxonomy ) {
 			throw new CatalogFailure( esc_html__( 'A product attribute term cannot move to another attribute. Nothing was written.', 'stagebridge' ) );
+		}
+		if ( $began && null !== $existing && ! self::as_made( $this->export( (string) $local_key ), $values ) ) {
+			throw ChangedWhileStopped::now();
 		}
 		AttributeTaxonomies::register( $taxonomy );
 		$name  = (string) ( $values['name'] ?? '' );
@@ -331,29 +344,21 @@ final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedB
 		try {
 			if ( null === $existing ) {
 				add_option( $intent, array( 'operation' => $operation_id ), '', false );
-				$record = static function ( $term_id, $tt_id, $created_taxonomy ) use ( $intent, $operation_id, $taxonomy ): void {
-					if ( $created_taxonomy === $taxonomy ) {
-						update_option(
-							$intent,
-							array(
-								'operation' => $operation_id,
-								'id'        => (int) $term_id,
-							),
-							false
+				$result = TermRecords::while_named(
+					$operation_id,
+					$taxonomy,
+					static function () use ( $name, $taxonomy, $args, $texts ) {
+						return CharacterForms::kept(
+							$texts,
+							static function () use ( $name, $taxonomy, $args ) {
+								return wp_insert_term( wp_slash( $name ), $taxonomy, wp_slash( $args ) );
+							}
 						);
+					},
+					static function ( int $id ) use ( $intent, $operation_id ): void {
+						self::note_made( $intent, $operation_id, $id );
 					}
-				};
-				add_action( 'created_term', $record, PHP_INT_MIN, 3 );
-				try {
-					$result = CharacterForms::kept(
-						$texts,
-						static function () use ( $name, $taxonomy, $args ) {
-							return wp_insert_term( wp_slash( $name ), $taxonomy, wp_slash( $args ) );
-						}
-					);
-				} finally {
-					remove_action( 'created_term', $record, PHP_INT_MIN );
-				}
+				);
 			} else {
 				$result = CharacterForms::kept(
 					$texts,
@@ -424,16 +429,91 @@ final class AttributeTermAdapter implements \StageBridge\Kernel\Contracts\KeyedB
 		return AttributeTaxonomies::term( (int) $local_key );
 	}
 
+	/**
+	 * Whether a half made term still is as the attempt that died left it. Its rows were written in full as it was made.
+	 * Its order came later, WooCommerce starts a term at 0.
+	 *
+	 * @param array<string,mixed> $now    Payload now.
+	 * @param array<string,mixed> $target Payload written.
+	 */
+	private static function as_made( array $now, array $target ): bool {
+		return (string) ( $target['name'] ?? '' ) === $now['name']
+			&& sanitize_title( (string) ( $target['slug'] ?? '' ) ) === $now['slug']
+			&& (string) ( $target['description'] ?? '' ) === $now['description']
+			&& in_array( $now['order'], array( null, 0, $target['order'] ?? null ), true );
+	}
+
+	/**
+	 * The term a create of this operation made that did not finish, or null.
+	 *
+	 * @param string $uuid         Term UUID.
+	 * @param string $operation_id Operation ID of the create.
+	 */
+	public function created_by_operation( string $uuid, string $operation_id ): ?string {
+		return $this->created( self::INTENT_PREFIX . hash( 'sha256', $uuid ), $operation_id );
+	}
+
 	/** Term an interrupted attempt of this operation created, if any.
+	 *
+	 * The intent is stored before the term and gets its ID right after. When the request died between the two, the
+	 * row of the term still names the operation. A term anyone else made never does.
 	 *
 	 * @param string $intent Intent option.
 	 * @param string $operation_id Operation.
+	 * @throws \RuntimeException When the database does not answer.
 	 */
 	private function created( string $intent, string $operation_id ): ?string {
+		global $wpdb;
 		$recorded = get_option( $intent );
-		if ( ! is_array( $recorded ) || ( $recorded['operation'] ?? null ) !== $operation_id || empty( $recorded['id'] ) ) {
+		if ( ! is_array( $recorded ) || ( $recorded['operation'] ?? null ) !== $operation_id ) {
 			return null;
 		}
-		return null === $this->load( (string) $recorded['id'] ) ? null : (string) $recorded['id'];
+		$id = (int) ( $recorded['id'] ?? 0 );
+		if ( 0 === $id ) {
+			$id = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT t.term_id FROM %i t INNER JOIN %i tt ON tt.term_id = t.term_id WHERE t.term_group = %d ORDER BY t.term_id DESC LIMIT 1', $wpdb->terms, $wpdb->term_taxonomy, TermRecords::group_of( $operation_id ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Read as stored, past every term query filter.
+			if ( '' !== $wpdb->last_error ) {
+				throw new \RuntimeException( sprintf( 'Could not look for the attribute term of operation %1$s: %2$s', $operation_id, $wpdb->last_error ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+			}
+		}
+		$term = 0 === $id ? null : $this->load( (string) $id );
+		if ( null === $term ) {
+			return null;
+		}
+		if ( TermRecords::group_of( $operation_id ) === (int) $term->term_group ) {
+			self::note_made( $intent, $operation_id, $id );
+		}
+		return (string) $id;
+	}
+
+	/**
+	 * Note the term an operation made, and give its row the 0 WordPress writes in the column that named the operation.
+	 *
+	 * @param string $intent       Intent option.
+	 * @param string $operation_id Operation.
+	 * @param int    $id           Term ID.
+	 */
+	private static function note_made( string $intent, string $operation_id, int $id ): void {
+		global $wpdb;
+		update_option(
+			$intent,
+			array(
+				'operation' => $operation_id,
+				'id'        => $id,
+			),
+			false
+		);
+		$wpdb->update( $wpdb->terms, array( 'term_group' => 0 ), array( 'term_id' => $id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- The column as WordPress fills it.
+		// Also while a plugin has cache invalidation suspended: wp_update_term() writes the cached value back.
+		wp_cache_delete( (string) $id, 'terms' );
+		clean_term_cache( $id );
+	}
+
+	/** Attribute terms that are there while WooCommerce is off on live. They only read as absent and are left alone.
+	 *
+	 * @param string[] $local_keys Local keys.
+	 * @return list<string>
+	 */
+	public function unregistered( array $local_keys ): array {
+		return Catalog::active() || Catalog::runs() ? array() : AttributeTaxonomies::present( $local_keys, true );
 	}
 }

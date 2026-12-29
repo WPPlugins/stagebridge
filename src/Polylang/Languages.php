@@ -128,6 +128,26 @@ final class Languages implements ContentLanguages {
 	}
 
 	/**
+	 * The language slug of a term, or null when it has none.
+	 *
+	 * @param int $id Term ID.
+	 */
+	public function term_language( int $id ): ?string {
+		$term = $this->object_term( $id, self::TERM_LANGUAGE );
+		return null === $term ? null : self::without_prefix( $term->slug, self::TERM_PREFIX );
+	}
+
+	/**
+	 * The language slug of a post, or null when it has none.
+	 *
+	 * @param int $id Post ID.
+	 */
+	public function post_language( int $id ): ?string {
+		$term = $this->object_term( $id, self::POST_LANGUAGE );
+		return null === $term ? null : $term->slug;
+	}
+
+	/**
 	 * Refuse a payload whose language this site does not have, or whose translation group
 	 * cannot be written here without changing another post or term.
 	 *
@@ -825,7 +845,6 @@ final class Languages implements ContentLanguages {
 				unset( $description[ $key ] );
 			}
 		}
-		wp_remove_object_terms( $id, array( (int) $group->term_id ), $taxonomy );
 		$left = array_filter(
 			$description,
 			static function ( $value ): bool {
@@ -837,6 +856,8 @@ final class Languages implements ContentLanguages {
 			return;
 		}
 		wp_update_term( (int) $group->term_id, $taxonomy, array( 'description' => (string) maybe_serialize( $description ) ) );
+		// Last, as Polylang does: a description that can't be written leaves the object where it was.
+		wp_remove_object_terms( $id, array( (int) $group->term_id ), $taxonomy );
 	}
 
 	/**

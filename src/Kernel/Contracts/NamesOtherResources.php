@@ -52,6 +52,23 @@ interface NamesOtherResources {
 	public function points_nowhere( string $local_key ): bool;
 
 	/**
+	 * What such a link opens when it is there, but of a kind StageBridge does not carry, '' in every other case. The
+	 * same text on both sites means the same thing.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function opens_uncarried( string $local_key ): string;
+
+	/**
+	 * Whether what such a link opens is there all the same, out of StageBridge's reach: of a plugin that does not run
+	 * here, or a page with a status of a plugin's own. Not in the trash. It only chooses the words of the review:
+	 * opens_uncarried() names nothing then, so that links of both sites never count as the same by it.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function target_is_there( string $local_key ): bool;
+
+	/**
 	 * Whether a resource here holds a link, readable or not.
 	 *
 	 * @param string $local_key Local key.
@@ -67,13 +84,14 @@ interface NamesOtherResources {
 	public function counterpart( string $local_key ): string;
 
 	/**
-	 * Local key of the setting without which a payload would bring up something old here, '' for none. A site that
-	 * shows its latest posts can still have a homepage stored from years ago: switched to a fixed homepage without
-	 * the new one, it would show that.
+	 * Local keys of the settings without which a payload would bring up something old here. A site that shows its
+	 * latest posts can still have a homepage and a posts page stored from years ago: switched to a fixed homepage
+	 * without the new ones, it would show those.
 	 *
 	 * @param array<string, mixed> $payload Portable payload.
+	 * @return list<string>
 	 */
-	public function relies_on( array $payload ): string;
+	public function relies_on( array $payload ): array;
 
 	/**
 	 * Whether two resources would name the same thing here.

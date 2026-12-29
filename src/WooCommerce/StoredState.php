@@ -216,7 +216,7 @@ final class StoredState {
 				$state[ 'local:' . $name ] = $value;
 				continue;
 			}
-			$term                                       = is_string( $value ) && '' !== $value ? AttributeTaxonomies::term_by_slug( $name, $value ) : null;
+			$term                                       = is_string( $value ) && '' !== $value ? AttributeTaxonomies::choice( $name, $value ) : null;
 			$state[ 'definition:' . $definition['id'] ] = null === $term ? $value : 'term:' . $term;
 		}
 		ksort( $state, SORT_STRING );

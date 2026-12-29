@@ -26,4 +26,11 @@ interface KnowsLibraryFiles {
 	 * @throws \RuntimeException When the media library cannot be read.
 	 */
 	public function library_files( array $paths, bool $trashed = true ): array;
+
+	/**
+	 * Portable path of a record's attached file, '' when it has none in the uploads folder.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function main_file( string $local_key ): string;
 }

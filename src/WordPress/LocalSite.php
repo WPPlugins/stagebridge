@@ -7,6 +7,7 @@
 
 namespace StageBridge\WordPress;
 
+use StageBridge\Database\Answered;
 use StageBridge\Kernel\Contracts\IdentityMap;
 
 defined( 'ABSPATH' ) || exit;
@@ -295,7 +296,50 @@ final class LocalSite {
 	 * @param int $id Local post ID, 0 for none.
 	 */
 	public function post_unread( int $id ): bool {
-		return $id > 0 && null === $this->references()->post_uuid( $id ) && get_post( $id ) instanceof \WP_Post;
+		$post = $id > 0 ? Answered::by(
+			static function () use ( $id ) {
+				return get_post( $id );
+			}
+		) : null;
+		return $post instanceof \WP_Post && null === $this->references()->post_uuid( $id );
+	}
+
+	/**
+	 * The same as import_post_over(), for a term.
+	 *
+	 * @param int        $stored     Local term ID held now, 0 for none.
+	 * @param mixed      $uuid       UUID from the payload, or null.
+	 * @param string     $field      Payload field.
+	 * @param Unresolved $unresolved Collects references whose target is not here yet.
+	 * @return int Local ID, 0 for none or not here yet.
+	 */
+	public function import_term_over( int $stored, $uuid, string $field, Unresolved $unresolved ): int {
+		if ( ( ! is_string( $uuid ) || '' === $uuid ) && $stored > 0 ) {
+			$term = Answered::by(
+				static function () use ( $stored ) {
+					return get_term( $stored );
+				}
+			);
+			if ( $term instanceof \WP_Term && null === $this->references()->term_uuid( $stored ) ) {
+				return $stored;
+			}
+		}
+		return $this->import_term( $uuid, $field, $unresolved );
+	}
+
+	/**
+	 * The same for the term a menu link opens.
+	 *
+	 * @param int        $stored     Local term ID held now, 0 for none.
+	 * @param mixed      $uuid       UUID from the payload, or null.
+	 * @param string     $taxonomy   Taxonomy the link names.
+	 * @param string     $field      Payload field.
+	 * @param Unresolved $unresolved Collects references whose target is not here yet.
+	 * @return int Local ID, 0 for none or not here yet.
+	 */
+	public function import_linked_term_over( int $stored, $uuid, string $taxonomy, string $field, Unresolved $unresolved ): int {
+		$local = is_string( $uuid ) ? $this->references()->local_linked_term( $uuid, $taxonomy ) : null;
+		return $local ?? $this->import_term_over( $stored, $uuid, $field, $unresolved );
 	}
 
 	/**

@@ -7,12 +7,14 @@
 
 namespace StageBridge\Staging\Configure;
 
+use StageBridge\Database\Answer;
 use StageBridge\Deploy\Refusal;
 use StageBridge\Files\FileRights;
 use StageBridge\Files\Filesystem;
 use StageBridge\Files\FilesystemUnavailable;
 use StageBridge\Files\UnsafePath;
 use StageBridge\Files\WpFilesystem;
+use StageBridge\Recovery\DatabaseFailure;
 use StageBridge\Staging\Pair;
 use StageBridge\Staging\StagingFailure;
 use StageBridge\Staging\StagingFolder;
@@ -91,9 +93,10 @@ final class SafetyRefresher {
 	/**
 	 * Whether this is root on the site of another account, such as "sudo wp plugin list", which WP-CLI runs as an admin
 	 * page. A private file that root writes is closed to the site itself, so a refresh waits for the site's own account.
+	 * Where the web server's own PHP is root, root is the site and reads its files.
 	 */
 	public function is_root_for_another_account(): bool {
-		if ( ! function_exists( 'posix_geteuid' ) || 0 !== posix_geteuid() ) {
+		if ( 'cli' !== PHP_SAPI || ! function_exists( 'posix_geteuid' ) || 0 !== posix_geteuid() ) {
 			return false;
 		}
 		$folders = array( (string) wp_get_upload_dir()['basedir'] );
@@ -116,6 +119,11 @@ final class SafetyRefresher {
 	 */
 	public function after_update( string $build ): bool {
 		if ( get_option( self::BUILD_OPTION ) === $build ) {
+			return false;
+		}
+		$this->service->pairs();
+		if ( Answer::missing( $this->service->live_db() ) ) {
+			// Nobody can say which staging sites there are: the next admin request tries again.
 			return false;
 		}
 		// Record first, so concurrent requests do not all refresh.
@@ -181,6 +189,9 @@ final class SafetyRefresher {
 		} catch ( StagingFailure $e ) {
 			$status = self::FAILED;
 			$error  = $e->getMessage();
+		} catch ( DatabaseFailure $e ) {
+			$status = self::FAILED;
+			$error  = __( 'The database did not answer for a moment, so StageBridge stopped. Try again in a minute.', 'stagebridge' );
 		} catch ( UnsafePath $e ) {
 			$status = self::FAILED;
 			$error  = __( 'A StageBridge file on staging is a symlink or sits outside the staging folder, so StageBridge left it alone.', 'stagebridge' );
@@ -248,6 +259,7 @@ final class SafetyRefresher {
 	 * @throws Refusal When another live site made it, as far as can be told.
 	 * @throws UnsafePath When a file is a symlink or outside the staging folder.
 	 * @throws FilesystemUnavailable When WordPress would ask for FTP or SSH credentials.
+	 * @throws DatabaseFailure When the database did not answer.
 	 */
 	private function write( Pair $pair, string &$warning, bool &$brought ): string {
 		try {
@@ -261,7 +273,7 @@ final class SafetyRefresher {
 		$root   = $target->root();
 		$fs     = new WpFilesystem( array( $root ) );
 		$marker = ( new StagingFolder( $root, $this->service->live_environment(), $fs ) )->marker();
-		if ( null === $marker || ! hash_equals( $pair->pair_uuid, $marker['pair_uuid'] ) ) {
+		if ( null === $marker || ! hash_equals( $pair->pair_uuid, $marker['pair_uuid'] ) || $this->service->folder_lost( $pair ) ) {
 			throw new StagingFailure( __( 'The staging folder does not carry this staging site\'s marker, so StageBridge left it alone.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text, escaped where it is shown.
 		}
 
@@ -357,10 +369,11 @@ final class SafetyRefresher {
 	 * @param Filesystem    $fs     Filesystem for the staging folder.
 	 * @return bool Whether a file changed.
 	 * @throws UnsafePath When the folder on staging, or a file in it, is a symlink.
+	 * @throws DatabaseFailure When the database did not answer.
 	 */
 	private function write_plugin( Pair $pair, string $target, StagingWriter $writer, Filesystem $fs ): bool {
 		$build  = self::running_build();
-		$copied = get_option( self::PLUGIN_OPTION );
+		$copied = Answer::option( self::PLUGIN_OPTION );
 		$copied = is_array( $copied ) ? $copied : array();
 		if ( ( $copied[ $pair->id ] ?? '' ) === $build ) {
 			return false;

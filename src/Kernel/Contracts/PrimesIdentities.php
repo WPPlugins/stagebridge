@@ -25,4 +25,11 @@ interface PrimesIdentities {
 	 * @return array<string,string|null> UUIDs by "type:key", misses included as null.
 	 */
 	public function prime_identities( array $keys ): array;
+
+	/**
+	 * Read the local keys of a page of resources, creating none. Found ones stay cached for the request.
+	 *
+	 * @param string[] $uuids Resource UUIDs.
+	 */
+	public function prime_keys( array $uuids ): void;
 }

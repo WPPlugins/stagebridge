@@ -62,7 +62,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * Read in ACF 6.8.13: includes/acf-value-functions.php and includes/acf-meta-functions.php.
  */
-final class ValuesAdapter implements KeyedByRowId, SelectedFields, OverlayAdapter, UnsupportedFields, AdoptsExistingResources, PagesDiscovery, InvalidatesCaches, CreatesScopedAdapter, CreationData, ReviewLabels, KeepsPostsPerSite, ReadsAsStored, ReadsCreateTarget, RestoresSelectedFields {
+final class ValuesAdapter implements \StageBridge\Kernel\Contracts\KnowsUnregistered, KeyedByRowId, SelectedFields, OverlayAdapter, UnsupportedFields, AdoptsExistingResources, PagesDiscovery, InvalidatesCaches, CreatesScopedAdapter, CreationData, ReviewLabels, KeepsPostsPerSite, ReadsAsStored, ReadsCreateTarget, RestoresSelectedFields {
 
 	use KeepsManagedPosts;
 
@@ -964,5 +964,15 @@ final class ValuesAdapter implements KeyedByRowId, SelectedFields, OverlayAdapte
 				$store->reset();
 			}
 		}
+	}
+
+	/**
+	 * Posts of a type nothing registers now, as while their plugin is off.
+	 *
+	 * @param string[] $local_keys Post IDs.
+	 * @return list<string>
+	 */
+	public function unregistered( array $local_keys ): array {
+		return \StageBridge\WordPress\UnregisteredTypes::posts( $local_keys );
 	}
 }

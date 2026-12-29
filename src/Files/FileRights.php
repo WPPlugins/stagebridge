@@ -77,17 +77,6 @@ final class FileRights {
 	}
 
 	/**
-	 * The rights WordPress gives a folder it makes, as WP_Filesystem() defines FS_CHMOD_DIR.
-	 */
-	public static function usual_folder(): int {
-		if ( defined( 'FS_CHMOD_DIR' ) ) {
-			return (int) FS_CHMOD_DIR;
-		}
-		$site = defined( 'ABSPATH' ) ? @fileperms( ABSPATH ) : 0; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_fileperms -- Without it the usual rights stay.
-		return ( (int) $site & 0777 ) | 0755;
-	}
-
-	/**
 	 * The rights WordPress gives a file it writes, as WP_Filesystem() defines FS_CHMOD_FILE.
 	 */
 	public static function usual(): int {
@@ -99,12 +88,42 @@ final class FileRights {
 	}
 
 	/**
+	 * The rights WordPress gives a folder it makes, as WP_Filesystem() defines FS_CHMOD_DIR.
+	 */
+	public static function usual_folder(): int {
+		if ( defined( 'FS_CHMOD_DIR' ) ) {
+			return (int) FS_CHMOD_DIR;
+		}
+		$site = defined( 'ABSPATH' ) ? @fileperms( ABSPATH ) : 0; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_fileperms -- Without it the usual rights stay.
+		return ( (int) $site & 0777 ) | 0755;
+	}
+
+	/**
 	 * The rights of a new copy of a file: the usual ones, or the original's where those are tighter.
 	 *
 	 * @param int|null $original Rights of the original, or null when unknown.
 	 */
 	public static function for_copy( ?int $original ): int {
 		return null === $original ? self::usual() : ( self::usual() & $original ) | 0600;
+	}
+
+	/**
+	 * What two looks at the same file both allow, for a copy made between them: nobody knows which of the two its content had.
+	 *
+	 * @param array{int, int|null}|null $first  Rights and group before the copy, or null when unknown.
+	 * @param array{int, int|null}|null $second Rights and group after it, or null when unknown.
+	 * @return array{int, int|null}|null
+	 */
+	public static function closer( ?array $first, ?array $second ): ?array {
+		if ( null === $first || null === $second ) {
+			return $first ?? $second;
+		}
+		$mode = $first[0] & $second[0];
+		if ( $first[1] !== $second[1] ) {
+			// Each was for another group: a group gets no more than everybody else.
+			$mode = ( $mode & 0707 ) | ( $mode & 0070 & ( ( $mode & 0007 ) << 3 ) );
+		}
+		return array( $mode, $second[1] );
 	}
 
 	/**
@@ -118,15 +137,19 @@ final class FileRights {
 	}
 
 	/**
-	 * Set rights, and say whether the file is now open to nobody the rights leave out.
+	 * Set rights, and say whether the file is now open to nobody the rights leave out. Never through a link.
 	 *
 	 * @param string $path Absolute path of a file or folder StageBridge made. A folder keeps the mark that hands its group on.
 	 * @param int    $mode Rights.
 	 */
 	public static function give( string $path, int $mode ): bool {
-		if ( self::of( $path ) !== $mode && is_dir( $path ) && ! is_link( $path ) ) {
+		$now = self::of( $path );
+		if ( null === $now ) {
+			return false;
+		}
+		if ( $now !== $mode && is_dir( $path ) && ! is_link( $path ) ) {
 			self::close( $path, $mode );
-		} elseif ( self::of( $path ) !== $mode ) {
+		} elseif ( $now !== $mode ) {
 			@chmod( $path, $mode ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Checked right after.
 		}
 		$now = self::of( $path );
@@ -175,6 +198,51 @@ final class FileRights {
 			$rights = array( ( $rights[0] & 0700 ) | $group, $folder[1] );
 		} while ( $above !== $dir );
 		return $rights;
+	}
+
+	/**
+	 * The rights of a file and of the folders it is in, as text to keep beside a copy of the file.
+	 *
+	 * The folders above the file's own are there too, because an Undo can make them on the way to this file, before
+	 * or without a file that is directly in them.
+	 *
+	 * @param string $file   Absolute path.
+	 * @param int    $levels How many folders, from the file's own upwards. At least one.
+	 * @return string Such as "600:33 700:33 755:33", or empty when they mean nothing here or cannot be read.
+	 */
+	public static function record( string $file, int $levels = 1 ): string {
+		$parts = array();
+		$path  = $file;
+		$most  = self::matter() ? min( self::MAX_LEVELS, max( 1, $levels ) ) : -1;
+		for ( $level = 0; $level <= $most; ++$level ) {
+			$rights = self::with_group( $path );
+			if ( null === $rights || null === $rights[1] ) {
+				break;
+			}
+			$parts[] = sprintf( '%03o:%d', $rights[0], $rights[1] );
+			$path    = dirname( $path );
+		}
+		return count( $parts ) > 1 ? implode( ' ', $parts ) : '';
+	}
+
+	/**
+	 * What record() wrote.
+	 *
+	 * @param mixed $record Text, or anything an older copy has instead.
+	 * @return array{file: array{int, int}|null, folders: list<array{int, int}>} Folders from the file's own upwards.
+	 */
+	public static function recorded( $record ): array {
+		$rights = array();
+		if ( is_string( $record ) && 1 === preg_match( '/^[0-7]{3}:\d{1,10}(?: [0-7]{3}:\d{1,10}){1,' . self::MAX_LEVELS . '}$/D', $record ) ) {
+			foreach ( explode( ' ', $record ) as $part ) {
+				list( $mode, $group ) = explode( ':', $part );
+				$rights[]             = array( (int) octdec( $mode ), (int) $group );
+			}
+		}
+		return array(
+			'file'    => array_shift( $rights ),
+			'folders' => $rights,
+		);
 	}
 
 	/**
@@ -265,6 +333,44 @@ final class FileRights {
 	}
 
 	/**
+	 * Make one folder with its final rights at once, see make_folders(). Its parent is there, or gets the usual rights.
+	 * One a stopped request left gets them now.
+	 *
+	 * @param Filesystem $fs     Filesystem.
+	 * @param string     $dir    Absolute folder.
+	 * @param int        $mode   Rights.
+	 * @param int|null   $group  Group those rights are meant for, or null when unknown.
+	 * @param bool       $marked Whether the folder it stands for hands its group on.
+	 * @throws \RuntimeException When the folder cannot be made.
+	 */
+	public static function make_folder( Filesystem $fs, string $dir, int $mode, ?int $group, bool $marked = false ): void {
+		$fs->mkdir_p( dirname( $dir ) );
+		@mkdir( $dir, $mode ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- mkdir_p() below says when it is missing.
+		$fs->mkdir_p( $dir );
+		$now  = self::of( $dir ) ?? $mode;
+		$want = self::umask_took( $dir, $mode ) ? $mode : $now & $mode;
+		if ( $want !== $now || self::group( $dir ) !== $group ) {
+			self::place( $dir, '', $want, $group );
+		}
+		if ( $marked && null !== $group && self::group( $dir ) === $group && ! self::hands_on( $dir ) && self::is_member( $group ) ) {
+			@chmod( $dir, 02000 | ( self::of( $dir ) ?? $want ) ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Without it later files only get PHP's own group.
+			clearstatcache( true, $dir );
+		}
+	}
+
+	/**
+	 * Make one folder with WordPress's usual rights. Its parent is there.
+	 *
+	 * @param string $dir Absolute folder.
+	 */
+	public static function make_usual_folder( string $dir ): void {
+		$mode = self::usual_folder();
+		if ( @mkdir( $dir, $mode ) && self::umask_took( $dir, $mode ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- The caller looks whether it is there.
+			self::close( $dir, $mode );
+		}
+	}
+
+	/**
 	 * Whether a folder has the mark that hands its group on to everything made in it (setgid).
 	 *
 	 * @param string $dir Absolute folder.
@@ -272,6 +378,16 @@ final class FileRights {
 	public static function hands_on( string $dir ): bool {
 		clearstatcache( true, $dir );
 		return 0 !== ( (int) @fileperms( $dir ) & 02000 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_fileperms -- A folder that went away has no mark.
+	}
+
+	/**
+	 * The rights a new folder in another one gets by itself: the usual ones, and the group its parent hands on.
+	 *
+	 * @param string $dir Absolute folder the new one goes into.
+	 * @return array{int, int|null}|null Null when the parent hands no group on.
+	 */
+	public static function handed_on( string $dir ): ?array {
+		return self::hands_on( $dir ) ? array( self::usual_folder(), self::group( $dir ) ) : null;
 	}
 
 	/**

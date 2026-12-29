@@ -117,7 +117,7 @@ final class SyncKernel {
 	private $recovery;
 
 	/**
-	 * Approved field times loaded once per baseline job.
+	 * Approved field times loaded once per baseline job and direction of the check.
 	 *
 	 * @var array<string,array<string,array<string,int>>>
 	 */
@@ -129,6 +129,13 @@ final class SyncKernel {
 	 * @var array<int|string,int>
 	 */
 	private $baseline_times = array();
+
+	/**
+	 * Direction of each baseline job, loaded with its creation time.
+	 *
+	 * @var array<int|string,string>
+	 */
+	private $baseline_ways = array();
 
 	/**
 	 * Constructor.
@@ -330,21 +337,22 @@ final class SyncKernel {
 			$job        = $this->jobs->create( $job );
 		}
 
-		$times_loader = function ( string $type, array $entries ): array {
+		$times_loader = function ( string $type, array $entries ) use ( $direction ): array {
 			$needed = array();
 			foreach ( $entries as $entry ) {
-				$key = $entry->job_id() . ':' . $type;
+				$key = $entry->job_id() . ':' . $type . ':' . $direction;
 				if ( ! isset( $this->field_times[ $key ][ $entry->uuid() ] ) ) {
 					$needed[ $entry->job_id() ][] = $entry->uuid();
 				}
 			}
 			foreach ( $needed as $id => $uuids ) {
-				$key     = $id . ':' . $type;
+				$key     = $id . ':' . $type . ':' . $direction;
 				$results = $this->jobs->results_for_resources( $id, $type, $uuids );
 				if ( ! isset( $this->baseline_times[ $id ] ) ) {
 					// When the baseline was recorded: the time fields it has no hash for are judged from.
 					$recorded                    = $this->jobs->find( (int) $id );
 					$this->baseline_times[ $id ] = null === $recorded ? 0 : (int) $recorded->created_at;
+					$this->baseline_ways[ $id ]  = null === $recorded ? '' : $recorded->direction;
 				}
 				foreach ( $uuids as $uuid ) {
 					$this->field_times[ $key ][ $uuid ] = (array) ( $results[ $uuid ]['baseline_field_times'] ?? array( '*' => 0 ) );
@@ -352,11 +360,17 @@ final class SyncKernel {
 					if ( ! isset( $this->field_times[ $key ][ $uuid ][ FieldSelection::SINCE ] ) ) {
 						$this->field_times[ $key ][ $uuid ][ FieldSelection::SINCE ] = $this->baseline_times[ $id ];
 					}
+					// Half made there (finish() takes the mark of a whole one away): that job's source has it whole. Or a
+					// later job that left some of it open says which way it was going.
+					$way = (string) ( $results[ $uuid ][ Executor::HALF_MADE ] ?? ( empty( $results[ $uuid ]['partial_create'] ) ? '' : $this->baseline_ways[ $id ] ) );
+					if ( in_array( $way, array( self::DIRECTION_PUSH, self::DIRECTION_PULL ), true ) ) {
+						$this->field_times[ $key ][ $uuid ][ FieldSelection::HALF_MADE ] = $way === $direction ? FieldSelection::WHOLE_ON_SOURCE : FieldSelection::WHOLE_ON_DESTINATION;
+					}
 				}
 			}
 			$times = array();
 			foreach ( $entries as $entry ) {
-				$times[ $entry->uuid() ] = $this->field_times[ $entry->job_id() . ':' . $type ][ $entry->uuid() ];
+				$times[ $entry->uuid() ] = $this->field_times[ $entry->job_id() . ':' . $type . ':' . $direction ][ $entry->uuid() ];
 			}
 			return $times;
 		};
@@ -375,6 +389,7 @@ final class SyncKernel {
 		}
 
 		$started = $started ?? microtime( true );
+		$refused = self::refused( $store, $context );
 		$types   = $context->shared_types();
 		if ( ! $this->holds( $job, $owner ) ) {
 			return $this->job( $job->id );
@@ -384,6 +399,7 @@ final class SyncKernel {
 			// A new plan, or the sites offer other types than when planning started: whatever an earlier
 			// plan of this job stored goes, numbered or not, so no stale row is kept or run.
 			$store->discard_all( $job->id );
+			self::require_answers( $store, $context, $refused );
 			$this->planner->begin( $job );
 			$cursor = array(
 				'types' => $types,
@@ -445,10 +461,11 @@ final class SyncKernel {
 			} catch ( IncompleteWork $e ) {
 				// Discovery needs another request, for example to finish hashing large files. The page is
 				// planned again, so nothing it noted (left out counts) is kept. What adoption gave each type
-				// before it is kept: its identities are written, so the check's later requests read no keys.
+				// before it is kept: its identities are written, so the check's later requests read no keys. Not when
+				// the database refused something this request read: the next request adopts again, with every answer.
 				$adopted      = $job->metrics[ Planner::ADOPTED_AHEAD ] ?? null;
 				$job->metrics = $metrics;
-				if ( null !== $adopted ) {
+				if ( null !== $adopted && self::refused( $store, $context ) === $refused ) {
 					$job->metrics[ Planner::ADOPTED_AHEAD ] = $adopted;
 				}
 				$job->metrics['planning']             = $e->progress();
@@ -502,6 +519,8 @@ final class SyncKernel {
 					'tries' => 0,
 				);
 			}
+			// Before the job says this page is done: the next request plans it again.
+			self::require_answers( $store, $context, $refused );
 			if ( ! $this->save_planning( $job ) ) {
 				// Discarded while this request planned: it stays discarded.
 				return $this->job( $job->id );
@@ -598,9 +617,40 @@ final class SyncKernel {
 			}
 		}
 		$store->renumber( $job->id, $seq );
+		self::require_answers( $store, $context, $refused );
 		unset( $job->metrics['plan_cursor'], $job->metrics[ GroupFollowers::METRIC ] );
 
 		return $this->hold_for_review( $job, $ordered, false );
+	}
+
+	/**
+	 * How much of what a check reads and stores the database refused so far in this request.
+	 *
+	 * @param ResumesPlanning $store   Store.
+	 * @param SyncContext     $context Sites and baseline.
+	 */
+	private static function refused( ResumesPlanning $store, SyncContext $context ): int {
+		$count = $store->refused();
+		foreach ( array( $context->baseline(), $context->source()->identities(), $context->destination()->identities() ) as $table ) {
+			// One table can be several of them, and then counts more than once: only a change of the sum matters.
+			$count += $table instanceof Contracts\CountsRefused ? $table->refused() : 0;
+		}
+		return $count;
+	}
+
+	/**
+	 * Stop this request when the database refused something it asked or stored since a count. The job stays in
+	 * planning and its next request does the work again; after the usual tries the check stops (PlanningStalled).
+	 *
+	 * @param ResumesPlanning $store   Store.
+	 * @param SyncContext     $context Sites and baseline.
+	 * @param int             $refused Count before (refused()).
+	 * @throws \RuntimeException When there was one.
+	 */
+	private static function require_answers( ResumesPlanning $store, SyncContext $context, int $refused ): void {
+		if ( self::refused( $store, $context ) !== $refused ) {
+			throw new \RuntimeException( 'The database refused a part of the plan.' );
+		}
 	}
 
 	/**
@@ -837,6 +887,7 @@ final class SyncKernel {
 		// A parent and its children are decided together: putting it back brings them, keeping it deleted keeps them out.
 		$this->align_children( $job_id, $item );
 		$this->align_group( $job_id, $item );
+		PictureFiles::align( $this->jobs, $item );
 
 		return $item;
 	}
@@ -1144,8 +1195,12 @@ final class SyncKernel {
 		$processed = 0;
 		$switch    = null;
 		try {
-			$this->executor->begin_request();
 			$started = $this->clock->now();
+			$this->executor->begin_request(
+				function () use ( $budget, $started ): bool {
+					return $budget->is_exhausted( $this->clock->now() - $started, 0 );
+				}
+			);
 			if ( JobStatus::READY === $job->status ) {
 				$job->status     = JobStatus::RUNNING;
 				$job->started_at = (int) $started;
@@ -1182,6 +1237,10 @@ final class SyncKernel {
 						$more = function ( int $done ) use ( $budget, $started ): bool {
 							return ! $budget->is_exhausted( $this->clock->now() - $started, $done );
 						};
+						if ( ! PictureFiles::look_at_new( $this->jobs, $job, $context, $more ) ) {
+							// Pictures are still being looked at; the next request goes on.
+							break;
+						}
 						// The page check gets what is left of this request's seconds as a wall clock deadline.
 						$deadline = microtime( true ) + max( 0.0, $budget->seconds() - ( $this->clock->now() - $started ) );
 						if ( ! Regeneration::run( $this->jobs, $job, $context, $more, $deadline ) ) {
@@ -1201,7 +1260,17 @@ final class SyncKernel {
 					break;
 				}
 
-				$outcome = $this->executor->execute( $job, $next[0], $context, $owner );
+				$item    = $next[0];
+				$before  = clone $item;
+				$outcome = ItemAtWork::during(
+					function ( \Exception $why ) use ( $job, $item, $before, $context, $owner, $lease ): void {
+						$this->executor->stopped( $job, $item, $before, $context, $owner, $why );
+						$this->leases->release( $lease, $owner );
+					},
+					function () use ( $job, $item, $context, $owner ): string {
+						return $this->executor->execute( $job, $item, $context, $owner );
+					}
+				);
 				if ( Executor::BUSY === $outcome ) {
 					// Another request holds this resource. Try again next request.
 					break;
@@ -1312,7 +1381,7 @@ final class SyncKernel {
 			return;
 		}
 		// A conflict left to decide later is no problem of the job: only failures and conflicts found while it ran are.
-		$job->status           = $end['unapplied'] > 0 ? JobStatus::PARTIAL : JobStatus::COMPLETED;
+		$job->status           = $end['unapplied'] > 0 || PictureFiles::incomplete( $job ) ? JobStatus::PARTIAL : JobStatus::COMPLETED;
 		$job->phase            = 'done';
 		$job->finished_at      = $this->now();
 		$job->metrics['items'] = $end['items'];

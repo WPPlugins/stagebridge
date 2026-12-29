@@ -7,6 +7,8 @@
 
 namespace StageBridge\Staging\Database;
 
+use StageBridge\Database\Answer;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -26,6 +28,12 @@ final class MadeTables {
 	 * Seconds the server may take from the record to the table.
 	 */
 	private const SECONDS = 60;
+
+	/**
+	 * Seconds a table's time may lie before the record. In a cluster the server that told the time can be
+	 * a few seconds ahead of the one that made the table. The name was free just before the record.
+	 */
+	private const SECONDS_BEFORE = 5;
 
 	/**
 	 * What the server calls a table: MariaDB has a name of its own for one WITH SYSTEM VERSIONING. Not a view.
@@ -59,7 +67,9 @@ final class MadeTables {
 			$db->query( "SET SESSION time_zone = '+00:00'" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging session setting, put back below.
 			// How far the database server's clock is ahead of this server's.
 			$ahead = (float) $db->get_var( 'SELECT UNIX_TIMESTAMP(NOW(6))' ) - microtime( true ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- The server's clock.
-			$rows  = $db->get_results( $db->prepare( 'SELECT TABLE_NAME AS name, TABLE_TYPE AS kind, UNIX_TIMESTAMP(CREATE_TIME) AS made FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE %s', $db->esc_like( $prefix ) . '%' ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- When each staging table was made.
+			Answer::sure( $db );
+			$rows = $db->get_results( $db->prepare( 'SELECT TABLE_NAME AS name, TABLE_TYPE AS kind, UNIX_TIMESTAMP(CREATE_TIME) AS made FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE %s', $db->esc_like( $prefix ) . '%' ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- When each staging table was made.
+			Answer::sure( $db );
 		} finally {
 			$db->query( $db->prepare( 'SET SESSION time_zone = %s', '' === $zone ? 'SYSTEM' : $zone ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Puts the staging session setting back.
 		}
@@ -77,9 +87,9 @@ final class MadeTables {
 			}
 			$at   = (int) $row['made'];
 			$time = null === $times ? 0 : (int) $times[ $name ];
-			// Stored times are whole seconds, cut off, so either end may be up to one second away.
+			// Stored times are whole seconds, cut off, so without a record either end may be up to one second away.
 			$tables[ $name ] = $time > 0
-				? $at >= $time - 1 && $at <= $time + self::SECONDS
+				? $at >= $time - self::SECONDS_BEFORE && $at <= $time + self::SECONDS
 				: $at - $ahead > $from - 1 && $at - $ahead < $until + 1;
 		}
 		return $tables;

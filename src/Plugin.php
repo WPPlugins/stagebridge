@@ -39,7 +39,7 @@ final class Plugin {
 	/**
 	 * Plugin version. Keep in sync with the stagebridge.php header.
 	 */
-	public const VERSION = '2.3.4';
+	public const VERSION = '2.4.0';
 
 	/**
 	 * Daily recovery retention event.
@@ -100,6 +100,8 @@ final class Plugin {
 			register_activation_hook( $file, array( self::class, 'activate' ) );
 			register_deactivation_hook( $file, array( self::class, 'deactivate' ) );
 			add_action( 'plugins_loaded', array( \StageBridge\Files\SwitchRecovery::class, 'recover_safely' ), -PHP_INT_MAX );
+			// A plugin or theme whose folder is away for a moment stays switched on.
+			\StageBridge\Files\KeepsActive::register();
 			add_action( 'admin_post_stagebridge_dismiss_package_retirement', array( \StageBridge\Files\SwitchRecovery::class, 'handle_dismiss_retirement' ) );
 			add_action( 'admin_post_stagebridge_dismiss_package_orphans', array( \StageBridge\Files\SwitchRecovery::class, 'handle_dismiss_orphans' ) );
 			add_action( 'admin_post_stagebridge_retry_package_switch', array( \StageBridge\Files\SwitchRecovery::class, 'retry' ) );
@@ -270,6 +272,10 @@ final class Plugin {
 		ChangeSignal::register( $modules );
 		PluginLedger::register();
 		PersonChanges::register();
+		// Term counts a killed job step left owed are counted again on the next admin screen of a person who may run jobs (DeferredTermCounts).
+		add_action( 'admin_init', array( \StageBridge\WordPress\DeferredTermCounts::class, 'repair_for_person' ) );
+		// That repair and the package notices read options that usually do not exist: one query reads them all first.
+		add_action( 'admin_init', array( self::class, 'prime_admin_options' ), 1 );
 
 		/**
 		 * Fires once StageBridge has booted and all modules are registered.
@@ -277,6 +283,27 @@ final class Plugin {
 		 * @param Plugin $plugin StageBridge plugin.
 		 */
 		do_action( 'stagebridge_loaded', $this );
+	}
+
+	/**
+	 * On an admin page of a person who may manage the site, read in one query the options that the term count
+	 * repair (DeferredTermCounts) and the package notices (SwitchRecovery::admin_notice()) ask for, each with its
+	 * own query otherwise. They usually do not exist, and WordPress then remembers that they do not.
+	 *
+	 * Not on admin-ajax and heartbeat requests, which show no notice, so priming would save nothing there.
+	 */
+	public static function prime_admin_options(): void {
+		if ( ! function_exists( 'wp_prime_option_caches' ) || wp_doing_ajax() || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+		wp_prime_option_caches(
+			array(
+				\StageBridge\WordPress\DeferredTermCounts::OWED_OPTION,
+				\StageBridge\Files\SwitchRecovery::RETIREMENT,
+				\StageBridge\Files\SwitchRecovery::ORPHANS,
+				\StageBridge\Files\SwitchRecovery::ATTENTION,
+			)
+		);
 	}
 
 	/**
@@ -471,6 +498,30 @@ final class Plugin {
 				);
 			}
 		);
+		// Contract 1.7: install one sealed package on staging and put it back, for a module that runs several.
+		$this->container->set(
+			'package_installs',
+			static function ( Container $container ): \StageBridge\Contracts\PackageInstalls {
+				$jobs = $container->get( 'kernel.job_store' );
+				if ( ! $jobs instanceof WpdbJobStore ) {
+					throw new \LogicException( 'The package_installs service needs kernel.job_store.' );
+				}
+				$deployments = static function () use ( $container ): DeploymentService {
+					$deployments = $container->get( 'deployments' );
+					if ( ! $deployments instanceof DeploymentService ) {
+						throw new \LogicException( 'The deployments service must be a DeploymentService.' );
+					}
+					return $deployments;
+				};
+				return new \StageBridge\Deploy\PackageInstalls(
+					$jobs,
+					$deployments,
+					static function () use ( $deployments ): RecoveryService {
+						return RecoveryService::for_current_site( $deployments() );
+					}
+				);
+			}
+		);
 		// Contract 1.5: a job a person approved may keep running with the tab closed.
 		$this->container->set(
 			'background_jobs',
@@ -529,11 +580,11 @@ final class Plugin {
 			return $jobs instanceof \StageBridge\Deploy\BackgroundJobs ? $jobs : null;
 		};
 
-		$controller = new Controller( $staging, $deployments, $recovery, $background );
+		// The controller is built only when WordPress registers REST routes: a visitor or admin page never loads it.
 		add_action(
 			'rest_api_init',
-			static function () use ( $controller ): void {
-				$controller->register_routes();
+			static function () use ( $staging, $deployments, $recovery, $background ): void {
+				( new Controller( $staging, $deployments, $recovery, $background ) )->register_routes();
 			}
 		);
 		// The shared destination runtime of adapter modules belongs to core, not to any module.

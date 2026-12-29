@@ -83,7 +83,7 @@ abstract class LinkedPostAdapter extends PluginPostRecords {
 	 */
 	protected function read( \WP_Post $post, array $pending ): array {
 		$payload = array(
-			'content'        => EditorText::read( $post, $this->site->blocks() ),
+			'content'        => EditorText::read( $post, $this->site->blocks(), $pending ),
 			'excerpt'        => $post->post_excerpt,
 			'featured_media' => $this->site->post_ref( (int) get_post_meta( $post->ID, '_thumbnail_id', true ), $pending, 'featured_media' ),
 			'status'         => $post->post_status,
@@ -188,5 +188,14 @@ abstract class LinkedPostAdapter extends PluginPostRecords {
 	 */
 	public function pairs_while_off(): bool {
 		return true;
+	}
+
+	/**
+	 * The featured picture is in the payload.
+	 *
+	 * @return string[]
+	 */
+	protected function written_fields(): array {
+		return array( '_thumbnail_id' );
 	}
 }

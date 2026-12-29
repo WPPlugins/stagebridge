@@ -7,6 +7,9 @@
 
 namespace StageBridge\Deploy;
 
+use StageBridge\Database\Answer;
+use StageBridge\Recovery\DatabaseFailure;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -66,8 +69,27 @@ final class IgnoredSelfChanges {
 	 * @return array<int, array<string, array<string, array<string, mixed>>>>
 	 */
 	public static function all(): array {
-		$stored = get_option( self::OPTION, array() );
-		$out    = array();
+		return self::records( get_option( self::OPTION, array() ) );
+	}
+
+	/**
+	 * Every record, asked from the database itself: for a caller that saves the whole set again.
+	 *
+	 * @return array<int, array<string, array<string, array<string, mixed>>>>
+	 * @throws DatabaseFailure When the database did not answer.
+	 */
+	private static function stored(): array {
+		return self::records( Answer::option( self::OPTION ) );
+	}
+
+	/**
+	 * The valid records of a stored value.
+	 *
+	 * @param mixed $stored Stored value.
+	 * @return array<int, array<string, array<string, array<string, mixed>>>>
+	 */
+	private static function records( $stored ): array {
+		$out = array();
 		foreach ( is_array( $stored ) ? $stored : array() as $pair => $directions ) {
 			if ( ! is_array( $directions ) || (int) $pair < 1 ) {
 				continue;
@@ -121,7 +143,7 @@ final class IgnoredSelfChanges {
 	 * @param array<string,string> $items       Mark of each file, by its key.
 	 */
 	public static function ignore( int $pair_id, string $direction, string $package, string $name, string $source, string $destination, array $items ): void {
-		$all                                       = self::all();
+		$all                                       = self::stored();
 		$all[ $pair_id ][ $direction ][ $package ] = array(
 			'name'                => $name,
 			'source_version'      => $source,
@@ -141,7 +163,7 @@ final class IgnoredSelfChanges {
 	 * @return bool Whether there was a record.
 	 */
 	public static function stop( int $pair_id, string $direction, string $package ): bool {
-		$all = self::all();
+		$all = self::stored();
 		if ( ! isset( $all[ $pair_id ][ $direction ][ $package ] ) ) {
 			return false;
 		}
@@ -156,7 +178,7 @@ final class IgnoredSelfChanges {
 	 * @param int $pair_id Pair ID.
 	 */
 	public static function forget_pair( int $pair_id ): void {
-		$all = self::all();
+		$all = self::stored();
 		if ( isset( $all[ $pair_id ] ) ) {
 			unset( $all[ $pair_id ] );
 			self::save( $all );
@@ -181,7 +203,12 @@ final class IgnoredSelfChanges {
 		if ( '' !== $source && (string) ( $record['source_version'] ?? '' ) === $source && (string) ( $record['destination_version'] ?? '' ) === $destination ) {
 			return $record;
 		}
-		self::stop( $pair_id, $direction, $package );
+		try {
+			self::stop( $pair_id, $direction, $package );
+		} catch ( DatabaseFailure $e ) {
+			// It has ended either way. The next check drops it.
+			unset( $e );
+		}
 		return null;
 	}
 

@@ -15,6 +15,7 @@ use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Kernel\Recovery\Rollback;
 use StageBridge\Recovery\RestorePoints;
+use StageBridge\Staging\Remover;
 use StageBridge\Staging\StagingProgress;
 use StageBridge\Staging\StagingService;
 
@@ -55,7 +56,7 @@ final class JobProgress {
 	 *
 	 * @param Job                               $job    Job.
 	 * @param array<string, array<string, int>> $counts Item counts per type and status, for pushes, pulls and rollbacks.
-	 * @return array{percent: int|null, now: string, detail: string, steps: list<array{key: string, label: string, state: string, detail: string}>}
+	 * @return array{percent: int|null, now: string, detail: string, steps: list<array{key: string, label: string, state: string, detail: string}>, waiting?: string}
 	 */
 	public static function of( Job $job, array $counts = array() ): array {
 		if ( in_array( $job->job_type, array( StagingService::JOB_PROVISION, StagingService::JOB_REMOVE ), true ) ) {
@@ -67,7 +68,11 @@ final class JobProgress {
 		if ( RestorePoints::JOB_RESTORE === $job->job_type ) {
 			return self::restore( $job );
 		}
-		return self::sync( $job, $counts, Rollback::JOB_TYPE === $job->job_type );
+		$report = self::sync( $job, $counts, Rollback::JOB_TYPE === $job->job_type );
+		if ( JobStatus::RUNNING === $job->status && isset( $job->metrics['folder_away_since'] ) ) {
+			$report['waiting'] = __( 'The folder of this staging site cannot be found. StageBridge waits up to 15 minutes for it to come back.', 'stagebridge' );
+		}
+		return $report;
 	}
 
 	/**
@@ -336,7 +341,7 @@ final class JobProgress {
 			'files'                 => array( 40, __( 'Putting back files', 'stagebridge' ), $copied, $moved > 0 ? sprintf( _n( '%s file so far', '%s files so far', $moved, 'stagebridge' ), number_format_i18n( $moved ) ) : '' ),
 			/* translators: 1: number done, 2: number in total. */
 			RestorePoints::DATABASE => array( 30, __( 'Putting back the database', 'stagebridge' ), $stored, self::of_total( $table, $tables, __( '%1$s of %2$s tables', 'stagebridge' ) ) ),
-			'swap'                  => array( 5, __( 'Switching over', 'stagebridge' ), 0, '' ),
+			'swap'                  => array( 5, __( 'Switching over', 'stagebridge' ), 'swap' === $job->phase ? 0 : 0.8 * min( 100, max( 0, (int) ( $cursor['changes_percent'] ?? 0 ) ) ) / 100, '' ),
 		);
 		$parts = (array) ( $job->scope['parts'] ?? array() );
 		if ( array() !== $parts && ! in_array( RestorePoints::DATABASE, $parts, true ) ) {
@@ -347,7 +352,7 @@ final class JobProgress {
 			$stages['files'][0]  = 60;
 		}
 		// Keys, the finish and cleaning up belong to switching over, as the database step does when no database is restored.
-		$current = ( in_array( $job->phase, array( 'keys', 'finish', 'cleanup' ), true ) || ( ! isset( $stages[ $job->phase ] ) && RestorePoints::DATABASE === $job->phase ) ) ? 'swap' : $job->phase;
+		$current = ( in_array( $job->phase, array( 'changes', 'keys', 'finish', 'cleanup' ), true ) || ( ! isset( $stages[ $job->phase ] ) && RestorePoints::DATABASE === $job->phase ) ) ? 'swap' : $job->phase;
 		return self::staged( $job, $stages, $current );
 	}
 
@@ -364,7 +369,7 @@ final class JobProgress {
 			? array(
 				'prepare'  => __( 'Letting the staging site prepare for removal', 'stagebridge' ),
 				'files'    => __( 'Removing the staging files', 'stagebridge' ),
-				'database' => __( 'Removing the staging database tables', 'stagebridge' ),
+				'database' => empty( $job->scope[ Remover::FORGET ] ) ? __( 'Removing the staging database tables', 'stagebridge' ) : __( 'Leaving out the staging database', 'stagebridge' ),
 				'pair'     => __( 'Forgetting the staging site', 'stagebridge' ),
 			)
 			: array(

@@ -58,9 +58,10 @@ final class StoredOption {
 	 * another request since this one began, and a lasting object cache can keep an older value, or "no such option".
 	 *
 	 * @param string $name Option name.
+	 * @return string|null The stored text, or null when the database answered that there is none.
 	 * @throws \RuntimeException When the database did not answer.
 	 */
-	public static function read_again( string $name ): void {
+	public static function read_again( string $name ): ?string {
 		global $wpdb;
 		$stored = SureOption::read( $wpdb, $wpdb->options, $name );
 		$none   = wp_cache_get( 'notoptions', 'options' );
@@ -78,6 +79,7 @@ final class StoredOption {
 		if ( $wrong ) {
 			SureOption::forget( $name );
 		}
+		return $stored;
 	}
 
 	/**

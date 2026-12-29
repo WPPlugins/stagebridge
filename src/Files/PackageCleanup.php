@@ -32,7 +32,7 @@ final class PackageCleanup {
 		if ( null === $map ) {
 			throw new \RuntimeException( 'The package inventory is missing and needs attention.' );
 		}
-		return $state + $map;
+		return BusyFiles::over( $state + $map );
 	}
 
 	/**
@@ -161,13 +161,15 @@ final class PackageCleanup {
 								$job->metrics['package_resume_required'] = 'Packages are switched. Resume this job to commit baselines and run activation.';
 								$jobs->save( $job );
 								$state = self::expand( $site, $cursor );
+								$over  = self::over( $site, $file, $state );
 								foreach ( $state['renames'] as $rename ) {
-									self::retire( $site, $rename['old'], $rename['target'], $journal, $state['before'], $charge, (int) ( $state['chunk_bytes'] ?? TransferPolicy::DEFAULT_CHUNK ) );
+									self::retire( $site, $rename['old'], $rename['target'], $journal, $state['before'], $charge, (int) ( $state['chunk_bytes'] ?? TransferPolicy::DEFAULT_CHUNK ), $over );
 								}
 								return;
 							}
 						}
 						$state = self::expand( $site, $cursor );
+						$over  = self::over( $site, $file, $state );
 						if ( null === $receipt ) {
 							foreach ( $state['renames'] as $rename ) {
 								if ( null !== $site->fs()->stat( $site->locations()->absolute( $rename['old'], $site->fs() ) ) ) {
@@ -191,10 +193,14 @@ final class PackageCleanup {
 							}
 						}
 						foreach ( $state['renames'] as $rename ) {
-							self::remove( $site, $rename['build'], null, $state['before'], (int) ( $state['chunk_bytes'] ?? TransferPolicy::DEFAULT_CHUNK ) );
+							if ( null === $receipt ) {
+								self::remove( $site, $rename['build'], null, $state['before'], (int) ( $state['chunk_bytes'] ?? TransferPolicy::DEFAULT_CHUNK ) );
+							} else {
+								self::discard( $site, $rename['build'], $rename['target'], $journal, $state, $charge );
+							}
 							$storage->delete( $storage->path( ProtectedStorage::AREA_JOBS, $storage->name( ProtectedStorage::AREA_JOBS, 'sibling:' . $rename['build'], 'json' ) ) );
 							if ( null !== $receipt && 'switched' === $receipt['phase'] ) {
-								self::retire( $site, $rename['old'], $rename['target'], $journal, $state['before'], $charge, (int) ( $state['chunk_bytes'] ?? TransferPolicy::DEFAULT_CHUNK ) );
+								self::retire( $site, $rename['old'], $rename['target'], $journal, $state['before'], $charge, (int) ( $state['chunk_bytes'] ?? TransferPolicy::DEFAULT_CHUNK ), $over );
 							} else {
 								self::remove( $site, $rename['old'], $rename['target'], $state['before'], (int) ( $state['chunk_bytes'] ?? TransferPolicy::DEFAULT_CHUNK ) );
 							}
@@ -226,7 +232,7 @@ final class PackageCleanup {
 				continue;
 			}
 			foreach ( $site->fs()->list_dir( $root->root() ) as $name ) {
-				$path = $location . '/' . $name;
+				$path = $location . '/' . PortableName::encode( $name );
 				if ( 1 !== preg_match( '/^\.sb-(?:build|old)-[0-9a-f]{32}$/', $name ) || in_array( $path, $referenced, true ) ) {
 					continue;
 				}
@@ -261,6 +267,75 @@ final class PackageCleanup {
 		return $removed;
 	}
 
+	/**
+	 * Whether something wrote over a file of the site since the switch put it back.
+	 *
+	 * A request that looks for a plugin's data file while the folder is away, and starts it again only when the folder
+	 * is back, replaces the real one. The old folder has the last copy of it. Only files the switch took over from the
+	 * site are asked: the job looks after the others itself. A stat finds those nothing touched since they were built.
+	 * Of the rest the first and the last part of the old file decide, so a large file costs no more than a small one:
+	 * a log that only grew holds both where they were. A file that is gone was removed on purpose.
+	 *
+	 * @param FileSite            $site     Destination.
+	 * @param string              $absolute Old file.
+	 * @param FileStat            $old      Its state.
+	 * @param string              $target   Its portable path on the site.
+	 * @param array<string,mixed> $state    Preparation: files and built_until.
+	 * @param int                 $chunk    Size of the parts to compare.
+	 */
+	public static function written_over( FileSite $site, string $absolute, FileStat $old, string $target, array $state, int $chunk ): bool {
+		if ( empty( $state['files'][ $target ]['local'] ) || 0 === $old->size() || Exclusions::SECRET === Exclusions::defaults()->reason( $target, false ) ) {
+			return false; // A secret is looked after in retire().
+		}
+		$fs = $site->fs();
+		try {
+			$live = $site->locations()->absolute( PathGuard::normalize( $target ), $fs );
+			$new  = $fs->stat( $live );
+			if ( null === $new || $new->changed_at() < ( $state['built_until'] ?? 0 ) ) {
+				return false;
+			}
+			if ( ! $new->is_file() || $new->size() < $old->size() ) {
+				return true;
+			}
+			if ( $new->size() === $old->size() && ( $state['built_until'] ?? 0 ) === $new->changed_at() && '' === $state['files'][ $target ]['payload']['hash'] ) {
+				return false; // As it was built, within that second. Excluded files are not read for a guess.
+			}
+			$length = min( $chunk, $old->size() );
+			foreach ( array_unique( array( 0, $old->size() - $length ) ) as $offset ) {
+				if ( $fs->read( $absolute, $offset, $length ) !== $fs->read( $live, $offset, $length ) ) {
+					return true;
+				}
+			}
+			return false;
+		} catch ( \RuntimeException $e ) {
+			return true; // A link, or a file PHP cannot read: the old copy is kept.
+		}
+	}
+
+	/**
+	 * The question written_over() for the clean up, which may be all that is left to ask it: the job could not remove the
+	 * old folder, for example on a full disk. What it finds is noted for a job that goes on.
+	 *
+	 * @param FileSite            $site  Destination.
+	 * @param string              $file  Preparation state path.
+	 * @param array<string,mixed> $state Preparation.
+	 * @return callable(string, FileStat, string): bool
+	 */
+	private static function over( FileSite $site, string $file, array $state ): callable {
+		return static function ( string $absolute, FileStat $old, string $target ) use ( $site, $file, $state ): bool {
+			if ( ! self::written_over( $site, $absolute, $old, $target, $state, (int) ( $state['chunk_bytes'] ?? TransferPolicy::DEFAULT_CHUNK ) ) ) {
+				return false;
+			}
+			$cursor = $site->storage()->read_json( $file );
+			$noted  = (array) ( $cursor['written_over'] ?? array() );
+			if ( null !== $cursor && ! in_array( $target, $noted, true ) ) {
+				$cursor['written_over'] = array_merge( $noted, array( $target ) );
+				$site->storage()->write_json( $file, $cursor );
+			}
+			return true;
+		};
+	}
+
 	// phpcs:disable Squiz.Commenting.FunctionCommentThrowTag.WrongNumber -- Budget callback exceptions are part of this contract.
 	/**
 	 * Delete inventoried bytes and preserve changed or late destination data.
@@ -272,13 +347,15 @@ final class PackageCleanup {
 	 * @param array<string,array<string,mixed>> $before Inventory.
 	 * @param callable|null                     $charge Budget callback.
 	 * @param int                               $chunk Copy chunk size.
+	 * @param callable|null                     $over Whether the site's file was written over since: absolute old file, its
+	 *                                                state and target. The old one is kept then.
 	 * @return bool Whether late data was kept.
 	 * @throws UnsafePath When a retired path is not regular.
 	 * @throws SourceChanged When another file arrives during removal.
 	 * @throws \StageBridge\Kernel\IncompleteWork When the copy budget is spent.
 	 * @throws \StageBridge\Storage\StorageFull When retained data exceeds quota.
 	 */
-	public static function retire( FileSite $site, string $path, string $target, string $journal, array $before = array(), ?callable $charge = null, int $chunk = TransferPolicy::DEFAULT_CHUNK ): bool {
+	public static function retire( FileSite $site, string $path, string $target, string $journal, array $before = array(), ?callable $charge = null, int $chunk = TransferPolicy::DEFAULT_CHUNK, ?callable $over = null ): bool {
 		// phpcs:enable Squiz.Commenting.FunctionCommentThrowTag.WrongNumber
 		$fs       = $site->fs();
 		$absolute = $site->locations()->absolute( PathGuard::normalize( $path ), $fs );
@@ -290,7 +367,8 @@ final class PackageCleanup {
 		if ( $stat->is_dir() ) {
 			$kept = false;
 			foreach ( $fs->list_dir( $absolute ) as $name ) {
-				$kept = self::retire( $site, $path . '/' . $name, $target . '/' . $name, $journal, $before, $charge, $chunk ) || $kept;
+				$name = PortableName::encode( $name );
+				$kept = self::retire( $site, $path . '/' . $name, $target . '/' . $name, $journal, $before, $charge, $chunk, $over ) || $kept;
 			}
 			if ( ! $fs->remove_empty_dir( $absolute ) ) {
 				throw new SourceChanged( 'New data arrived in a retired package; cleanup will retry.' );
@@ -304,7 +382,7 @@ final class PackageCleanup {
 		$secret   = Exclusions::SECRET === Exclusions::defaults()->reason( $target, false );
 		$storage  = $site->storage();
 		$progress = null;
-		$known    = $before[ $target ] ?? null;
+		$known    = null !== $over && $over( $absolute, $stat, $target ) ? null : ( $before[ $target ] ?? null );
 		$matches  = null !== $known && ( $known['retire_signature'] ?? $known['signature'] ?? null ) === $stat->signature();
 		if ( ! $secret && null !== $known && ! $matches && isset( $known['hash'] ) ) {
 			$progress = $storage->path( ProtectedStorage::AREA_JOBS, $storage->name( ProtectedStorage::AREA_JOBS, 'retired-hash:' . basename( $journal ) . ':' . $path, 'json' ) );
@@ -377,36 +455,41 @@ final class PackageCleanup {
 			$fs->replace( $absolute, $vault );
 			$storage->seal( $vault );
 		} catch ( \RuntimeException $error ) {
-			$meta = $storage->meta( $vault );
-			if ( ( $meta['signature'] ?? null ) !== $stat->signature() ) {
-				$fs->truncate( $vault, 0 );
-			}
-			$storage->expire_after(
-				$vault,
-				$site->retention(),
-				array(
-					'signature'       => $stat->signature(),
-					'path'            => $target,
-					'package_journal' => basename( $journal ),
-				)
-			);
-			$size = $stat->size();
-			for ( $offset = $storage->size( $vault ) ?? 0; $offset < $size; ) {
-				$bytes = $fs->read( $absolute, $offset, min( $chunk, $stat->size() - $offset ) );
-				if ( null !== $charge ) {
-					$charge( strlen( $bytes ) );
+			if ( null !== $fs->stat( $absolute ) ) {
+				$meta = $storage->meta( $vault );
+				if ( ( $meta['signature'] ?? null ) !== $stat->signature() ) {
+					$fs->truncate( $vault, 0 );
 				}
-				$fs->write_at( $vault, $offset, $bytes );
-				$storage->seal( $vault );
-				$offset += strlen( $bytes );
-				if ( '' === $bytes ) {
-					throw new SourceChanged( 'Retired file shortened during copying.' );
+				$storage->expire_after(
+					$vault,
+					$site->retention(),
+					array(
+						'signature'       => $stat->signature(),
+						'path'            => $target,
+						'package_journal' => basename( $journal ),
+					)
+				);
+				$size = $stat->size();
+				for ( $offset = $storage->size( $vault ) ?? 0; $offset < $size; ) {
+					$bytes = $fs->read( $absolute, $offset, min( $chunk, $stat->size() - $offset ) );
+					if ( null !== $charge ) {
+						$charge( strlen( $bytes ) );
+					}
+					$fs->write_at( $vault, $offset, $bytes );
+					$storage->seal( $vault );
+					$offset += strlen( $bytes );
+					if ( '' === $bytes ) {
+						throw new SourceChanged( 'Retired file shortened during copying.' );
+					}
 				}
+				if ( null === $fs->stat( $absolute ) || $fs->stat( $absolute )->signature() !== $stat->signature() ) {
+					throw new SourceChanged( 'Retired file changed during copying.' );
+				}
+				$fs->delete( $absolute );
+			} elseif ( $storage->size( $vault ) !== $stat->size() ) {
+				throw $error;
 			}
-			if ( null === $fs->stat( $absolute ) || $fs->stat( $absolute )->signature() !== $stat->signature() ) {
-				throw new SourceChanged( 'Retired file changed during copying.' );
-			}
-			$fs->delete( $absolute );
+			// Otherwise it did move, and only what came after failed: the vault holds the only copy.
 		}
 		$entries[ $target ] = basename( $vault );
 		$storage->write_json( $manifest, $entries );
@@ -474,6 +557,120 @@ final class PackageCleanup {
 		}
 	}
 
+	// phpcs:disable Squiz.Commenting.FunctionCommentThrowTag.WrongNumber -- Budget callback exceptions are part of this contract.
+	/**
+	 * Delete the built folder of a switch that was rolled back. It may have been live for a moment, so what is not as
+	 * it was built, or was added to it, is kept in protected storage.
+	 *
+	 * @param FileSite            $site    Destination.
+	 * @param string              $path    Built folder, or something in it.
+	 * @param string              $target  Its portable path on the site.
+	 * @param string              $journal Journal path.
+	 * @param array<string,mixed> $state   Preparation: files, built and chunk_bytes.
+	 * @param callable(int):void  $charge  Budget callback, asked before each file.
+	 * @param callable|null       $kept    Told the portable path of each file before it is kept.
+	 * @throws UnsafePath When the folder holds something else than files and folders.
+	 * @throws SourceChanged When another file arrives during removal.
+	 * @throws \StageBridge\Kernel\IncompleteWork When the budget is spent.
+	 */
+	public static function discard( FileSite $site, string $path, string $target, string $journal, array $state, callable $charge, ?callable $kept = null ): void {
+		// phpcs:enable Squiz.Commenting.FunctionCommentThrowTag.WrongNumber
+		$fs       = $site->fs();
+		$absolute = $site->locations()->absolute( PathGuard::normalize( $path ), $fs );
+		$stat     = $fs->stat( $absolute );
+		if ( null === $stat ) {
+			return;
+		}
+		if ( $stat->is_dir() ) {
+			foreach ( $fs->list_dir( $absolute ) as $name ) {
+				$entry = $fs->stat( $absolute . '/' . $name );
+				if ( null !== $entry && $entry->is_link() ) {
+					// StageBridge builds no links. This one was written while the folder was live: it goes itself, and
+					// what it points to is never touched.
+					$charge( 1 );
+					$fs->delete( $absolute . '/' . $name );
+					continue;
+				}
+				$name = PortableName::encode( $name );
+				self::discard( $site, $path . '/' . $name, $target . '/' . $name, $journal, $state, $charge, $kept );
+			}
+			if ( ! $fs->remove_empty_dir( $absolute ) ) {
+				throw new SourceChanged( 'New data arrived in a package build; cleanup will retry.' );
+			}
+			return;
+		}
+		if ( ! $stat->is_file() ) {
+			throw new UnsafePath( 'A package build contains a non-regular file.' );
+		}
+		$charge( max( 1, $stat->size() ) );
+		if ( self::as_built( $site, $absolute, $stat, $target, $journal, $state ) ) {
+			$fs->delete( $absolute );
+			return;
+		}
+		if ( null !== $kept ) {
+			$kept( $target );
+		}
+		self::store( $site, $absolute, $target, $journal );
+	}
+
+	/**
+	 * Whether a file of a build is still the one that was built.
+	 *
+	 * @param FileSite            $site     Destination.
+	 * @param string              $absolute Built file.
+	 * @param FileStat            $stat     Its state.
+	 * @param string              $target   Its portable path on the site.
+	 * @param string              $journal  Journal path.
+	 * @param array<string,mixed> $state    Preparation.
+	 */
+	public static function as_built( FileSite $site, string $absolute, FileStat $stat, string $target, string $journal, array $state ): bool {
+		$payload = $state['files'][ $target ]['payload'] ?? null;
+		if ( ! is_array( $payload ) ) {
+			return false;
+		}
+		if ( '' !== $payload['hash'] ) {
+			if ( $stat->size() !== (int) $payload['size'] ) {
+				return false;
+			}
+			$chunk  = (int) ( $state['chunk_bytes'] ?? TransferPolicy::DEFAULT_CHUNK );
+			$hashes = array();
+			$limit  = max( 1, $stat->size() );
+			for ( $offset = 0; $offset < $limit; $offset += $chunk ) {
+				$hashes[] = ContentHash::chunk( $site->fs()->read( $absolute, $offset, min( $chunk, $stat->size() - $offset ) ) );
+			}
+			return ContentHash::of_chunks( $hashes ) === $payload['hash'];
+		}
+		// Copied from the site itself without a hash: a secret, which the last check may have copied again, or a log.
+		$storage = $site->storage();
+		$carried = $storage->read_json( $storage->path( ProtectedStorage::AREA_JOBS, $storage->name( ProtectedStorage::AREA_JOBS, 'carried:' . basename( $journal ) . ':' . $target, 'json' ) ) );
+		return ( $carried['signature'] ?? $state['built'][ $target ] ?? null ) === $stat->signature();
+	}
+
+	/**
+	 * Move a file into protected storage for the usual time.
+	 *
+	 * @param FileSite $site    Destination.
+	 * @param string   $file    Absolute file.
+	 * @param string   $path    Its portable path on the site.
+	 * @param string   $journal Journal path.
+	 * @throws \RuntimeException When it cannot be stored. The file is where it was then.
+	 */
+	public static function store( FileSite $site, string $file, string $path, string $journal ): void {
+		$storage = $site->storage();
+		// A random name: early request recovery has no storage key to make one with.
+		$copy = $storage->path( ProtectedStorage::AREA_JOBS, bin2hex( random_bytes( 16 ) ) . '.bin' );
+		$storage->expire_after(
+			$copy,
+			$site->retention(),
+			array(
+				'path'            => $path,
+				'package_journal' => basename( $journal ),
+			)
+		);
+		$site->fs()->replace( $file, $copy );
+		$storage->seal( $copy );
+	}
+
 	/**
 	 * Delete a contained build; old files must still match the before inventory.
 	 *
@@ -493,6 +690,7 @@ final class PackageCleanup {
 		}
 		if ( $stat->is_dir() ) {
 			foreach ( $fs->list_dir( $absolute ) as $name ) {
+				$name = PortableName::encode( $name );
 				self::remove( $site, $path . '/' . $name, null === $original ? null : $original . '/' . $name, $before, $chunk );
 			}
 			if ( ! $fs->remove_empty_dir( $absolute ) ) {

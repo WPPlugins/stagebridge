@@ -29,6 +29,12 @@ class PackIO {
 	 */
 	private $usage;
 	/**
+	 * Files under a name of another key whose header was read.
+	 *
+	 * @var array<string,true>
+	 */
+	private $proven = array();
+	/**
 	 * Construct for one registered site's protected root.
 	 *
 	 * @param ProtectedStorage $storage Registered storage.
@@ -61,16 +67,66 @@ class PackIO {
 	}
 
 	/**
-	 * Resolve trusted identity, then revalidate every component.
+	 * Resolve trusted identity, then revalidate every component. Everything written uses this name.
 	 *
 	 * @param array<string,mixed> $pack Descriptor.
 	 * @param bool                $sealed Final name.
 	 */
 	public function path( array $pack, bool $sealed ): string {
-		Format::check( is_int( $pack['family'] ?? null ) && is_string( $pack['uuid'] ?? null ) && Uuid::is_valid( $pack['uuid'] ) && is_string( $pack['name'] ?? null ) );
-		$area = self::area( $pack['family'] );
-		Format::check( 1 === preg_match( '/^[a-f0-9]{32}\.bin$/D', $pack['name'] ) && hash_equals( $this->storage->name( $area, 'pack-v2:' . $pack['uuid'], 'bin' ), $pack['name'] ) );
-		$file = $this->storage->path( $area, $sealed ? $pack['name'] : substr( $pack['name'], 0, -4 ) . '.part' );
+		Format::check( ! $this->renamed( $pack ) );
+		return $this->resolve( $pack, $sealed );
+	}
+
+	/**
+	 * Whether the pack has the name another key gave it. Up to 2.3.0 a key that could not be read once was replaced.
+	 *
+	 * @param array<string,mixed> $pack Descriptor.
+	 */
+	public function renamed( array $pack ): bool {
+		Format::check( is_int( $pack['family'] ?? null ) && is_string( $pack['uuid'] ?? null ) && Uuid::is_valid( $pack['uuid'] ) && is_string( $pack['name'] ?? null ) && 1 === preg_match( '/^[a-f0-9]{32}\.bin$/D', $pack['name'] ) );
+		return ! hash_equals( $this->storage->name( self::area( $pack['family'] ), 'pack-v2:' . $pack['uuid'], 'bin' ), $pack['name'] );
+	}
+
+	/**
+	 * The path of a file that is read or removed. Under a name of another key, a file that is there must begin with
+	 * the header of this very pack, which holds its UUID and, for Undo, its owner.
+	 *
+	 * @param array<string,mixed> $pack Descriptor.
+	 * @param bool                $sealed Final name.
+	 * @throws FilesUnavailable When the file is there and its header can't be read.
+	 */
+	private function kept_path( array $pack, bool $sealed ): string {
+		$renamed = $this->renamed( $pack );
+		$file    = $this->resolve( $pack, $sealed );
+		$proof   = $file . "\n" . $pack['uuid'] . "\n" . ( $pack['owner'] ?? '' );
+		if ( ! $renamed || isset( $this->proven[ $proof ] ) ) {
+			return $file;
+		}
+		$size = $this->storage->size( $file );
+		if ( null === $size ) {
+			return $file;
+		}
+		Format::check( $size >= Format::HEADER_BYTES );
+		try {
+			$header = $this->storage->read_range( $file, 0, Format::HEADER_BYTES );
+			// Cut off although the file is long enough: it can't be read right now, which says nothing about whose it is.
+			Format::check( strlen( $header ) === Format::HEADER_BYTES );
+		} catch ( \RuntimeException $error ) {
+			throw new FilesUnavailable( 'The pack cannot be read.', 0, $error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Previous exception, not output.
+		}
+		Format::parse_header( $header, $pack['family'], $pack['uuid'], 2 === $pack['family'] ? (string) ( $pack['owner'] ?? '' ) : '' );
+		$this->proven[ $proof ] = true;
+		return $file;
+	}
+
+	/**
+	 * A checked name in the pack's own folder.
+	 *
+	 * @param array<string,mixed> $pack Descriptor whose fields were checked.
+	 * @param bool                $sealed Final name.
+	 */
+	private function resolve( array $pack, bool $sealed ): string {
+		$file = $this->storage->path( self::area( $pack['family'] ), $sealed ? $pack['name'] : substr( $pack['name'], 0, -4 ) . '.part' );
 		$this->storage->assert_safe_path( $file );
 		return $file;
 	}
@@ -82,7 +138,42 @@ class PackIO {
 	 * @param bool                $sealed Final name.
 	 */
 	public function size( array $pack, bool $sealed ): ?int {
-		return $this->storage->size( $this->path( $pack, $sealed ) );
+		return $this->storage->size( $this->kept_path( $pack, $sealed ) );
+	}
+
+	/**
+	 * Stat one sealed file, or null when it is really gone.
+	 *
+	 * @param array<string,mixed> $pack Descriptor.
+	 * @throws FilesUnavailable When it can't be told whether the file is there.
+	 */
+	public function sealed_size( array $pack ): ?int {
+		$size = $this->size( $pack, true );
+		if ( null === $size && ! $this->gone( $pack ) ) {
+			throw new FilesUnavailable( 'The folder of the pack cannot be read.' );
+		}
+		return $size;
+	}
+
+	/**
+	 * Whether the folder of a sealed file can be read, holds other packs and does not hold this one. A folder that is
+	 * empty or not there is no proof: its disk may be away.
+	 *
+	 * @param array<string,mixed> $pack Descriptor.
+	 */
+	private function gone( array $pack ): bool {
+		try {
+			$names = $this->storage->files( self::area( $pack['family'] ) );
+		} catch ( \RuntimeException $error ) {
+			return false;
+		}
+		$packs = array_filter(
+			$names,
+			static function ( string $name ): bool {
+				return '.bin' === substr( $name, -4 );
+			}
+		);
+		return array() !== $packs && ! in_array( $pack['name'], $packs, true );
 	}
 
 	/**
@@ -92,13 +183,24 @@ class PackIO {
 	 * @param bool                $sealed Final name.
 	 * @param int                 $offset Absolute offset.
 	 * @param int                 $length Bytes.
+	 * @throws FilesUnavailable When a sealed file can't be read, though nothing says it is gone or too short.
+	 * @throws \RuntimeException When the file is gone or too short.
 	 */
 	public function read( array $pack, bool $sealed, int $offset, int $length ): string {
 		Format::check( $length >= 0 && $length <= Format::PACK_IO_BYTES );
 		Format::add( $offset, $length );
-		$bytes = $this->storage->read_range( $this->path( $pack, $sealed ), $offset, $length );
-		Format::check( strlen( $bytes ) === $length );
-		return $bytes;
+		$file = $this->kept_path( $pack, $sealed );
+		try {
+			$bytes = $this->storage->read_range( $file, $offset, $length );
+			Format::check( strlen( $bytes ) === $length );
+			return $bytes;
+		} catch ( \RuntimeException $error ) {
+			$size = $sealed ? $this->sealed_size( $pack ) : null;
+			if ( null !== $size && $size >= $offset + $length ) {
+				throw new FilesUnavailable( 'The pack cannot be read.', 0, $error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Previous exception, not output.
+			}
+			throw $error;
+		}
 	}
 
 	/**
@@ -254,7 +356,7 @@ class PackIO {
 			$guard,
 			function () use ( $pack, $sealed, $guard ): void {
 				$guard->check();
-				$file = $this->path( $pack, $sealed );
+				$file = $this->kept_path( $pack, $sealed );
 				$size = $this->size( $pack, $sealed );
 				if ( null === $size ) {
 					return;
@@ -283,7 +385,7 @@ class PackIO {
 	 */
 	public function discard( array $pack, bool $sealed ): void {
 		Format::check( 1 === ( $pack['family'] ?? null ) );
-		$file = $this->path( $pack, $sealed );
+		$file = $this->kept_path( $pack, $sealed );
 		$this->usage->run(
 			function () use ( $pack, $sealed, $file ): void {
 				$size = $this->size( $pack, $sealed );

@@ -12,7 +12,9 @@ defined( 'ABSPATH' ) || exit;
 // phpcs:disable WordPress.DB.DirectDatabaseQuery -- Reset state, never cached.
 // phpcs:disable WordPress.WP.AlternativeFunctions -- Native directory streams avoid list_dir's unbounded array.
 
+use StageBridge\Database\Answer;
 use StageBridge\Database\Schema;
+use StageBridge\Database\SureOption;
 use StageBridge\Deploy\DeploymentService;
 use StageBridge\Deploy\RequestBudget;
 use StageBridge\Files\UnsafePath;
@@ -215,6 +217,25 @@ final class StorageReset {
 	}
 
 	/**
+	 * What both families saved in the gate, asked from the database itself. WordPress reads a refused question as
+	 * "no gate", which would start a finished reset again.
+	 *
+	 * @return array<string, mixed>|null Null when the database did not answer.
+	 */
+	public static function sure_gate(): ?array {
+		try {
+			$gate = Answer::option( self::OPTION );
+		} catch ( DatabaseFailure $e ) {
+			return null;
+		}
+		if ( null !== $gate && false === get_option( self::OPTION ) ) {
+			// An earlier read of this request was refused and WordPress remembers "none".
+			SureOption::forget( self::OPTION );
+		}
+		return is_array( $gate ) ? $gate : array();
+	}
+
+	/**
 	 * Restore family state from the gate: version, reset progress, job and attempt.
 	 *
 	 * @return array<string, mixed>
@@ -251,14 +272,9 @@ final class StorageReset {
 			'version' => self::FORMAT,
 			'reset'   => 'complete',
 		);
-		$gate  = get_option( self::OPTION );
-		if ( false === $gate ) {
-			add_option( self::OPTION, array( 'restore' => $fresh ), '', false );
-			return;
-		}
 		// The checkpoint family shares this option: keep its key and never replace a restore state.
-		$gate = is_array( $gate ) ? $gate : array();
-		if ( ! isset( $gate['restore'] ) ) {
+		$gate = self::sure_gate();
+		if ( null !== $gate && ! isset( $gate['restore'] ) ) {
 			$gate['restore'] = $fresh;
 			update_option( self::OPTION, $gate, false );
 		}
@@ -289,7 +305,7 @@ final class StorageReset {
 	 * @throws \Exception When the reset job cannot be recorded.
 	 */
 	public function ensure(): ?Job {
-		if ( self::restore_ready() ) {
+		if ( self::restore_ready() || null === self::sure_gate() || self::restore_ready() ) {
 			return null;
 		}
 		$state = self::restore_state();
@@ -319,7 +335,7 @@ final class StorageReset {
 	 * @return Job|null The open attempt, or null when the reset is finished.
 	 */
 	public function retry(): ?Job {
-		if ( self::restore_ready() ) {
+		if ( self::restore_ready() || null === self::sure_gate() ) {
 			return null;
 		}
 		$job = $this->ensure();
@@ -1708,8 +1724,11 @@ final class StorageReset {
 	 * @param int    $attempt Attempt number.
 	 */
 	private static function save_state( string $reset, int $job, int $attempt ): void {
-		$gate            = get_option( self::OPTION, array() );
-		$gate            = is_array( $gate ) ? $gate : array();
+		$gate = self::sure_gate();
+		if ( null === $gate ) {
+			// Nothing is written over what the other family saved. ensure() repairs a gate that is behind its job.
+			return;
+		}
 		$gate['restore'] = array(
 			'version' => self::FORMAT,
 			'reset'   => $reset,

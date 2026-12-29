@@ -35,7 +35,8 @@ final class PathGuard {
 	 *
 	 * Refuses empty, absolute and drive letter paths, ".", ".." and empty
 	 * segments, backslashes, control characters, invalid UTF-8 (it could not
-	 * be fingerprinted or shown) and paths or names that are too long.
+	 * be fingerprinted or shown, see PortableName), a second form of a name
+	 * that has another one, and paths or names that are too long.
 	 *
 	 * @param string $path Relative path.
 	 * @throws UnsafePath When the path is not safe.
@@ -44,7 +45,7 @@ final class PathGuard {
 		if ( '' === $path || strlen( $path ) > self::MAX_PATH ) {
 			throw new UnsafePath( function_exists( '__' ) ? __( 'Paths must be 1 to 4096 bytes.', 'stagebridge' ) : 'Paths must be 1 to 4096 bytes.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
-		if ( 1 !== preg_match( '//u', $path ) ) {
+		if ( 1 !== preg_match( '//u', $path ) || ! PortableName::is_portable( $path ) ) {
 			throw new UnsafePath( function_exists( '__' ) ? __( 'Paths must be valid UTF-8.', 'stagebridge' ) : 'Paths must be valid UTF-8.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
 		if ( 1 === preg_match( '/[\x00-\x1F\x7F\\\\]/', $path ) ) {
@@ -54,7 +55,8 @@ final class PathGuard {
 			throw new UnsafePath( function_exists( '__' ) ? __( 'Paths must be relative.', 'stagebridge' ) : 'Paths must be relative.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
 		foreach ( explode( '/', $path ) as $segment ) {
-			if ( '' === $segment || '.' === $segment || '..' === $segment || strlen( $segment ) > self::MAX_NAME ) {
+			// The file system counts the bytes of the real name.
+			if ( '' === $segment || '.' === $segment || '..' === $segment || strlen( PortableName::decode( $segment ) ) > self::MAX_NAME ) {
 				throw new UnsafePath( function_exists( '__' ) ? __( 'Paths must not contain empty, "." or ".." segments.', 'stagebridge' ) : 'Paths must not contain empty, "." or ".." segments.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 			}
 		}

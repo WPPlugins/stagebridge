@@ -38,6 +38,9 @@ final class LinkedFiles implements ChecksLinkedFiles {
 	/** Seconds to wait for a file. */
 	public const FILE_TIMEOUT = 5;
 
+	/** Seconds pages opened at the same time may take before the server counts as slow. */
+	public const SLOW_SECONDS = 3.0;
+
 	/** Seconds below which no further request starts. */
 	private const LEAST_SECONDS = 0.5;
 
@@ -52,6 +55,9 @@ final class LinkedFiles implements ChecksLinkedFiles {
 
 	/** Bytes of a style sheet read for its url() references. */
 	private const CSS_BYTES = 524288;
+
+	/** Filters with which plugins change the address of a post or page. */
+	private const ADDRESS_FILTERS = array( 'pre_post_link', 'post_link_category', 'post_link', 'post_type_link', '_get_page_link', 'page_link', 'user_trailingslashit', 'home_url' );
 
 	/**
 	 * Home URL of the destination.
@@ -80,6 +86,13 @@ final class LinkedFiles implements ChecksLinkedFiles {
 	 * @var float
 	 */
 	private $deadline = 0.0;
+
+	/**
+	 * Answers of pages opened ahead, by URL, each used once.
+	 *
+	 * @var array<string, array<string, mixed>>
+	 */
+	private $opened = array();
 
 	/**
 	 * Files answered from disk.
@@ -137,7 +150,7 @@ final class LinkedFiles implements ChecksLinkedFiles {
 		if ( ! $post instanceof \WP_Post || 'publish' !== $post->post_status || '' !== $post->post_password || 'attachment' === $post->post_type || ! is_post_type_viewable( $post->post_type ) ) {
 			return $none;
 		}
-		$url = (string) get_permalink( $post );
+		$url = '' === $this->home ? (string) get_permalink( $post ) : $this->staging_address( $post );
 		if ( '' === $url || null === $this->same_host( $url ) ) {
 			return $none;
 		}
@@ -148,6 +161,39 @@ final class LinkedFiles implements ChecksLinkedFiles {
 			'title' => '' !== $title ? $title : sprintf( __( '#%d', 'stagebridge' ), $id ),
 			'post'  => $id,
 		);
+	}
+
+	/**
+	 * Where a page of staging is, asked in a request of live.
+	 *
+	 * Live's plugins answer here, with what they read of live when they loaded: a multilingual plugin put its language
+	 * folder before staging's own, which is an address of live. When a plugin changes the address, staging is asked
+	 * for the page by its number, and its own plugins send the check on to the right one.
+	 *
+	 * @param \WP_Post $post Post of staging, inside the staging scope.
+	 */
+	private function staging_address( \WP_Post $post ): string {
+		global $wp_filter;
+		$url  = (string) get_permalink( $post );
+		$held = array_intersect_key( $wp_filter, array_flip( self::ADDRESS_FILTERS ) );
+		try {
+			foreach ( array_keys( $held ) as $hook ) {
+				unset( $wp_filter[ $hook ] );
+			}
+			$plain = (string) get_permalink( $post );
+		} finally {
+			foreach ( $held as $hook => $callbacks ) {
+				$wp_filter[ $hook ] = $callbacks; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Put back as it was.
+			}
+		}
+		if ( $url === $plain ) {
+			return $url;
+		}
+		$query = array( 'page' === $post->post_type ? 'page_id' : 'p' => $post->ID );
+		if ( ! in_array( $post->post_type, array( 'post', 'page' ), true ) ) {
+			$query = array( 'post_type' => $post->post_type ) + $query;
+		}
+		return add_query_arg( $query, trailingslashit( $this->home() ) );
 	}
 
 	/**
@@ -170,6 +216,107 @@ final class LinkedFiles implements ChecksLinkedFiles {
 			)
 		);
 		return array_values( array_map( 'strval', array_map( 'intval', $ids ) ) );
+	}
+
+	/**
+	 * Open a few pages at the same time and keep them for check().
+	 *
+	 * Each goes out as request() would send it. Only an answer that says something about the page is kept (the page,
+	 * a redirect, or not found). Any other may come from the load of opening several, so it counts for nothing.
+	 *
+	 * @param string[] $urls     Page URLs.
+	 * @param float    $deadline When every request must have ended.
+	 */
+	public function open( array $urls, float $deadline ): bool {
+		$this->opened = array();
+		$seconds      = min( (float) self::PAGE_TIMEOUT, $deadline - microtime( true ) );
+		if ( $seconds < self::LEAST_SECONDS || ! self::can_open_several( $urls ) ) {
+			return false;
+		}
+		$requests = array();
+		foreach ( $urls as $url ) {
+			if ( null === $this->same_host( $url ) ) {
+				return false;
+			}
+			$args  = $this->arguments( $url, 'GET', $seconds, self::PAGE_BYTES );
+			$hooks = new \WpOrg\Requests\Hooks();
+			$hooks->register(
+				'curl.before_multi_add',
+				static function ( &$handle ) use ( $args, $url ): void {
+					// WordPress's library asks again and again without a pause: rest between, so waiting costs no processor time.
+					curl_setopt( $handle, CURLOPT_NOPROGRESS, false ); // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- On WordPress's own request.
+					curl_setopt( // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- As above.
+						$handle,
+						CURLOPT_PROGRESSFUNCTION,
+						static function (): int {
+							usleep( 2000 );
+							return 0;
+						}
+					);
+					/** This action is documented in wp-includes/class-wp-http-requests-hooks.php */
+					do_action_ref_array( 'http_api_curl', array( &$handle, $args, $url ) ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core action, as WordPress runs it for one request.
+				}
+			);
+			$requests[ $url ] = array(
+				'url'     => $url,
+				'headers' => $args['headers'],
+				'data'    => array(),
+				'type'    => 'GET',
+				'options' => array(
+					'timeout'          => $seconds,
+					'useragent'        => $args['user-agent'],
+					'follow_redirects' => false,
+					'max_bytes'        => self::PAGE_BYTES,
+					'hooks'            => $hooks,
+				) + ( $args['sslverify'] ? array() : array(
+					'verify'     => false,
+					'verifyname' => false,
+				) ),
+			);
+		}
+		$began = microtime( true );
+		try {
+			$answers = \WpOrg\Requests\Requests::request_multiple( $requests );
+		} catch ( \Throwable $e ) {
+			return false;
+		}
+		$well = microtime( true ) - $began <= self::SLOW_SECONDS;
+		foreach ( array_keys( $requests ) as $url ) {
+			$answer = $answers[ $url ] ?? null;
+			$code   = $answer instanceof \WpOrg\Requests\Response ? (int) $answer->status_code : 0;
+			if ( $answer instanceof \WpOrg\Requests\Response && ( ( $code >= 200 && $code < 400 ) || 404 === $code || 410 === $code ) ) {
+				$this->opened[ $url ] = ( new \WP_HTTP_Requests_Response( $answer ) )->to_array();
+			} else {
+				$well = false;
+			}
+		}
+		return $well;
+	}
+
+	/**
+	 * Whether a few requests can go out at the same time here, just as WordPress would send each alone.
+	 *
+	 * Not without curl, through a proxy, to a blocked address, or when something changes or answers requests.
+	 *
+	 * @param string[] $urls URLs.
+	 */
+	private static function can_open_several( array $urls ): bool {
+		if ( ! \WpOrg\Requests\Transport\Curl::test() || ! function_exists( 'curl_multi_init' ) ) {
+			return false;
+		}
+		foreach ( array( 'http_request_args', 'pre_http_request', 'https_ssl_verify', 'http_response' ) as $hook ) {
+			if ( has_filter( $hook ) ) {
+				return false;
+			}
+		}
+		$proxy = new \WP_HTTP_Proxy();
+		$http  = new \WP_Http();
+		foreach ( $urls as $url ) {
+			if ( $http->block_request( $url ) || ( $proxy->is_enabled() && $proxy->send_through_proxy( $url ) ) ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -381,14 +528,22 @@ final class LinkedFiles implements ChecksLinkedFiles {
 	}
 
 	/**
-	 * Fetch a page, following same host redirects by hand.
+	 * Fetch a page, following redirects within the destination by hand.
 	 *
 	 * @param string $url Page URL.
 	 * @return array{body: string, url: string}|string|false|null The page, a reason the site cannot reach itself, false when out of time, or null to skip the page.
 	 */
 	private function fetch_page( string $url ) {
 		for ( $hops = 0; $hops <= 3; $hops++ ) {
-			$response = $this->request( $url, 'GET', self::PAGE_TIMEOUT, self::PAGE_BYTES );
+			$response = $this->opened[ $url ] ?? null;
+			unset( $this->opened[ $url ] );
+			if ( null === $response ) {
+				if ( 0 === $hops ) {
+					// A page opened again was rebuilt since: what was opened ahead may link files that rebuild replaced.
+					$this->opened = array();
+				}
+				$response = $this->request( $url, 'GET', self::PAGE_TIMEOUT, self::PAGE_BYTES );
+			}
 			if ( self::late( $response ) ) {
 				return false;
 			}
@@ -403,7 +558,8 @@ final class LinkedFiles implements ChecksLinkedFiles {
 			if ( $code >= 300 && $code < 400 ) {
 				$location = wp_remote_retrieve_header( $response, 'location' );
 				$next     = is_string( $location ) && '' !== $location ? $this->same_host( \WP_Http::make_absolute_url( $location, $url ) ) : null;
-				if ( null === $next ) {
+				if ( null === $next || ( '' !== $this->home && ! $this->below_home( $next ) ) ) {
+					// Out of staging, also to live on the same host: that page is not the one to check.
 					return null;
 				}
 				$url = $next;
@@ -571,6 +727,21 @@ final class LinkedFiles implements ChecksLinkedFiles {
 	}
 
 	/**
+	 * Whether the decoded path of a URL is the destination's home path or below it.
+	 *
+	 * @param string $url URL, already tested by same_host().
+	 */
+	private function below_home( string $url ): bool {
+		$path = self::clean_path( (string) ( wp_parse_url( $url, PHP_URL_PATH ) ?? '/' ) );
+		$base = self::clean_path( (string) ( wp_parse_url( $this->home(), PHP_URL_PATH ) ?? '/' ) );
+		if ( null === $path || null === $base ) {
+			return false;
+		}
+		$base = rtrim( $base, '/' );
+		return '' === $base || $path === $base || 0 === strpos( $path, $base . '/' );
+	}
+
+	/**
 	 * Whether StageBridge's staging HTTP authentication may go with a request:
 	 * the URL is on the staging host, its decoded path stays under the
 	 * staging path, and it goes over https or to the same server as live,
@@ -582,13 +753,7 @@ final class LinkedFiles implements ChecksLinkedFiles {
 		if ( '' === $this->auth_user || null === $this->same_host( $url ) ) {
 			return false;
 		}
-		$path = self::clean_path( (string) ( wp_parse_url( $url, PHP_URL_PATH ) ?? '/' ) );
-		$base = self::clean_path( (string) ( wp_parse_url( $this->home(), PHP_URL_PATH ) ?? '/' ) );
-		if ( null === $path || null === $base ) {
-			return false;
-		}
-		$base = rtrim( $base, '/' );
-		if ( '' !== $base && $path !== $base && 0 !== strpos( $path, $base . '/' ) ) {
+		if ( ! $this->below_home( $url ) ) {
 			return false;
 		}
 		if ( 'https' === strtolower( (string) wp_parse_url( $url, PHP_URL_SCHEME ) ) ) {
@@ -689,6 +854,26 @@ final class LinkedFiles implements ChecksLinkedFiles {
 			return new \WP_Error( self::LATE, 'No time left.' );
 		}
 		$seconds = min( (float) $timeout, $left );
+		// The destination's own address: wp_safe_remote_request() would refuse a loopback by design.
+		$response = wp_remote_request( $url, $this->arguments( $url, $method, $seconds, $bytes, $headers ) );
+		if ( $seconds < $timeout && is_wp_error( $response ) && self::timed_out( $response ) ) {
+			// The time this request was given ran out, not the site: partly checked, not unreachable.
+			return new \WP_Error( self::LATE, 'Out of time.' );
+		}
+		return $response;
+	}
+
+	/**
+	 * Arguments of a request to the destination.
+	 *
+	 * @param string                $url     URL, already tested by same_host().
+	 * @param string                $method  GET or HEAD.
+	 * @param float                 $seconds Most seconds.
+	 * @param int                   $bytes   Most bytes read, 0 for no body.
+	 * @param array<string, string> $headers Extra headers.
+	 * @return array{method: string, timeout: float, redirection: int, user-agent: string, headers: array<string, string>, cookies: array<never>, sslverify: bool, limit_response_size?: int}
+	 */
+	private function arguments( string $url, string $method, float $seconds, int $bytes, array $headers = array() ): array {
 		// Every request, redirects followed by hand included, is tested on its own URL.
 		if ( $this->sends_auth( $url ) ) {
 			$headers['Authorization'] = 'Basic ' . base64_encode( $this->auth_user . ':' . $this->auth_password ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Same host staging HTTP authentication; never included in jobs or logs.
@@ -701,17 +886,11 @@ final class LinkedFiles implements ChecksLinkedFiles {
 			'headers'     => $headers,
 			'cookies'     => array(),
 			/** This filter is documented in wp-includes/class-wp-http-streams.php */
-			'sslverify'   => apply_filters( 'https_local_ssl_verify', false ), // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core filter, as WordPress uses it for loopback requests.
+			'sslverify'   => (bool) apply_filters( 'https_local_ssl_verify', false ), // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Core filter, as WordPress uses it for loopback requests.
 		);
 		if ( $bytes > 0 ) {
 			$args['limit_response_size'] = $bytes;
 		}
-		// The destination's own address: wp_safe_remote_request() would refuse a loopback by design.
-		$response = wp_remote_request( $url, $args );
-		if ( $seconds < $timeout && is_wp_error( $response ) && self::timed_out( $response ) ) {
-			// The time this request was given ran out, not the site: partly checked, not unreachable.
-			return new \WP_Error( self::LATE, 'Out of time.' );
-		}
-		return $response;
+		return $args;
 	}
 }

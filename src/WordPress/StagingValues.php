@@ -27,9 +27,9 @@ defined( 'ABSPATH' ) || exit;
 final class StagingValues {
 
 	/**
-	 * PHP's own plain data classes: nothing of a plugin runs when they are built.
+	 * The one class that holds nothing but values and runs nothing when it is built.
 	 */
-	private const PLAIN_CLASSES = array( 'stdClass', 'DateTime', 'DateTimeImmutable', 'DateTimeZone', 'DateInterval', 'ArrayObject', 'ArrayIterator' );
+	private const PLAIN_CLASSES = array( 'stdClass' );
 
 	/**
 	 * Metadata types whose reads are guarded.
@@ -56,18 +56,12 @@ final class StagingValues {
 	private static $open = 0;
 
 	/**
-	 * Post whose revision is being filled, 0 for none.
+	 * Revisions being filled, the newest last: a plugin can make a revision of another post while one is filled. For
+	 * each its number, its post, and the raw values held back from the code that fills it, by key.
 	 *
-	 * @var int
+	 * @var list<array{id: int, post: int, held: array<string, list<string>>}>
 	 */
-	private static $revised = 0;
-
-	/**
-	 * Raw values held back from the code that fills that revision, by key.
-	 *
-	 * @var array<string, list<string>>
-	 */
-	private static $held = array();
+	private static $revisions = array();
 
 	/**
 	 * Guard the reads of the running WordPress, which now works on staging.
@@ -108,22 +102,48 @@ final class StagingValues {
 		StandIns::end();
 		remove_action( '_wp_put_post_revision', array( self::class, 'before_revision' ), 9 );
 		remove_action( '_wp_put_post_revision', array( self::class, 'after_revision' ), 11 );
-		self::$revised = 0;
-		self::$held    = array();
+		self::$revisions = array();
+	}
+
+	/**
+	 * What an error says to a person when it came from a placeholder: PHP 8 stops code that changes one, calls it or
+	 * takes it for text. Null for any other error, which stays what it is. PHP 7.4 ends the request itself when one is
+	 * called, which nothing can catch: StagingScope::died() sees to that.
+	 *
+	 * @param \Error $error Error thrown while live worked on staging.
+	 */
+	public static function stopped( \Error $error ): ?StoppedOnObject {
+		return self::stopped_with( $error->getMessage(), $error );
+	}
+
+	/**
+	 * The same for the text of an error PHP ended the request with (StagingScope::died()).
+	 *
+	 * @param string      $message PHP's text.
+	 * @param \Error|null $error   The error, when there is one.
+	 */
+	public static function stopped_with( string $message, ?\Error $error = null ): ?StoppedOnObject {
+		if ( false === strpos( $message, 'an incomplete object' ) && false === strpos( $message, '__PHP_Incomplete_Class' ) ) {
+			return null;
+		}
+		return new StoppedOnObject( __( 'A field of it on staging holds data only a plugin can open. StageBridge does not open such data on live, and WordPress or another plugin stopped because of it. It may be saved in part, so check it on staging.', 'stagebridge' ), 0, $error );
 	}
 
 	/**
 	 * Fields with objects are not read while a revision gets its copy of a post's fields. Public for the action only.
 	 *
-	 * WordPress adds slashes to each value it copies, and PHP 8 refuses that on a placeholder with an error that ends
-	 * the request. Elementor builds what it copies by itself. Both find no such field, and after_revision() copies it.
+	 * WordPress takes the slashes off each value it copies, and PHP 8 refuses that on a placeholder with an error.
+	 * Elementor builds what it copies by itself. Both find no such field, and after_revision() copies it.
 	 *
 	 * @param int $revision_id Revision.
 	 * @param int $post_id     Its post, which WordPress names since 6.4.
 	 */
 	public static function before_revision( $revision_id, $post_id = 0 ): void {
-		self::$revised = $post_id > 0 ? (int) $post_id : (int) wp_is_post_revision( $revision_id );
-		self::$held    = array();
+		self::$revisions[] = array(
+			'id'   => (int) $revision_id,
+			'post' => $post_id > 0 ? (int) $post_id : (int) wp_is_post_revision( $revision_id ),
+			'held' => array(),
+		);
 	}
 
 	/**
@@ -133,9 +153,14 @@ final class StagingValues {
 	 */
 	public static function after_revision( $revision_id ): void {
 		global $wpdb;
-		$held          = self::$held;
-		self::$revised = 0;
-		self::$held    = array();
+		$held = array();
+		if ( in_array( (int) $revision_id, array_column( self::$revisions, 'id' ), true ) ) {
+			do {
+				// One above it was left by an error between the two actions.
+				$filled = (array) array_pop( self::$revisions );
+			} while ( (int) $revision_id !== $filled['id'] );
+			$held = $filled['held'];
+		}
 		foreach ( $held as $key => $values ) {
 			foreach ( $values as $value ) {
 				$wpdb->insert( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- add_metadata() would build the object, or fail on its placeholder.
@@ -239,10 +264,10 @@ final class StagingValues {
 	 * @return mixed
 	 */
 	public static function meta( $value, $object_id, $key, $single, $type ) {
-		$revised = self::$revised > 0 && 'post' === $type && self::$revised === (int) $object_id;
 		if ( null !== $value || ( '' === $key && self::$raw > 0 ) ) {
 			return $value;
 		}
+		$revision = 'post' === $type && array() !== self::$revisions ? array_search( (int) $object_id, array_reverse( array_column( self::$revisions, 'post' ), true ), true ) : false;
 		// As get_metadata_raw(), which finds these rows remembered afterwards.
 		$rows = wp_cache_get( (string) $object_id, $type . '_meta' );
 		if ( ! $rows ) {
@@ -255,22 +280,21 @@ final class StagingValues {
 		}
 		$rows = is_array( $rows ) ? $rows : array();
 		if ( '' === $key ) {
-			if ( $revised ) {
-				return self::without_objects( $rows );
-			}
-			// Without a key WordPress returns the raw values, and some plugins unserialize them by themselves.
-			$plain = StandIns::rows( $rows );
+			// While a revision is filled it gets the fields later. Without a key WordPress returns the raw values, and some
+			// plugins unserialize them by themselves.
+			$plain = false !== $revision ? self::without_objects( $rows, (int) $revision ) : StandIns::rows( $rows );
 			if ( $plain === $rows ) {
 				return null;
 			}
+			// WordPress takes the first element when one value is wanted, and gives all fields then too.
 			return $single ? array( $plain ) : $plain;
 		}
 		$values = is_array( $rows[ $key ] ?? null ) ? $rows[ $key ] : array();
 		if ( array() === array_filter( $single ? array_slice( $values, 0, 1 ) : $values, array( self::class, 'holds_object' ) ) ) {
 			return null;
 		}
-		if ( $revised && ! $single && in_array( $key, wp_post_revision_meta_keys( (string) get_post_type( (int) $object_id ) ), true ) ) {
-			self::$held[ $key ] = array_values( $values );
+		if ( false !== $revision && ! $single && in_array( $key, wp_post_revision_meta_keys( (string) get_post_type( (int) $object_id ) ), true ) ) {
+			self::$revisions[ $revision ]['held'][ $key ] = array_values( $values );
 			return array();
 		}
 		return array_map( array( self::class, 'plain' ), $values );
@@ -313,14 +337,15 @@ final class StagingValues {
 	 *
 	 * Elementor reads them so, and copies its own ones.
 	 *
-	 * @param array<string, array<int, string>> $rows Raw values by key.
+	 * @param array<string, array<int, string>> $rows     Raw values by key.
+	 * @param int                               $revision Place of the revision in $revisions.
 	 * @return array<string, array<int, string>>
 	 */
-	private static function without_objects( array $rows ): array {
+	private static function without_objects( array $rows, int $revision ): array {
 		foreach ( $rows as $key => $values ) {
 			if ( array() !== array_filter( (array) $values, array( self::class, 'holds_object' ) ) ) {
 				if ( 0 === strpos( (string) $key, '_elementor' ) ) {
-					self::$held[ $key ] = array_values( $values );
+					self::$revisions[ $revision ]['held'][ $key ] = array_values( $values );
 				}
 				unset( $rows[ $key ] );
 			}

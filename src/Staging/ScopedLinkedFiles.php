@@ -83,6 +83,16 @@ final class ScopedLinkedFiles implements ChecksLinkedFiles {
 	}
 
 	/**
+	 * Open a few staging pages at the same time.
+	 *
+	 * @param string[] $urls     Page URLs.
+	 * @param float    $deadline When every request must have ended.
+	 */
+	public function open( array $urls, float $deadline ): bool {
+		return $this->inner->open( $urls, $deadline );
+	}
+
+	/**
 	 * Check a staging page over HTTP.
 	 *
 	 * @param string              $url   Page URL.

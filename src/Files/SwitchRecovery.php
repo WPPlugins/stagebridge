@@ -10,6 +10,7 @@ namespace StageBridge\Files;
 use StageBridge\Kernel\SystemClock;
 use StageBridge\Kernel\Jobs\FailureDetails;
 use StageBridge\Storage\ProtectedStorage;
+use StageBridge\WordPress\StagingValues;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -255,21 +256,97 @@ final class SwitchRecovery {
 	 * @param mixed $notice Descriptor.
 	 */
 	private static function is_final( $notice ): bool {
+		$state = self::journal( $notice );
+		return null !== $state && in_array( $state['phase'] ?? '', array( 'switched', 'rolled_back' ), true );
+	}
+
+	/**
+	 * Read the journal a notice names, without changing anything.
+	 *
+	 * @param mixed $notice Descriptor.
+	 * @return array<mixed>|null Null when there is none that can be read.
+	 */
+	private static function journal( $notice ): ?array {
 		try {
 			if ( ! is_array( $notice ) || ! is_array( $notice['roots'] ?? null ) || ! is_string( $notice['storage'] ?? null ) || ! is_string( $notice['journal'] ?? null ) ) {
-				return false;
+				return null;
 			}
 			$locations = new Locations( $notice['roots'], ABSPATH, true );
 			$uploads   = $locations->get( Location::UPLOADS );
 			if ( null === $uploads || $notice['storage'] !== $uploads->root() . '/' . ProtectedStorage::FOLDER ) {
-				return false;
+				return null;
 			}
 			$storage = new ProtectedStorage( $notice['storage'], '', new WpFilesystem( $locations->code_roots() ), new SystemClock() );
-			$state   = $storage->read_json( $storage->path( ProtectedStorage::AREA_JOBS, $notice['journal'] ) );
-			return null !== $state && in_array( $state['phase'] ?? '', array( 'switched', 'rolled_back' ), true );
+			return $storage->read_json( $storage->path( ProtectedStorage::AREA_JOBS, $notice['journal'] ) );
 		} catch ( \Throwable $error ) {
-			return false;
+			return null;
 		}
+	}
+
+	/**
+	 * Folders and files of this site the switch that is open now replaces. A switch of a staging site is noted on live too,
+	 * but names staging's folders. Asked from the database itself, not from the options this
+	 * request remembers.
+	 *
+	 * @return string[] Portable paths, none without an open switch whose journal can be read.
+	 */
+	public static function being_replaced(): array {
+		global $wpdb;
+		$value  = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, self::OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- The cached options are older than the switch.
+		$notice = is_string( $value ) ? StagingValues::plain( $value ) : null;
+		$state  = self::journal( $notice );
+		if ( null === $state || ! PackageJournal::valid_state( $state ) || ! in_array( $state['phase'], array( 'switching', 'rollback' ), true ) ) {
+			return array();
+		}
+		$own   = array(
+			Location::PLUGINS => realpath( WP_PLUGIN_DIR ),
+			Location::THEMES  => realpath( get_theme_root() ),
+		);
+		$paths = array();
+		foreach ( $state['renames'] as $rename ) {
+			if ( ! is_array( $rename ) || empty( $rename['existed'] ) || ! is_string( $rename['target'] ?? null ) ) {
+				continue;
+			}
+			$location = explode( '/', $rename['target'] )[0];
+			if ( isset( $own[ $location ], $notice['roots'][ $location ] ) && realpath( $notice['roots'][ $location ] ) === $own[ $location ] ) {
+				$paths[] = $rename['target'];
+			}
+		}
+		return $paths;
+	}
+
+	/**
+	 * Whether a journal is lost for good and no folder waits for it, so its notice tells of nothing.
+	 *
+	 * @param Locations        $locations Roots of the notice.
+	 * @param Filesystem       $fs        Filesystem.
+	 * @param ProtectedStorage $storage   Its storage.
+	 * @param string           $file      Journal.
+	 * @throws \RuntimeException When a folder or the journal cannot be read now.
+	 */
+	private static function tells_of_nothing( Locations $locations, Filesystem $fs, ProtectedStorage $storage, string $file ): bool {
+		if ( in_array( basename( $file ), $fs->list_dir( dirname( $file ) ), true ) ) {
+			$stat = $fs->stat( $file );
+			if ( null === $stat || ! $stat->is_file() ) {
+				return false;
+			}
+			$fs->read( $file, 0, $stat->size() );
+			$state = $storage->read_json( $file );
+			if ( null !== $state && PackageJournal::valid_state( $state ) ) {
+				return false;
+			}
+		}
+		foreach ( $locations->all() as $location ) {
+			if ( ! $location->is_code() || ( Location::MU_PLUGINS === $location->key() && null === $fs->stat( $location->root() ) ) ) {
+				continue;
+			}
+			foreach ( $fs->list_dir( $location->root() ) as $name ) {
+				if ( 0 === strpos( $name, '.sb-old-' ) || 0 === strpos( $name, '.sb-build-' ) ) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -326,7 +403,7 @@ final class SwitchRecovery {
 	 */
 	private static function clear_final_notice( \wpdb $db, string $table ): void {
 		$value  = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $table, self::OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Scoped staging cache may be stale.
-		$notice = is_string( $value ) ? maybe_unserialize( $value ) : null;
+		$notice = is_string( $value ) ? StagingValues::plain( $value ) : null;
 		if ( ! is_array( $notice ) || ! is_array( $notice['roots'] ?? null ) || ! is_string( $notice['storage'] ?? null ) || ! is_string( $notice['journal'] ?? null ) ) {
 			return;
 		}
@@ -353,7 +430,7 @@ final class SwitchRecovery {
 	 */
 	public static function clear_notice( \wpdb $db, string $table, string $journal ): void {
 		$value  = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $table, self::OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Scoped notice compare and swap.
-		$notice = is_string( $value ) ? maybe_unserialize( $value ) : null;
+		$notice = is_string( $value ) ? StagingValues::plain( $value ) : null;
 		if ( is_array( $notice ) && ( $notice['journal'] ?? null ) === $journal ) {
 			$deleted = $db->query( $db->prepare( 'DELETE FROM %i WHERE option_name = %s AND option_value = %s', $table, self::OPTION, $value ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Preserve any newer notice.
 			if ( false === $deleted ) {
@@ -411,11 +488,15 @@ final class SwitchRecovery {
 		 * @var array{phase:string,renames:list<array{target:string,build:string,old:string,existed:bool,install:bool}>}|null $state
 		 */
 		$state = $storage->read_json( $file );
-		if ( null === $state ) {
-			throw new \RuntimeException( 'The pending package switch journal is missing.' );
+		if ( null === $state || ! PackageJournal::valid_state( $state ) ) {
+			// While an old folder still waits, the notice is all that tells an administrator of it.
+			if ( ! self::tells_of_nothing( $locations, $fs, $storage, $file ) ) {
+				throw new \RuntimeException( 'The pending package switch journal is missing.' );
+			}
+		} else {
+			$site = new FileSite( $locations, $fs, $storage, $clock );
+			( new PackageJournal( $site, $file ) )->recover( $state );
 		}
-		$site = new FileSite( $locations, $fs, $storage, $clock );
-		( new PackageJournal( $site, $file ) )->recover( $state );
 		$wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE option_name = %s AND option_value = %s', $wpdb->options, self::OPTION, maybe_serialize( $notice ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Never clear a newer worker's notice.
 		self::clear_attention( $notice );
 		self::forget_notice_cache();

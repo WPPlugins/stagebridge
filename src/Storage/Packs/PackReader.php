@@ -72,7 +72,7 @@ final class PackReader {
 		if ( isset( $this->checked[ $key ] ) ) {
 			return $this->checked[ $key ];
 		}
-		Format::check( $this->io->size( $pack, true ) === $pack['size'] );
+		Format::check( $this->io->sealed_size( $pack ) === $pack['size'] );
 		$header = $this->exact( $pack, 0, 96 );
 		Format::parse_header( $header, $this->family, $pack['uuid'], 2 === $this->family ? $this->owner : '' );
 		Format::check( hash_equals( $pack['header_digest'], bin2hex( substr( $header, 64 ) ) ) && 320 <= $pack['size'] );

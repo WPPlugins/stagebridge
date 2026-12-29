@@ -7,6 +7,8 @@
 
 namespace StageBridge\Staging;
 
+use StageBridge\Kernel\ItemAtWork;
+use StageBridge\Staging\Database\StagingDb;
 use StageBridge\WordPress\StagingValues;
 
 defined( 'ABSPATH' ) || exit;
@@ -57,6 +59,20 @@ final class StagingScope {
 	private $cache;
 
 	/**
+	 * What staging's own object cache must hear of, null before staging was seen to have one.
+	 *
+	 * @var CacheNotes|null
+	 */
+	private $notes = null;
+
+	/**
+	 * Object cache drop in of staging.
+	 *
+	 * @var string
+	 */
+	private $drop_in;
+
+	/**
 	 * Nesting depth.
 	 *
 	 * @var int
@@ -85,6 +101,16 @@ final class StagingScope {
 	 * @var int */
 	private $session = 0;
 
+	/** The scope this request is in now, null on its own site.
+	 *
+	 * @var self|null */
+	private static $current = null;
+
+	/** Whether the shutdown function is registered.
+	 *
+	 * @var bool */
+	private static $watched = false;
+
 	/**
 	 * Constructor.
 	 *
@@ -95,6 +121,7 @@ final class StagingScope {
 	public function __construct( \wpdb $db, string $root, string $url ) {
 		$this->db          = $db;
 		$this->uploads_dir = rtrim( $root, '/' ) . '/wp-content/uploads';
+		$this->drop_in     = rtrim( $root, '/' ) . '/wp-content/object-cache.php';
 		$this->uploads_url = rtrim( $url, '/' ) . '/wp-content/uploads';
 		$this->cache       = new IsolatedObjectCache();
 	}
@@ -106,6 +133,11 @@ final class StagingScope {
 	 */
 	public function session(): int {
 		return $this->session;
+	}
+
+	/** The scope this request is in now, or null on its own site. */
+	public static function current(): ?self {
+		return self::$current;
 	}
 
 	/**
@@ -121,7 +153,8 @@ final class StagingScope {
 	 * @template T
 	 * @param callable(): T $callback Callback.
 	 * @return T
-	 * @throws \Throwable The first deferred failure, after all deferred work runs.
+	 * @throws \Throwable The callback's own, or the first deferred failure, after all deferred work runs. An \Error
+	 *                    from the placeholder of an object comes as StoppedOnObject, which fails its item only.
 	 */
 	public function run( callable $callback ) {
 		if ( 0 === $this->depth ) {
@@ -134,8 +167,11 @@ final class StagingScope {
 			$result    = $callback();
 			$completed = true;
 			return $result;
+		} catch ( \Error $e ) {
+			$stopped = StagingValues::stopped( $e );
+			throw $stopped ?? $e;
 		} finally {
-			--$this->depth;
+			$this->depth = max( 0, $this->depth - 1 );
 			if ( 0 === $this->depth ) {
 				$this->leave();
 				$after       = $this->after;
@@ -186,9 +222,41 @@ final class StagingScope {
 	}
 
 	/**
+	 * Before PHP 8 a method called on the placeholder of an object ends the request, and nothing can catch that.
+	 * run() can then not turn it into a StoppedOnObject, so it is done here, while the request shuts down.
+	 *
+	 * @param array{type: int, message: string, file: string, line: int}|null $error PHP's last error.
+	 */
+	public static function died( ?array $error ): void {
+		if ( null === self::$current || null === $error || E_ERROR !== $error['type'] ) {
+			return;
+		}
+		$stopped = StagingValues::stopped_with( $error['message'] );
+		if ( null === $stopped ) {
+			return;
+		}
+		while ( null !== self::$current ) {
+			// Back on live first: the job is kept there. What reads staging after this enters it anew.
+			$scope        = self::$current;
+			$scope->depth = 0;
+			$scope->after = array();
+			$scope->leave();
+		}
+		ItemAtWork::stopped( $stopped );
+	}
+
+	/**
 	 * Switch to staging.
 	 */
 	private function enter(): void {
+		if ( ! self::$watched ) {
+			self::$watched = true;
+			register_shutdown_function(
+				static function (): void {
+					self::died( error_get_last() );
+				}
+			);
+		}
 		$this->inherit_plugin_tables();
 		// Other scopes and direct SQL may have changed staging since our last run.
 		$this->cache = new IsolatedObjectCache();
@@ -198,6 +266,7 @@ final class StagingScope {
 			'wp_object_cache' => $GLOBALS['wp_object_cache'] ?? null,
 			'home_filter'     => has_filter( 'option_home', '_config_wp_home' ),
 			'siteurl_filter'  => has_filter( 'option_siteurl', '_config_wp_siteurl' ),
+			'scope'           => self::$current,
 		);
 
 		foreach ( array( 'blog_id', 'current_blog', 'current_site', 'switched', '_wp_switched_stack' ) as $name ) {
@@ -220,8 +289,33 @@ final class StagingScope {
 			remove_filter( 'option_siteurl', '_config_wp_siteurl', (int) $this->saved['siteurl_filter'] );
 		}
 		add_filter( 'upload_dir', array( $this, 'upload_dir' ), PHP_INT_MAX );
+		if ( $this->db instanceof StagingDb && is_file( $this->drop_in ) ) {
+			$this->notes = $this->notes ?? new CacheNotes( $this->db, array( $this, 'mark_live' ) );
+			$this->notes->begin( $this->cache );
+			$this->db->listen( array( $this->notes, 'before' ) );
+		}
+		self::$current = $this;
 		StagingValues::begin();
 		self::switched( true );
+	}
+
+	/**
+	 * Leave an entry in live's lasting object cache, by which staging knows that the cache it uses is live's.
+	 *
+	 * @return string Key of the entry, empty when live has no such cache.
+	 */
+	public function mark_live(): string {
+		if ( ! wp_using_ext_object_cache() || ! isset( $this->saved['wp_object_cache'] ) ) {
+			return '';
+		}
+		$key                        = hash( 'sha256', $this->uploads_dir . '|' . $this->uploads_url );
+		$GLOBALS['wp_object_cache'] = $this->saved['wp_object_cache']; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Live's own cache for one entry of ours.
+		try {
+			wp_cache_set( $key, 1, CacheNotes::LIVE_GROUP, CacheNotes::KEEP );
+		} finally {
+			$GLOBALS['wp_object_cache'] = $this->cache; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- Staging's again.
+		}
+		return $key;
 	}
 
 	/**
@@ -279,6 +373,23 @@ final class StagingScope {
 	 * Restore live.
 	 */
 	private function leave(): void {
+		if ( array() === $this->saved ) {
+			return;
+		}
+		try {
+			if ( null !== $this->notes && $this->db instanceof StagingDb ) {
+				$this->db->listen( null );
+				$this->notes->end();
+			}
+		} finally {
+			$this->give_back();
+		}
+	}
+
+	/**
+	 * Give live its own database, cache and site back.
+	 */
+	private function give_back(): void {
 		remove_filter( 'upload_dir', array( $this, 'upload_dir' ), PHP_INT_MAX );
 		if ( false !== $this->saved['home_filter'] ) {
 			add_filter( 'option_home', '_config_wp_home', (int) $this->saved['home_filter'] );
@@ -300,7 +411,8 @@ final class StagingScope {
 				unset( $GLOBALS[ $name ] );
 			}
 		}
-		$this->saved = array();
+		self::$current = $this->saved['scope'];
+		$this->saved   = array();
 		StagingValues::end();
 		self::switched( false );
 	}

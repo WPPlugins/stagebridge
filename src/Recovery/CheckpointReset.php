@@ -201,7 +201,11 @@ final class CheckpointReset {
 		return is_array( $state ) ? $state : array();
 	}
 
-	/** Whether this family's loose format is gone. */
+	/**
+	 * Whether this family's loose format is gone.
+	 *
+	 * @phpstan-impure It reads the gate each time.
+	 */
 	public static function ready(): bool {
 		$state = self::state();
 		return self::FORMAT === ( $state['format'] ?? null ) && 'done' === ( $state['status'] ?? null );
@@ -219,6 +223,9 @@ final class CheckpointReset {
 	 * @param int $now Upgrade time.
 	 */
 	public static function mark_upgrade( int $now ): void {
+		if ( null === StorageReset::sure_gate() ) {
+			return;
+		}
 		$state = self::state();
 		if ( ! self::ready() && ! isset( $state['upgraded_at'] ) ) {
 			self::save_state( array( 'upgraded_at' => $now ) + ( isset( $state['status'] ) ? array() : array( 'status' => 'pending' ) ) );
@@ -230,7 +237,7 @@ final class CheckpointReset {
 	 * recovery request calls this.
 	 */
 	public function ensure(): ?Job {
-		if ( self::ready() ) {
+		if ( self::ready() || null === StorageReset::sure_gate() || self::ready() ) {
 			return null;
 		}
 		$operation = Uuid::derive( self::NAMESPACE_UUID, 'checkpoint-reset-v2' );
@@ -1525,8 +1532,11 @@ final class CheckpointReset {
 	 * @param array<string, mixed> $state State.
 	 */
 	private static function save_state( array $state ): void {
-		$gate              = get_option( self::OPTION, array() );
-		$gate              = is_array( $gate ) ? $gate : array();
+		$gate = StorageReset::sure_gate();
+		if ( null === $gate ) {
+			// Nothing is written over what the other family saved. ensure() repairs a gate that is behind its job.
+			return;
+		}
 		$old               = is_array( $gate[ self::KEY ] ?? null ) ? $gate[ self::KEY ] : array();
 		$gate[ self::KEY ] = array( 'format' => self::FORMAT ) + $state + $old;
 		update_option( self::OPTION, $gate, false );

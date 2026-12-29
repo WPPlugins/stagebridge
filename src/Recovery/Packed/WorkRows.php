@@ -62,6 +62,21 @@ class WorkRows {
 	 */
 	private $deferred_bytes = 0;
 	/**
+	 * Files of one folder read ahead for child(), in name order, and whether they are the last of it.
+	 *
+	 * Only the request that holds the job writes these rows, and each write below keeps the list true: a row
+	 * that gets another state leaves it, and anything that could add or change one of its rows drops it.
+	 *
+	 * @var array{parent:int,rows:array<int,array<string,mixed>>,last:bool}|null
+	 */
+	private $ahead;
+	/**
+	 * Runs before deferred rows are written, so what they name is stored first.
+	 *
+	 * @var callable():void|null
+	 */
+	private $before_flush;
+	/**
 	 * Current request's mutation fence.
 	 *
 	 * @var \StageBridge\Storage\Packs\RequestGuard|null
@@ -74,6 +89,14 @@ class WorkRows {
 	 */
 	public function bind( \StageBridge\Storage\Packs\RequestGuard $guard ): void {
 		$this->guard = $guard;
+	}
+	/**
+	 * Do something before every write of deferred rows.
+	 *
+	 * @param callable():void $work Stores what the rows name.
+	 */
+	public function before_flush( callable $work ): void {
+		$this->before_flush = $work;
 	}
 	/** Recheck ownership immediately before a work-row mutation. */
 	private function check(): void {
@@ -267,6 +290,7 @@ class WorkRows {
 	public function defer_save( array $row, string $status ): void {
 		$id = (int) $row['id'];
 		Format::check( ! isset( $this->deferred_saves[ $id ] ) && (int) $row['parent'] > 0 && '' !== (string) $row['name'] );
+		$this->moved( $id, $status );
 		$this->deferred_saves[ $id ] = array(
 			'parent' => (int) $row['parent'],
 			'from'   => (string) $row['status'],
@@ -275,6 +299,13 @@ class WorkRows {
 		);
 		$this->deferred_bytes       += strlen( Catalogue::encode( $row['data'] ) );
 		$this->bound();
+	}
+	/** Drop the deferred rows of a job that ends as failed: they may name bytes that were never stored. */
+	public function forget_deferred(): void {
+		$this->deferred_puts  = array();
+		$this->deferred_saves = array();
+		$this->deferred_bytes = 0;
+		$this->ahead          = null;
 	}
 	/** Flush a deferred buffer that reached its row or byte bound. */
 	private function bound(): void {
@@ -291,6 +322,9 @@ class WorkRows {
 	public function flush(): void {
 		if ( array() === $this->deferred_puts && array() === $this->deferred_saves ) {
 			return;
+		}
+		if ( null !== $this->before_flush ) {
+			( $this->before_flush )();
 		}
 		// The buffer is kept until every statement succeeded, so a failed flush is retried whole:
 		// a cursor save after a failure never counts rows that were not written.
@@ -370,7 +404,14 @@ class WorkRows {
 		$arms = implode( ' ', array_fill( 0, count( $chunk ), 'WHEN %d THEN %s' ) );
 		$sql  = 'UPDATE %i SET result = CASE id ' . $arms . ' END, status = CASE id ' . $arms . ' END WHERE job_id = %d AND resource_type LIKE %s AND id IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%d' ) ) . ')';
 		$args = array_merge( array( $this->table ), $results, $states, array( $this->job, $db->esc_like( 'rp_' ) . '%' ), $ids );
+		// As in save(): after a failure the next read asks the database.
+		$ahead       = $this->ahead;
+		$this->ahead = null;
 		Format::check( false !== $db->query( $db->prepare( $sql, ...$args ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Only fixed predicates and placeholders.
+		$this->ahead = $ahead;
+		foreach ( $chunk as $row ) {
+			$this->moved( $row[0], $row[2] );
+		}
 	}
 	/**
 	 * JSON with every % written as its \u0025 escape, which decodes to the same data.
@@ -490,7 +531,12 @@ class WorkRows {
 		$this->flush();
 		$this->check();
 		$db = $this->db;
+		// A write that fails, or whose answer is lost, leaves no list: the next read asks the database.
+		$ahead       = $this->ahead;
+		$this->ahead = null;
 		Format::check( false !== $db->query( $db->prepare( 'UPDATE %i SET result = %s, status = %s WHERE job_id = %d AND id = %d AND resource_type LIKE %s', $this->table, Catalogue::encode( $data ), $status, $this->job, $id, $db->esc_like( 'rp_' ) . '%' ) ) );
+		$this->ahead = $ahead;
+		$this->moved( $id, $status );
 	}
 	/**
 	 * Indexed descriptor collection, forward or reverse, with a hard row ceiling.
@@ -527,6 +573,18 @@ class WorkRows {
 		return array_map( array( $this, 'decode' ), $rows );
 	}
 	/**
+	 * How many rows of a kind are stored.
+	 *
+	 * @param string $kind Work domain.
+	 */
+	public function count( string $kind ): int {
+		$this->flush();
+		$db    = $this->db;
+		$count = $db->get_var( $db->prepare( 'SELECT COUNT(*) FROM %i WHERE job_id = %d AND resource_type = %s', $this->table, $this->job, 'rp_' . $kind ) );
+		Format::check( '' === $db->last_error && is_numeric( $count ) );
+		return (int) $count;
+	}
+	/**
 	 * One child in binary name order. No directory-wide PHP sort.
 	 *
 	 * @param int    $parent_id Parent directory row.
@@ -535,8 +593,54 @@ class WorkRows {
 	 * @return array<string,mixed>|null
 	 */
 	public function child( int $parent_id, string $status, string $after = '' ): ?array {
+		if ( 'file' === $status && '' === $after ) {
+			return $this->next_file( $parent_id );
+		}
 		$rows = $this->children( $parent_id, $status, 1, $after );
 		return array() === $rows ? null : $rows[0];
+	}
+	/**
+	 * The first file of a folder nothing was done with yet, from a list read once for many files.
+	 *
+	 * @param int $parent_id Parent directory row.
+	 * @return array<string,mixed>|null
+	 */
+	private function next_file( int $parent_id ): ?array {
+		if ( null === $this->ahead || $this->ahead['parent'] !== $parent_id || ( array() === $this->ahead['rows'] && ! $this->ahead['last'] ) ) {
+			$rows        = $this->children( $parent_id, 'file', self::BATCH_ROWS );
+			$this->ahead = array(
+				'parent' => $parent_id,
+				'rows'   => array_column( $rows, null, 'id' ),
+				'last'   => count( $rows ) < self::BATCH_ROWS,
+			);
+		}
+		$row = reset( $this->ahead['rows'] );
+		return false === $row ? null : $row;
+	}
+	/**
+	 * Paths of the files read ahead, for a caller that wants to look something up for all of them at once.
+	 *
+	 * @return string[]
+	 */
+	public function paths_ahead(): array {
+		$paths = array();
+		foreach ( null === $this->ahead ? array() : $this->ahead['rows'] as $row ) {
+			$paths[] = (string) $row['data']['path'];
+		}
+		return $paths;
+	}
+	/**
+	 * Keep the files read ahead true when a row gets a state.
+	 *
+	 * @param int    $id Row.
+	 * @param string $status Its new state.
+	 */
+	private function moved( int $id, string $status ): void {
+		if ( 'file' === $status ) {
+			$this->ahead = null;
+		} elseif ( null !== $this->ahead ) {
+			unset( $this->ahead['rows'][ $id ] );
+		}
 	}
 	/**
 	 * Children in binary name order, as the database will hold them once deferred saves are flushed.
@@ -599,6 +703,7 @@ class WorkRows {
 	 * @param int    $parent_id Parent, e.g. drained database batch.
 	 */
 	public function remove( string $kind, int $parent_id ): int {
+		$this->ahead = null;
 		$this->flush();
 		$this->check();
 		$db      = $this->db;
@@ -612,6 +717,7 @@ class WorkRows {
 	 * @param int $id Work row.
 	 */
 	public function delete( int $id ): void {
+		$this->ahead = null;
 		$this->flush();
 		$this->check();
 		$db = $this->db;
@@ -619,6 +725,7 @@ class WorkRows {
 	}
 	/** Delete one bounded staging batch after publication or authorized abandonment. */
 	public function cleanup(): bool {
+		$this->ahead = null;
 		$this->flush();
 		$this->check();
 		$db = $this->db;

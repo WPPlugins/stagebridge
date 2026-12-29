@@ -10,6 +10,7 @@ namespace StageBridge\WooCommerce;
 use StageBridge\Kernel\Contracts\CreationData;
 use StageBridge\Kernel\Contracts\InvalidatesCaches;
 use StageBridge\Kernel\Contracts\ResourceGuard;
+use StageBridge\Kernel\Contracts\SaysWhyItStays;
 use StageBridge\Kernel\Contracts\ReviewLabels;
 use StageBridge\Kernel\Contracts\SelectedFields;
 use StageBridge\Kernel\FieldSelection;
@@ -36,7 +37,7 @@ defined( 'ABSPATH' ) || exit;
  * (WooCommerce never edits them by itself), so every field that differs
  * from the baseline counts as authored, as for WordPress terms.
  */
-final class AttributeAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, SelectedFields, ResourceGuard, CreationData, ReviewLabels, InvalidatesCaches, \StageBridge\Contracts\CreatesScopedAdapter {
+final class AttributeAdapter implements \StageBridge\Kernel\Contracts\KnowsUnregistered, \StageBridge\Kernel\Contracts\KeyedByRowId, SelectedFields, ResourceGuard, SaysWhyItStays, CreationData, ReviewLabels, InvalidatesCaches, \StageBridge\Contracts\CreatesScopedAdapter {
 	public const TYPE = 'woocommerce_attribute';
 
 	/** Portable fields of a definition. */
@@ -187,6 +188,10 @@ final class AttributeAdapter implements \StageBridge\Kernel\Contracts\KeyedByRow
 	 */
 	public function resource_requirement( string $local_key, bool $deleting ): ?string {
 		return $deleting ? __( 'Removing product attributes is not supported in this version yet', 'stagebridge' ) : null;
+	}
+	/** Why it stays after an Undo. */
+	public function stays_note(): string {
+		return __( 'Stays: StageBridge does not remove product attributes. You can delete it yourself.', 'stagebridge' );
 	}
 	/** Every definition.
 	 *
@@ -446,5 +451,14 @@ final class AttributeAdapter implements \StageBridge\Kernel\Contracts\KeyedByRow
 			return __( 'Product attributes require a destination-owned WordPress request with WooCommerce active. Nothing was written.', 'stagebridge' );
 		}
 		return AttributeTaxonomies::exists() ? null : __( 'WooCommerce must install its product attribute table on both sites before product attributes can be copied.', 'stagebridge' );
+	}
+
+	/** Attributes that are there while WooCommerce is off on live. They only read as absent and are left alone.
+	 *
+	 * @param string[] $local_keys Local keys.
+	 * @return list<string>
+	 */
+	public function unregistered( array $local_keys ): array {
+		return Catalog::active() || Catalog::runs() ? array() : AttributeTaxonomies::present( $local_keys, false );
 	}
 }

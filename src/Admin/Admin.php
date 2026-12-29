@@ -14,6 +14,7 @@ use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Kernel\SyncKernel;
 use StageBridge\Recovery\PartNames;
+use StageBridge\Recovery\OpenRestore;
 use StageBridge\Recovery\RecoveryService;
 use StageBridge\Rest\Controller;
 use StageBridge\Staging\StagingService;
@@ -101,6 +102,39 @@ final class Admin {
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue' ) );
 		add_filter( 'admin_body_class', array( $this, 'body_class' ) );
 		add_action( 'in_admin_header', array( $this, 'quiet' ), PHP_INT_MAX );
+		add_action( 'admin_notices', array( $this, 'open_restore_notice' ) );
+	}
+
+	/**
+	 * Say on every admin page that a full restore has not finished: it pauses when the last StageBridge page is closed,
+	 * and live can be partly restored until then. Costs no query while no restore is open (OpenRestore).
+	 */
+	public function open_restore_notice(): void {
+		if ( ! OpenRestore::is_marked() || ! Access::can_manage() ) {
+			return;
+		}
+		try {
+			$job = $this->deployments()->unfinished_restore();
+		} catch ( \RuntimeException $e ) {
+			// The database did not answer: the mark stays, so the next page asks again.
+			return;
+		}
+		if ( null === $job ) {
+			OpenRestore::forget();
+			return;
+		}
+		if ( ( $this->recovery )()->paused_too_long( $job ) ) {
+			/* translators: %s: what is open, such as: The full restore of "Before the update". */
+			$first  = sprintf( __( 'StageBridge: %s was paused too long and cannot go on.', 'stagebridge' ), RecoveryService::job_name( $job ) );
+			$more   = __( 'Going on would replace what was saved on this site since then. Open StageBridge to end it. You can then start it again.', 'stagebridge' );
+			$button = __( 'Open StageBridge', 'stagebridge' );
+		} else {
+			/* translators: %s: what is open, such as: The full restore of "Before the update". */
+			$first  = sprintf( __( 'StageBridge: %s is not finished.', 'stagebridge' ), RecoveryService::job_name( $job ) );
+			$more   = __( 'It pauses when no StageBridge page is open, and until it is finished this site may be partly restored.', 'stagebridge' );
+			$button = __( 'Continue the restore', 'stagebridge' );
+		}
+		echo '<div class="notice notice-warning"><p><strong>' . esc_html( $first ) . '</strong> ' . esc_html( $more ) . '</p><p><a class="button button-primary" href="' . esc_url( self::url( self::PAGE_HOME ) ) . '">' . esc_html( $button ) . '</a></p></div>';
 	}
 
 	/**
@@ -246,12 +280,14 @@ final class Admin {
 				'looking'              => __( 'Looking for changes', 'stagebridge' ),
 				'cancel'               => __( 'Cancel', 'stagebridge' ),
 				/* translators: %s: name or address of the staging site. */
-				'confirmRemove'        => __( 'Remove the staging site %s? Its files and database tables are deleted. Your live site is not touched.', 'stagebridge' ),
+				'confirmRemove'        => __( 'Remove the staging site %s? Its files and database tables are deleted. Pulls and pushes of this staging site can no longer be undone. Your live site is not touched.', 'stagebridge' ),
 				'remove'               => __( 'Remove staging', 'stagebridge' ),
 				'unpulledOne'          => __( '1 change on staging was not pulled into live yet and will be lost.', 'stagebridge' ),
 				/* translators: %s: number of changes. */
 				'unpulledMany'         => __( '%s changes on staging were not pulled into live yet and will be lost.', 'stagebridge' ),
 				'unpulledUnknown'      => __( 'Changes on staging that were not pulled into live yet will be lost.', 'stagebridge' ),
+				'deleteFiles'          => __( 'Delete the files of this staging site', 'stagebridge' ),
+				'confirmDeleteFiles'   => __( 'Delete all files of this staging site and end it here? Do this only when its database is gone for good. A changed database password can look the same as a lost database, so check that first. StageBridge cannot delete the tables there: if the database comes back, they are still in it and you delete them by hand. If the database is only down for a moment, wait and remove staging in the normal way. Changes on staging that you have not pulled into live yet are lost. Pulls and pushes of this staging site can no longer be undone. Your live site is not touched.', 'stagebridge' ),
 				'confirmCleanUp'       => __( 'Remove what the unfinished staging site left behind? Your live site is not touched.', 'stagebridge' ),
 				/* translators: %s: address of the staging site. */
 				'confirmForget'        => __( 'Forget the staging site %s on this site? Nothing of the staging site is deleted. Earlier pulls from it can no longer be undone here.', 'stagebridge' ),
@@ -428,7 +464,7 @@ final class Admin {
 				default:
 					self::header( self::PAGE_HOME );
 					$this->clearing();
-					( new HomeScreen( $this->staging(), $this->deployments() ) )->render();
+					( new HomeScreen( $this->staging(), $this->deployments(), null, $this->recovery ) )->render();
 			}
 		}
 		echo '</div>';
@@ -617,6 +653,22 @@ final class Admin {
 	}
 
 	/**
+	 * "Delete the files of this staging site", escaped, or empty unless the last removal stopped
+	 * because the staging database cannot be reached. admin.js asks once more before it starts.
+	 *
+	 * @param StagingService $staging    Staging service.
+	 * @param Job|null       $stopped    Removal that stopped.
+	 * @param string         $name       Name of the staging site.
+	 * @param string         $return_url Where the person lands afterwards, an address of this site's admin, or empty for Home.
+	 */
+	public static function delete_files_button( StagingService $staging, ?Job $stopped, string $name, string $return_url = '' ): string {
+		if ( null === $stopped || ! $staging->can_delete_files( $stopped ) ) {
+			return '';
+		}
+		return '<button type="button" class="sb-btn sb-btn-danger-quiet" data-stagebridge-delete-files="' . esc_attr( (string) $stopped->id ) . '"' . ( '' === $return_url ? '' : ' data-return="' . esc_url( $return_url ) . '"' ) . '>' . esc_html__( 'Delete the files of this staging site', 'stagebridge' ) . self::context( $name ) . '</button>';
+	}
+
+	/**
 	 * Words only screen readers hear, naming what a repeated button acts on.
 	 *
 	 * @param string $what Name of the thing the button acts on.
@@ -672,6 +724,7 @@ final class Admin {
 			'apply'     => __( 'Copying changes', 'stagebridge' ),
 			'safety'    => __( 'Saving a safety copy', 'stagebridge' ),
 			'swap'      => __( 'Switching to the restored tables', 'stagebridge' ),
+			'changes'   => __( 'Looking for changes', 'stagebridge' ),
 			'keys'      => __( 'Switching to the restored tables', 'stagebridge' ),
 			'finish'    => __( 'Finishing', 'stagebridge' ),
 			'done'      => __( 'Done', 'stagebridge' ),

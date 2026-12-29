@@ -12,6 +12,7 @@ use StageBridge\Files\SourceChanged;
 use StageBridge\Files\WorkBudget;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobStatus;
+use StageBridge\Database\LeftOutTables;
 use StageBridge\Recovery\LocalDatabase;
 use StageBridge\Recovery\RestorePoints;
 use StageBridge\Recovery\SiteState;
@@ -33,7 +34,12 @@ final class Builder {
 	/** Most staged rows in one batch. */
 	private const BATCH_ROWS = 250;
 	/** Secondary row ceiling of one database chunk. */
-	private const CHUNK_ROWS = 200;
+	public const CHUNK_ROWS = 200;
+
+	/**
+	 * Most encoded bytes of small rows staged together in one work row (pieces()), well below WorkRows::STATEMENT_BYTES.
+	 */
+	private const PIECE_BYTES = 196608;
 	/** Fresh captures of one big row after its values changed while they were read, before the build stops. */
 	private const LARGE_RESTARTS = 3;
 	/** Points.
@@ -76,6 +82,11 @@ final class Builder {
 	 * @var SourceWalk
 	 */
 	private $walk;
+	/** What the walk could not take.
+	 *
+	 * @var LeftOutFiles
+	 */
+	private $left_out;
 	/** Memory.
 	 *
 	 * @var int
@@ -86,6 +97,11 @@ final class Builder {
 	 * @var array<string,array<string,mixed>>
 	 */
 	private $definitions = array();
+	/** What the previous list says of the files that come next, by path. Null for a file it does not name.
+	 *
+	 * @var array<string,array<string,mixed>|null>
+	 */
+	private $before = array();
 	/** Request-local staged rows of held batches, by batch row.
 	 *
 	 * @var array<int,list<array<string,mixed>>>
@@ -151,10 +167,13 @@ final class Builder {
 		$this->rows     = $points->work( $job );
 		$this->rows->bind( $guard );
 		$this->writer = $points->writer( $job, $guard );
-		$point        = $points->for_job( $job->id );
+		// A list entry is never written before the bytes it names are on disk and in the saved pack.
+		$this->rows->before_flush( array( $this->writer, 'settle' ) );
+		$point = $points->for_job( $job->id );
 		Format::check( null !== $point );
 		$this->point    = $point;
-		$this->walk     = new SourceWalk( $files, $this->rows );
+		$this->left_out = new LeftOutFiles( $this->rows );
+		$this->walk     = new SourceWalk( $files, $this->rows, '', $this->left_out );
 		$this->saved_at = microtime( true );
 	}
 	/**
@@ -185,6 +204,8 @@ final class Builder {
 					// Options other plugins keep out of backups and options whose name holds a plugin's keys,
 					// left out of this one: a restore keeps the site's own.
 					'kept_options'  => in_array( 'database', $parts, true ) ? LocalDatabase::option_names( array_merge( LocalDatabase::kept_options(), $this->database->key_options() ) ) : LocalDatabase::kept_options(),
+					// What of the database StageBridge does not back up, so the backup says so (LeftOutTables).
+					'left_out'      => in_array( RestorePoints::DATABASE, $parts, true ) ? $this->database->left_out() : array(),
 					'file_count'    => 0,
 					'table_count'   => 0,
 					'database_size' => 0,
@@ -213,6 +234,8 @@ final class Builder {
 				);
 				$job->phase = RestorePoints::DATABASE;
 			}
+			// Only the files of the site share a flush: their list is deferred and settles the writer first.
+			$this->writer->group_small( 'files' === $job->phase );
 			switch ( $job->phase ) {
 				case RestorePoints::DATABASE:
 					$this->database( $job, $cursor );
@@ -242,13 +265,14 @@ final class Builder {
 					}
 					break;
 				default:
-					if ( null !== $this->writer->seal( $this->budget ) ) {
+					// Nothing to seal when every byte of this backup, its root too, was in earlier backups already.
+					if ( null !== $this->writer->seal( $this->budget ) || $this->writer->is_empty() ) {
 						// The last unit's own time is part of the report: the finally block below adds it after the metrics are written.
 						$cursor['build_ms'][ $phase ] = (int) ( $cursor['build_ms'][ $phase ] ?? 0 ) + (int) round( ( microtime( true ) - $began ) * 1000 );
 						$row                          = $this->points->for_job( $job->id );
 						Format::check( null !== $row );
 						$this->guard->check();
-						$this->points->complete_packed( $row['id'], $cursor['manifest'], $cursor['root'] );
+						$this->points->complete_packed( $row['id'], $cursor['manifest'], $cursor['root'], ! empty( $row['summary']['beside'] ) );
 						$job->metrics = array(
 							'restore_point'       => $row['id'],
 							'size'                => $cursor['manifest']['size'],
@@ -263,6 +287,12 @@ final class Builder {
 							$job->metrics['duplicates'][ (string) $name ] = (int) $count;
 							/* translators: 1: number of rows, 2: table name. */
 							$job->metrics['warnings'][] = sprintf( _n( '%1$d row of %2$s was read twice while the backup was made and was saved once.', '%1$d rows of %2$s were read twice while the backup was made and were saved once.', (int) $count, 'stagebridge' ), (int) $count, (string) $name );
+						}
+						foreach ( LeftOutTables::backup_notes( (array) ( $cursor['manifest']['left_out'] ?? array() ) ) as $note ) {
+							$job->metrics['warnings'][] = $note;
+						}
+						foreach ( LeftOutFiles::notes( LeftOutFiles::summary( (array) ( $cursor['manifest']['left_out_files'] ?? array() ) ) ) as $note ) {
+							$job->metrics['warnings'][] = $note;
 						}
 						$job->phase = 'cleanup';
 					}
@@ -295,12 +325,24 @@ final class Builder {
 	 * @param Job $job Current mutable job.
 	 */
 	public function save( Job $job ): void {
-		// Deferred list entries and done marks are durable before the cursor that counts them.
+		// Pack bytes first, then deferred list entries and done marks, then the cursor that counts them.
+		// Settling saves the job too, with the cursor of the last save, so the newer one is taken aside first.
+		$cursor = $job->cursor;
+		$this->writer->settle();
 		$this->rows->flush();
-		$this->guard->save( $this->merged( $job->cursor ) );
+		$this->guard->save( $this->merged( $cursor ) );
 		$job->cursor    = $this->guard->cursor();
 		$this->units    = 0;
 		$this->saved_at = microtime( true );
+	}
+	/**
+	 * Drop what is not stored yet, because the job ends as failed or cancelled.
+	 *
+	 * A disk that refuses the waiting files refuses them again in the save that ends the job, and the job would never end.
+	 */
+	public function give_up(): void {
+		$this->rows->forget_deferred();
+		$this->writer->forget();
 	}
 	/**
 	 * Guard-owned fields replace any stale copy in a working cursor.
@@ -366,7 +408,7 @@ final class Builder {
 			$cursor['table']       = $row['id'];
 			$cursor['table_name']  = $table;
 			$cursor['integer_key'] = $definition['integer_key'];
-			$cursor['position']    = $this->start( $definition );
+			$cursor['position']    = self::start( $definition );
 			$cursor['guard']       = self::MIN_GUARD;
 			$cursor['chunk']       = 0;
 			$cursor['segments']    = array();
@@ -392,7 +434,7 @@ final class Builder {
 				$this->end_table( $cursor );
 				return;
 			}
-			$cursor['position'] = $this->start( $definition );
+			$cursor['position'] = self::start( $definition );
 		}
 		if ( ! isset( $cursor['batch'] ) ) {
 			$this->stage( $table, $definition, $cursor );
@@ -468,7 +510,7 @@ final class Builder {
 	 * @param array<string,mixed> $definition Table definition.
 	 * @return array<string,mixed>
 	 */
-	private function start( array $definition ): array {
+	public static function start( array $definition ): array {
 		return array() !== $definition['keys'] && $definition['keyset'] ? array( 'after' => null ) : array( 'offset' => 0 );
 	}
 	/**
@@ -484,32 +526,31 @@ final class Builder {
 		return $this->definitions[ $table ];
 	}
 	/**
-	 * Fetch and durably stage one admitted batch; a partial staging is replaced on retry.
+	 * Row guard and row limit of the next batch of a table.
 	 *
-	 * @param string              $table Table.
 	 * @param array<string,mixed> $definition Definition.
-	 * @param array<string,mixed> $cursor Cursor.
-	 * @throws \StageBridge\Recovery\DatabaseFailure When an older version read part of the table in another order.
+	 * @param int                 $guard Guard the last batch asked for, or 0.
+	 * @return array{0:int,1:int}
+	 */
+	public static function batch_size( array $definition, int $guard ): array {
+		if ( array() === $definition['keys'] ) {
+			return array( Format::PACK_DATABASE_CHUNK_BYTES, Format::PACK_DATABASE_BATCH_ROWS );
+		}
+		$guard = min( Format::PACK_DATABASE_CHUNK_BYTES, max( self::MIN_GUARD, $guard ) );
+		return array( $guard, max( 1, min( self::BATCH_ROWS, intdiv( Format::PACK_DATABASE_KEYED_BATCH_BYTES, $guard ) ) ) );
+	}
+	/**
+	 * Refuse a batch the request has no memory for.
+	 *
+	 * @param int $bytes Most bytes of the batch.
+	 * @param int $memory Memory ceiling of the request, or 0.
 	 * @throws \RuntimeException When the request cannot reserve the bounded batch.
 	 */
-	private function stage( string $table, array $definition, array &$cursor ): void {
-		// A key of which only the first letters count is read in the order of a digest since 2.3.1. A position an
-		// older version saved is one in another order, so reading on from it would pass over rows without a word.
-		$digest = array() !== $definition['lengths'];
-		if ( $digest && empty( $cursor['digest'] ) ) {
-			if ( $this->start( $definition ) !== $cursor['position'] ) {
-				/* translators: %s: table name. */
-				throw new \StageBridge\Recovery\DatabaseFailure( sprintf( __( 'StageBridge was updated while this backup was reading the table %s, so the backup stopped. Nothing on your site was changed. Make the backup again.', 'stagebridge' ), $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
-			}
-			$cursor['digest'] = true;
-		}
-		$keyless = array() === $definition['keys'];
-		$guard   = $keyless ? Format::PACK_DATABASE_CHUNK_BYTES : min( Format::PACK_DATABASE_CHUNK_BYTES, max( self::MIN_GUARD, (int) $cursor['guard'] ) );
-		$limit   = $keyless ? Format::PACK_DATABASE_BATCH_ROWS : max( 1, min( self::BATCH_ROWS, intdiv( Format::PACK_DATABASE_KEYED_BATCH_BYTES, $guard ) ) );
+	public static function admit_memory( int $bytes, int $memory ): void {
 		// Reserve raw + encoded batch, chunk and query metadata before a buffered query.
-		$reserve = 2 * $limit * $guard + 2 * Format::PACK_DATABASE_CHUNK_BYTES;
+		$reserve = 2 * $bytes + 2 * Format::PACK_DATABASE_CHUNK_BYTES;
 		$used    = memory_get_usage( true );
-		if ( $this->memory > $used && $used + $reserve > $this->memory ) {
+		if ( $memory > $used && $used + $reserve > $memory ) {
 			throw new \RuntimeException( __( 'There is not enough request memory for the bounded database batch.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail.
 		}
 		// An already exhausted soft ceiling still admits the runner's one bounded unit.
@@ -518,6 +559,29 @@ final class Builder {
 		if ( $hard > 0 && $used + $reserve > $hard ) {
 			throw new \RuntimeException( __( 'There is not enough request memory for the bounded database batch.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail, escaped by its consumer.
 		}
+	}
+	/**
+	 * Fetch and durably stage one admitted batch; a partial staging is replaced on retry.
+	 *
+	 * @param string              $table Table.
+	 * @param array<string,mixed> $definition Definition.
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @throws \StageBridge\Recovery\DatabaseFailure When an older version read part of the table in another order.
+	 */
+	private function stage( string $table, array $definition, array &$cursor ): void {
+		// A key of which only the first letters count is read in the order of a digest since 2.3.1. A position an
+		// older version saved is one in another order, so reading on from it would pass over rows without a word.
+		$digest = array() !== $definition['lengths'];
+		if ( $digest && empty( $cursor['digest'] ) ) {
+			if ( self::start( $definition ) !== $cursor['position'] ) {
+				/* translators: %s: table name. */
+				throw new \StageBridge\Recovery\DatabaseFailure( sprintf( __( 'StageBridge was updated while this backup was reading the table %s, so the backup stopped. Nothing on your site was changed. Make the backup again.', 'stagebridge' ), $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report, escaped by its consumer.
+			}
+			$cursor['digest'] = true;
+		}
+		$keyless               = array() === $definition['keys'];
+		list( $guard, $limit ) = self::batch_size( $definition, (int) $cursor['guard'] );
+		self::admit_memory( $limit * $guard, $this->memory );
 		$key   = $table . ':' . ( $cursor['range']['start'] ?? '' ) . ':' . Catalogue::encode( $cursor['position'] );
 		$batch = $this->rows->put( 'database_batch', hash( 'sha256', $key ), array( 'complete' => false ), $cursor['table'] );
 		// A batch an older version staged, whose request died before it saved the position, is read again too.
@@ -544,14 +608,7 @@ final class Builder {
 				$cursor['guard'] = min( Format::PACK_DATABASE_CHUNK_BYTES, self::power( $found['over'] ) );
 				return;
 			}
-			$staged = array();
-			foreach ( $found['rows'] as $ordinal => $row ) {
-				$staged[ $batch['id'] . ':' . $ordinal ] = array(
-					'o' => $ordinal,
-					'r' => $row,
-				);
-			}
-			$this->rows->put_many( 'database_row', $batch['id'], $staged );
+			$this->rows->put_many( 'database_row', $batch['id'], self::pieces( $batch['id'], $found['rows'] ) );
 			$count = count( $found['rows'] );
 			if ( ! array_key_exists( 'after', $cursor['position'] ) ) {
 				$next = array( 'offset' => (int) $cursor['position']['offset'] + $count );
@@ -579,6 +636,58 @@ final class Builder {
 		$cursor['batch_pos'] = 0;
 	}
 	/**
+	 * A batch's rows as work rows: small rows together, up to PIECE_BYTES in the statement, so a batch costs a few work rows
+	 * instead of one per table row. A piece of one row keeps the form a row always had ('o' and 'r'), so a row
+	 * as large as a work row allows stays as large as before; a piece of several holds them in order ('rs').
+	 *
+	 * @param int                       $batch Batch work row.
+	 * @param list<array<string,mixed>> $rows  Admitted rows, in order.
+	 * @return array<string,array<string,mixed>> Work row key => data.
+	 */
+	private static function pieces( int $batch, array $rows ): array {
+		$pieces = array();
+		$run    = array();
+		$first  = 0;
+		$bytes  = 0;
+		foreach ( $rows as $ordinal => $row ) {
+			// As its statement holds it: a % takes six bytes there, and quotes and backslashes are escaped once more.
+			$json = WorkRows::without_percent( Catalogue::encode( $row ) );
+			$size = strlen( $json ) + substr_count( $json, '\\' ) + substr_count( $json, '"' ) + substr_count( $json, "'" ) + 1;
+			if ( array() !== $run && $bytes + $size > self::PIECE_BYTES ) {
+				$pieces[ $batch . ':' . $first ] = self::piece( $first, $run );
+				$run                             = array();
+				$bytes                           = 0;
+			}
+			if ( array() === $run ) {
+				$first = $ordinal;
+			}
+			$run[]  = $row;
+			$bytes += $size;
+		}
+		if ( array() !== $run ) {
+			$pieces[ $batch . ':' . $first ] = self::piece( $first, $run );
+		}
+		return $pieces;
+	}
+
+	/**
+	 * One piece: its first ordinal and its rows.
+	 *
+	 * @param int                       $first Ordinal of its first row.
+	 * @param list<array<string,mixed>> $run   Rows.
+	 * @return array<string,mixed>
+	 */
+	private static function piece( int $first, array $run ): array {
+		return 1 === count( $run ) ? array(
+			'o' => $first,
+			'r' => $run[0],
+		) : array(
+			'o'  => $first,
+			'rs' => $run,
+		);
+	}
+
+	/**
 	 * Staged rows of one complete batch, read once per request and verified by ordinal.
 	 *
 	 * @param array<string,mixed> $batch Batch receipt.
@@ -594,9 +703,13 @@ final class Builder {
 				$found = $this->rows->batch( 'database_row', $after, self::BATCH_ROWS, false, $batch['id'] );
 				foreach ( $found as $row ) {
 					Format::check( $read === $row['data']['o'] );
-					$rows[] = $row['data']['r'];
-					$after  = $row['id'];
-					++$read;
+					// A piece of several rows (pieces()), or one row as every row was staged before.
+					foreach ( isset( $row['data']['rs'] ) ? (array) $row['data']['rs'] : array( $row['data']['r'] ) as $one ) {
+						Format::check( is_array( $one ) );
+						$rows[] = $one;
+						++$read;
+					}
+					$after = $row['id'];
 				}
 			} while ( array() !== $found && $read < $batch['data']['count'] );
 			Format::check( $read === $batch['data']['count'] );
@@ -960,7 +1073,7 @@ final class Builder {
 	 *
 	 * @param int $bytes Bound.
 	 */
-	private static function power( int $bytes ): int {
+	public static function power( int $bytes ): int {
 		$power = self::MIN_GUARD;
 		while ( $power < $bytes && $power < Format::PACK_DATABASE_CHUNK_BYTES ) {
 			$power *= 2;
@@ -978,6 +1091,16 @@ final class Builder {
 	private function files( Job $job, array &$cursor ): void {
 		$locations = array_values( array_diff( $cursor['manifest']['parts'], array( RestorePoints::DATABASE ) ) );
 		if ( $cursor['location'] >= count( $locations ) ) {
+			// The backup itself says what it does not hold, so a restore never takes that for a file made since.
+			$record = (array) ( $cursor['manifest']['left_out_files'] ?? LeftOutFiles::none() );
+			$after  = (int) ( $cursor['left_out_after'] ?? 0 );
+			$whole  = $this->left_out->collect( $record, $after );
+
+			$cursor['manifest']['left_out_files'] = $record;
+			$cursor['left_out_after']             = $after;
+			if ( ! $whole ) {
+				return;
+			}
 			$job->phase = 'collect_catalogue';
 			return;
 		}
@@ -1030,7 +1153,7 @@ final class Builder {
 			return;
 		}
 		if ( $stat->signature() !== $signature ) {
-			throw new SourceChanged( 'A file changed after source inventory.' );
+			throw new SourceChanged( SourceWalk::changed( $path ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail, escaped by its consumer.
 		}
 		if ( ! isset( $cursor['file'] ) ) {
 			$reused = $this->stat_reuse( $cursor, $location, $path, $stat );
@@ -1122,11 +1245,13 @@ final class Builder {
 	 * @param int                 $size Bytes.
 	 */
 	private function listed( array &$cursor, array $row, array $locator, string $path, array $signature, int $size ): void {
-		$descriptor = $locator + array(
-			'path'  => $path,
-			'mtime' => $signature[1],
-			'ctime' => $signature[2],
-			'inode' => $signature[3],
+		$descriptor = \StageBridge\Files\PortableName::mark(
+			$locator + array(
+				'path'  => $path,
+				'mtime' => $signature[1],
+				'ctime' => $signature[2],
+				'inode' => $signature[3],
+			)
 		);
 		// The file's rights, for a restore that has to make it again. The same for its folders.
 		$file = $this->files->locations()->absolute( $path, $this->files->fs() );
@@ -1193,7 +1318,7 @@ final class Builder {
 				if ( '.' === $name || '..' === $name ) {
 					continue;
 				}
-				$portable = $location . '/' . $name;
+				$portable = $location . '/' . \StageBridge\Files\PortableName::encode( $name );
 				if ( null === $this->files->exclusions()->match( $portable, true ) && null === $this->files->exclusions()->match( $portable, false ) ) {
 					++$count;
 				}
@@ -1343,7 +1468,7 @@ final class Builder {
 			$folders = array_values( array_diff( (array) $cursor['manifest']['parts'], array( RestorePoints::DATABASE ) ) );
 			$chosen  = null;
 			foreach ( $this->points->all() as $point ) {
-				if ( $point['id'] === $this->point['id'] || 2 !== ( $point['summary']['format'] ?? null ) || ! empty( $point['summary']['damage'] ) ) {
+				if ( $point['id'] === $this->point['id'] || 2 !== ( $point['summary']['format'] ?? null ) || ! empty( $point['summary']['damage'] ) || ! empty( $point['moved'] ) ) {
 					continue;
 				}
 				$holds = array() === array_diff( $folders, (array) ( $point['summary']['parts'] ?? array() ) );
@@ -1398,6 +1523,7 @@ final class Builder {
 			$staged = array();
 			foreach ( $page['entries'] as $entry ) {
 				Format::check( is_array( $entry ) && is_string( $entry['path'] ?? null ) );
+				$entry                    = \StageBridge\Files\PortableName::entry( $entry );
 				$staged[ $entry['path'] ] = $entry;
 			}
 			$this->rows->put_many( 'previous_file', 0, $staged );
@@ -1443,17 +1569,39 @@ final class Builder {
 		if ( 0 === $mtime || 0 === $ctime || 0 === $inode || $mtime >= $listed_at - self::LISTED_MARGIN || $ctime >= $listed_at - self::LISTED_MARGIN ) {
 			return null;
 		}
-		$row = $this->rows->find( 'previous_file', $path );
-		if ( null === $row ) {
+		$old = $this->listed_before( $path );
+		if ( null === $old ) {
 			return null;
 		}
-		$old = $row['data'];
 		if ( array( $old['size'] ?? null, $old['mtime'] ?? null, $old['ctime'] ?? null, $old['inode'] ?? null ) !== $stat->signature() || ! is_string( $old['sha256'] ?? null ) || 1 !== preg_match( '/^[a-f0-9]{64}$/D', $old['sha256'] ) || ! is_string( $old['pack'] ?? null ) ) {
 			return null;
 		}
 		$none = null;
 		$hit  = $this->shared( 1, Format::restore_id( 1, $old['sha256'] ), $size, $old['pack'], $none );
 		return is_array( $hit ) ? Store::locator( $hit ) : null;
+	}
+	/**
+	 * What the previous list says of a file, read together with what it says of the files that come next.
+	 *
+	 * The rows of the previous list were all staged before the walk began and never change, so reading some
+	 * of them earlier gives the same answer.
+	 *
+	 * @param string $path Portable path.
+	 * @return array<string,mixed>|null
+	 */
+	private function listed_before( string $path ): ?array {
+		if ( ! array_key_exists( $path, $this->before ) ) {
+			$paths = $this->rows->paths_ahead();
+			if ( ! in_array( $path, $paths, true ) ) {
+				$paths = array( $path );
+			}
+			$found        = $this->rows->find_many( 'previous_file', $paths );
+			$this->before = array();
+			foreach ( $paths as $one ) {
+				$this->before[ $one ] = $found[ $one ]['data'] ?? null;
+			}
+		}
+		return $this->before[ $path ];
 	}
 	/**
 	 * The one vanished rule: the path is gone or is no longer a regular file.
@@ -1473,6 +1621,7 @@ final class Builder {
 	private function vanished( array &$cursor, array $row, string $identity ): void {
 		$this->writer->abandon( $identity );
 		unset( $cursor['file'] );
+		$this->left_out->add( array( $row['data']['path'] => array( 'file', LeftOutFiles::GONE ) ) );
 		$this->rows->save( $row['id'], $row['data'], 'ignored' );
 		// The writer truncated its unpublished tail; make the skip durable with it.
 		$this->force = true;

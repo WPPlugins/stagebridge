@@ -10,6 +10,7 @@ namespace StageBridge\WooCommerce;
 use StageBridge\Files\FileAdapter;
 use StageBridge\Files\GeneratedFiles;
 use StageBridge\Recovery\Packed\DatabaseUnavailable;
+use StageBridge\WordPress\NamedPictures;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\StagingValues;
 
@@ -17,13 +18,20 @@ defined( 'ABSPATH' ) || exit;
 
 /**
  * Reads what a product or variation shows, straight from this site's database, so Undo can leave it with a
- * product that stays (KeptByUndo). Naming too much is harmless: only what the same pull or push created is
+ * product that stays (KeptByUndo). Pictures in a page builder's data or another plugin's fields count too
+ * (NamedPictures). Naming too much is harmless: only what the same pull or push created is
  * looked up in the answer.
  */
 final class ProductUses {
 
 	/** Products read together. */
 	private const PAGE = 200;
+
+	/** Longest field read with the names of the fields. Longer ones, usually page builder data, are read a few at a time. */
+	private const SHORT = 2000;
+
+	/** Most bytes of longer fields read together, unless one alone is longer. */
+	private const BYTES = 1000000;
 
 	/**
 	 * The ones that are here with their variations, and what they use: local keys by resource type, files by portable path.
@@ -37,9 +45,8 @@ final class ProductUses {
 	 */
 	public static function of( array $local_keys ): array {
 		global $wpdb;
-		$images     = array();
+		$named      = new NamedPictures();
 		$terms      = array();
-		$paths      = array();
 		$products   = array();
 		$variations = array();
 		$ids        = array_values( array_filter( array_map( 'intval', $local_keys ) ) );
@@ -57,20 +64,11 @@ final class ProductUses {
 				} else {
 					$products[ (int) $row['id'] ] = true;
 				}
-				$text    = $row['content'] . "\n" . $row['excerpt'];
-				$images += self::in_text( $text );
-				$paths  += self::paths_in_text( $text );
+				$named->in_text( $row['content'] . "\n" . $row['excerpt'] );
 			}
 			// A product may have hundreds of variations, so these are read in pages again.
 			foreach ( array_chunk( array_keys( $here ), self::PAGE ) as $chunk ) {
-				foreach ( self::rows( "SELECT meta_key AS name, meta_value AS value FROM %i WHERE post_id IN ( [ids] ) AND meta_key IN ( '_thumbnail_id', '_product_image_gallery', '_variation_description' )", array( $wpdb->postmeta ), $chunk ) as $row ) {
-					if ( '_variation_description' === $row['name'] ) {
-						$images += self::in_text( (string) $row['value'] );
-						$paths  += self::paths_in_text( (string) $row['value'] );
-					} else {
-						$images += self::listed( $row['value'] );
-					}
-				}
+				self::fields( $named, $wpdb->postmeta, 'post_id', $chunk );
 				foreach ( self::rows( 'SELECT DISTINCT t.term_id AS id FROM %i r INNER JOIN %i t ON t.term_taxonomy_id = r.term_taxonomy_id WHERE r.object_id IN ( [ids] )', array( $wpdb->term_relationships, $wpdb->term_taxonomy ), $chunk ) as $row ) {
 					$terms[ (int) $row['id'] ] = true;
 				}
@@ -78,24 +76,26 @@ final class ProductUses {
 		}
 		$terms = self::with_parents( $terms );
 		foreach ( array_chunk( array_keys( $terms ), self::PAGE ) as $page ) {
-			// A category's own picture.
-			foreach ( self::rows( "SELECT meta_value AS value FROM %i WHERE term_id IN ( [ids] ) AND meta_key = 'thumbnail_id'", array( $wpdb->termmeta ), $page ) as $row ) {
-				$images += self::listed( $row['value'] );
+			// A category's own pictures, and those in its description.
+			foreach ( self::rows( "SELECT description AS content FROM %i WHERE term_id IN ( [ids] ) AND description <> ''", array( $wpdb->term_taxonomy ), $page ) as $row ) {
+				$named->in_text( (string) $row['content'] );
 			}
+			self::fields( $named, $wpdb->termmeta, 'term_id', $page );
 		}
+		$images = $named->ids();
+		$paths  = $named->paths();
 		// A file at the top of the uploads folder stays, but its media item is not looked up: that would read the
 		// whole Media Library. A picture there is found by its ID.
-		$linked = array_values(
-			array_filter(
-				array_map( 'strval', array_keys( $paths ) ),
-				static function ( string $path ): bool {
-					return false !== strpos( $path, '/', 8 );
-				}
-			)
-		);
-		if ( array() !== $linked ) {
+		$linked = array();
+		foreach ( array_map( 'strval', array_keys( $paths ) ) as $path ) {
+			if ( false !== strpos( $path, '/', 8 ) ) {
+				$linked[ dirname( $path ) ][] = $path;
+			}
+		}
+		// One folder at a time: each reads the sizes of every picture in it.
+		foreach ( $linked as $in_folder ) {
 			try {
-				$images += array_fill_keys( GeneratedFiles::attachments( $wpdb, $linked ), true );
+				$images += array_fill_keys( GeneratedFiles::attachments( $wpdb, $in_folder ), true );
 			} catch ( \RuntimeException $e ) {
 				throw new DatabaseUnavailable( 'The Media Library could not be read.' );
 			}
@@ -127,6 +127,61 @@ final class ProductUses {
 	}
 
 	/**
+	 * Reads every field of these posts or terms that can name a picture, whichever plugin stored it.
+	 *
+	 * @param NamedPictures $named  Collects what they name.
+	 * @param string        $table  Meta table.
+	 * @param string        $column Its column with the post or term.
+	 * @param int[]         $ids    Posts or terms, at most one page and never none.
+	 * @throws DatabaseUnavailable When they cannot be read.
+	 */
+	private static function fields( NamedPictures $named, string $table, string $column, array $ids ): void {
+		$fields = array();
+		$rows   = self::rows( 'SELECT meta_id AS id, %i AS owner, meta_key AS name, LENGTH( meta_value ) AS bytes, IF( LENGTH( meta_value ) > ' . self::SHORT . ", NULL, meta_value ) AS value FROM %i WHERE %i IN ( [ids] ) AND meta_value <> '' AND meta_key NOT IN ( " . NamedPictures::NOT_READ . ' )', array( $column, $table, $column ), $ids );
+		// Advanced Custom Fields stores the key of a field's definition beside it, under its name with "_" in front.
+		$described = array();
+		foreach ( $rows as $row ) {
+			if ( 0 === strpos( (string) $row['value'], 'field_' ) ) {
+				$described[ $row['owner'] . ' ' . $row['name'] ] = true;
+			}
+		}
+		$batch = array();
+		$bytes = 0;
+		foreach ( $rows as $row ) {
+			$fields[ (int) $row['id'] ] = array( (string) $row['name'], isset( $described[ $row['owner'] . ' _' . $row['name'] ] ) );
+			if ( null !== $row['value'] ) {
+				$named->in_field( $fields[ (int) $row['id'] ][0], $row['value'], $fields[ (int) $row['id'] ][1] );
+				continue;
+			}
+			if ( array() !== $batch && ( $bytes + (int) $row['bytes'] > self::BYTES || count( $batch ) >= self::PAGE ) ) {
+				self::long_fields( $named, $table, $batch, $fields );
+				$batch = array();
+				$bytes = 0;
+			}
+			$batch[] = (int) $row['id'];
+			$bytes  += (int) $row['bytes'];
+		}
+		if ( array() !== $batch ) {
+			self::long_fields( $named, $table, $batch, $fields );
+		}
+	}
+
+	/**
+	 * Reads some longer fields.
+	 *
+	 * @param NamedPictures                         $named  Collects what they name.
+	 * @param string                                $table  Meta table.
+	 * @param int[]                                 $batch  Meta IDs, never none.
+	 * @param array<int, array{0: string, 1: bool}> $fields Name of each field, and whether a fields plugin describes it.
+	 * @throws DatabaseUnavailable When they cannot be read.
+	 */
+	private static function long_fields( NamedPictures $named, string $table, array $batch, array $fields ): void {
+		foreach ( self::rows( 'SELECT meta_id AS id, meta_value AS value FROM %i WHERE meta_id IN ( [ids] )', array( $table ), $batch ) as $row ) {
+			$named->in_field( $fields[ (int) $row['id'] ][0], (string) $row['value'], $fields[ (int) $row['id'] ][1] );
+		}
+	}
+
+	/**
 	 * These terms with the parents of each.
 	 *
 	 * @param array<int, true> $terms Term IDs.
@@ -153,8 +208,8 @@ final class ProductUses {
 	/**
 	 * Rows of one bounded query.
 	 *
-	 * @param string   $sql    Query with %i for each table and [ids] for the IDs.
-	 * @param string[] $tables Tables.
+	 * @param string   $sql    Query with %i for each table or column and [ids] for the IDs.
+	 * @param string[] $tables Tables and columns, in the order of the query.
 	 * @param int[]    $ids    IDs, at most one page and never none.
 	 * @return list<array<string, string|null>>
 	 * @throws DatabaseUnavailable When the read fails.
@@ -167,50 +222,5 @@ final class ProductUses {
 			throw new DatabaseUnavailable( 'The products could not be read.' );
 		}
 		return $rows;
-	}
-
-	/**
-	 * IDs in a comma separated value.
-	 *
-	 * @param mixed $value Stored value.
-	 * @return array<int, true>
-	 */
-	private static function listed( $value ): array {
-		return is_scalar( $value ) ? array_fill_keys( array_filter( array_map( 'intval', explode( ',', (string) $value ) ) ), true ) : array();
-	}
-
-	/**
-	 * Pictures a description names by ID: the editor's image class, blocks and the gallery shortcode.
-	 *
-	 * @param string $text Description.
-	 * @return array<int, true>
-	 */
-	private static function in_text( string $text ): array {
-		$ids = array();
-		if ( preg_match_all( '/wp-image-([0-9]+)|"(?:id|mediaId)":([0-9]+)|\bids=["\']([0-9, ]+)["\']/', $text, $found, PREG_SET_ORDER ) ) {
-			foreach ( $found as $match ) {
-				$ids += self::listed( end( $match ) );
-			}
-		}
-		return $ids;
-	}
-
-	/**
-	 * Uploads a description links, by portable path.
-	 *
-	 * @param string $text Description.
-	 * @return array<string, true>
-	 */
-	private static function paths_in_text( string $text ): array {
-		$paths = array();
-		if ( preg_match_all( '#/uploads/([^\s"\'<>()?\#\\\\,]+)#', $text, $found ) ) {
-			foreach ( $found[1] as $path ) {
-				$path = rawurldecode( $path );
-				if ( 1 === preg_match( '//u', $path ) ) {
-					$paths[ 'uploads/' . $path ] = true;
-				}
-			}
-		}
-		return $paths;
 	}
 }

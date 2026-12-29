@@ -124,12 +124,8 @@ final class CheckpointIndex implements PackIndex {
 	 */
 	public function put( array $pack, array $entry, bool $sealed ): void {
 		$pack_row = $this->require_pack( $pack );
-		Format::check( $entry['pack'] === $pack['uuid'] && Format::add( $entry['offset'], $entry['length'] ) <= $pack['end'] );
-		Format::kind( $entry['kind'], 2 );
-		Format::hex( $entry['id'] );
-		Format::hex( $entry['sha256'] );
+		self::entry( $pack, $entry, $sealed );
 		if ( $sealed ) {
-			Format::check( isset( $pack['footer_digest'], $pack['size'] ) && in_array( $pack['phase'], array( 'publish', 'cleanup', 'sealed' ), true ) );
 			return;
 		}
 		$uuid = self::pending( $pack, $entry['id'] );
@@ -140,6 +136,46 @@ final class CheckpointIndex implements PackIndex {
 		}
 		$row = $this->row( self::PENDING_TYPE, $uuid );
 		Format::check( null !== $row && (int) $row['owner_id'] === $this->owner->id && (int) $row['pack_id'] === (int) $pack_row['id'] && (int) $row['job_id'] === $this->owner->job_id && $row['content_id'] === $entry['id'] && self::decode( (string) $row['manifest'] ) === $entry );
+	}
+
+	/**
+	 * Full check of one entry against its pack, which asks the database nothing.
+	 *
+	 * @param array<string,mixed> $pack   Descriptor.
+	 * @param array<string,mixed> $entry  Locator.
+	 * @param bool                $sealed Sealed publication.
+	 */
+	private static function entry( array $pack, array $entry, bool $sealed ): void {
+		Format::check( $entry['pack'] === $pack['uuid'] && Format::add( $entry['offset'], $entry['length'] ) <= $pack['end'] );
+		Format::kind( $entry['kind'], 2 );
+		Format::hex( $entry['id'] );
+		Format::hex( $entry['sha256'] );
+		if ( $sealed ) {
+			Format::check( isset( $pack['footer_digest'], $pack['size'] ) && in_array( $pack['phase'], array( 'publish', 'cleanup', 'sealed' ), true ) );
+		}
+	}
+
+	/**
+	 * Insert or compare several entries of one pack, one by one.
+	 *
+	 * Entries of a sealed pack write no row, and the writer guard the caller holds keeps the owner from being removed.
+	 * So the owner and the pack are asked for once for all of them, and before each one that writes.
+	 *
+	 * @param array<string,mixed>       $pack    Descriptor.
+	 * @param list<array<string,mixed>> $entries Locators.
+	 * @param bool                      $sealed  Sealed publication.
+	 */
+	public function put_many( array $pack, array $entries, bool $sealed ): void {
+		if ( $sealed && array() !== $entries ) {
+			$this->require_pack( $pack );
+			foreach ( $entries as $entry ) {
+				self::entry( $pack, $entry, true );
+			}
+			return;
+		}
+		foreach ( $entries as $entry ) {
+			$this->put( $pack, $entry, $sealed );
+		}
 	}
 
 	/**

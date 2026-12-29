@@ -22,6 +22,7 @@ use StageBridge\Kernel\Jobs\JobEnds;
 use StageBridge\Kernel\Jobs\JobItem;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Recovery\CheckpointEntry;
+use StageBridge\Kernel\TakenAddress;
 use StageBridge\Kernel\SystemClock;
 
 defined( 'ABSPATH' ) || exit;
@@ -32,10 +33,17 @@ defined( 'ABSPATH' ) || exit;
  * Operation IDs are unique keys in both tables, so creating a job or item
  * twice returns the first one instead of a duplicate.
  */
-final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics, JobStore, CountsAtEnd, PagesRunnableItems, \StageBridge\Kernel\Contracts\PagesChangedItems, AddsItems, ResumesPlanning, \StageBridge\Kernel\Contracts\ListsItemStatuses, \StageBridge\Kernel\Contracts\IteratesItems {
+final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics, JobStore, CountsAtEnd, PagesRunnableItems, \StageBridge\Kernel\Contracts\PagesChangedItems, AddsItems, ResumesPlanning, \StageBridge\Kernel\Contracts\ListsItemStatuses, \StageBridge\Kernel\Contracts\IteratesItems, \StageBridge\Kernel\Contracts\ConfirmsSaves {
 
 	/**
-	 * Reads of a job and saves of items this request made that the database refused.
+	 * Whether the last save_item() was stored.
+	 *
+	 * @var bool
+	 */
+	private $last_save_stored = true;
+
+	/**
+	 * Reads of a job, saves of items and steps of planning this request made that the database refused.
 	 *
 	 * @var int
 	 */
@@ -68,6 +76,33 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 * @var Clock
 	 */
 	private $clock;
+
+	/**
+	 * Shared copies of values that repeat across items (WpdbJobStore::shared()).
+	 *
+	 * @var array<string, string>
+	 */
+	private $shared_values = array();
+
+	/**
+	 * First and last item ID of a job when they were last asked for, and whether most IDs between them are its
+	 * own (WpdbJobStore::id_span()).
+	 *
+	 * @var array<int, array{0: int, 1: int, 2: bool}>
+	 */
+	private $spans = array();
+
+	/**
+	 * Jobs whose span was read ahead and is still good for one read from the start (WpdbJobStore::read_spans()).
+	 *
+	 * @var array<int, true>
+	 */
+	private $ahead = array();
+
+	/**
+	 * A job's items are walked by ID when they are at least one in this many of the IDs they span.
+	 */
+	private const DENSE_SPAN = 4;
 
 	/**
 	 * Constructor.
@@ -416,7 +451,12 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		$wpdb = $this->wpdb;
 		$sets = array();
 		$args = array( $this->jobs_table );
-		foreach ( $this->job_row( $job ) as $column => $value ) {
+		$row  = $this->job_row( $job, null !== $job->stored_scope && $job->scope === $job->stored_scope );
+		if ( array_key_exists( 'scope', $row ) ) {
+			// Before the write, whose answer may never come: from here only a new read tells what the row holds.
+			$job->stored_scope = null;
+		}
+		foreach ( $row as $column => $value ) {
 			$sets[] = null === $value ? '%i = NULL' : '%i = %s';
 			$args[] = $column;
 			if ( null !== $value ) {
@@ -444,7 +484,7 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 				throw new \RuntimeException( function_exists( '__' ) ? __( 'A packed job must be saved under its current request guard.', 'stagebridge' ) : 'A packed job must be saved under its current request guard.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the caller.
 			}
 			// Without a status condition, zero rows is success only when the row already holds this cursor.
-			if ( null === $status && $cursor !== $this->job_row( $job )['job_cursor'] ) {
+			if ( null === $status && $cursor !== $row['job_cursor'] ) {
 				return false;
 			}
 			return 0;
@@ -628,8 +668,8 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 * @param int    $after_id Only items with a larger ID, 0 for the whole type.
 	 */
 	public function discard_planned( int $job_id, string $type, int $after_id = 0 ): void {
-		$wpdb = $this->wpdb;
-		$wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE job_id = %d AND resource_type = %s AND seq = 0 AND id > %d', $this->items_table, $job_id, $type, $after_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Planning state of one job, never cached.
+		$wpdb           = $this->wpdb;
+		$this->refused += false === $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE job_id = %d AND resource_type = %s AND seq = 0 AND id > %d', $this->items_table, $job_id, $type, $after_id ) ) ? 1 : 0; // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Planning state of one job, never cached.
 	}
 
 	/**
@@ -661,8 +701,8 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 * @param int $job_id Job ID, in planning.
 	 */
 	public function discard_all( int $job_id ): void {
-		$wpdb = $this->wpdb;
-		$wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE job_id = %d', $this->items_table, $job_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Planning state of one job, never cached.
+		$wpdb           = $this->wpdb;
+		$this->refused += false === $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE job_id = %d', $this->items_table, $job_id ) ) ? 1 : 0; // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Planning state of one job, never cached.
 	}
 
 	/**
@@ -679,26 +719,43 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			return array();
 		}
 		$wpdb = $this->wpdb;
-		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Planning state of one job, read in pages.
-			$wpdb->prepare(
-				'SELECT id, operation_id, resource_uuid, resource_type, item_action, status, conflict_type FROM %i WHERE job_id = %d AND id > %d AND resource_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ') ORDER BY id LIMIT %d', // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only placeholders are added; arguments match them.
-				array_merge( array( $this->items_table, $job_id, $after_id ), array_values( $types ), array( $limit ) )
-			),
-			ARRAY_A
+		// Planning state of one job, read in pages. Only placeholders are added; arguments match them.
+		$rows = $this->rows_by_id(
+			'id, operation_id, resource_uuid, resource_type, item_action, status, conflict_type',
+			' AND resource_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ')',
+			$job_id,
+			array_values( $types ),
+			$after_id,
+			$limit
 		);
-		if ( array() === (array) $rows ) {
-			Answered::check( $wpdb );
-		}
+		// A page can end early too: the last read of rows_by_id() is the one that got no answer.
+		Answered::check( $wpdb );
 		$items = array();
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
-			$item                = new JobItem( $job_id, (string) $row['operation_id'], (string) $row['resource_uuid'], (string) $row['resource_type'], (string) $row['item_action'], (string) $row['status'], 0, array() );
+			// Types, actions, statuses and conflicts repeat across thousands of items: each item shares one copy.
+			$item                = new JobItem( $job_id, (string) $row['operation_id'], (string) $row['resource_uuid'], $this->shared( (string) $row['resource_type'] ), $this->shared( (string) $row['item_action'] ), $this->shared( (string) $row['status'] ), 0, array() );
 			$item->id            = (int) $row['id'];
-			$item->conflict_type = (string) $row['conflict_type'];
+			$item->conflict_type = $this->shared( (string) $row['conflict_type'] );
 			$items[]             = $item;
 		}
 		// Rows of a large job are not kept twice.
 		$wpdb->flush();
 		return $items;
+	}
+
+	/**
+	 * One shared copy of a short value that repeats across items.
+	 *
+	 * @param string $value Value.
+	 */
+	private function shared( string $value ): string {
+		if ( ! isset( $this->shared_values[ $value ] ) ) {
+			if ( count( $this->shared_values ) >= 1000 ) {
+				$this->shared_values = array();
+			}
+			$this->shared_values[ $value ] = $value;
+		}
+		return $this->shared_values[ $value ];
 	}
 
 	/**
@@ -749,8 +806,114 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			foreach ( array_keys( $chunk ) as $operation_id ) {
 				$args[] = (string) $operation_id;
 			}
-			$wpdb->query( $wpdb->prepare( 'UPDATE %i SET seq = CASE operation_id' . $cases . ' ELSE seq END WHERE job_id = %d AND operation_id IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%s' ) ) . ')', $args ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter -- One WHEN placeholder pair per item and one placeholder per IN() value, all prepare() arguments.
+			$this->refused += false === $wpdb->query( $wpdb->prepare( 'UPDATE %i SET seq = CASE operation_id' . $cases . ' ELSE seq END WHERE job_id = %d AND operation_id IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%s' ) ) . ')', $args ) ) ? 1 : 0; // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter -- One WHEN placeholder pair per item and one placeholder per IN() value, all prepare() arguments.
 		}
+	}
+
+	/**
+	 * Save only the plan of items, many with one statement: the names the Undo list read.
+	 *
+	 * @param JobItem[] $items Stored items.
+	 */
+	public function save_plans( array $items ): void {
+		$rows  = array();
+		$bytes = 0;
+		foreach ( $items as $item ) {
+			$plan = self::encode( $item->plan );
+			if ( array() !== $rows && ( count( $rows ) >= self::INSERT_ROWS || $bytes + strlen( $plan ) > self::INSERT_BYTES ) ) {
+				$this->update_plans( $rows );
+				$rows  = array();
+				$bytes = 0;
+			}
+			$rows[ $item->id ] = $plan;
+			$bytes            += strlen( $plan );
+		}
+		$this->update_plans( $rows );
+	}
+
+	/**
+	 * Hash of the plan of an item as the table holds it, for save_names().
+	 *
+	 * @param JobItem $item Item.
+	 */
+	public static function plan_hash( JobItem $item ): string {
+		return md5( self::encode( $item->plan ) );
+	}
+
+	/**
+	 * Save only the plan of items whose stored plan is still the one they were read with, many with one statement.
+	 *
+	 * The review names its rows without the job's lease, so a tick can be saved meanwhile. Such an item keeps
+	 * what the tick wrote and stays without a name until the next read. A plan that did not change is not written.
+	 *
+	 * @param list<array{JobItem, string}> $items Stored items, each with plan_hash() before its plan was changed.
+	 */
+	public function save_names( array $items ): void {
+		$rows   = array();
+		$hashes = array();
+		$bytes  = 0;
+		foreach ( $items as list( $item, $read_as ) ) {
+			$plan = self::encode( $item->plan );
+			if ( md5( $plan ) === $read_as ) {
+				continue;
+			}
+			if ( array() !== $rows && ( count( $rows ) >= self::INSERT_ROWS || $bytes + strlen( $plan ) > self::INSERT_BYTES ) ) {
+				$this->update_names( $rows, $hashes );
+				$rows   = array();
+				$hashes = array();
+				$bytes  = 0;
+			}
+			$rows[ $item->id ]   = $plan;
+			$hashes[ $item->id ] = $read_as;
+			$bytes              += strlen( $plan );
+		}
+		$this->update_names( $rows, $hashes );
+	}
+
+	/**
+	 * Run one update of save_names().
+	 *
+	 * @param array<int, string> $plans  Encoded plans by item ID.
+	 * @param array<int, string> $hashes Hash of the plan each item was read with, by item ID.
+	 */
+	private function update_names( array $plans, array $hashes ): void {
+		if ( array() === $plans ) {
+			return;
+		}
+		$wpdb = $this->wpdb;
+		$when = str_repeat( ' WHEN %d THEN %s', count( $plans ) );
+		$args = array( $this->items_table );
+		foreach ( $plans as $id => $plan ) {
+			$args[] = $id;
+			$args[] = $plan;
+		}
+		$args[] = UtcDatetime::format( (int) $this->clock->now() );
+		$args   = array_merge( $args, array_keys( $plans ) );
+		foreach ( $hashes as $id => $hash ) {
+			$args[] = $id;
+			$args[] = $hash;
+		}
+		$wpdb->query( $wpdb->prepare( 'UPDATE %i SET plan_data = CASE id' . $when . ' ELSE plan_data END, updated_at = %s WHERE id IN (' . implode( ', ', array_fill( 0, count( $plans ), '%d' ) ) . ') AND MD5(plan_data) = CASE id' . $when . ' END', $args ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Two WHEN placeholder pairs per item and one placeholder per IN() value, all prepare() arguments.
+	}
+
+	/**
+	 * Run one update of many plans.
+	 *
+	 * @param array<int, string> $plans Encoded plans by item ID.
+	 */
+	private function update_plans( array $plans ): void {
+		if ( array() === $plans ) {
+			return;
+		}
+		$wpdb = $this->wpdb;
+		$args = array( $this->items_table );
+		foreach ( $plans as $id => $plan ) {
+			$args[] = $id;
+			$args[] = $plan;
+		}
+		$args[] = UtcDatetime::format( (int) $this->clock->now() );
+		$args   = array_merge( $args, array_keys( $plans ) );
+		$wpdb->query( $wpdb->prepare( 'UPDATE %i SET plan_data = CASE id' . str_repeat( ' WHEN %d THEN %s', count( $plans ) ) . ' ELSE plan_data END, updated_at = %s WHERE id IN (' . implode( ', ', array_fill( 0, count( $plans ), '%d' ) ) . ')', $args ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter -- One WHEN placeholder pair per item and one placeholder per IN() value, all prepare() arguments.
 	}
 
 	/**
@@ -761,18 +924,156 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	public function save_item( JobItem $item ): void {
 		$wpdb = $this->wpdb;
 
-		$saved = $wpdb->update( $this->items_table, $this->item_row( $item ), array( 'id' => $item->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
-		if ( false === $saved || '' !== $wpdb->last_error ) {
-			++$this->refused;
+		$this->last_save_stored = false;
+		$saved                  = $wpdb->update( $this->items_table, $this->item_row( $item ), array( 'id' => $item->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
+		$this->last_save_stored = false !== $saved && '' === $wpdb->last_error;
+		$this->refused         += $this->last_save_stored ? 0 : 1;
+	}
+
+	/**
+	 * Save the item as started only while its row has 0 attempts and the status read. Starting always takes
+	 * attempts from 0 to 1, so a matched row is always a changed row: exactly one changed row means stored.
+	 *
+	 * @param JobItem $item        Item, already marked as started.
+	 * @param string  $read_status Status the item had when it was read.
+	 */
+	public function start_unstarted( JobItem $item, string $read_status ): bool {
+		$wpdb = $this->wpdb;
+		if ( 1 !== $item->attempts ) {
+			return false;
+		}
+		$changed                = $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
+			$this->items_table,
+			$this->item_row( $item ),
+			array(
+				'id'       => $item->id,
+				'attempts' => 0,
+				'status'   => $read_status,
+			)
+		);
+		$this->last_save_stored = 1 === $changed && '' === $wpdb->last_error;
+		return $this->last_save_stored;
+	}
+
+	/**
+	 * How many reads of a job (find()), saves of items (save_item()) and steps of planning (discard_planned(),
+	 * discard_all(), renumber()) the database refused so far. Most callers go on without them: one that must not
+	 * compares this before and after its work.
+	 */
+	public function refused(): int {
+		return $this->refused;
+	}
+
+	/** Whether the last save_item() was stored: the database answered it without an error. */
+	public function last_save_stored(): bool {
+		return $this->last_save_stored;
+	}
+
+	/**
+	 * A page of one job's items in ID order, read between the job's own first and last ID.
+	 *
+	 * No index orders one job's items by ID. Without bounds the database walks the primary key from the cursor
+	 * through the items of every older job, and an index hint makes it sort all remaining items for every page
+	 * (idle cost review of 23 December 2026). Between the bounds it only passes the items of this job, and those
+	 * another job stored in the same period. So one very large job and many smaller ones both cost one walk.
+	 *
+	 * That walk is asked for by name when most of the span is the job's own, because a database without fresh
+	 * statistics may still sort. A job whose few items lie far apart leaves the choice to the database.
+	 *
+	 * A read from the start asks for the bounds. Later pages reuse the last ID, and a page that is not full asks
+	 * again, so items stored while a caller reads are returned as they were without bounds.
+	 *
+	 * @param string            $columns Columns, a fixed list.
+	 * @param string            $where   More conditions, starting with AND, placeholders only.
+	 * @param int               $job_id  Job ID.
+	 * @param array<int, mixed> $args    Values of $where.
+	 * @param int               $after   Only items with a larger ID.
+	 * @param int               $limit   Most items.
+	 * @return array<int, array<string, mixed>>|null Rows, null when the bounds could not be read.
+	 */
+	private function rows_by_id( string $columns, string $where, int $job_id, array $args, int $after, int $limit ): ?array {
+		$wpdb  = $this->wpdb;
+		$fresh = $after <= 0 || ! isset( $this->spans[ $job_id ] );
+		if ( $fresh ) {
+			$ahead = isset( $this->ahead[ $job_id ] );
+			unset( $this->ahead[ $job_id ] );
+			if ( ! $ahead && ! $this->id_span( $job_id ) ) {
+				return null;
+			}
+			$after = max( $after, $this->spans[ $job_id ][0] - 1 );
+		}
+		$rows = array();
+		do {
+			list( , $last, $dense ) = $this->spans[ $job_id ];
+			if ( $last > $after ) {
+				$page = $wpdb->get_results( $wpdb->prepare( 'SELECT ' . $columns . ' FROM %i' . ( $dense ? ' FORCE INDEX (PRIMARY)' : '' ) . ' WHERE job_id = %d' . $where . ' AND id > %d AND id <= %d ORDER BY id LIMIT %d', ...array_merge( array( $this->items_table, $job_id ), $args, array( $after, $last, $limit - count( $rows ) ) ) ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare,PluginCheck.Security.DirectDB.UnescapedDBParameter -- The callers' fixed columns and conditions; every value is a prepare() argument.
+				if ( ! is_array( $page ) || '' !== (string) $wpdb->last_error ) {
+					// The caller sees the error of this read, so nothing more is asked.
+					return array() === $rows ? $page : $rows;
+				}
+				$rows = array() === $rows ? $page : array_merge( $rows, $page );
+			}
+			if ( $fresh || count( $rows ) >= $limit ) {
+				return $rows;
+			}
+			$after = max( $after, $last );
+			if ( ! $this->id_span( $job_id ) ) {
+				return $rows;
+			}
+		} while ( $this->spans[ $job_id ][1] > $after );
+		return $rows;
+	}
+
+	/**
+	 * Read the first and last ID of a job's items, 0 and 0 when it has none.
+	 *
+	 * @param int $job_id Job ID.
+	 * @return bool False when the read failed.
+	 */
+	private function id_span( int $job_id ): bool {
+		$wpdb = $this->wpdb;
+		$row  = $wpdb->get_row( $wpdb->prepare( 'SELECT MIN(id) AS first_id, MAX(id) AS last_id, COUNT(*) AS held FROM %i WHERE job_id = %d', $this->items_table, $job_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Live job state, never cached.
+		if ( ! is_array( $row ) ) {
+			unset( $this->spans[ $job_id ] );
+			return false;
+		}
+		$this->spans[ $job_id ] = self::span( $row );
+		return true;
+	}
+
+	/**
+	 * Read the first and last item ID of several jobs in one query, before each job's items are read from the start.
+	 *
+	 * Only for jobs that ended: the next read from the start of each uses what was found here, and an item stored
+	 * in between would be missed.
+	 *
+	 * @param int[] $job_ids Job IDs.
+	 */
+	public function read_spans( array $job_ids ): void {
+		$wpdb = $this->wpdb;
+		foreach ( array_chunk( array_values( array_unique( array_map( 'intval', $job_ids ) ) ), 500 ) as $chunk ) {
+			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Live job state, never cached. Only generated placeholders are concatenated.
+				$wpdb->prepare( 'SELECT job_id, MIN(id) AS first_id, MAX(id) AS last_id, COUNT(*) AS held FROM %i WHERE job_id IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%d' ) ) . ') GROUP BY job_id', ...array_merge( array( $this->items_table ), $chunk ) ),
+				ARRAY_A
+			);
+			// A job without a row here, or a failed read, is asked on its own later.
+			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+				$this->spans[ (int) $row['job_id'] ] = self::span( $row );
+				$this->ahead[ (int) $row['job_id'] ] = true;
+			}
 		}
 	}
 
 	/**
-	 * How many reads of a job (find()) and saves of items (save_item()) the database refused so far. Most callers go on
-	 * without them: one that must not compares this before and after its work.
+	 * A span from its row.
+	 *
+	 * @param array<string, mixed> $row first_id, last_id and held.
+	 * @return array{0: int, 1: int, 2: bool}
 	 */
-	public function refused(): int {
-		return $this->refused;
+	private static function span( array $row ): array {
+		$first = (int) $row['first_id'];
+		$last  = (int) $row['last_id'];
+		return array( $first, $last, $last - $first < self::DENSE_SPAN * (int) $row['held'] );
 	}
 
 	/**
@@ -781,23 +1082,16 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 * @param int $job_id Job ID.
 	 */
 	public function has_applied( int $job_id ): bool {
-		$wpdb   = $this->wpdb;
 		$cursor = 0;
 		do {
-			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Bounded job finalization check.
-				$wpdb->prepare(
-					'SELECT id, plan_data FROM %i WHERE job_id = %d AND status = %s AND item_action IN (%s, %s, %s, %s) AND id > %d ORDER BY id LIMIT %d',
-					$this->items_table,
-					$job_id,
-					ItemStatus::COMMITTED,
-					Action::CREATE,
-					Action::UPDATE,
-					Action::MERGE,
-					Action::DELETE,
-					$cursor,
-					100
-				),
-				ARRAY_A
+			// Bounded job finalization check.
+			$rows = $this->rows_by_id(
+				'id, plan_data',
+				' AND status = %s AND item_action IN (%s, %s, %s, %s)',
+				$job_id,
+				array( ItemStatus::COMMITTED, Action::CREATE, Action::UPDATE, Action::MERGE, Action::DELETE ),
+				$cursor,
+				100
 			);
 			if ( ! is_array( $rows ) ) {
 				// A failed read must not prevent destination cache clearing.
@@ -829,10 +1123,10 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		$wpdb = $this->wpdb;
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The condition is built from placeholders only (real_change_condition()).
 		list( $qualifies, $args ) = $this->real_change_condition();
-		$args                     = array_merge( array( $job_id, ItemStatus::COMMITTED ), $args );
+		$args                     = array_merge( array( $job_id ), self::changed_values(), $args );
 		$rows                     = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live summary. $qualifies holds placeholders only.
 			$wpdb->prepare(
-				'SELECT totals.change_count, sample.* FROM (SELECT COUNT(*) AS change_count FROM %i WHERE job_id = %d AND status = %s AND ' . $qualifies . ') AS totals LEFT JOIN (SELECT * FROM %i WHERE job_id = %d AND status = %s AND ' . $qualifies . ' ORDER BY seq, id LIMIT %d) AS sample ON 1 = 1 ORDER BY sample.seq, sample.id',
+				'SELECT totals.change_count, sample.* FROM (SELECT COUNT(*) AS change_count FROM %i WHERE job_id = %d AND (status = %s OR (status = %s AND (result LIKE %s OR result LIKE %s))) AND ' . $qualifies . ') AS totals LEFT JOIN (SELECT * FROM %i WHERE job_id = %d AND (status = %s OR (status = %s AND (result LIKE %s OR result LIKE %s))) AND ' . $qualifies . ' ORDER BY seq, id LIMIT %d) AS sample ON 1 = 1 ORDER BY sample.seq, sample.id',
 				...array_merge( array( $this->items_table ), $args, array( $this->items_table ), $args, array( max( 1, $limit ) ) )
 			),
 			ARRAY_A
@@ -862,14 +1156,24 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		$under = '%' . $wpdb->esc_like( str_replace( '/', '\\/', $folder . '/' ) ) . '%';
 		// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The condition is built from placeholders only (real_change_condition()).
 		list( $qualifies, $args ) = $this->real_change_condition();
-		$args                     = array_merge( array( $this->items_table, $job_id, ItemStatus::COMMITTED ), $args, array( $under ) );
+		$args                     = array_merge( array( $this->items_table, $job_id ), self::changed_values(), $args, array( $under ) );
 		return (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live summary. $qualifies holds placeholders only.
 			$wpdb->prepare(
-				'SELECT COUNT(*) FROM %i WHERE job_id = %d AND status = %s AND ' . $qualifies . ' AND plan_data LIKE %s',
+				'SELECT COUNT(*) FROM %i WHERE job_id = %d AND (status = %s OR (status = %s AND (result LIKE %s OR result LIKE %s))) AND ' . $qualifies . ' AND plan_data LIKE %s',
 				...$args
 			)
 		);
 		// phpcs:enable WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+	}
+
+	/**
+	 * Values that select items with a change of their own on the destination, as CheckpointEntry::changed() reads
+	 * them: status = %s OR (status = %s AND (result LIKE %s OR result LIKE %s)).
+	 *
+	 * @return array{0: string, 1: string, 2: string, 3: string}
+	 */
+	private static function changed_values(): array {
+		return array( ItemStatus::COMMITTED, ItemStatus::FAILED, '%"' . addcslashes( TakenAddress::LEFT, '_%\\' ) . '":"%', '%"' . addcslashes( CheckpointEntry::PART_WRITTEN, '_%\\' ) . '":true%' );
 	}
 
 	/**
@@ -899,15 +1203,20 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 * Read only checkpoint candidates, stopping when the caller has enough.
 	 *
 	 * @param int $job_id Deployment job ID.
-	 * @return \Generator<int, array{reference: ?string, follows_owner: ?string}>
+	 * @return \Generator<int, array{uuid: string, reference: ?string, follows_owner: ?string}>
 	 */
 	public function undo_candidates( int $job_id ): \Generator {
-		$wpdb   = $this->wpdb;
-		$cursor = 0;
+		$cursor                                   = 0;
+		list( $committed, $failed, $left, $part ) = self::changed_values();
 		do {
-			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Bounded History availability check.
-				$wpdb->prepare( "SELECT id, item_action, conflict_type, result, plan_data FROM %i WHERE job_id = %d AND status = %s AND (item_action IN (%s, %s, %s, %s) OR (item_action IN (%s, %s) AND conflict_type <> '')) AND id > %d ORDER BY id LIMIT %d", $this->items_table, $job_id, ItemStatus::COMMITTED, Action::CREATE, Action::UPDATE, Action::MERGE, Action::DELETE, Action::ADOPT, Action::TOMBSTONE, $cursor, 100 ),
-				ARRAY_A
+			// Bounded History availability check.
+			$rows = $this->rows_by_id(
+				'id, resource_uuid, item_action, conflict_type, result, plan_data',
+				" AND (status = %s OR (status = %s AND (result LIKE %s OR result LIKE %s))) AND (item_action IN (%s, %s, %s, %s) OR (item_action IN (%s, %s) AND conflict_type <> ''))",
+				$job_id,
+				array( $committed, $failed, $left, $part, Action::CREATE, Action::UPDATE, Action::MERGE, Action::DELETE, Action::ADOPT, Action::TOMBSTONE ),
+				$cursor,
+				100
 			);
 			foreach ( (array) $rows as $row ) {
 				$cursor    = (int) $row['id'];
@@ -917,6 +1226,7 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 				if ( CheckpointEntry::reopens( (string) $row['item_action'], (string) $row['conflict_type'], $plan, $result ) ) {
 					// A Keep choice: its undo needs no kept copy.
 					yield array(
+						'uuid'          => (string) $row['resource_uuid'],
 						'reference'     => null,
 						'follows_owner' => null,
 					);
@@ -928,6 +1238,7 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 					continue;
 				}
 				yield array(
+					'uuid'          => (string) $row['resource_uuid'],
 					'reference'     => $reference,
 					'follows_owner' => is_string( $plan['follows_owner'] ?? null ) ? $plan['follows_owner'] : null,
 				);
@@ -1270,18 +1581,14 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		if ( array() === $types ) {
 			return array();
 		}
-		$wpdb = $this->wpdb;
-		$args = array_merge(
-			array( $this->items_table, $job_id, $after, ItemStatus::COMMITTED, Action::CREATE, Action::UPDATE, Action::MERGE ),
-			$types,
-			array( max( 1, $limit ) )
-		);
-		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Live job state.
-			$wpdb->prepare(
-				'SELECT * FROM %i WHERE job_id = %d AND id > %d AND status = %s AND item_action IN (%s, %s, %s) AND resource_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ') ORDER BY id LIMIT %d', // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only placeholders are added; arguments match them.
-				$args
-			),
-			ARRAY_A
+		// Live job state. Only placeholders are added; arguments match them.
+		$rows = $this->rows_by_id(
+			'*',
+			' AND status = %s AND item_action IN (%s, %s, %s) AND resource_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ')',
+			$job_id,
+			array_merge( array( ItemStatus::COMMITTED, Action::CREATE, Action::UPDATE, Action::MERGE ), $types ),
+			$after,
+			max( 1, $limit )
 		);
 
 		$items = array();
@@ -1304,6 +1611,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			ARRAY_A
 		);
 
+		if ( ! is_array( $row ) ) {
+			Answered::check( $wpdb );
+		}
 		return is_array( $row ) ? $this->item( $row ) : null;
 	}
 
@@ -1343,16 +1653,17 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	}
 
 	/**
-	 * Items recorded as done although what they left could not be read back (FailedReads).
+	 * Items recorded as done although what they left could not be read back (FailedReads), and those left as they
+	 * were because of a conflict found while the job ran, not one the review left to decide later.
 	 *
 	 * @param int $job_id Job ID.
 	 * @param int $limit  Most items.
 	 * @return list<JobItem>
 	 */
-	public function not_read_back( int $job_id, int $limit ): array {
+	public function not_confirmed( int $job_id, int $limit ): array {
 		$wpdb = $this->wpdb;
 		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state, never cached.
-			$wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND status = %s AND error_message = %s ORDER BY seq, id LIMIT %d', $this->items_table, $job_id, ItemStatus::COMMITTED, FailedReads::ERROR, max( 1, $limit ) ),
+			$wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND ( ( status = %s AND error_message = %s ) OR ( status = %s AND conflict_data LIKE %s ) ) ORDER BY seq, id LIMIT %d', $this->items_table, $job_id, ItemStatus::COMMITTED, FailedReads::ERROR, ItemStatus::CONFLICT, self::late_pattern( $wpdb ), max( 1, $limit ) ),
 			ARRAY_A
 		);
 		return array_map( array( $this, 'item' ), is_array( $rows ) ? $rows : array() );
@@ -1497,6 +1808,26 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	}
 
 	/**
+	 * Which of these jobs committed any deletion, asked in one query before their items are read for the removed list.
+	 *
+	 * After a failed read every job is named, so their items are read as if it had not been asked.
+	 *
+	 * @param int[] $job_ids Job IDs.
+	 * @return list<int> Job IDs.
+	 */
+	public function jobs_with_removals( array $job_ids ): array {
+		$ids = array_values( array_unique( array_map( 'intval', $job_ids ) ) );
+		if ( array() === $ids ) {
+			return array();
+		}
+		$wpdb  = $this->wpdb;
+		$found = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Live job state, never cached. Only generated placeholders are concatenated.
+			$wpdb->prepare( 'SELECT DISTINCT job_id FROM %i WHERE job_id IN (' . implode( ', ', array_fill( 0, count( $ids ), '%d' ) ) . ') AND status = %s AND item_action = %s', ...array_merge( array( $this->items_table ), $ids, array( ItemStatus::COMMITTED, Action::DELETE ) ) )
+		);
+		return '' !== $wpdb->last_error ? $ids : array_map( 'intval', $found );
+	}
+
+	/**
 	 * How many removed items of finished jobs an undo could bring back, counted without reading the items.
 	 *
 	 * Counts committed deletions that kept a copy or follow an owner, apart from plugins and themes switched on or off.
@@ -1530,10 +1861,8 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		$groups = array();
 		$after  = 0;
 		do {
-			$rows  = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state, read in pages.
-				$wpdb->prepare( 'SELECT id, resource_uuid, resource_type, item_action, status, plan_data FROM %i WHERE job_id = %d AND id > %d ORDER BY id LIMIT %d', $this->items_table, $job_id, $after, self::SUMMARY_PAGE ),
-				ARRAY_A
-			);
+			// Live job state, read in pages.
+			$rows  = $this->rows_by_id( 'id, resource_uuid, resource_type, item_action, status, plan_data', '', $job_id, array(), $after, self::SUMMARY_PAGE );
 			$rows  = is_array( $rows ) ? $rows : array();
 			$count = count( $rows );
 			$wpdb->flush();
@@ -1673,14 +2002,15 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	/**
 	 * Mutable job columns.
 	 *
-	 * @param Job $job Job.
+	 * @param Job  $job           Job.
+	 * @param bool $without_scope Whether to leave the scope out, because the row holds it already.
 	 * @return array<string, mixed>
 	 */
-	private function job_row( Job $job ): array {
-		return array(
+	private function job_row( Job $job, bool $without_scope = false ): array {
+		$row = array(
 			'status'        => $job->status,
 			'phase'         => $job->phase,
-			'scope'         => self::encode( $job->scope ),
+			'scope'         => $without_scope ? null : self::encode( $job->scope ),
 			'job_cursor'    => self::encode( $job->cursor ),
 			'metrics'       => self::encode( $job->metrics ),
 			'error_message' => self::valid_utf8( $job->error ),
@@ -1688,6 +2018,10 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			'started_at'    => null === $job->started_at ? null : UtcDatetime::format( $job->started_at ),
 			'finished_at'   => null === $job->finished_at ? null : UtcDatetime::format( $job->finished_at ),
 		);
+		if ( $without_scope ) {
+			unset( $row['scope'] );
+		}
+		return $row;
 	}
 
 	/**
@@ -1707,6 +2041,9 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 		$job->error       = (string) $row['error_message'];
 		$job->started_at  = UtcDatetime::parse( isset( $row['started_at'] ) ? (string) $row['started_at'] : null );
 		$job->finished_at = UtcDatetime::parse( isset( $row['finished_at'] ) ? (string) $row['finished_at'] : null );
+
+		// The same array, not a second copy of it in memory.
+		$job->stored_scope = $job->scope;
 		return $job;
 	}
 

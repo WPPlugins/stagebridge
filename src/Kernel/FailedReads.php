@@ -63,6 +63,18 @@ final class FailedReads {
 			$item->result[ self::TRIES ] = $tries + 1;
 			return true;
 		}
+		if ( ! $undo && ItemStatus::CONFLICT === $item->status && ItemStatus::PENDING === $before->status && $item->attempts === $before->attempts && ! self::began( $item )
+			&& $tries < self::MOST_TRIES && self::any() ) {
+			// It asks a person because something here reads as changed, which may be only what was not read. Nothing was written yet.
+			// Only in an Undo: a pull or push can make a question of what belongs to the item too, and that one would stay.
+			$item->status                = $before->status;
+			$item->error                 = $before->error;
+			$item->plan                  = $before->plan;
+			$item->conflict_type         = $before->conflict_type;
+			$item->conflict_data         = $before->conflict_data;
+			$item->result[ self::TRIES ] = $tries + 1;
+			return true;
+		}
 		if ( ! $undo || 0 === $tries || ! in_array( $item->status, array( ItemStatus::FAILED, ItemStatus::CONFLICT ), true ) || ! self::began( $item ) ) {
 			return false;
 		}
@@ -84,16 +96,33 @@ final class FailedReads {
 	}
 
 	/**
+	 * Whether an error of the database stays the same however often the query is sent.
+	 *
+	 * @param string $error Error.
+	 */
+	public static function lasting( string $error ): bool {
+		return 1 === preg_match( self::LASTING, $error );
+	}
+
+	/**
 	 * Whether a read failed in this request, also before the item: WordPress may have kept the empty answer in its
 	 * cache since. Only reads count, a refused write is a failure of its own.
 	 */
 	public static function any(): bool {
+		return self::count() > 0;
+	}
+
+	/**
+	 * How many reads failed in this request so far.
+	 */
+	public static function count(): int {
 		global $EZSQL_ERROR; // phpcs:ignore WordPress.NamingConventions.ValidVariableName.VariableNotSnakeCase -- WordPress's own list.
+		$failed = 0;
 		foreach ( is_array( $EZSQL_ERROR ) ? $EZSQL_ERROR : array() as $error ) { // phpcs:ignore WordPress.NamingConventions.ValidVariableName.VariableNotSnakeCase -- WordPress's own list.
-			if ( 1 === preg_match( '/^[\s(]*(?:SELECT|SHOW|DESCRIBE|WITH)\b/i', (string) ( $error['query'] ?? '' ) ) && 1 !== preg_match( self::LASTING, (string) ( $error['error_str'] ?? '' ) ) ) {
-				return true;
+			if ( 1 === preg_match( '/^[\s(]*(?:SELECT|SHOW|DESCRIBE|WITH)\b/i', (string) ( $error['query'] ?? '' ) ) && ! self::lasting( (string) ( $error['error_str'] ?? '' ) ) ) {
+				++$failed;
 			}
 		}
-		return false;
+		return $failed;
 	}
 }

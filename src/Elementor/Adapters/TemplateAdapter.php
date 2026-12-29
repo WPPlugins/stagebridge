@@ -139,7 +139,7 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 			'date'       => $post->post_date,
 			'date_gmt'   => $post->post_date_gmt,
 			'menu_order' => (int) $post->menu_order,
-			'content'    => $this->site->blocks()->export( $post->post_content ),
+			'content'    => $this->site->blocks()->export( $post->post_content, $pending, 'content' ),
 		) + $this->documents->read( $post->ID );
 		ksort( $payload, SORT_STRING );
 		return $payload;
@@ -166,7 +166,7 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 				'post_status'   => (string) ( $payload['status'] ?? 'publish' ),
 				'post_title'    => (string) ( $payload['title'] ?? '' ),
 				'post_name'     => (string) ( $payload['slug'] ?? '' ),
-				'post_content'  => $this->site->blocks()->import( (string) ( $payload['content'] ?? '' ), $unresolved ),
+				'post_content'  => $this->site->blocks()->import( (string) ( $payload['content'] ?? '' ), $unresolved, null === $existing ? '' : $existing->post_content, 'content' ),
 				'menu_order'    => (int) ( $payload['menu_order'] ?? 0 ),
 				'post_date'     => (string) ( $payload['date'] ?? '' ),
 				'post_date_gmt' => (string) ( $payload['date_gmt'] ?? '' ),
@@ -314,5 +314,15 @@ final class TemplateAdapter extends PostRecords implements PluginAdapter {
 	public function label( string $local_key ): string {
 		$post = $this->post( $local_key );
 		return null !== $post && '' !== $post->post_title ? $post->post_title : $local_key;
+	}
+
+	/**
+	 * Post type whose addresses these share.
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 */
+	protected function address_type( array $payload ): string {
+		unset( $payload );
+		return Elementor::LIBRARY;
 	}
 }

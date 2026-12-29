@@ -28,6 +28,67 @@ final class IsolatedObjectCache {
 	private $cache = array();
 
 	/**
+	 * Names of the entries written or dropped, by group and key. Null when nobody asked for them.
+	 *
+	 * @var array<string, array<int|string, true>>|null
+	 */
+	private $names = null;
+
+	/**
+	 * How many names may still come before a write, null once there was one and every name counts.
+	 *
+	 * @var int|null
+	 */
+	private $room = self::READ_NAMES;
+
+	/**
+	 * Names kept while a run only reads: a check of a large site reads everything.
+	 */
+	private const READ_NAMES = 2000;
+
+	/**
+	 * Keep every name from now on: the run writes.
+	 */
+	public function keep_names(): void {
+		$this->room = null;
+	}
+
+	/**
+	 * Remember the name of every entry written or dropped from now on (CacheNotes). What a read finds in the database is
+	 * written here too. Begins with an empty list.
+	 */
+	public function remember_names(): void {
+		$this->names = array();
+		$this->room  = self::READ_NAMES;
+	}
+
+	/**
+	 * Remember a name.
+	 *
+	 * @param int|string $key   Key.
+	 * @param string     $group Group.
+	 */
+	public function remember( $key, $group ): void {
+		if ( null === $this->names ) {
+			return;
+		}
+		if ( null !== $this->room && --$this->room < 0 ) {
+			$this->names = array();
+			$this->room  = self::READ_NAMES;
+		}
+		$this->names[ self::group( $group ) ][ (string) $key ] = true;
+	}
+
+	/**
+	 * The names remembered.
+	 *
+	 * @return array<string, array<int|string, true>>
+	 */
+	public function remembered(): array {
+		return $this->names ?? array();
+	}
+
+	/**
 	 * Store a value if the key is free.
 	 *
 	 * @param int|string $key    Key.
@@ -79,6 +140,7 @@ final class IsolatedObjectCache {
 	 * @param int        $expire Ignored.
 	 */
 	public function set( $key, $data, $group = 'default', $expire = 0 ): bool { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Same signature as WP_Object_Cache.
+		$this->remember( $key, $group );
 		$this->cache[ self::group( $group ) ][ (string) $key ] = is_object( $data ) ? clone $data : $data;
 		return true;
 	}
@@ -143,6 +205,8 @@ final class IsolatedObjectCache {
 	 * @param bool       $deprecated Ignored.
 	 */
 	public function delete( $key, $group = 'default', $deprecated = false ): bool { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Same signature as WP_Object_Cache.
+		// Also when it is not here: staging's own cache may hold it.
+		$this->remember( $key, $group );
 		if ( ! $this->exists( $key, $group ) ) {
 			return false;
 		}
@@ -174,6 +238,7 @@ final class IsolatedObjectCache {
 	 * @return int|false
 	 */
 	public function incr( $key, $offset = 1, $group = 'default' ) {
+		$this->remember( $key, $group );
 		if ( ! $this->exists( $key, $group ) ) {
 			return false;
 		}

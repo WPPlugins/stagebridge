@@ -185,7 +185,7 @@ final class DatabaseDetector {
 		for ( $try = 0; $try < self::PREFIX_TRIES; $try++ ) {
 			$prefix = $this->new_prefix();
 			// An empty live prefix is refused by the preflight. Never compare with it here.
-			if ( $in_live && '' !== $live_prefix && ( 0 === strpos( $prefix, $live_prefix ) || 0 === strpos( $live_prefix, $prefix ) ) ) {
+			if ( $in_live && '' !== $live_prefix && ( 0 === stripos( $prefix, $live_prefix ) || 0 === stripos( $live_prefix, $prefix ) ) ) {
 				continue;
 			}
 			$table = '';
@@ -518,7 +518,7 @@ final class DatabaseDetector {
 	private static function random_free( \wpdb $db, array $busy, string $host, string $name, string $live_prefix = '' ): string {
 		$prefix = self::random_prefix();
 		for ( $try = 1; $try < 5; $try++ ) {
-			$overlaps_live = '' !== $live_prefix && ( 0 === strpos( $prefix, $live_prefix ) || 0 === strpos( $live_prefix, $prefix ) );
+			$overlaps_live = '' !== $live_prefix && ( 0 === stripos( $prefix, $live_prefix ) || 0 === stripos( $live_prefix, $prefix ) );
 			if ( ! $overlaps_live && self::free( $db, $busy, $host, $name, $prefix ) ) {
 				break;
 			}

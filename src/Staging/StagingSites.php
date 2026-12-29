@@ -194,7 +194,7 @@ final class StagingSites implements \StageBridge\Contracts\StagingSites {
 	public function remove_button( int $pair_id, string $return_url ): string {
 		$name   = $this->name( $pair_id );
 		$return = wp_validate_redirect( $return_url, '' );
-		return '<button type="button" class="sb-btn sb-btn-danger-quiet" data-stagebridge-remove="' . esc_attr( (string) $pair_id ) . '" data-name="' . esc_attr( $name ) . '"' . ( '' === $return ? '' : ' data-return="' . esc_url( $return ) . '"' ) . '>' . esc_html__( 'Remove', 'stagebridge' ) . Admin::context( $name ) . '</button>';
+		return '<button type="button" class="sb-btn sb-btn-danger-quiet" data-stagebridge-remove="' . esc_attr( (string) $pair_id ) . '" data-name="' . esc_attr( $name ) . '"' . ( '' === $return ? '' : ' data-return="' . esc_url( $return ) . '"' ) . '>' . esc_html__( 'Remove', 'stagebridge' ) . Admin::context( $name ) . '</button>' . Admin::delete_files_button( $this->staging, $this->staging->stopped_removal( $pair_id ), $name, $return );
 	}
 
 	/**

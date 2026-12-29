@@ -74,6 +74,9 @@ final class RequestGuard {
 	 */
 	public function start(): void {
 		Format::check( null === $this->handle );
+		// Never remove or loosen this lock. A job's database leases run out while a request stalls, this lock does not.
+		// Besides the packs it keeps a second request from making a page twice, or leaving it under its temporary
+		// address, beside one that stalled in the middle of a write (Executor::write(), TakenAddress).
 		$this->handle  = $this->io->lock( $this->operation );
 		$this->attempt = $this->store->new_attempt();
 		try {
@@ -158,9 +161,39 @@ final class RequestGuard {
 	}
 
 	/**
+	 * Run a stretch of work whose writer calls may share one short storage lease, held only while it
+	 * is young (SpaceLease::batch()). Unlike batch() it needs no open pack yet: a job step wraps all of
+	 * its items, so a step that keeps a copy of each item claims the lease once every few seconds
+	 * instead of once per copy. Each writer call still checks its own attempt.
+	 *
+	 * @template T
+	 * @param callable():T $work Work.
+	 * @return T
+	 */
+	public function share_space( callable $work ) {
+		return $this->store->batch( $work );
+	}
+
+	/**
+	 * Let writer calls share one short storage lease until let_space_go(), held only while it is young
+	 * (SpaceLease::keep()). A backup of many small files then claims it once every few seconds instead of
+	 * once per file. Each writer call still checks its own attempt.
+	 */
+	public function keep_space(): void {
+		$this->hold();
+		$this->store->keep_space();
+	}
+
+	/** Release the storage lease keep_space() kept, before work that another guard of this request may do. */
+	public function let_space_go(): void {
+		$this->store->let_space_go();
+	}
+
+	/**
 	 * Conditional save merging writer ownership, preserving the full caller cursor.
 	 *
 	 * @param array<string,mixed> $cursor New cursor.
+	 * @throws SaveRefused When the database did not take it. The last save stands.
 	 */
 	public function save( array $cursor ): void {
 		// The conditional save itself compares the exact stored cursor and the unexpired lease.
@@ -170,7 +203,9 @@ final class RequestGuard {
 		$marker             = $this->cursor[ self::CURSOR_KEY ];
 		$marker['revision'] = Format::add( $marker['revision'], 1 );
 		$cursor             = self::detached( array( self::CURSOR_KEY => $marker ) + $cursor );
-		Format::check( $this->store->compare_save( $this->cursor, $cursor ) );
+		if ( ! $this->store->compare_save( $this->cursor, $cursor ) ) {
+			throw new SaveRefused( function_exists( '__' ) ? __( 'Invalid or unsupported pack framing or identity.', 'stagebridge' ) : 'Invalid or unsupported pack framing or identity.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped by the caller.
+		}
 		$this->cursor = $cursor;
 	}
 
@@ -215,10 +250,14 @@ final class RequestGuard {
 	public function close(): void {
 		if ( is_resource( $this->handle ) ) {
 			try {
-				$this->store->release( $this->attempt );
+				$this->store->let_space_go();
 			} finally {
-				$this->io->unlock( $this->handle );
-				$this->handle = null;
+				try {
+					$this->store->release( $this->attempt );
+				} finally {
+					$this->io->unlock( $this->handle );
+					$this->handle = null;
+				}
 			}
 		}
 	}

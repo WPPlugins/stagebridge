@@ -117,6 +117,18 @@ final class ChunkCopier {
 	}
 
 	/**
+	 * A small file in one call whatever its number of chunks, with no saved state: one its plugin keeps writing would never
+	 * be the same in two requests. The caller limits the size.
+	 *
+	 * @param callable(int,int):string $read Byte reader.
+	 * @param int                      $size Expected bytes.
+	 * @param string                   $part Contained build file.
+	 */
+	public function copy_at_once( callable $read, int $size, string $part ): string {
+		return $this->copy_whole( $read, $size, $part );
+	}
+
+	/**
 	 * Remove a partial file and any saved state.
 	 *
 	 * @param string $part    Absolute partial file.
@@ -152,7 +164,7 @@ final class ChunkCopier {
 	 *
 	 * @param string $part Absolute partial file.
 	 */
-	private function start_private( string $part ): void {
+	public function start_private( string $part ): void {
 		$this->fs->write_at( $part, 0, '' );
 		$now = FileRights::of( $part );
 		if ( null !== $now ) {
@@ -184,6 +196,10 @@ final class ChunkCopier {
 		$verified = $on_disk < 0 ? 0 : min( count( $hashes ), intdiv( $on_disk, $chunk ) );
 		$hashes   = array_slice( $hashes, 0, $verified );
 		if ( $on_disk < 0 ) {
+			if ( null !== $stat ) {
+				// Something else has the name, such as a link: it goes, and is never written through.
+				$this->fs->delete( $part );
+			}
 			$this->start_private( $part );
 		} elseif ( $on_disk !== $verified * $chunk ) {
 			$this->fs->truncate( $part, $verified * $chunk );

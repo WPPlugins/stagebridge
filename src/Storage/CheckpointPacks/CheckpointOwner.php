@@ -157,6 +157,17 @@ final class CheckpointOwner {
 	}
 
 	/**
+	 * Whether another checkpoint keeps copies of the same site. Live is the same site after its folder
+	 * moved; a staging site only at the same path (CheckpointReader::kept_in()).
+	 *
+	 * @param self $other Other checkpoint.
+	 */
+	public function same_destination( self $other ): bool {
+		return $this->destination === $other->destination
+			|| ( 'live' === $this->destination['role'] && 'live' === $other->destination['role'] && $this->destination['pair'] === $other->destination['pair'] );
+	}
+
+	/**
 	 * Storage identity of the destination, the pack header site binding.
 	 */
 	public function site(): string {

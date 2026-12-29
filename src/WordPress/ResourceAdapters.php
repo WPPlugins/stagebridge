@@ -49,10 +49,12 @@ final class ResourceAdapters {
 	 * @param array<string,string>    $partner_urls The other site's "home" and "siteurl", for a pair.
 	 * @param array<string,string>    $own_urls     This site's own "home" and "siteurl", for a site that is not running.
 	 * @param (callable(): bool)|null $partner_has_events_manager Says whether Events Manager is active on the other site (EventPosts), asked only when post types are read.
+	 * @param string[]                $recorded_types Resource types the pair matched when staging was made (References::record_types()).
 	 */
-	public function for_site( IdentityMap $identities, ?FileAdapter $files = null, bool $running_site = true, ?PluginOwnership $ownership = null, string $content_dir = '', array $partner_urls = array(), array $own_urls = array(), ?callable $partner_has_events_manager = null ): AdapterRegistry {
+	public function for_site( IdentityMap $identities, ?FileAdapter $files = null, bool $running_site = true, ?PluginOwnership $ownership = null, string $content_dir = '', array $partner_urls = array(), array $own_urls = array(), ?callable $partner_has_events_manager = null, array $recorded_types = array() ): AdapterRegistry {
 		$site     = new LocalSite( $identities, $partner_urls, $own_urls, $partner_has_events_manager );
 		$registry = new AdapterRegistry();
+		$site->references()->record_types( $recorded_types );
 
 		if ( null !== $files ) {
 			$registry->register( $files );

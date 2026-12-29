@@ -21,6 +21,11 @@ defined( 'ABSPATH' ) || exit;
 final class StagingTarget {
 
 	/**
+	 * Values that are sealed in the stored form.
+	 */
+	public const SECRETS = array( 'db_password', 'http_auth_password' );
+
+	/**
 	 * Connections owned by this PHP request.
 	 *
 	 * @var array<string, StagingDb>
@@ -105,9 +110,10 @@ final class StagingTarget {
 	 * @return array<string, mixed>
 	 */
 	public function to_array( SecretBox $box ): array {
-		$values                       = $this->values;
-		$values['db_password']        = $box->seal( (string) $values['db_password'] );
-		$values['http_auth_password'] = $box->seal( (string) $values['http_auth_password'] );
+		$values = $this->values;
+		foreach ( self::SECRETS as $secret ) {
+			$values[ $secret ] = $box->seal( (string) $values[ $secret ] );
+		}
 		return $values;
 	}
 
@@ -119,7 +125,7 @@ final class StagingTarget {
 	 * @throws \RuntimeException When the secrets cannot be opened, for example after the salts changed.
 	 */
 	public static function from_array( array $values, SecretBox $box ): self {
-		foreach ( array( 'db_password', 'http_auth_password' ) as $secret ) {
+		foreach ( self::SECRETS as $secret ) {
 			$open = $box->open( (string) ( $values[ $secret ] ?? '' ) );
 			if ( null === $open ) {
 				throw new \RuntimeException( 'The stored staging credentials cannot be read. Were the site keys in wp-config.php changed?' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
@@ -274,18 +280,48 @@ final class StagingTarget {
 	}
 
 	/**
+	 * Key of this target's connection in the request pool. Includes the prefix so targets cannot change each
+	 * other's table names.
+	 */
+	private function connection_key(): string {
+		$identity = '';
+		foreach ( array( $this->pair_uuid(), $this->db_host(), $this->db_name(), $this->db_user(), $this->db_password(), $this->prefix() ) as $value ) {
+			$identity .= strlen( $value ) . ':' . $value;
+		}
+		return hash( 'sha256', $identity );
+	}
+
+	/**
+	 * Whether this request already holds an open connection to this target, which others may share.
+	 */
+	public function connected(): bool {
+		$key = $this->connection_key();
+		return isset( self::$connections[ $key ] ) && self::$connections[ $key ]->ready;
+	}
+
+	/**
+	 * Close this target's pooled connection and take it out of the pool, so the next connect() opens a new one.
+	 * Only for a caller that opened it itself and kept no other reference, such as the background check's
+	 * signal read (idle cost review, 2026-12-23, finding 2): a connection someone else got first is never
+	 * passed to release().
+	 */
+	public function release(): void {
+		$key = $this->connection_key();
+		if ( isset( self::$connections[ $key ] ) ) {
+			$db = self::$connections[ $key ];
+			unset( self::$connections[ $key ] );
+			$db->release();
+		}
+	}
+
+	/**
 	 * Open a connection to the staging database with the staging prefix.
 	 *
 	 * @param int $timeout Seconds to wait for the server, 0 for PHP's default. Only a check that must not hang sets it.
 	 * @throws StagingFailure When the database cannot be reached.
 	 */
 	public function connect( int $timeout = 0 ): StagingDb {
-		// Include the prefix so targets cannot change each other's table names.
-		$identity = '';
-		foreach ( array( $this->pair_uuid(), $this->db_host(), $this->db_name(), $this->db_user(), $this->db_password(), $this->prefix() ) as $value ) {
-			$identity .= strlen( $value ) . ':' . $value;
-		}
-		$key = hash( 'sha256', $identity );
+		$key = $this->connection_key();
 		if ( isset( self::$connections[ $key ] ) && self::$connections[ $key ]->ready ) {
 			return self::$connections[ $key ];
 		}

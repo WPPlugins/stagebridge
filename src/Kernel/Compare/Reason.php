@@ -29,6 +29,10 @@ final class Reason {
 	public const CONFLICT             = 'conflict';
 	public const RESOLVED             = 'resolved';
 	/**
+	 * Nothing to copy of the resource itself, but something on the destination still waits for it: the link is filled in.
+	 */
+	public const LINK_WAITS = 'link_waits';
+	/**
 	 * A baseline only item whose sites changed after the review: skipped, baseline kept.
 	 */
 	public const CHANGED_AFTER_REVIEW = 'changed_after_review';

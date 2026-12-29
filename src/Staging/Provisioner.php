@@ -8,7 +8,9 @@
 namespace StageBridge\Staging;
 
 use StageBridge\Database\Schema;
+use StageBridge\Database\SureOption;
 use StageBridge\Files\Exclusions;
+use StageBridge\Files\Filesystem;
 use StageBridge\Files\NativeFilesystem;
 use StageBridge\Files\SiteFiles;
 use StageBridge\Files\TransferPolicy;
@@ -290,7 +292,7 @@ final class Provisioner {
 	 */
 	private function files( Job $job, StagingTarget $target, StepBudget $budget ): bool {
 		if ( empty( $job->cursor['folder'] ) ) {
-			$folder = new StagingFolder( $target->root(), $this->live, new NativeFilesystem() );
+			$folder = new StagingFolder( $target->root(), $this->live, new HeldFilesystem( new NativeFilesystem(), $budget ) );
 			$marker = $folder->marker();
 			if ( null !== $marker && $marker['pair_uuid'] === $target->pair_uuid() ) {
 				$created = $marker['created_dir'];
@@ -307,10 +309,10 @@ final class Provisioner {
 		}
 		// Before anything is copied, and again on every request until configure: no request to the
 		// staging folder may run WordPress before staging is ready (StagingGuard).
-		$this->install_guard( $target );
+		$this->install_guard( $target, $budget );
 		$job->cursor['folder'] = true;
 
-		$copier = $this->copier( $target, $this->writer( $target ), TransferPolicy::defaults()->chunk_bytes(), $this->replacements( $target ) );
+		$copier = $this->copier( $target, $this->writer( $target, $budget ), TransferPolicy::defaults()->chunk_bytes(), $this->replacements( $target ) );
 		$copier->hand_over(
 			function ( array $copied ) use ( $job ): void {
 				$this->save_copy_hashes( $job, $copied );
@@ -374,11 +376,17 @@ final class Provisioner {
 		if ( $first ) {
 			$job->metrics[ self::MADE_TABLES ] = array();
 		}
-		$this->install_guard( $target );
+		$this->install_guard( $target, $budget );
 
 		$db = $target->connect();
 		try {
 			if ( $first ) {
+				// Said in the result, read before staging's own tables exist: one of them could look like another site's.
+				$warnings = array_map( 'strval', (array) ( $job->metrics['warnings'] ?? array() ) );
+				$warnings = array_values( array_unique( array_merge( $warnings, DatabaseCloner::left_out_notes( $this->wpdb, $this->live->table_prefix() ) ) ) );
+				if ( array() !== $warnings ) {
+					$job->metrics['warnings'] = $warnings;
+				}
 				// The files can take long, and a stopped job can go on much later. A table made meanwhile is not this job's.
 				$found = $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $target->prefix() ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging schema.
 				if ( array() !== $found ) {
@@ -563,8 +571,8 @@ final class Provisioner {
 				// Before StageBridge's own tables are made there.
 				( $this->save )( $job );
 			}
-			$configurator = new StagingConfigurator( $this->live, $target, $db, $this->writer( $target ), $this->wpdb );
-			// The settings first: write_files() lifts the guard last, once everything else is in place.
+			$configurator = new StagingConfigurator( $this->live, $target, $db, $this->writer( $target, $budget ), $this->wpdb );
+			// The settings first. The guard's wp-settings.php stays until the baseline is complete (verify()).
 			$configurator->configure_database( SafetyProfile::settings( $target, $this->live->home() ) );
 			$configurator->write_files();
 			// Kept once each, since configure can run again after a request that died.
@@ -638,7 +646,7 @@ final class Provisioner {
 		$this->pairs->save( $pair );
 		( new PairLinkSecret( $this->box, $this->pairs ) )->ensure( $pair, $target, $this->live->table_prefix(), true );
 		// Companion plugins that are active on live go to staging with the first copy.
-		$fs = $this->writer( $target );
+		$fs = $this->writer( $target, $budget );
 		( new StagingCompanions( $this->live ) )->sync( $pair, $target, new StagingWriter( $target->root(), $fs ), $fs );
 		$job->metrics['pair_id'] = $pair->id;
 		$budget->done();
@@ -696,7 +704,7 @@ final class Provisioner {
 	}
 
 	/**
-	 * Check the staging site is complete and kept apart from live, then
+	 * Open staging, check that it is complete and kept apart from live, then
 	 * that its home page and recently changed pages load their files.
 	 *
 	 * @param Job           $job    Job.
@@ -705,6 +713,16 @@ final class Provisioner {
 	 * @throws StagingFailure When something is wrong.
 	 */
 	private function verify( Job $job, StagingTarget $target, StepBudget $budget ): bool {
+		if ( empty( $job->cursor['opened'] ) ) {
+			// The baseline holds what staging held while nobody could work there. That it is complete is saved before
+			// staging opens: a request that dies here must never read it again from a site people work on.
+			if ( null !== $this->save ) {
+				( $this->save )( $job );
+			}
+			$this->require_own_folder( $target );
+			StagingConfigurator::open( $this->live, $target->root(), $this->writer( $target, $budget ) );
+			$job->cursor['opened'] = true;
+		}
 		if ( empty( $job->cursor['verified'] ) ) {
 			$this->verify_site( $job, $target );
 			$job->cursor['verified'] = true;
@@ -772,7 +790,7 @@ final class Provisioner {
 				$problems[] = sprintf( __( '%s is missing on staging.', 'stagebridge' ), $file );
 			}
 		}
-		$guard = $this->guard( $target );
+		$guard = new StagingGuard( $target->root(), new NativeFilesystem() );
 		foreach ( StagingGuard::FILES as $file ) {
 			if ( $guard->is_guard( $file ) ) {
 				/* translators: %s: file name. */
@@ -829,7 +847,11 @@ final class Provisioner {
 		$pair->status                          = Pair::STATUS_ACTIVE;
 		$pair->baseline_job_id                 = $job->id;
 		$pair->baseline_at                     = (int) $this->clock->now();
-		$this->pairs->save( $pair );
+		if ( ! $this->pairs->save( $pair ) ) {
+			// Called completed, the staging site could never be chosen for a pull or push.
+			$failure = SureOption::failure( $this->wpdb );
+			throw $failure; // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Kept in the job, escaped where it is shown.
+		}
 
 		$job->status      = JobStatus::COMPLETED;
 		$job->phase       = 'done';
@@ -905,21 +927,23 @@ final class Provisioner {
 	}
 
 	/**
-	 * The guard that keeps the staging folder from running WordPress until configure has finished.
+	 * The guard that keeps the staging folder from running WordPress until the baseline is complete.
 	 *
 	 * @param StagingTarget $target Staging site.
+	 * @param StepBudget    $budget Budget of this request.
 	 */
-	private function guard( StagingTarget $target ): StagingGuard {
-		return new StagingGuard( $target->root(), $this->writer( $target ) );
+	private function guard( StagingTarget $target, StepBudget $budget ): StagingGuard {
+		return new StagingGuard( $target->root(), $this->writer( $target, $budget ) );
 	}
 
 	/**
 	 * Put the guard in place, keeping the real wp-config.php a configure request wrote before it died unsaved.
 	 *
 	 * @param StagingTarget $target Staging site.
+	 * @param StepBudget    $budget Budget of this request.
 	 */
-	private function install_guard( StagingTarget $target ): void {
-		$this->guard( $target )->install(
+	private function install_guard( StagingTarget $target, StepBudget $budget ): void {
+		$this->guard( $target, $budget )->install(
 			false,
 			static function ( string $contents ) use ( $target ): bool {
 				// Only configure knows all of these, the staging database password included.
@@ -945,9 +969,10 @@ final class Provisioner {
 	 * Filesystem for writing inside the staging folder, through WP_Filesystem.
 	 *
 	 * @param StagingTarget $target Staging site.
+	 * @param StepBudget    $budget Budget of this request.
 	 */
-	private function writer( StagingTarget $target ): WpFilesystem {
-		return new WpFilesystem( array( $target->root() ) );
+	private function writer( StagingTarget $target, StepBudget $budget ): Filesystem {
+		return new HeldFilesystem( new WpFilesystem( array( $target->root() ) ), $budget );
 	}
 
 	/**

@@ -265,7 +265,7 @@ final class ProductAttributes {
 				$result[ $name ] = $value;
 				continue;
 			}
-			$term = '' === $value ? null : AttributeTaxonomies::term_by_slug( $name, $value );
+			$term = '' === $value ? null : AttributeTaxonomies::choice( $name, $value );
 			if ( '' !== $value && null === $term ) {
 				throw new CatalogFailure( esc_html__( 'A variation or default choice uses an attribute term that no longer exists, so the choices are not copied.', 'stagebridge' ) );
 			}

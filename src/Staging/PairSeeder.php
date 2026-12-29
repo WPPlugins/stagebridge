@@ -7,11 +7,18 @@
 
 namespace StageBridge\Staging;
 
+use StageBridge\Database\Answer;
+use StageBridge\Database\SureOption;
 use StageBridge\Files\FileAdapter;
+use StageBridge\Kernel\Contracts\ChecksRowIds;
 use StageBridge\Kernel\Contracts\CommitsBaselines;
+use StageBridge\Kernel\Contracts\CreationData;
+use StageBridge\Kernel\Contracts\IdentityMap;
+use StageBridge\Kernel\Contracts\KeyedByRowId;
 use StageBridge\Kernel\Contracts\MapsIdentitiesInBulk;
 use StageBridge\Kernel\Contracts\PagesDiscovery;
 use StageBridge\Kernel\Contracts\BucketedAdapter;
+use StageBridge\Kernel\Contracts\PrimesIdentities;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Contracts\SourceActivity;
 use StageBridge\Kernel\IncompleteWork;
@@ -20,7 +27,11 @@ use StageBridge\Kernel\Resources\BaselineEntry;
 use StageBridge\Kernel\Site;
 use StageBridge\Kernel\Contracts\PlanningSnapshot;
 use StageBridge\Kernel\Contracts\RequiresIdentityCoverage;
+use StageBridge\Kernel\Contracts\SeedsInPages;
+use StageBridge\Kernel\Storage\WpdbResourceTable;
 use StageBridge\Kernel\Uuid;
+use StageBridge\Recovery\DatabaseFailure;
+use StageBridge\WordPress\LoadedContent;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -32,11 +43,19 @@ defined( 'ABSPATH' ) || exit;
  * resource is matched by its local key. Live keeps the UUIDs it already
  * has (or gets new ones); staging maps the same UUID to the same key.
  *
- * This happens in two passes. Payloads refer to other resources by UUID,
+ * This happens in three passes. Payloads refer to other resources by UUID,
  * and reading a payload gives any referenced resource without a UUID a new
  * one. So every live identity is mapped onto staging first, for every
  * type, and only then is staging read and the baseline committed. Mappings
  * of resources staging turns out not to have are removed again.
+ *
+ * Live is in use meanwhile, so its list of resources can lose, gain or
+ * reorder entries between two requests. The first pass (identities) never
+ * continues at a position in it: each request maps what staging has no
+ * identity for yet. The second (copied) goes the other way for posts, terms
+ * and other rows with an ID: what staging holds and has no identity for, such
+ * as a post live has trashed since the copy, gets the identity of the same
+ * row on live, so a post restored later is still the same post.
  *
  * The baseline records what staging holds, which is what live held when it
  * was copied. Resources whose fingerprints already match therefore plan
@@ -49,7 +68,7 @@ defined( 'ABSPATH' ) || exit;
  * does, so later field merges work. File buckets whose summaries already
  * match on both sites are recorded as settled, as the planner does.
  *
- * Resumable: the cursor holds the type and position, every write replaces
+ * Resumable: the cursor holds the pass, type and position, every write replaces
  * the same rows, and running a type again gives the same result.
  *
  * Cursor keys: pass, index, offset, finished, seeded, incomplete.
@@ -107,6 +126,13 @@ final class PairSeeder {
 	private $scope;
 
 	/**
+	 * Posts and terms seeding loads into live's object cache, let go of page by page.
+	 *
+	 * @var LoadedContent
+	 */
+	private $loaded;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param PairSites                     $sites   Pair sites.
@@ -118,6 +144,7 @@ final class PairSeeder {
 		$this->baseline                     = $sites->live_identities();
 		$this->job_id                       = $job_id;
 		$this->scope                        = $sites->scope();
+		$this->loaded                       = new LoadedContent();
 	}
 
 	/**
@@ -179,22 +206,24 @@ final class PairSeeder {
 	 * @param array<string, mixed> $c      Cursor.
 	 * @param string[]             $types  Resource types.
 	 * @param StepBudget           $budget Budget of this request.
+	 * @throws DatabaseFailure When the database refused an identity or a baseline.
 	 */
 	private function seed_types( array &$c, array $types, StepBudget $budget ): void {
 		while ( ! $c['finished'] && ! $budget->exhausted() ) {
 			if ( $c['index'] >= count( $types ) ) {
-				if ( 'identities' === $c['pass'] ) {
-					$c['pass']  = 'baseline';
+				if ( 'baseline' !== $c['pass'] ) {
+					$c['pass']  = 'identities' === $c['pass'] ? 'copied' : 'baseline';
 					$c['index'] = 0;
 					continue;
 				}
 				$c['finished'] = true;
 				break;
 			}
-			$type = $types[ $c['index'] ];
+			$type    = $types[ $c['index'] ];
+			$refused = $this->refused();
 
 			try {
-				$done            = 'identities' === $c['pass'] ? $this->map_type( $type, $c, $budget ) : $this->seed_type( $type, $c, $budget );
+				$done            = 'baseline' === $c['pass'] ? $this->seed_type( $type, $c, $budget ) : ( 'copied' === $c['pass'] ? $this->match_copied( $type, $budget ) : $this->map_type( $type, $c, $budget ) );
 				$c['incomplete'] = null;
 			} catch ( IncompleteWork $e ) {
 				// Hashing large files needs another request. Everything committed so far stays valid.
@@ -202,12 +231,49 @@ final class PairSeeder {
 				$budget->stop();
 				break;
 			}
+			if ( $this->refused() > $refused ) {
+				// The pair would keep a wrong start: a later pull or push would ask about things nobody changed.
+				$failure = SureOption::failure( $this->scope->db() );
+				throw $failure; // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Kept in the job, escaped where it is shown.
+			}
 
 			if ( $done ) {
 				++$c['index'];
 				$c['offset'] = 0;
 			}
 		}
+	}
+
+	/**
+	 * Identities and baselines the database refused so far, on both sites.
+	 */
+	private function refused(): int {
+		$refused = 0;
+		$stores  = array( $this->baseline, $this->staging->identities() );
+		foreach ( $stores as $store ) {
+			$refused += $store instanceof WpdbResourceTable ? $store->refused() : 0;
+		}
+		return $refused;
+	}
+
+	/**
+	 * What a question to an adapter gives, when the database of either site answered the last thing it asked.
+	 *
+	 * @param callable(): bool $ask Question that answers "unsure" as it answers yes, or no.
+	 * @throws DatabaseFailure When the database did not answer.
+	 */
+	private function answered( callable $ask ): bool {
+		global $wpdb;
+		$sites  = array( $wpdb, $this->scope->db() );
+		$before = array( $wpdb->num_queries, $this->scope->db()->num_queries );
+		$answer = $ask();
+		foreach ( $sites as $n => $db ) {
+			// Without a new question an older error is somebody else's.
+			if ( $db->num_queries > $before[ $n ] ) {
+				Answer::sure( $db );
+			}
+		}
+		return $answer;
 	}
 
 	/**
@@ -231,33 +297,74 @@ final class PairSeeder {
 			return true;
 		}
 
-		$uuids = $this->live_uuids( $type );
-		$keys  = array_keys( $uuids );
-		$count = count( $keys );
-		while ( $c['offset'] < $count ) {
-			$end        = min( $count, (int) $c['offset'] + self::PER_UNIT );
-			$identities = $this->staging->identities();
-			if ( $identities instanceof MapsIdentitiesInBulk ) {
-				// A page of mappings in a few queries, with the same rules as map().
-				$mappings = array();
-				for ( $i = (int) $c['offset']; $i < $end; $i++ ) {
-					$mappings[] = array( $uuids[ $keys[ $i ] ], $type, (string) $keys[ $i ] );
-				}
-				$identities->map_many( $mappings );
-			} else {
-				for ( $i = (int) $c['offset']; $i < $end; $i++ ) {
-					$identities->map( $uuids[ $keys[ $i ] ], $type, (string) $keys[ $i ] );
-				}
-			}
-			$c['offset'] = $end;
+		// Live's list can change between requests, so what is left is asked of staging, never taken from a position.
+		$left       = $this->unmapped( $type, $this->live_uuids( $type ) );
+		$identities = $this->staging->identities();
+		foreach ( array_chunk( $left, self::PER_UNIT ) as $done => $page ) {
+			self::map_page( $identities, $page );
+			// How many are mapped, for whoever looks at the job: no request continues from it.
+			$c['offset'] = (int) $c['offset'] + count( $page );
 			$budget->done();
-			if ( $c['offset'] < $count && $budget->exhausted() ) {
+			if ( ( $done + 1 ) * self::PER_UNIT < count( $left ) && $budget->exhausted() ) {
 				return false;
 			}
 		}
-		if ( 0 === $count ) {
+		if ( array() === $left ) {
 			$budget->done();
 		}
+		return true;
+	}
+
+	/**
+	 * Mappings staging does not have yet.
+	 *
+	 * @param string                $type  Resource type.
+	 * @param array<string, string> $uuids Live's UUIDs by local key.
+	 * @return list<array{0: string, 1: string, 2: string}> UUID, type and local key.
+	 */
+	private function unmapped( string $type, array $uuids ): array {
+		$identities = $this->staging->identities();
+		$left       = array();
+		foreach ( array_chunk( $uuids, self::PRIME_PAGE, true ) as $page ) {
+			$known = self::known( $identities, $type, array_map( 'strval', array_keys( $page ) ) );
+			foreach ( $page as $key => $uuid ) {
+				// Another identity is left in, so mapping refuses it.
+				if ( ( $known[ $key ] ?? null ) !== $uuid ) {
+					$left[] = array( $uuid, $type, (string) $key );
+				}
+			}
+		}
+		return $left;
+	}
+
+	/**
+	 * Give what staging holds and live no longer lists the identity of the same row on live, before any
+	 * payload of staging is read and gives it another one.
+	 *
+	 * Only types whose keys can be listed without reading a payload. Others are matched when their
+	 * baseline is committed (claim()).
+	 *
+	 * @param string     $type   Resource type.
+	 * @param StepBudget $budget Budget.
+	 */
+	private function match_copied( string $type, StepBudget $budget ): bool {
+		$live    = $this->live->adapter( $type );
+		$staging = $this->staging->adapter( $type );
+		if ( ! $live instanceof KeyedByRowId || ! $live->owns_rows()
+			|| ( $live instanceof SourceActivity && ! $live->source_active() ) || ( $staging instanceof SourceActivity && ! $staging->source_active() ) ) {
+			return true;
+		}
+		if ( $staging instanceof SeedsInPages ) {
+			$this->claim( $type, $staging->seeding_keys(), false );
+		} elseif ( $staging instanceof PagesDiscovery && $staging->pages_discovery() ) {
+			$missing = array();
+			foreach ( array_chunk( $staging->discovery_keys(), self::PRIME_PAGE ) as $page ) {
+				$missing = array_merge( $missing, array_diff( $page, array_map( 'strval', array_keys( self::known( $this->staging->identities(), $type, $page ) ) ) ) );
+			}
+			// The list may name rows that are no resource: they get no identity.
+			$this->claim( $type, array() === $missing ? array() : $staging->discovers( $missing ), false );
+		}
+		$budget->done();
 		return true;
 	}
 
@@ -275,7 +382,8 @@ final class PairSeeder {
 
 		// Inactive data cannot be seeded. Empty raw storage still establishes coverage.
 		if ( ( $live instanceof SourceActivity && ! $live->source_active() ) || ( $staging instanceof SourceActivity && ! $staging->source_active() ) ) {
-			if ( $live instanceof \StageBridge\Kernel\Contracts\CreationData && $staging instanceof \StageBridge\Kernel\Contracts\CreationData && ! $live->has_creation_data() && ! $staging->has_creation_data() ) {
+			if ( $live instanceof CreationData && $staging instanceof CreationData
+				&& ! $this->answered( array( $live, 'has_creation_data' ) ) && ! $this->answered( array( $staging, 'has_creation_data' ) ) ) {
 				$c['seeded'][ $type ] = 0;
 				$this->record_coverage( $c );
 			}
@@ -287,63 +395,84 @@ final class PairSeeder {
 			return $this->seed_buckets( $type, $live, $staging, $c, $budget );
 		}
 
+		if ( $staging instanceof SeedsInPages ) {
+			$keys = $staging->seeding_keys();
+			$this->claim( $type, $keys, 0 === (int) $c['offset'] );
+			$count = count( $keys );
+			while ( $c['offset'] < $count ) {
+				$end     = min( $count, (int) $c['offset'] + self::PER_UNIT );
+				$page    = array_slice( $keys, (int) $c['offset'], $end - (int) $c['offset'] );
+				$uuids   = $this->staging_uuids( $type, $page );
+				$entries = array();
+				foreach ( $staging->seeding_page( $page ) as $key => $read ) {
+					$entries[] = BaselineEntry::active( $uuids[ $key ] ?? $this->staging_uuid( $type, (string) $key ), $type, $read['fingerprint'], $read['fields'], $this->job_id );
+				}
+				$this->commit( $entries );
+				$this->loaded->release();
+				$c['seeded'][ $type ] = $end;
+				$c['offset']          = $end;
+				$budget->done();
+				if ( $c['offset'] < $count && $budget->exhausted() ) {
+					return false;
+				}
+			}
+			$this->finish_type( $type, $keys, $c, $budget );
+			return true;
+		}
+
 		$snapshot = $staging instanceof PlanningSnapshot ? $staging : null;
 		if ( null !== $snapshot ) {
 			$snapshot->begin_planning();
 		}
 		try {
 			$found = array();
-			foreach ( $staging->discover() as $resource ) {
-				$found[] = $resource;
-			}
-			foreach ( array_chunk( $found, self::PRIME_PAGE ) as $page ) {
-				$page_keys  = array_map(
-					static function ( $discovered ): string {
-						return $discovered->local_key();
-					},
-					$page
-				);
-				$identities = $this->staging->identities();
-				if ( $identities instanceof MapsIdentitiesInBulk ) {
-					// Every staging resource gets its identity here, a page at a time; staging_uuid() then answers from the cache.
-					$identities->claim_many( $type, $page_keys );
-				} else {
-					// Staging identities are read a page per query; staging_uuid() then answers from the cache.
-					self::prime( $identities, $type, $page_keys );
+			$keys  = array();
+			$paged = null === $snapshot && $staging instanceof PagesDiscovery && $staging->pages_discovery() ? $staging : null;
+			if ( null !== $paged ) {
+				// Only the list: what each holds is read below, a page at a time, so the request can stop in between.
+				$keys = self::listed( $paged );
+			} else {
+				foreach ( $staging->discover() as $resource ) {
+					$found[] = $resource;
 				}
 			}
+			foreach ( $found as $resource ) {
+				$keys[] = $resource->local_key();
+			}
+			$this->claim( $type, $keys, 0 === (int) $c['offset'] );
 			$settled = array();
 			if ( null !== $snapshot ) {
 				// Every discovered resource has its identity first, so payloads that named one are final.
-				foreach ( $found as $resource ) {
-					$this->staging_uuid( $type, $resource->local_key() );
+				foreach ( array_chunk( $keys, self::PRIME_PAGE ) as $page ) {
+					$this->staging_uuids( $type, $page );
 				}
 				$settled = $snapshot->settle_discovery();
 			}
 
 			$fields = ResourceAdapter::MERGE_FIELDS === $staging->get_merge_strategy();
-			$count  = count( $found );
+			$count  = count( $keys );
 			while ( $c['offset'] < $count ) {
 				$end     = min( $count, (int) $c['offset'] + self::PER_UNIT );
 				$from    = (int) $c['offset'];
 				$entries = $this->scope->run(
-					function () use ( $type, $found, $settled, $fields, $staging, $from, $end ): array {
-						if ( $fields && $staging instanceof PagesDiscovery && $staging->pages_discovery() ) {
+					function () use ( $type, $keys, $found, $settled, $fields, $staging, $paged, $from, $end ): array {
+						$page  = array_slice( $keys, $from, $end - $from );
+						$uuids = $this->staging_uuids( $type, $page );
+						$read  = array();
+						if ( null !== $paged ) {
 							// One staging session reads the page's rows, meta and terms in a few queries; the field fingerprints below then come from its cache.
-							$page = array();
-							for ( $i = $from; $i < $end; $i++ ) {
-								$page[] = $found[ $i ]->local_key();
+							foreach ( $paged->discover_keys( $page ) as $resource ) {
+								$read[ $resource->local_key() ] = $resource->fingerprint();
 							}
-							foreach ( $staging->discover_keys( $page ) as $primed ) {
-								unset( $primed );
+						} else {
+							foreach ( array_slice( $found, $from, $end - $from ) as $resource ) {
+								$read[ $resource->local_key() ] = $settled[ $resource->local_key() ] ?? $resource->fingerprint();
 							}
 						}
 						$entries = array();
-						for ( $i = $from; $i < $end; $i++ ) {
-							$key         = $found[ $i ]->local_key();
-							$uuid        = $this->staging_uuid( $type, $key );
-							$fingerprint = array_key_exists( $key, $settled ) ? $settled[ $key ] : $found[ $i ]->fingerprint();
-							$entries[]   = BaselineEntry::active( $uuid, $type, $fingerprint ?? $found[ $i ]->fingerprint(), $fields ? $staging->field_fingerprints( $key ) : array(), $this->job_id );
+						foreach ( $read as $key => $fingerprint ) {
+							$key       = (string) $key;
+							$entries[] = BaselineEntry::active( $uuids[ $key ], $type, $fingerprint, $fields ? $staging->field_fingerprints( $key ) : array(), $this->job_id );
 						}
 						return $entries;
 					}
@@ -362,21 +491,113 @@ final class PairSeeder {
 			}
 		}
 
-		// Live resources that are not on staging, because they were created while live was copied, stay unmapped there.
-		$present = array();
-		foreach ( $found as $resource ) {
-			$present[ $resource->local_key() ] = true;
+		$this->finish_type( $type, $keys, $c, $budget );
+		return true;
+	}
+
+	/**
+	 * Give every staging resource its identity, a page at a time.
+	 *
+	 * One without an identity gets the one the same resource has on live. Where live deleted it for good,
+	 * staging's is a resource of its own.
+	 *
+	 * @param string   $type  Resource type.
+	 * @param string[] $keys  Local keys staging holds.
+	 * @param bool     $adopt Whether live takes the identity staging already gave a resource, because a payload
+	 *                        named it, where live has none.
+	 */
+	private function claim( string $type, array $keys, bool $adopt ): void {
+		$staging = $this->staging->identities();
+		$live    = $this->live->identities();
+		foreach ( array_chunk( array_map( 'strval', $keys ), self::PRIME_PAGE ) as $page ) {
+			$known = self::known( $staging, $type, $page );
+			$there = $adopt && array() !== $known ? self::known( $live, $type, array_map( 'strval', array_keys( $known ) ) ) : array();
+			$match = array();
+			$own   = array();
+			foreach ( $page as $key ) {
+				if ( isset( $known[ $key ] ) ) {
+					// The Elementor kit has one fixed identity, which live may use for another kit by now: it stays there.
+					if ( $adopt && ! isset( $there[ $key ] ) && in_array( $live->local_key_for( $known[ $key ] ), array( null, '' ), true ) && $this->on_live( $type, $key ) ) {
+						try {
+							self::map_page( $live, array( array( $known[ $key ], $type, $key ) ) );
+						} catch ( \RuntimeException $e ) {
+							// Another request gave it one just now, and that one stays.
+							continue;
+						}
+					}
+				} elseif ( $this->on_live( $type, $key ) ) {
+					$match[] = $key;
+				} else {
+					$own[] = $key;
+				}
+			}
+			$mappings = array();
+			foreach ( self::identities_of( $live, $type, $match ) as $key => $uuid ) {
+				$mappings[] = array( $uuid, $type, (string) $key );
+			}
+			self::map_page( $staging, $mappings );
+			self::identities_of( $staging, $type, $own );
 		}
-		foreach ( $this->live_uuids( $type ) as $key => $uuid ) {
-			if ( ! isset( $present[ (string) $key ] ) && (string) $key === $this->staging->identities()->local_key_for( $uuid ) ) {
-				$this->staging->identities()->unmap( $uuid );
+	}
+
+	/**
+	 * Whether live still has the resource staging holds a copy of, in any state, its trash included.
+	 *
+	 * A row's ID names the same row on both sites only while live has it. Other keys are names, which are
+	 * the same resource on both sites whenever live has them.
+	 *
+	 * @param string $type Resource type.
+	 * @param string $key  Local key.
+	 */
+	private function on_live( string $type, string $key ): bool {
+		$adapter    = $this->live->adapter( $type );
+		$identities = $this->live->identities();
+		if ( ! $adapter instanceof KeyedByRowId || ! $identities instanceof ChecksRowIds ) {
+			return true;
+		}
+		return true === $identities->row_exists( $adapter->id_space(), $key );
+	}
+
+	/**
+	 * Close a type whose baseline is committed.
+	 *
+	 * @param string               $type   Resource type.
+	 * @param string[]             $keys   Local keys staging holds.
+	 * @param array<string, mixed> $c      Cursor.
+	 * @param StepBudget           $budget Budget.
+	 */
+	private function finish_type( string $type, array $keys, array &$c, StepBudget $budget ): void {
+		// Live resources that are not on staging, because they were created while live was copied, stay unmapped there,
+		// also when live has trashed them since: staging gives its next post the same ID.
+		$present    = array_fill_keys( $keys, true );
+		$identities = $this->staging->identities();
+		$absent     = array();
+		if ( $identities instanceof MapsIdentitiesInBulk ) {
+			foreach ( $identities->mapped( $type ) as $uuid => $key ) {
+				if ( ! isset( $present[ $key ] ) ) {
+					$absent[ $key ] = (string) $uuid;
+				}
+			}
+		} else {
+			foreach ( $this->live_uuids( $type ) as $key => $uuid ) {
+				if ( ! isset( $present[ (string) $key ] ) && (string) $key === $identities->local_key_for( $uuid ) ) {
+					$absent[ $key ] = $uuid;
+				}
+			}
+		}
+		foreach ( array_chunk( $absent, self::PRIME_PAGE, true ) as $page ) {
+			$known = self::known( $this->live->identities(), $type, array_map( 'strval', array_keys( $page ) ) );
+			foreach ( $page as $key => $uuid ) {
+				// One live does not share names something staging's own payloads refer to.
+				if ( ( $known[ $key ] ?? null ) === $uuid ) {
+					$identities->unmap( $uuid );
+				}
 			}
 		}
 
-		$c['seeded'][ $type ] = $count;
+		$c['seeded'][ $type ] = count( $keys );
 		$this->record_coverage( $c );
 		$budget->done();
-		return true;
 	}
 
 	/**
@@ -398,7 +619,12 @@ final class PairSeeder {
 				if ( isset( $c['seeded'][ $kind ] ) || array() !== array_diff( $types, array_keys( (array) $c['seeded'] ) ) ) {
 					continue;
 				}
-				if ( $live->records_coverage( $kind ) && $staging instanceof RequiresIdentityCoverage && $staging->records_coverage( $kind ) ) {
+				$records = static function ( RequiresIdentityCoverage $site ) use ( $kind ): callable {
+					return static function () use ( $site, $kind ): bool {
+						return $site->records_coverage( $kind );
+					};
+				};
+				if ( $staging instanceof RequiresIdentityCoverage && $this->answered( $records( $live ) ) && $this->answered( $records( $staging ) ) ) {
 					$c['seeded'][ $kind ] = 0;
 				}
 			}
@@ -421,14 +647,35 @@ final class PairSeeder {
 	}
 
 	/**
+	 * Staging identities of a page of resources, giving one to each that has none.
+	 *
+	 * Read a page at a time again, also after claim(): a request keeps only so many identities, and a large site
+	 * has more (WpdbResourceTable::IDENTITY_CACHE_LIMIT). A refused read finds nothing, and staging_uuid() then
+	 * asks for each and stops when the database does not answer.
+	 *
+	 * @param string   $type Resource type.
+	 * @param string[] $keys Local keys.
+	 * @return array<int|string, string> UUIDs by local key.
+	 */
+	private function staging_uuids( string $type, array $keys ): array {
+		$uuids = self::known( $this->staging->identities(), $type, $keys );
+		foreach ( $keys as $key ) {
+			if ( ! isset( $uuids[ $key ] ) ) {
+				$uuids[ $key ] = $this->staging_uuid( $type, $key );
+			}
+		}
+		return $uuids;
+	}
+
+	/**
 	 * Existing identities of a page of local keys from one query, when the identity map can (PrimesIdentities).
 	 *
-	 * @param \StageBridge\Kernel\Contracts\IdentityMap $identities Identity map.
-	 * @param string                                    $type       Resource type.
-	 * @param string[]                                  $keys       Local keys.
+	 * @param IdentityMap $identities Identity map.
+	 * @param string      $type       Resource type.
+	 * @param string[]    $keys       Local keys.
 	 * @return array<string, string|null> UUIDs by "type:key".
 	 */
-	private static function prime( \StageBridge\Kernel\Contracts\IdentityMap $identities, string $type, array $keys ): array {
+	private static function prime( IdentityMap $identities, string $type, array $keys ): array {
 		$keys = array_values(
 			array_filter(
 				$keys,
@@ -437,10 +684,30 @@ final class PairSeeder {
 				}
 			)
 		);
-		if ( ! $identities instanceof \StageBridge\Kernel\Contracts\PrimesIdentities || array() === $keys ) {
+		if ( ! $identities instanceof PrimesIdentities || array() === $keys ) {
 			return array();
 		}
 		return $identities->prime_identities( array( $type => $keys ) );
+	}
+
+	/**
+	 * Identities a page of local keys has, without those that have none.
+	 *
+	 * @param IdentityMap $identities Identity map.
+	 * @param string      $type       Resource type.
+	 * @param string[]    $keys       Local keys.
+	 * @return array<int|string, string> UUIDs by local key.
+	 */
+	private static function known( IdentityMap $identities, string $type, array $keys ): array {
+		$primed = self::prime( $identities, $type, $keys );
+		$found  = array();
+		foreach ( $keys as $key ) {
+			$uuid = $identities instanceof PrimesIdentities ? ( $primed[ $type . ':' . $key ] ?? null ) : $identities->uuid_for( $type, $key );
+			if ( null !== $uuid ) {
+				$found[ $key ] = $uuid;
+			}
+		}
+		return $found;
 	}
 
 	/**
@@ -452,28 +719,91 @@ final class PairSeeder {
 	private function live_uuids( string $type ): array {
 		$identities = $this->live->identities();
 		$keys       = array();
-		foreach ( $this->live->adapter( $type )->discover() as $resource ) {
-			$keys[] = $resource->local_key();
+		$live       = $this->live->adapter( $type );
+		if ( $live instanceof SeedsInPages ) {
+			$keys = $live->seeding_keys();
+		} elseif ( $live instanceof PagesDiscovery && $live->pages_discovery() ) {
+			// The same resources in the same order as discover(), without what they hold: only their keys count here.
+			$keys = self::listed( $live, array( $this->loaded, 'release' ) );
+		} else {
+			foreach ( $live->discover() as $resource ) {
+				$keys[] = $resource->local_key();
+				if ( 0 === count( $keys ) % self::PRIME_PAGE ) {
+					$this->loaded->release();
+				}
+			}
+			$this->loaded->release();
 		}
 		$uuids = array();
 		foreach ( array_chunk( $keys, self::PRIME_PAGE ) as $page ) {
-			if ( $identities instanceof MapsIdentitiesInBulk ) {
-				// A page of identities read and the missing ones written in a few queries.
-				$uuids += $identities->claim_many( $type, $page );
-				continue;
-			}
-			// One query reads the identities of a page; only resources without one are looked up and mapped alone.
-			$known = self::prime( $identities, $type, $page );
-			foreach ( $page as $key ) {
-				$uuid = $known[ $type . ':' . $key ] ?? $identities->uuid_for( $type, $key );
-				if ( null === $uuid ) {
-					$uuid = Uuid::v4();
-					$identities->map( $uuid, $type, $key );
-				}
-				$uuids[ $key ] = $uuid;
-			}
+			$uuids += self::identities_of( $identities, $type, $page );
 		}
 		return $uuids;
+	}
+
+	/**
+	 * Local keys of the resources a paged adapter has, in the order of discover(). What they hold is not read: on a
+	 * site with many posts that takes longer than a request has.
+	 *
+	 * @param PagesDiscovery $adapter Adapter.
+	 * @param callable|null  $after   Done after each page.
+	 * @return list<string>
+	 */
+	private static function listed( PagesDiscovery $adapter, ?callable $after = null ): array {
+		$keys  = array();
+		$pages = array_chunk( $adapter->discovery_keys(), self::PRIME_PAGE );
+		do {
+			if ( null !== $after ) {
+				$after();
+			}
+			$page = array_shift( $pages );
+			$keys = array_merge( $keys, null === $page ? array() : $adapter->discovers( $page ) );
+		} while ( null !== $page );
+		return $keys;
+	}
+
+	/**
+	 * Identities of a page of local keys, giving those without one a new one.
+	 *
+	 * @param IdentityMap $identities Identity map.
+	 * @param string      $type       Resource type.
+	 * @param string[]    $keys       Local keys.
+	 * @return array<int|string, string> UUIDs by local key.
+	 */
+	private static function identities_of( IdentityMap $identities, string $type, array $keys ): array {
+		if ( $identities instanceof MapsIdentitiesInBulk ) {
+			// Read, and the missing ones written, in a few queries.
+			return $identities->claim_many( $type, $keys );
+		}
+		// One query reads the page; only resources without an identity are looked up and mapped alone.
+		$known = self::prime( $identities, $type, $keys );
+		$uuids = array();
+		foreach ( $keys as $key ) {
+			$uuid = $known[ $type . ':' . $key ] ?? $identities->uuid_for( $type, $key );
+			if ( null === $uuid ) {
+				$uuid = Uuid::v4();
+				$identities->map( $uuid, $type, $key );
+			}
+			$uuids[ $key ] = $uuid;
+		}
+		return $uuids;
+	}
+
+	/**
+	 * Record a page of mappings, in a few queries where the identity map can, with the same rules as map().
+	 *
+	 * @param IdentityMap                                        $identities Identity map.
+	 * @param array<int, array{0: string, 1: string, 2: string}> $mappings   UUID, type and local key.
+	 * @phpstan-param list<array{0: string, 1: string, 2: string}> $mappings
+	 */
+	private static function map_page( IdentityMap $identities, array $mappings ): void {
+		if ( $identities instanceof MapsIdentitiesInBulk ) {
+			$identities->map_many( $mappings );
+			return;
+		}
+		foreach ( $mappings as $mapping ) {
+			$identities->map( ...$mapping );
+		}
 	}
 
 	/**

@@ -9,6 +9,7 @@ namespace StageBridge\WooCommerce;
 
 use StageBridge\Kernel\Contracts\SelectedFields;
 use StageBridge\Kernel\Contracts\ResourceGuard;
+use StageBridge\Kernel\Contracts\SaysWhyItStays;
 use StageBridge\Kernel\Contracts\PreservesRecoveryMaterial;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\FieldSelection;
@@ -32,7 +33,16 @@ defined( 'ABSPATH' ) || exit;
  * own (Daniel: no all-or-nothing family in 2.0); after each write the parent
  * is synchronised by WooCommerce and its derived storage verified.
  */
-final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, SelectedFields, ResourceGuard, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\InvalidatesCaches, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Contracts\CreatesScopedAdapter, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers, \StageBridge\Kernel\Contracts\StaysAfterUndo {
+final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeepsUnknownFields, \StageBridge\Kernel\Contracts\RestoresOwnState, \StageBridge\Kernel\Contracts\KnowsUnregistered, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, SelectedFields, ResourceGuard, SaysWhyItStays, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\InvalidatesCaches, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Contracts\CreatesScopedAdapter, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers, \StageBridge\Kernel\Contracts\StaysAfterUndo, \StageBridge\Kernel\Contracts\SeedsInPages, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\PagesPlanningSnapshot, \StageBridge\Kernel\Contracts\ChecksAddress {
+	/** Fields that hold the stock, which belongs to the site and is in no payload. */
+	private const INVENTORY = array( '_stock', '_stock_status', '_manage_stock', '_backorders' );
+	/** What they hold on one this adapter just made. */
+	private const NEW_INVENTORY = array(
+		'_stock'        => '0',
+		'_stock_status' => 'outofstock',
+		'_manage_stock' => 'yes',
+		'_backorders'   => 'no',
+	);
 
 	/**
 	 * Option name prefix of a product creation record, followed by the SHA-256 of the product UUID.
@@ -115,6 +125,101 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		$this->planning = null;
 	}
 
+	/** A check plans products a page at a time, keeping one page's payloads (PagesPlanningSnapshot). */
+	public function pages_planning(): bool {
+		return true;
+	}
+
+	/**
+	 * Keep the payloads of one page. The type's first page starts a new plan, as begin_planning() does;
+	 * later pages keep what the plan noted about products so far (removals refused, product types).
+	 *
+	 * @param bool $first Whether this is the first page of the type.
+	 */
+	public function begin_page( bool $first ): void {
+		if ( $first ) {
+			$this->begin_planning();
+			return;
+		}
+		$this->planning = array(
+			'payloads'    => array(),
+			'types'       => array(),
+			'provisional' => array(),
+		);
+	}
+
+	/** Forget the page's payloads, and the reads kept for them: a later page reads other products, and a
+	 * read again is checked against its stamp anyway, so keeping every read would only grow with the shop. */
+	public function end_page(): void {
+		$this->end_planning();
+		$this->exports = array();
+	}
+
+	/** Products are discovered in pages of IDs. */
+	public function pages_discovery(): bool {
+		return true;
+	}
+
+	/** Keys discover() yields, in its order: ascending IDs, without reading any product. The query keeps exactly
+	 * what present() accepts (PagesPlanningSnapshot).
+	 *
+	 * @return list<string>
+	 */
+	public function discovery_keys(): array {
+		return $this->seeding_keys();
+	}
+
+	/** What discover() yields for these keys, in the order given, a hundred at a time.
+	 *
+	 * @param string[] $keys Local keys.
+	 * @return iterable<DiscoveredResource>
+	 */
+	public function discover_keys( array $keys ): iterable {
+		if ( ! Catalog::active() ) {
+			return;
+		}
+		foreach ( array_chunk( array_map( 'strval', $keys ), 100 ) as $page ) {
+			$primed = $this->prime_page( array_map( 'intval', $page ) );
+			foreach ( $page as $key ) {
+				$payload = $this->discovered( $key );
+				if ( null !== $payload ) {
+					yield new DiscoveredResource( $key, Fingerprint::of( $payload ) );
+				}
+			}
+			// What the page primed is not kept for the rest of the request.
+			\StageBridge\WordPress\PostCaches::forget( $primed );
+		}
+		$this->site->references()->forget_primed();
+	}
+
+	/** Which of these keys discover() yields: present products or variations of this shell.
+	 *
+	 * @param string[] $keys Local keys.
+	 * @return list<string>
+	 */
+	public function discovers( array $keys ): array {
+		if ( ! Catalog::active() ) {
+			return array();
+		}
+		$found = array();
+		foreach ( array_chunk( array_map( 'strval', $keys ), 500 ) as $page ) {
+			$ids = array_map( 'intval', $page );
+			_prime_post_caches( $ids, false, false );
+			if ( self::VARIATION_TYPE === $this->type ) {
+				$parents = array_values( array_unique( array_filter( array_map( 'intval', array_map( 'wp_get_post_parent_id', $ids ) ) ) ) );
+				_prime_post_caches( $parents, false, false );
+				$ids = array_merge( $ids, $parents );
+			}
+			foreach ( $page as $key ) {
+				if ( $this->present( get_post( (int) $key ) ) ) {
+					$found[] = $key;
+				}
+			}
+			\StageBridge\WordPress\PostCaches::forget( $ids );
+		}
+		return $found;
+	}
+
 	/** Reread, page by page, products whose payload named a not yet mapped resource.
 	 *
 	 * @return array<string,string|null>
@@ -127,14 +232,13 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		$this->planning['provisional'] = array();
 		$hashes                        = array();
 		foreach ( array_chunk( $keys, 100 ) as $page ) {
-			$ids = array_map( 'intval', $page );
-			\StageBridge\WordPress\PostCaches::load_posts( $ids, true );
-			$this->relations->prime( $ids );
+			$ids    = array_map( 'intval', $page );
+			$primed = $this->prime_page( $ids );
 			foreach ( $page as $key ) {
 				$payload        = $this->discovered( $key );
 				$hashes[ $key ] = null === $payload ? null : Fingerprint::of( $payload );
 			}
-			\StageBridge\WordPress\PostCaches::forget( $ids );
+			\StageBridge\WordPress\PostCaches::forget( $primed );
 		}
 		$this->site->references()->forget_primed();
 		return $hashes;
@@ -479,27 +583,130 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		if ( ! Catalog::active() ) {
 			return;
 		}
-		global $wpdb;
 		$last = 0;
 		do {
-			// A variation belongs to the catalog only under a product; one without (WooCommerce ignores it too) is no resource.
-			$ids = self::VARIATION_TYPE === $this->type
-				? $wpdb->get_col( $wpdb->prepare( 'SELECT v.ID FROM %i v INNER JOIN %i p ON p.ID = v.post_parent AND p.post_type = %s WHERE v.post_type = %s AND v.post_status NOT IN (%s, %s) AND v.ID > %d ORDER BY v.ID LIMIT %d', $wpdb->posts, $wpdb->posts, 'product', $this->post_type, 'trash', 'auto-draft', $last, 100 ) ) // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Bounded catalog discovery.
-				: $wpdb->get_col( $wpdb->prepare( 'SELECT ID FROM %i WHERE post_type = %s AND post_status NOT IN (%s, %s) AND ID > %d ORDER BY ID LIMIT %d', $wpdb->posts, $this->post_type, 'trash', 'auto-draft', $last, 100 ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Bounded catalog discovery.
-			\StageBridge\WordPress\PostCaches::load_posts( array_map( 'intval', $ids ), true );
-			$this->relations->prime( array_map( 'intval', $ids ) );
+			$ids    = $this->ids_after( $last, 100 );
+			$primed = $this->prime_page( $ids );
 			foreach ( $ids as $id ) {
-				$last    = (int) $id;
+				$last    = $id;
 				$payload = $this->discovered( (string) $id );
 				if ( null !== $payload ) {
 					yield new DiscoveredResource( (string) $id, Fingerprint::of( $payload ) );
 				}
 			}
 			// What the page primed is not kept for the rest of the request.
-			\StageBridge\WordPress\PostCaches::forget( array_map( 'intval', $ids ) );
+			\StageBridge\WordPress\PostCaches::forget( $primed );
 			$count = count( $ids );
 		} while ( 100 === $count );
 		$this->site->references()->forget_primed();
+	}
+
+	/** IDs of the present products or variations of this shell above an ID, in ascending order.
+	 *
+	 * @param int $last  ID the page before ended at.
+	 * @param int $limit Page size.
+	 * @return list<int>
+	 */
+	private function ids_after( int $last, int $limit ): array {
+		global $wpdb;
+		// A variation belongs to the catalog only under a product; one without (WooCommerce ignores it too) is no resource.
+		$ids = self::VARIATION_TYPE === $this->type
+			? $wpdb->get_col( $wpdb->prepare( 'SELECT v.ID FROM %i v INNER JOIN %i p ON p.ID = v.post_parent AND p.post_type = %s WHERE v.post_type = %s AND v.post_status NOT IN (%s, %s) AND v.ID > %d ORDER BY v.ID LIMIT %d', $wpdb->posts, $wpdb->posts, 'product', $this->post_type, 'trash', 'auto-draft', $last, $limit ) ) // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Bounded catalog discovery.
+			: $wpdb->get_col( $wpdb->prepare( 'SELECT ID FROM %i WHERE post_type = %s AND post_status NOT IN (%s, %s) AND ID > %d ORDER BY ID LIMIT %d', $wpdb->posts, $this->post_type, 'trash', 'auto-draft', $last, $limit ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Bounded catalog discovery.
+		return array_map( 'intval', $ids );
+	}
+
+	/** Load what reading a page of products or variations needs, in a few queries.
+	 *
+	 * @param int[] $ids Page IDs.
+	 * @return list<int> Every post whose meta was loaded for the page, to forget after it.
+	 */
+	private function prime_page( array $ids ): array {
+		\StageBridge\WordPress\PostCaches::load_posts( $ids, true );
+		if ( self::VARIATION_TYPE === $this->type && array() !== $ids ) {
+			// Each variation is read with its product, and asked for the terms of a product, which WordPress does not
+			// load for a variation.
+			$parents = array_values( array_unique( array_filter( array_map( 'intval', array_map( 'wp_get_post_parent_id', $ids ) ) ) ) );
+			\StageBridge\WordPress\PostCaches::load_posts( $parents, true );
+			\StageBridge\WordPress\PostCaches::load_terms( $ids, 'product' );
+			$ids = array_merge( $ids, $parents );
+		}
+		$this->relations->prime( $ids );
+		return array_values( $ids );
+	}
+
+	/** Keys of the catalog without reading any product.
+	 *
+	 * @return list<string>
+	 */
+	public function seeding_keys(): array {
+		if ( ! Catalog::active() ) {
+			return array();
+		}
+		$keys = array();
+		$last = 0;
+		do {
+			$ids = $this->ids_after( $last, 5000 );
+			foreach ( $ids as $id ) {
+				$keys[] = (string) $id;
+				$last   = $id;
+			}
+			$count = count( $ids );
+		} while ( 5000 === $count );
+		return $keys;
+	}
+
+	/** Fingerprints of a page of the catalog, keeping none of the values it read.
+	 *
+	 * @param string[] $keys Local keys.
+	 * @return array<string,array{fingerprint:string,fields:array<string,string>}>
+	 */
+	public function seeding_page( array $keys ): array {
+		$planning = $this->planning;
+		$exports  = $this->exports;
+		$found    = array();
+		// The tax classes are read once for the page, as a plan reads them once.
+		$this->planning = array(
+			'payloads'    => array(),
+			'types'       => array(),
+			'provisional' => array(),
+			'tax_classes' => Catalog::tax_classes(),
+		);
+		$primed         = $this->prime_page( array_map( 'intval', $keys ) );
+		try {
+			foreach ( $keys as $key ) {
+				if ( $this->present( get_post( (int) $key ) ) ) {
+					$payload       = $this->read_without_identities( $key )['payload'];
+					$found[ $key ] = array(
+						'fingerprint' => Fingerprint::of( $payload ),
+						'fields'      => Fingerprint::fields( $payload ),
+					);
+				}
+			}
+		} finally {
+			$this->planning = $planning;
+			$this->exports  = $exports;
+			\StageBridge\WordPress\PostCaches::forget( $primed );
+			$this->site->references()->forget_primed();
+		}
+		return $found;
+	}
+
+	/** One read that creates no identities.
+	 *
+	 * @param string $local_key Local key.
+	 * @return array{payload: array<string,mixed>, unsupported: array<string,string>}
+	 */
+	private function read_without_identities( string $local_key ): array {
+		$references              = $this->site->references();
+		$this->create_identities = false;
+		$read_only               = $references->read_only( true );
+		try {
+			return $this->read( $local_key );
+		} finally {
+			$this->create_identities = true;
+			$references->read_only( $read_only );
+		}
 	}
 
 	/** Read one product without creating identities, keeping it while planning.
@@ -515,17 +722,10 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		if ( ! $this->present( $post ) ) {
 			return null;
 		}
-		$references              = $this->site->references();
-		$misses                  = $references->misses();
-		$this->create_identities = false;
-		$read_only               = $references->read_only( true );
-		try {
-			$read = $this->read( $local_key );
-		} finally {
-			$this->create_identities = true;
-			$references->read_only( $read_only );
-		}
-		$payload = $read['payload'];
+		$references = $this->site->references();
+		$misses     = $references->misses();
+		$read       = $this->read_without_identities( $local_key );
+		$payload    = $read['payload'];
 		if ( null !== $this->planning ) {
 			$this->planning['payloads'][ $local_key ]    = $payload;
 			$this->planning['unsupported'][ $local_key ] = $read['unsupported'];
@@ -812,6 +1012,14 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 	public function used_by( array $local_keys ): array {
 		return self::TYPE === $this->type ? ProductUses::of( $local_keys ) : array();
 	}
+
+	/**
+	 * Why a new product stays after an Undo. A variation says what the guard says.
+	 */
+	public function stays_note(): ?string {
+		return self::TYPE === $this->type ? __( 'Stays: StageBridge does not remove products. You can delete it yourself.', 'stagebridge' ) : null;
+	}
+
 	/** Product-level admission and removal policy.
 	 *
 	 * Removing a product is not supported. A variation removed on the source
@@ -924,6 +1132,36 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		}
 	}
 
+	/**
+	 * What already has the address a product needs, or null. A variation has none of its own.
+	 *
+	 * @param string              $uuid         UUID.
+	 * @param string|null         $local_key    Key, null for a new one.
+	 * @param array<string,mixed> $payload      Values.
+	 * @param string              $operation_id Operation.
+	 * @return array{uuids: list<string|null>, fields: list<string>, label: string, slug: string, address: string, needs_parent: bool, meanwhile: array<string, mixed>, beside?: bool}|null
+	 */
+	public function taken_address( string $uuid, ?string $local_key, array $payload, string $operation_id ): ?array {
+		if ( self::TYPE !== $this->type || ! is_string( $payload['slug'] ?? null ) || ! is_string( $payload['status'] ?? null ) ) {
+			return null;
+		}
+		$own   = $local_key ?? $this->created_by_operation( $uuid, $operation_id );
+		$found = \StageBridge\WordPress\AddressHolder::posts( $payload['slug'], $payload['status'], $this->post_type, 0, (int) $own );
+		$uuids = array();
+		foreach ( $found as $holder ) {
+			$uuids[] = $this->site->references()->post_uuid( $holder->ID, false );
+		}
+		return array() === $found ? null : array(
+			'uuids'        => $uuids,
+			'fields'       => array( 'slug', 'status' ),
+			'label'        => $found[0]->post_title,
+			'slug'         => $payload['slug'],
+			'address'      => urldecode( $payload['slug'] ),
+			'needs_parent' => false,
+			'meanwhile'    => array_merge( $payload, array( 'slug' => \StageBridge\WordPress\AddressHolder::free( $payload['slug'], $operation_id ) ) ),
+		);
+	}
+
 	/** Write under the connection-owned retry lock.
 	 *
 	 * @param string              $uuid UUID.
@@ -952,6 +1190,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		if ( ! $this->pending_only ) {
 			$this->preflight( $local_key, $payload, $fields );
 		}
+		$waiting = $this->site->pending()->before_arrival( $uuid );
 		global $wpdb;
 		// The GUID is inserted atomically with the product row by WooCommerce CRUD.
 		// A crash before identity/meta persistence is found by UUID, never ID or SKU.
@@ -1007,7 +1246,9 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 			// Exports only ignore waiting references whose target was deleted; drop them here.
 			$this->relations->prune( (int) $local_key );
 		}
-		if ( ! $creating ) {
+		// Half made by an earlier job that failed before its stock was stored. It gets what every new product gets.
+		$no_stock = ! $creating && ! self::stock_stored( (int) $local_key ) && self::is_unfinished( (int) $local_key, $guid, get_option( $intent_name ) );
+		if ( ! $creating && ! $no_stock ) {
 			// The kernel already checked this linked product against the approved review.
 			delete_option( $intent_name );
 		}
@@ -1073,7 +1314,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 					break;
 				case 'description':
 				case 'short_description':
-					$content = $this->site->blocks()->import( (string) $value, $unresolved );
+					$content = $this->site->blocks()->import( (string) $value, $unresolved, 'description' === $field ? $product->get_description( 'edit' ) : $product->get_short_description( 'edit' ) );
 					if ( 'description' === $field ) {
 						$product->set_description( $content );
 					} else {
@@ -1111,7 +1352,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		if ( $unresolved->all() ) {
 			throw new \RuntimeException( esc_html__( 'Product content references resources that have not arrived. Copy those dependencies first and plan again.', 'stagebridge' ) );
 		}
-		if ( null === $local_key ) {
+		if ( null === $local_key || $no_stock ) {
 			// No initial saleable inventory without an explicit safe stock choice.
 			$product->set_manage_stock( true );
 			$product->set_stock_quantity( 0 );
@@ -1120,11 +1361,11 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		$tagged         = false;
 		$new_product    = 0 === $product->get_id();
 		$publish_status = null;
-		if ( $new_product ) {
+		if ( $new_product || $no_stock ) {
 			// Stock metadata is initialized after the post row. Keep it unpublished
 			// until zero stock and essential lookup storage have been saved.
 			$hidden         = $product instanceof \WC_Product_Variation ? 'private' : 'draft';
-			$publish_status = in_array( 'status', $fields, true ) ? $product->get_status( 'edit' ) : $hidden;
+			$publish_status = $no_stock || in_array( 'status', $fields, true ) ? $product->get_status( 'edit' ) : $hidden;
 			$product->set_status( $hidden );
 		}
 		// A draft saved in the editor has no GMT date yet. WooCommerce dates every
@@ -1182,13 +1423,18 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 			if ( ! $id ) {
 				throw new \RuntimeException( esc_html__( 'WooCommerce could not save this product.', 'stagebridge' ) );
 			}
+			if ( ( $new_product || $no_stock ) && ! self::stock_stored( $id ) ) {
+				// Stopped before anything saves it once more: WooCommerce would then store its own defaults, a product
+				// whose stock nobody counts, and the next job could not tell them from a person's choice.
+				throw new \RuntimeException( esc_html__( 'WooCommerce could not save this product.', 'stagebridge' ) );
+			}
 			$this->relations->save( $id, $pending );
 			if ( $creating ) {
 				$record_intent( $id );
 			}
 			$this->site->references()->map( $uuid, $this->type, (string) $id );
 			$this->repair( $id, in_array( 'pricing', $fields, true ) );
-			if ( $new_product ) {
+			if ( $new_product || $no_stock ) {
 				$initialized    = $this->product( $id, Catalog::product_type( $id ) );
 				$initial_fields = array_values( array_diff( $fields, array( 'status' ) ) );
 				if ( ! $initialized->get_manage_stock( 'edit' ) || 0 !== $initialized->get_stock_quantity( 'edit' ) || 'outofstock' !== $initialized->get_stock_status( 'edit' ) || ! $this->verify_fields( (string) $id, $payload, $initial_fields ) ) {
@@ -1201,7 +1447,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 				$ready->save();
 				$this->repair( $id, in_array( 'pricing', $fields, true ) );
 			}
-			if ( $creating ) {
+			if ( $creating || $no_stock ) {
 				delete_option( $intent_name );
 			}
 		} finally {
@@ -1218,8 +1464,29 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 			}
 			PersonChanges::resume();
 		}
-		$this->site->pending()->resolve( $uuid );
+		$this->site->pending()->resolve( $uuid, $waiting, \StageBridge\WordPress\PendingReferences::KIND_POST, (string) $id );
 		return (string) $id;
+	}
+
+	/**
+	 * Whether a product is one StageBridge began to make and never finished.
+	 *
+	 * @param int    $id     Product or variation.
+	 * @param string $guid   GUID StageBridge gives a product it makes for this resource.
+	 * @param mixed  $record Creation intent of this resource, false when there is none.
+	 */
+	private static function is_unfinished( int $id, string $guid, $record ): bool {
+		return is_array( $record ) && ( ( $record['id'] ?? null ) === $id || get_post_field( 'guid', $id, 'raw' ) === $guid );
+	}
+
+	/**
+	 * Whether a product holds everything about its stock. Any later save, as a person's, stores what is missing, and
+	 * then their choice stays.
+	 *
+	 * @param int $id Product or variation.
+	 */
+	private static function stock_stored( int $id ): bool {
+		return metadata_exists( 'post', $id, '_manage_stock' ) && metadata_exists( 'post', $id, '_stock' ) && metadata_exists( 'post', $id, '_stock_status' );
 	}
 
 	/**
@@ -1280,6 +1547,36 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 	 * @param string[]            $fields Mask.
 	 */
 	public function verify_fields( string $local_key, array $payload, array $fields ): bool {
+		if ( $this->holds( $local_key, $payload, $fields, true ) ) {
+			return true;
+		}
+		// An order can change stock and sales while the product is saved, after they were read for WooCommerce's lookup
+		// row. Neither is ever part of what is copied: the row is made again from what the order stored, which stays.
+		for ( $try = 0; $try < 3; $try++ ) {
+			if ( ! $this->holds( $local_key, $payload, $fields, false ) ) {
+				return false;
+			}
+			$this->refresh_lookup( (int) $local_key );
+			$parent = 'product_variation' === $this->post_type ? (int) wp_get_post_parent_id( (int) $local_key ) : 0;
+			if ( $parent > 0 ) {
+				$this->refresh_lookup( $parent );
+			}
+			if ( $this->holds( $local_key, $payload, $fields, true ) ) {
+				return true;
+			}
+		}
+		// Orders come in all the time: the row may be behind them once more, and the next one renews it.
+		return $this->holds( $local_key, $payload, $fields, false );
+	}
+
+	/** Whether the stored product and WooCommerce's lookup rows hold the selected fields.
+	 *
+	 * @param string              $local_key Key.
+	 * @param array<string,mixed> $payload Approved values.
+	 * @param string[]            $fields Mask.
+	 * @param bool                $inventory Whether stock and sales in the rows must match the product too.
+	 */
+	private function holds( string $local_key, array $payload, array $fields, bool $inventory ): bool {
 		clean_post_cache( (int) $local_key );
 		if ( null !== $this->runtime_requirement() || Fingerprint::of( FieldSelection::values( $this->export( $local_key ), $fields ) ) !== Fingerprint::of( FieldSelection::values( $payload, $fields ) ) ) {
 			return false;
@@ -1290,9 +1587,9 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 			return false;
 		}
 		if ( $product instanceof \WC_Product_Variable ) {
-			return $this->verify_parent( $id ) && (string) ( $this->lookup( $id )['sku'] ?? '' ) === $product->get_sku( 'edit' );
+			return $this->verify_parent( $id, $inventory ) && (string) ( $this->lookup( $id )['sku'] ?? '' ) === $product->get_sku( 'edit' );
 		}
-		if ( $product instanceof \WC_Product_Variation && ! $this->verify_parent( $product->get_parent_id( 'edit' ) ) ) {
+		if ( $product instanceof \WC_Product_Variation && ! $this->verify_parent( $product->get_parent_id( 'edit' ), $inventory ) ) {
 			return false;
 		}
 		$price = $product->is_on_sale( 'edit' ) ? $product->get_sale_price( 'edit' ) : $product->get_regular_price( 'edit' );
@@ -1309,7 +1606,8 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 			$row['min_price'] = $price;
 			$row['max_price'] = $price;
 		}
-		return null !== $row && (string) $row['sku'] === $product->get_sku( 'edit' ) && (float) $row['min_price'] === (float) $price && (float) $row['max_price'] === (float) $price && (float) $product->get_price( 'edit' ) === (float) $price && (string) $row['tax_status'] === $product->get_tax_status( 'edit' ) && (string) $row['tax_class'] === $product->get_tax_class( 'edit' ) && (int) $row['total_sales'] === (int) $product->get_total_sales( 'edit' ) && (string) $row['stock_status'] === $product->get_stock_status( 'edit' ) && ( ! $product->get_manage_stock( 'edit' ) || (float) $row['stock_quantity'] === (float) $product->get_stock_quantity( 'edit' ) );
+		return null !== $row && (string) $row['sku'] === $product->get_sku( 'edit' ) && (float) $row['min_price'] === (float) $price && (float) $row['max_price'] === (float) $price && (float) $product->get_price( 'edit' ) === (float) $price && (string) $row['tax_status'] === $product->get_tax_status( 'edit' ) && (string) $row['tax_class'] === $product->get_tax_class( 'edit' )
+			&& ( ! $inventory || ( (int) $row['total_sales'] === (int) $product->get_total_sales( 'edit' ) && (string) $row['stock_status'] === $product->get_stock_status( 'edit' ) && ( ! $product->get_manage_stock( 'edit' ) || (float) $row['stock_quantity'] === (float) $product->get_stock_quantity( 'edit' ) ) ) );
 	}
 	/** Product removal is unavailable in this version; a variation goes to the trash.
 	 *
@@ -1442,11 +1740,17 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		}
 		foreach ( $before as $field => $entry ) {
 			$refs = array();
+			$gone = false;
 			foreach ( $entry['assignments'] as $id ) {
 				$ref = in_array( $field, array( 'categories', 'tags', 'shipping_class' ), true ) ? $this->site->references()->term_uuid( (int) $id ) : $this->site->references()->post_uuid( (int) $id );
 				if ( null !== $ref ) {
 					$refs[] = $ref;
 				}
+				$gone = $gone || null === $ref;
+			}
+			if ( $gone && ! is_array( $entry['pending'] ) ) {
+				// A category that was deleted and made again since has another number: the copy itself names it.
+				$refs = array_values( array_filter( (array) ( $payload[ $field ] ?? array() ), 'is_string' ) );
 			}
 			$payload[ $field ] = in_array( $field, array( 'shipping_class', 'featured_image' ), true ) ? ( $refs[0] ?? null ) : $refs;
 		}
@@ -1477,14 +1781,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		return array(
 			'lookup_before'        => (string) wp_json_encode( $row ),
 			'relationships_before' => (string) wp_json_encode( $this->relations->recovery( (int) $local_key ) ),
-			'inventory_before'     => (string) wp_json_encode(
-				array_map(
-					static function ( string $key ) use ( $local_key ) {
-						return get_post_meta( (int) $local_key, $key, true );
-					},
-					array( '_stock', '_stock_status', '_manage_stock', '_backorders' )
-				)
-			),
+			'inventory_before'     => (string) wp_json_encode( array_values( self::inventory_of( (int) $local_key ) ) ),
 		);
 	}
 	/** Per-product repair; never flush the site's cache or rewind an old lookup row.
@@ -1501,6 +1798,16 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 			}
 		}
 	}
+	/** Make WooCommerce's lookup row of a product again from what is stored now.
+	 *
+	 * @param int $id Product ID.
+	 */
+	private function refresh_lookup( int $id ): void {
+		clean_post_cache( $id );
+		wp_cache_delete( 'lookup_table', 'object_' . $id );
+		\WC_Data_Store::load( 'product' )->refresh_product_lookup_table( $id );
+	}
+
 	/** Invalidate the affected row cache and refresh through the pinned public WooCommerce API.
 	 *
 	 * @param int  $id Product ID.
@@ -1508,24 +1815,21 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 	 */
 	private function repair( int $id, bool $pricing = false ): void {
 		clean_post_cache( $id );
-		wp_cache_delete( 'lookup_table', 'object_' . $id );
-		$store   = \WC_Data_Store::load( 'product' );
 		$product = $this->product( $id, Catalog::product_type( $id ) );
-		if ( $pricing && ! $product instanceof \WC_Product_Variable ) {
+		// A half made one can hold its regular price without the price WooCommerce derives from it (_price).
+		if ( ( $pricing || ! metadata_exists( 'post', $id, '_price' ) ) && ! $product instanceof \WC_Product_Variable ) {
 			wc_apply_sale_state_for_product( $product, $product->is_on_sale( 'edit' ) ? 'start' : 'end' );
 		}
 		if ( $product instanceof \WC_Product_Variable ) {
 			$this->sync_parent( $id );
 		}
-		$store->refresh_product_lookup_table( $id );
+		$this->refresh_lookup( $id );
 		$top = $id;
 		if ( $product instanceof \WC_Product_Variation && $product->get_parent_id( 'edit' ) ) {
 			// WooCommerce derives its product's prices and stock status from the variations.
 			$top = $product->get_parent_id( 'edit' );
 			$this->sync_parent( $top );
-			clean_post_cache( $top );
-			wp_cache_delete( 'lookup_table', 'object_' . $top );
-			$store->refresh_product_lookup_table( $top );
+			$this->refresh_lookup( $top );
 			wc_delete_product_transients( $top );
 		}
 		wc_delete_product_transients( $id );
@@ -1613,9 +1917,10 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 
 	/** Check a variable product's price range and lookup row against its variations.
 	 *
-	 * @param int $id Variable product ID.
+	 * @param int  $id        Variable product ID.
+	 * @param bool $inventory Whether stock and sales in the row must match the product too.
 	 */
-	private function verify_parent( int $id ): bool {
+	private function verify_parent( int $id, bool $inventory ): bool {
 		if ( 'variable' !== Catalog::product_type( $id ) ) {
 			return false;
 		}
@@ -1625,7 +1930,8 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 		$prices  = $parent->get_variation_prices( false );
 		$minimum = (float) ( $prices['price'] ? min( $prices['price'] ) : 0 );
 		$maximum = (float) ( $prices['price'] ? max( $prices['price'] ) : 0 );
-		return null !== $row && $minimum === (float) $row['min_price'] && $maximum === (float) $row['max_price'] && $minimum === (float) $parent->get_price( 'edit' ) && (int) $row['total_sales'] === (int) $parent->get_total_sales( 'edit' ) && (string) $row['stock_status'] === $parent->get_stock_status( 'edit' );
+		return null !== $row && $minimum === (float) $row['min_price'] && $maximum === (float) $row['max_price'] && $minimum === (float) $parent->get_price( 'edit' )
+			&& ( ! $inventory || ( (int) $row['total_sales'] === (int) $parent->get_total_sales( 'edit' ) && (string) $row['stock_status'] === $parent->get_stock_status( 'edit' ) ) );
 	}
 
 	/** Let WooCommerce derive a variable product's prices from its variations, never its stored inventory.
@@ -1806,5 +2112,140 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId
 	private function sale_date( int $id, string $key ): ?int {
 		$value = get_post_meta( $id, $key, true );
 		return '' === $value ? null : (int) $value;
+	}
+
+	/** Products and variations that are there while WooCommerce is off on live. They only read as absent and are left alone.
+	 *
+	 * @param string[] $local_keys Local keys.
+	 * @return list<string>
+	 */
+	public function unregistered( array $local_keys ): array {
+		return Catalog::active() || Catalog::runs() ? array() : \StageBridge\WordPress\UnregisteredTypes::posts( $local_keys, array( 'product', 'product_variation' ) );
+	}
+
+	/** Only a variation is ever removed. */
+	public function keeps_unknown_fields(): bool {
+		return self::VARIATION_TYPE === $this->type;
+	}
+
+	/** Whether Undo brings the variation back out of the trash.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function keeps_row( string $local_key ): bool {
+		return 'trash' === get_post_status( (int) $local_key ) && get_post_type( (int) $local_key ) === $this->post_type;
+	}
+
+	/** The stored fields StageBridge does not know, for the recovery copy of a removal.
+	 *
+	 * @param string $local_key Local key.
+	 * @return list<array{0: string, 1: string|null}>
+	 */
+	public function unknown_fields( string $local_key ): array {
+		return \StageBridge\WordPress\UnknownFields::read( 'post', (int) $local_key, array( '_thumbnail_id' ) );
+	}
+
+	/** WooCommerce fills its own fields of a new variation, and they can't be told from another plugin's: all of them stay.
+	 *
+	 * @param string                                 $local_key Local key.
+	 * @param list<array{0: string, 1: string|null}> $rows      Fields of the copy.
+	 * @param bool                                   $just_made Whether this very request made it.
+	 */
+	public function clear_unknown_fields( string $local_key, array $rows, bool $just_made ): bool {
+		return true;
+	}
+
+	/** Put those the variation does not have back.
+	 *
+	 * @param string                                 $local_key Local key.
+	 * @param list<array{0: string, 1: string|null}> $rows      Fields of the copy.
+	 */
+	public function restore_unknown_fields( string $local_key, array $rows ): void {
+		\StageBridge\WordPress\UnknownFields::write( 'post', (int) $local_key, $rows );
+	}
+
+	/** Stored stock values, in the order preserve() keeps them.
+	 *
+	 * @param int $id Product or variation ID.
+	 * @return array<string, mixed>
+	 */
+	private static function inventory_of( int $id ): array {
+		$values = array();
+		foreach ( self::INVENTORY as $key ) {
+			$values[ $key ] = get_post_meta( $id, $key, true );
+		}
+		return $values;
+	}
+
+	/** Give a variation Undo made again the stock it had when it was removed: nobody can have sold it since.
+	 *
+	 * Only over what making it wrote (none, out of stock). Any other value is a person's or a plugin's and stays. Once
+	 * an attempt may have put the stock back, nothing is written over: a customer can have bought the last one since, or
+	 * a person set it out of stock, which looks like what making it wrote.
+	 *
+	 * @param string               $local_key Local key.
+	 * @param array<string, mixed> $material  Recovery material of the removal.
+	 * @param bool                 $again     Whether an earlier attempt may have stored it.
+	 * @throws \RuntimeException When WooCommerce did not store it.
+	 * @throws \Exception When a plugin stopped it after some of it was stored.
+	 */
+	public function restore_own_state( string $local_key, array $material, bool $again ): ?string {
+		$check = __( 'It is back, but its stock could not be put back. Check its stock.', 'stagebridge' );
+		$kept  = json_decode( (string) ( $material['inventory_before'] ?? '' ), true );
+		if ( ! is_array( $kept ) || count( self::INVENTORY ) !== count( $kept ) || array_filter( $kept, 'is_array' ) || ! in_array( $kept[2], array( 'yes', 'no' ), true ) ) {
+			return $check;
+		}
+		$id   = (int) $local_key;
+		$kept = array_map( 'strval', array_combine( self::INVENTORY, $kept ) );
+		clean_post_cache( $id );
+		$found = array_map( 'strval', self::inventory_of( $id ) );
+		if ( $again && $found !== $kept ) {
+			return $check;
+		}
+		foreach ( $found as $key => $value ) {
+			if ( $value !== $kept[ $key ] && self::NEW_INVENTORY[ $key ] !== $value ) {
+				return __( 'It is back, but its stock was changed while the Undo ran, so it was left as it is. Check its stock.', 'stagebridge' );
+			}
+		}
+		$stored = $found === $kept;
+		$notes  = static function ( $meta, $post, $key ) use ( $id, &$stored ): void {
+			$stored = $stored || ( (int) $post === $id && in_array( $key, self::INVENTORY, true ) );
+		};
+		add_action( 'updated_post_meta', $notes, PHP_INT_MIN, 3 );
+		add_action( 'added_post_meta', $notes, PHP_INT_MIN, 3 );
+		PersonChanges::pause();
+		try {
+			if ( $found !== $kept ) {
+				$product = $this->product( $id, Catalog::product_type( $id ) );
+				$product->set_manage_stock( 'yes' === $kept['_manage_stock'] );
+				$product->set_stock_quantity( $kept['_stock'] );
+				$product->set_backorders( $kept['_backorders'] );
+				$product->set_stock_status( $kept['_stock_status'] );
+				$product->save();
+				clean_post_cache( $id );
+				if ( array_map( 'strval', self::inventory_of( $id ) ) !== $kept ) {
+					throw new \RuntimeException( 'WooCommerce did not store the stock.' );
+				}
+			}
+			// Also after a stopped attempt. repair() keeps the stock status of the product the variation belongs to,
+			// but here it has to follow, as it does when a person saves a variation.
+			$this->repair( $id );
+			$parent = (int) wp_get_post_parent_id( $id );
+			if ( self::VARIATION_TYPE === $this->type && $parent > 0 ) {
+				\WC_Product_Variable::sync( $parent );
+				$this->refresh_lookup( $parent );
+				wc_delete_product_transients( $parent );
+			}
+		} catch ( \Exception $e ) {
+			if ( $stored || $again ) {
+				throw $e;
+			}
+			return null;
+		} finally {
+			PersonChanges::resume();
+			remove_action( 'updated_post_meta', $notes, PHP_INT_MIN );
+			remove_action( 'added_post_meta', $notes, PHP_INT_MIN );
+		}
+		return '';
 	}
 }

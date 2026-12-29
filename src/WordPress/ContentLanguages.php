@@ -49,6 +49,20 @@ interface ContentLanguages {
 	public function read_term( \WP_Term $term, array $pending ): array;
 
 	/**
+	 * The language slug of a term, or null when it has none. Gives no identity to anything.
+	 *
+	 * @param int $id Term ID.
+	 */
+	public function term_language( int $id ): ?string;
+
+	/**
+	 * The language slug of a post, or null when it has none. Gives no identity to anything.
+	 *
+	 * @param int $id Post ID.
+	 */
+	public function post_language( int $id ): ?string;
+
+	/**
 	 * Refuse, before anything is written, a payload whose language this site does not have, or
 	 * whose translation group cannot be written here without changing another post or term.
 	 *

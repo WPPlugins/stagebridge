@@ -32,6 +32,13 @@ final class LeaseManager {
 	private $clock;
 
 	/**
+	 * Owner and expiry of each lease acquired here and not released since, by lease key.
+	 *
+	 * @var array<string, array{owner: string, expires_at: int}>
+	 */
+	private $held = array();
+
+	/**
 	 * Constructor.
 	 *
 	 * @param LeaseStore $store Lease rows.
@@ -64,9 +71,34 @@ final class LeaseManager {
 		$now     = (int) floor( $this->clock->now() );
 		$expires = $now + $ttl;
 
-		return $this->store->insert( $key, $owner, $job_id, $expires )
+		unset( $this->held[ $key ] );
+		$acquired = $this->store->insert( $key, $owner, $job_id, $expires )
 			|| $this->store->extend( $key, $owner, $expires )
 			|| $this->store->take_over_expired( $key, $owner, $job_id, $expires, $now );
+		if ( $acquired ) {
+			$this->held[ $key ] = array(
+				'owner'      => $owner,
+				'expires_at' => $expires,
+			);
+		}
+		return $acquired;
+	}
+
+	/**
+	 * Whether a lease acquired here still runs for at least this many seconds and is still its owner's in the
+	 * database: then nobody else took it since it was acquired. The time is asked first, without a query. The one
+	 * read by key covers another web server, whose clock may already count the lease as run out.
+	 *
+	 * @param string $key     Lease key.
+	 * @param int    $seconds Seconds it must still run.
+	 */
+	public function surely_held( string $key, int $seconds ): bool {
+		$held = $this->held[ $key ] ?? null;
+		if ( null === $held || $held['expires_at'] - $this->clock->now() < $seconds ) {
+			return false;
+		}
+		$holder = $this->store->holder( $key );
+		return null !== $holder && $holder['owner'] === $held['owner'];
 	}
 
 	/**
@@ -87,6 +119,7 @@ final class LeaseManager {
 	 * @param string $owner Owner token.
 	 */
 	public function release( string $key, string $owner ): void {
+		unset( $this->held[ $key ] );
 		$this->store->delete( $key, $owner );
 	}
 

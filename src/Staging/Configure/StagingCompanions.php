@@ -7,6 +7,7 @@
 
 namespace StageBridge\Staging\Configure;
 
+use StageBridge\Database\Answer;
 use StageBridge\Files\Filesystem;
 use StageBridge\Files\UnsafePath;
 use StageBridge\Staging\Database\StagingDb;
@@ -154,6 +155,7 @@ final class StagingCompanions {
 	 * @return bool Whether anything was done.
 	 * @throws UnsafePath When a companion folder on staging, or a file in it, is a symlink.
 	 * @throws StagingFailure When staging's options table is not staging's own or a write fails.
+	 * @throws \StageBridge\Recovery\DatabaseFailure When the database did not answer.
 	 */
 	public function sync( Pair $pair, StagingTarget $target, StagingWriter $writer, Filesystem $fs ): bool {
 		$dir    = $this->live->plugins_dir();
@@ -164,7 +166,7 @@ final class StagingCompanions {
 		if ( array() !== $hosts ) {
 			$wanted[ self::HOSTS ] = $hosts;
 		}
-		$state = get_option( self::OPTION );
+		$state = Answer::option( self::OPTION );
 		$state = is_array( $state ) ? $state : array();
 		$known = isset( $state[ $pair->id ] ) && is_array( $state[ $pair->id ] ) ? $state[ $pair->id ] : array();
 		if ( $known === $wanted ) {

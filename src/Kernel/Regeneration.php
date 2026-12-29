@@ -39,6 +39,12 @@ final class Regeneration {
 	/** Changed items read per page. */
 	public const PAGE = 20;
 
+	/** Most resources one call announces to a destination that takes groups. Not more than one page. */
+	public const GROUP = 20;
+
+	/** Requests that may ask how far a group came before its resources count as failed. */
+	private const SETTLE_TRIES = 3;
+
 	/** Seconds of budget a further post or phase of the finish needs before it starts in the same request. */
 	public const UNIT_SECONDS = 3.0;
 
@@ -137,6 +143,7 @@ final class Regeneration {
 			array(
 				$events['after'] ?? null,
 				$events['attempting'] ?? null,
+				$events['group']['run'] ?? null,
 				$events['done'] ?? null,
 				$job->metrics['regeneration_done'] ?? null,
 				$job->metrics['package_health'] ?? null,
@@ -283,12 +290,14 @@ final class Regeneration {
 			$state['after'] = max( (int) $state['after'], (int) $state['attempting'] );
 			unset( $state['attempting'], $state['attempting_key'] );
 		}
+		if ( $rebuild instanceof Contracts\RebuildsInGroups ) {
+			return self::rebuild_groups( $jobs, $job, $context, $rebuild, $state, $more, $deadline, $done );
+		}
 		while ( true ) {
 			$page = self::changed( $jobs, $job->id, $rebuild->types(), (int) $state['after'] );
 			foreach ( $page as $item ) {
-				$key = $item->result['local_key'] ?? null;
-				$key = is_string( $key ) ? $key : $item->plan_string( 'destination_key' );
-				if ( 'already_restored' === $item->plan_string( 'reason' ) || null === $key || '' === $key ) {
+				$key = self::announced_key( $item );
+				if ( null === $key ) {
 					$state['after'] = $item->id;
 					continue;
 				}
@@ -329,12 +338,179 @@ final class Regeneration {
 				break;
 			}
 		}
+		self::rebuilt( $job, $rebuild, $state );
+		return true;
+	}
+
+	/**
+	 * Fire the save events of a destination that takes several resources with one call.
+	 *
+	 * The group is saved with the job before it is sent, with each resource's
+	 * fingerprint. A request that finds one its predecessor left asks the
+	 * destination how far it came, and goes on after the last resource that
+	 * ended. So only the resource that stopped a request counts as failed, the
+	 * others of its group are neither repeated nor skipped. The first call of a
+	 * job names one resource and tells whether the destination can take more.
+	 *
+	 * @param JobStore                   $jobs     Job store. The job is saved before each group.
+	 * @param Job                        $job      Job.
+	 * @param SyncContext                $context  Sites of the job.
+	 * @param Contracts\RebuildsInGroups $rebuild  Save events of the destination.
+	 * @param array<string, mixed>       $state    Position.
+	 * @param callable|null              $more     Whether to go on, given the resources done in this request.
+	 * @param float|null                 $deadline microtime(true) at which the request's budget ends; null for none.
+	 * @param int                        $done     Resources fired in this request, counted up.
+	 * @return bool Whether every resource is done.
+	 */
+	private static function rebuild_groups( JobStore $jobs, Job $job, SyncContext $context, Contracts\RebuildsInGroups $rebuild, array $state, ?callable $more, ?float $deadline, int &$done ): bool {
+		while ( true ) {
+			$settle = isset( $state['group'] );
+			$page   = self::changed( $jobs, $job->id, $rebuild->types(), (int) $state['after'] );
+			if ( ! $settle ) {
+				$group = array();
+				foreach ( $page as $item ) {
+					$key = self::announced_key( $item );
+					if ( null !== $key ) {
+						$group[ $item->id ] = array(
+							'type' => $item->type,
+							'key'  => $key,
+						);
+					} elseif ( array() === $group ) {
+						$state['after'] = $item->id;
+					}
+					if ( count( $group ) >= ( empty( $state['groups'] ) ? 1 : self::GROUP ) ) {
+						break;
+					}
+				}
+				if ( array() === $group ) {
+					if ( count( $page ) < self::PAGE ) {
+						break;
+					}
+					continue;
+				}
+				if ( $done > 0 && ( ( null !== $more && ! $more( $done ) ) || ! self::time_left( $deadline ) ) ) {
+					$job->metrics['rebuild_on_save'] = $state;
+					return false;
+				}
+				foreach ( $group as $id => $sent ) {
+					$adapter                = $context->destination()->adapters()->get( $sent['type'] );
+					$group[ $id ]['before'] = null === $adapter ? null : $adapter->fingerprint( $sent['key'] );
+				}
+				$state['group'] = array(
+					'run'   => Uuid::v4(),
+					'at'    => time(),
+					'items' => $group,
+				);
+
+				$job->metrics['rebuild_on_save'] = $state;
+				self::mark( $jobs, $job );
+			}
+
+			$run  = (string) ( $state['group']['run'] ?? '' );
+			$sent = (array) ( $state['group']['items'] ?? array() );
+			$keys = array_map( 'strval', array_column( $sent, 'key' ) );
+			try {
+				$answer = $settle ? $rebuild->settle_group( $run, $keys ) : $rebuild->rebuild_group( $run, $keys, $deadline );
+			} catch ( RebuildUnavailable $e ) {
+				unset( $state['group'] );
+				$state['done']                   = true;
+				$state['unavailable']            = true;
+				$job->metrics['rebuild_on_save'] = $state;
+				self::warn( $job, $rebuild->unavailable_note() );
+				return true;
+			} catch ( RebuildUnanswered $e ) {
+				$tries = (int) ( $state['group']['tries'] ?? 0 ) + 1;
+				if ( $tries < self::SETTLE_TRIES ) {
+					$state['group']['tries']         = $tries;
+					$job->metrics['rebuild_on_save'] = $state;
+					return false;
+				}
+				// Nobody can say what became of the group: no resource is called rebuilt, and none is announced twice.
+				$answer = array(
+					'ended'  => count( $keys ),
+					'failed' => array_fill_keys( $keys, $e->getMessage() ),
+					'groups' => ! empty( $state['groups'] ),
+				);
+			}
+
+			if ( $answer['ended'] < 1 && time() - (int) ( $state['group']['at'] ?? 0 ) < Contracts\RebuildsInGroups::KEPT ) {
+				// The request that saved the group stopped before the destination began: send it as a new one.
+				unset( $state['group'] );
+				self::group_over( $jobs, $job, $rebuild, $state, $run );
+				continue;
+			}
+			if ( $answer['ended'] < 1 ) {
+				// So late the record may be gone though the group ran.
+				$answer['ended']  = count( $keys );
+				$answer['failed'] = array_fill_keys( $keys, 'The record of the save events is gone.' );
+			}
+
+			$labels = array();
+			foreach ( $page as $item ) {
+				$labels[ $item->id ] = $item->plan_string( 'label' );
+			}
+			foreach ( array_slice( $sent, 0, max( 1, $answer['ended'] ), true ) as $id => $one ) {
+				$key            = (string) $one['key'];
+				$state['after'] = (int) $id;
+				++$state['posts'];
+				++$done;
+				if ( isset( $answer['failed'][ $key ] ) ) {
+					self::failed( $job, $state, $key, $answer['failed'][ $key ] );
+				}
+				$adapter = $context->destination()->adapters()->get( (string) $one['type'] );
+				if ( null !== $adapter && null !== $one['before'] && $adapter->fingerprint( $key ) !== $one['before'] ) {
+					self::warn( $job, $rebuild->drift_note( $labels[ $id ] ?? $key ) );
+				}
+			}
+			unset( $state['group'] );
+			if ( ! $settle ) {
+				$state['groups'] = $answer['groups'];
+			}
+			self::group_over( $jobs, $job, $rebuild, $state, $run );
+		}
+		self::rebuilt( $job, $rebuild, $state );
+		return true;
+	}
+
+	/**
+	 * Save the job past a group, and only then let the destination forget the group.
+	 *
+	 * @param JobStore                   $jobs    Job store.
+	 * @param Job                        $job     Job.
+	 * @param Contracts\RebuildsInGroups $rebuild Save events of the destination.
+	 * @param array<string, mixed>       $state   Position after the group.
+	 * @param string                     $run     ID of the group.
+	 */
+	private static function group_over( JobStore $jobs, Job $job, Contracts\RebuildsInGroups $rebuild, array $state, string $run ): void {
+		$job->metrics['rebuild_on_save'] = $state;
+		self::mark( $jobs, $job );
+		$rebuild->forget_group( $run );
+	}
+
+	/**
+	 * Local key of a changed item whose save events run, null for one that fires nothing.
+	 *
+	 * @param \StageBridge\Kernel\Jobs\JobItem $item Item.
+	 */
+	private static function announced_key( Jobs\JobItem $item ): ?string {
+		$key = $item->result['local_key'] ?? null;
+		$key = is_string( $key ) ? $key : $item->plan_string( 'destination_key' );
+		return 'already_restored' === $item->plan_string( 'reason' ) || '' === $key ? null : $key;
+	}
+
+	/**
+	 * Note that the save events of every resource ran.
+	 *
+	 * @param Job                      $job     Job.
+	 * @param Contracts\RebuildsOnSave $rebuild Save events of the destination.
+	 * @param array<string, mixed>     $state   Position.
+	 */
+	private static function rebuilt( Job $job, Contracts\RebuildsOnSave $rebuild, array $state ): void {
 		$state['done']                   = true;
 		$job->metrics['rebuild_on_save'] = $state;
 		if ( $state['failed'] > 0 ) {
 			self::warn( $job, $rebuild->note( (int) $state['failed'] ) );
 		}
-		return true;
 	}
 
 	/**
@@ -385,6 +561,8 @@ final class Regeneration {
 		if ( ChecksPackageHealth::STATE_OK === $result['state'] ) {
 			return true;
 		}
+		$job->metrics['package_health']['reason'] = $result['reason'];
+
 		$job->metrics['undo_prominent'] = true;
 		if ( ChecksPackageHealth::STATE_ERROR === $result['state'] ) {
 			/* translators: 1: plugin or theme name, 2: what is wrong. */

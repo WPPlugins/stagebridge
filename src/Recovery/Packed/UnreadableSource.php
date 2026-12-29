@@ -1,5 +1,5 @@
 <?php
-/** A file or folder of the site that stops a full backup, named for the person.
+/** A file or folder of the site that stops a full backup or a restore, named for the person.
  *
  * @package StageBridge
  */
@@ -20,17 +20,7 @@ final class UnreadableSource extends \RuntimeException implements UserFacingFail
 	 */
 	public static function unreadable( string $path, ?\Throwable $cause = null ): self {
 		/* translators: %s: path of a file or folder. */
-		return new self( sprintf( function_exists( '__' ) ? __( 'The full backup could not be made, because StageBridge cannot read %s. Check its rights on the server, then try again.', 'stagebridge' ) : 'The full backup could not be made, because StageBridge cannot read %s. Check its rights on the server, then try again.', self::shown( $path ) ), 0, $cause );
-	}
-
-	/**
-	 * A file or folder whose name cannot be saved.
-	 *
-	 * @param string $path Portable path.
-	 */
-	public static function name( string $path ): self {
-		/* translators: %s: path of a file or folder. */
-		return new self( sprintf( function_exists( '__' ) ? __( 'The full backup could not be made, because the name of %s holds characters that are not valid UTF-8. Rename it, then try again.', 'stagebridge' ) : 'The full backup could not be made, because the name of %s holds characters that are not valid UTF-8. Rename it, then try again.', self::shown( $path ) ) );
+		return new self( sprintf( function_exists( '__' ) ? __( 'The server does not let StageBridge read %s, so this stopped. Ask your host to correct its permissions, then try again.', 'stagebridge' ) : 'The server does not let StageBridge read %s, so this stopped. Ask your host to correct its permissions, then try again.', self::shown( $path ) ), 0, $cause );
 	}
 
 	/**
@@ -39,6 +29,6 @@ final class UnreadableSource extends \RuntimeException implements UserFacingFail
 	 * @param string $path Portable path.
 	 */
 	private static function shown( string $path ): string {
-		return 1 === preg_match( '//u', $path ) ? (string) preg_replace( '/[[:cntrl:]]/u', '?', $path ) : (string) preg_replace( '/[^\x20-\x7e]/', '?', $path );
+		return (string) preg_replace( '/\p{C}/u', '?', \StageBridge\Files\PortableName::shown( $path ) );
 	}
 }

@@ -207,11 +207,13 @@ final class BackgroundRequest {
 	 * pull. Read from the address, so it is true from the first line of the request until its last, whoever is
 	 * signed in while it runs and whatever a plugin does in reaction. The rest_route parameter counts only on the
 	 * REST entry itself (the site's root or its index.php), and a path counts only when it starts with the site's
-	 * REST prefix, so a crafted address on another script is still a person's request.
+	 * REST prefix, names no other route in a parameter and has no dots that lead elsewhere, so a crafted address on
+	 * another script or route is still a person's request.
 	 */
 	public static function own_rest_request(): bool {
-		$uri  = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only tells requests apart, compared with a fixed path.
-		$path = (string) wp_parse_url( $uri, PHP_URL_PATH );
+		$uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only tells requests apart, compared with a fixed path.
+		// Two slashes at the start would read as the name of another site, and hide the script the server runs.
+		$path = (string) wp_parse_url( (string) preg_replace( '#^/{2,}#', '/', $uri ), PHP_URL_PATH );
 		$home = untrailingslashit( (string) wp_parse_url( home_url(), PHP_URL_PATH ) );
 		// An empty home path (a site at the domain root) matches every path. PHP 7.4 warns on an empty needle.
 		if ( '' !== $home && 0 !== strpos( $path, $home ) ) {
@@ -219,10 +221,28 @@ final class BackgroundRequest {
 		}
 		$path = substr( $path, strlen( $home ) );
 		if ( '' === $path || '/' === $path || '/index.php' === $path ) {
-			$route = isset( $_GET['rest_route'] ) && is_string( $_GET['rest_route'] ) ? wp_unslash( $_GET['rest_route'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only tells requests apart, compared with a fixed prefix.
-			return 0 === strpos( ltrim( $route, '/' ), 'stagebridge/' );
+			return self::is_own_route( $_GET['rest_route'] ?? '' ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended,WordPress.Security.ValidatedSanitizedInput -- Only tells requests apart, compared with a fixed prefix.
+		}
+		// phpcs:disable WordPress.Security.NonceVerification,WordPress.Security.ValidatedSanitizedInput -- Only tells requests apart, compared with a fixed prefix.
+		if ( ( isset( $_GET['rest_route'] ) && ! self::is_own_route( $_GET['rest_route'] ) ) || ( isset( $_POST['rest_route'] ) && ! self::is_own_route( $_POST['rest_route'] ) ) ) {
+			// WordPress runs the route named here, not the one in the path.
+			return false;
+		}
+		// phpcs:enable WordPress.Security.NonceVerification,WordPress.Security.ValidatedSanitizedInput
+		if ( 1 === preg_match( '#(?:^|[/\\\\])\.\.?(?:[/\\\\]|$)#', rawurldecode( $path ) ) ) {
+			// The server resolves the dots and may run another script than the path begins with.
+			return false;
 		}
 		return 1 === preg_match( '#^(/index\.php)?/' . preg_quote( rest_get_url_prefix(), '#' ) . '/stagebridge/#', $path );
+	}
+
+	/**
+	 * Whether a rest_route parameter names one of StageBridge's own routes.
+	 *
+	 * @param mixed $route Parameter as sent.
+	 */
+	private static function is_own_route( $route ): bool {
+		return is_string( $route ) && 0 === strpos( ltrim( wp_unslash( $route ), '/' ), 'stagebridge/' );
 	}
 
 	/**

@@ -64,6 +64,20 @@ final class CheckpointReader {
 	private $storages = array();
 
 	/**
+	 * Live's storage at its present path, for this request.
+	 *
+	 * @var ProtectedStorage|null
+	 */
+	private $live = null;
+
+	/**
+	 * Whether that storage is another site's, null before it was asked.
+	 *
+	 * @var bool|null
+	 */
+	private $live_foreign = null;
+
+	/**
 	 * Pack rows per row ID, for this request.
 	 *
 	 * @var array<int, array<string, mixed>>
@@ -198,6 +212,37 @@ final class CheckpointReader {
 	}
 
 	/**
+	 * Storage to read an owner's copies from. For live it may have had another path when they were made:
+	 * the site moved, and the size, framing and checksums of each pack still prove the file. A staging
+	 * site must be the very one: after a copy of live, its record can name the staging site of another
+	 * live site. Writing and deleting always go through storage().
+	 *
+	 * @param CheckpointOwner $owner Owner.
+	 * @throws \RuntimeException When the destination is unreachable or is a different site, or the folder is another site's.
+	 */
+	private function kept_in( CheckpointOwner $owner ): ProtectedStorage {
+		if ( 'live' !== $owner->destination['role'] ) {
+			return $this->storage( $owner );
+		}
+		if ( null === $this->live ) {
+			try {
+				$this->live = ( $this->resolve )( $owner->destination );
+			} catch ( \InvalidArgumentException $e ) {
+				throw new \RuntimeException( 'The destination of this checkpoint is not registered.' );
+			}
+			$this->live_foreign = null;
+		}
+		if ( ! hash_equals( $owner->site(), hash( 'sha256', $this->live->base() ) ) ) {
+			// A copy of a site brings the rows of the first one along. In a folder that is another site's it finds nothing of its own under them.
+			$this->live_foreign = $this->live_foreign ?? \StageBridge\Storage\StorageOwner::of_another( $this->live->base(), \StageBridge\Staging\LiveEnvironment::for_current_site() );
+			if ( $this->live_foreign ) {
+				throw new \RuntimeException( 'The copies were kept in another folder, and the folder used now belongs to another site.' );
+			}
+		}
+		return $this->live;
+	}
+
+	/**
 	 * Descriptor of an owner's pack row.
 	 *
 	 * @param CheckpointOwner $owner   Owner.
@@ -231,7 +276,7 @@ final class CheckpointReader {
 			}
 			$uuid = (string) $pack['uuid'];
 			if ( ! array_key_exists( $uuid, $this->stats ) ) {
-				$this->stats[ $uuid ] = ( new PackIO( $this->storage( $owner ) ) )->size( $pack, true );
+				$this->stats[ $uuid ] = ( new PackIO( $this->kept_in( $owner ) ) )->size( $pack, true );
 			}
 			return $this->stats[ $uuid ] === $pack['size'];
 		} catch ( \RuntimeException $e ) {
@@ -248,7 +293,7 @@ final class CheckpointReader {
 	 */
 	public function bytes( CheckpointOwner $owner, array $entry, ?array $active ): string {
 		list( $pack, $sealed ) = $this->locate( $owner, $entry, $active );
-		$io                    = new PackIO( $this->storage( $owner ) );
+		$io                    = new PackIO( $this->kept_in( $owner ) );
 		$out                   = '';
 		if ( $sealed ) {
 			$state = array();
@@ -288,7 +333,7 @@ final class CheckpointReader {
 	public function range( CheckpointOwner $owner, array $entry, int $offset, int $length, ?array $active ): string {
 		Format::check( $offset >= 0 && $length >= 0 && Format::add( $offset, $length ) <= (int) $entry['length'] );
 		list( $pack, $sealed ) = $this->locate( $owner, $entry, $active );
-		$io                    = new PackIO( $this->storage( $owner ) );
+		$io                    = new PackIO( $this->kept_in( $owner ) );
 		$out                   = '';
 		$at                    = Format::add( (int) $entry['offset'], $offset );
 		for ( $done = 0; $done < $length; $done += $take ) {
@@ -319,7 +364,7 @@ final class CheckpointReader {
 			$pack = $active;
 			$end  = (int) $active['end'];
 		}
-		$io     = new PackIO( $this->storage( $owner ) );
+		$io     = new PackIO( $this->kept_in( $owner ) );
 		$header = Format::parse_entry( $io->read( $pack, $sealed, (int) $entry['offset'] - 128, 128 ), (int) $entry['offset'] - 128, $end, 2 );
 		foreach ( array( 'kind', 'id', 'offset', 'length', 'sha256' ) as $field ) {
 			Format::check( $header[ $field ] === $entry[ $field ] );
@@ -335,7 +380,7 @@ final class CheckpointReader {
 	 */
 	private function reader( CheckpointOwner $owner ): PackReader {
 		if ( ! isset( $this->readers[ $owner->uuid ] ) ) {
-			$this->readers[ $owner->uuid ] = new PackReader( new PackIO( $this->storage( $owner ) ), 2, $owner->site(), $owner->uuid );
+			$this->readers[ $owner->uuid ] = new PackReader( new PackIO( $this->kept_in( $owner ) ), 2, $owner->site(), $owner->uuid );
 		}
 		return $this->readers[ $owner->uuid ];
 	}

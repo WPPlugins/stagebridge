@@ -9,6 +9,7 @@ namespace StageBridge\WordPress;
 
 use StageBridge\Database\Answered;
 use StageBridge\Kernel\Contracts\IdentityMap;
+use StageBridge\Kernel\RemovedInJob;
 use StageBridge\Kernel\Uuid;
 
 defined( 'ABSPATH' ) || exit;
@@ -60,6 +61,20 @@ final class References {
 	 * @var list<callable(\WP_Post): ?string>
 	 */
 	private $claims = array();
+
+	/**
+	 * Terms other adapters answer for in menu links, by resource type.
+	 *
+	 * @var array<string, callable(int, string): ?\WP_Term>
+	 */
+	private $linked_terms = array();
+
+	/**
+	 * Resource types the pair recorded when staging was made (record_types()).
+	 *
+	 * @var list<string>
+	 */
+	private $recorded = array();
 
 	/** Discovery must not create identity rows.
 	 *
@@ -145,6 +160,82 @@ final class References {
 	 */
 	public function claim( callable $claim ): void {
 		$this->claims[] = $claim;
+	}
+
+	/**
+	 * Say which resource types the pair matched when staging was made. Terms of another type have no common identity, so
+	 * a link to one would read differently on both sites: claim_linked_terms() holds for these types only.
+	 *
+	 * @param string[] $types Resource types.
+	 */
+	public function record_types( array $types ): void {
+		$this->recorded = array_values( array_map( 'strval', $types ) );
+	}
+
+	/**
+	 * Let another adapter answer for terms only menu links name, such as the values of a product attribute. Every
+	 * other place that names a term (posts, blocks, settings) goes on as before.
+	 *
+	 * @param callable(int, string): ?\WP_Term $read Term by ID when it is one of the adapter's and of this taxonomy.
+	 * @param string                           $type Resource type of the terms.
+	 */
+	public function claim_linked_terms( callable $read, string $type ): void {
+		$this->linked_terms[ $type ] = $read;
+	}
+
+	/**
+	 * A term a menu link names that another adapter answers for, null when none does.
+	 *
+	 * @param int    $id       Term ID.
+	 * @param string $taxonomy Taxonomy the link names.
+	 */
+	public function linked_term( int $id, string $taxonomy ): ?\WP_Term {
+		$found = $this->claimed_term( $id, $taxonomy );
+		return null === $found ? null : $found[1];
+	}
+
+	/**
+	 * UUID of a term a menu link names.
+	 *
+	 * @param int    $id       Term ID.
+	 * @param string $taxonomy Taxonomy the link names.
+	 */
+	public function linked_term_uuid( int $id, string $taxonomy ): ?string {
+		$found = $this->claimed_term( $id, $taxonomy );
+		return null === $found ? $this->term_uuid( $id ) : $this->uuid( $found[0], (string) $id );
+	}
+
+	/**
+	 * Local ID of a term a menu link names, or null when it is not here in that taxonomy: WordPress opens a link only
+	 * when both fit, and an attribute can have another address name on each site.
+	 *
+	 * @param string $uuid     Resource UUID.
+	 * @param string $taxonomy Taxonomy the link names.
+	 */
+	public function local_linked_term( string $uuid, string $taxonomy ): ?int {
+		$key   = array() !== $this->recorded && Uuid::is_valid( $uuid ) ? $this->identities->local_key_for( $uuid ) : null;
+		$found = null === $key ? null : $this->claimed_term( (int) $key, $taxonomy );
+		if ( null !== $found && $this->identities->uuid_for( $found[0], (string) $key ) === $uuid ) {
+			return (int) $key;
+		}
+		return $this->local_term( $uuid );
+	}
+
+	/**
+	 * A term an adapter claimed for menu links, with its resource type.
+	 *
+	 * @param int    $id       Term ID.
+	 * @param string $taxonomy Taxonomy.
+	 * @return array{0: string, 1: \WP_Term}|null
+	 */
+	private function claimed_term( int $id, string $taxonomy ): ?array {
+		foreach ( $id > 0 ? $this->linked_terms : array() as $type => $read ) {
+			$term = in_array( $type, $this->recorded, true ) ? $read( $id, $taxonomy ) : null;
+			if ( null !== $term ) {
+				return array( $type, $term );
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -253,12 +344,37 @@ final class References {
 	 * @param bool $create Assign missing identities outside discovery.
 	 */
 	public function post_uuid( int $id, bool $create = true ): ?string {
-		$post = $id > 0 ? get_post( $id ) : null;
+		$post = $id > 0 ? Answered::by(
+			static function () use ( $id ) {
+				return get_post( $id );
+			}
+		) : null;
 		if ( ! $post instanceof \WP_Post ) {
 			return null;
 		}
 		$type = $this->post_resource_type( $post );
-		return null === $type ? null : $this->uuid( $type, (string) $post->ID, $create );
+		return null === $type ? $this->removed_in_job( $post ) : $this->uuid( $type, (string) $post->ID, $create );
+	}
+
+	/**
+	 * UUID of a post in the trash that the job now removing others from this site put there (RemovedInJob), else null.
+	 *
+	 * @param \WP_Post $post Post no adapter manages in its current state.
+	 */
+	private function removed_in_job( \WP_Post $post ): ?string {
+		if ( 'trash' !== $post->post_status || ! RemovedInJob::runs_on( $this->identities ) ) {
+			return null;
+		}
+		// In the trash nothing says any more which adapter managed it, such as the one of Elementor's templates.
+		$key   = (string) $post->ID;
+		$uuids = \StageBridge\Kernel\IdSpaces::sibling_uuids( $this->identities, self::TYPE_POST, $key );
+		$own   = $this->identities->uuid_for( self::TYPE_POST, $key );
+		foreach ( null === $own ? $uuids : array_merge( array( $own ), $uuids ) as $uuid ) {
+			if ( RemovedInJob::holds( $uuid, $key ) ) {
+				return $uuid;
+			}
+		}
+		return null;
 	}
 
 	/**
@@ -268,7 +384,11 @@ final class References {
 	 * @param bool $create Assign missing identities outside discovery.
 	 */
 	public function term_uuid( int $id, bool $create = true ): ?string {
-		$term = $id > 0 ? get_term( $id ) : null;
+		$term = $id > 0 ? Answered::by(
+			static function () use ( $id ) {
+				return get_term( $id );
+			}
+		) : null;
 		if ( ! $term instanceof \WP_Term ) {
 			return null;
 		}
@@ -277,39 +397,77 @@ final class References {
 	}
 
 	/**
-	 * Local ID of a managed post, attachment or menu item, or null when it is not here.
+	 * Local ID of a managed post, attachment or menu item, or null when it is not here. "Not here" is never taken from
+	 * a cache alone: a page written with no parent because an older row says its parent is in the trash stays without
+	 * one, as nothing brings the parent again.
 	 *
 	 * @param string $uuid Resource UUID.
 	 */
 	public function local_post( string $uuid ): ?int {
-		$key  = Uuid::is_valid( $uuid ) ? $this->identities->local_key_for( $uuid ) : null;
-		$post = null === $key ? null : Answered::by(
-			static function () use ( $key ) {
-				return get_post( (int) $key );
-			}
-		);
-		if ( ! $post instanceof \WP_Post || null === $this->post_resource_type( $post ) || $this->identities->uuid_for( (string) $this->post_resource_type( $post ), (string) $post->ID ) !== $uuid ) {
+		$key = Uuid::is_valid( $uuid ) ? $this->identities->local_key_for( $uuid ) : null;
+		if ( null === $key ) {
 			return null;
 		}
-		return (int) $post->ID;
+		if ( ! $this->is_post( $uuid, (int) $key ) ) {
+			wp_cache_delete( (string) (int) $key, 'posts' );
+			if ( ! $this->is_post( $uuid, (int) $key ) ) {
+				return null;
+			}
+		}
+		return (int) $key;
 	}
 
 	/**
-	 * Local ID of a managed term or menu, or null when it is not here.
+	 * Whether a post is here and has this UUID, as WordPress remembers it.
+	 *
+	 * @param string $uuid Resource UUID.
+	 * @param int    $id   Post ID.
+	 * @phpstan-impure
+	 */
+	private function is_post( string $uuid, int $id ): bool {
+		$post = Answered::by(
+			static function () use ( $id ) {
+				return get_post( $id );
+			}
+		);
+		$type = $post instanceof \WP_Post ? $this->post_resource_type( $post ) : null;
+		return null !== $type && $this->identities->uuid_for( $type, (string) $post->ID ) === $uuid;
+	}
+
+	/**
+	 * Local ID of a managed term or menu, or null when it is not here. Asked again as for a post (local_post()).
 	 *
 	 * @param string $uuid Resource UUID.
 	 */
 	public function local_term( string $uuid ): ?int {
-		$key  = Uuid::is_valid( $uuid ) ? $this->identities->local_key_for( $uuid ) : null;
-		$term = null === $key ? null : Answered::by(
-			static function () use ( $key ) {
-				return get_term( (int) $key );
-			}
-		);
-		if ( ! $term instanceof \WP_Term || null === $this->term_resource_type( $term ) || $this->identities->uuid_for( (string) $this->term_resource_type( $term ), (string) $term->term_id ) !== $uuid ) {
+		$key = Uuid::is_valid( $uuid ) ? $this->identities->local_key_for( $uuid ) : null;
+		if ( null === $key ) {
 			return null;
 		}
-		return (int) $term->term_id;
+		if ( ! $this->is_term( $uuid, (int) $key ) ) {
+			wp_cache_delete( (string) (int) $key, 'terms' );
+			if ( ! $this->is_term( $uuid, (int) $key ) ) {
+				return null;
+			}
+		}
+		return (int) $key;
+	}
+
+	/**
+	 * Whether a term is here and has this UUID, as WordPress remembers it.
+	 *
+	 * @param string $uuid Resource UUID.
+	 * @param int    $id   Term ID.
+	 * @phpstan-impure
+	 */
+	private function is_term( string $uuid, int $id ): bool {
+		$term = Answered::by(
+			static function () use ( $id ) {
+				return get_term( $id );
+			}
+		);
+		$type = $term instanceof \WP_Term ? $this->term_resource_type( $term ) : null;
+		return null !== $type && $this->identities->uuid_for( $type, (string) $term->term_id ) === $uuid;
 	}
 
 	/** A known local relationship target was deleted or trashed.
@@ -435,9 +593,8 @@ final class References {
 			$this->identities->unmap( $existing );
 		}
 		// Other types that own rows of the same table (a post, an attachment, a menu item, a template, a product; a term, a menu) can hold a stale row too.
-		foreach ( \StageBridge\Kernel\IdSpaces::siblings( $type ) as $sibling ) {
-			$under = $this->identities->uuid_for( $sibling, $local_key );
-			if ( null !== $under && $under !== $uuid ) {
+		foreach ( \StageBridge\Kernel\IdSpaces::sibling_uuids( $this->identities, $type, $local_key ) as $under ) {
+			if ( $under !== $uuid ) {
 				$this->identities->unmap( $under );
 			}
 		}

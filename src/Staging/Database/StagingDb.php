@@ -49,10 +49,80 @@ final class StagingDb extends \wpdb {
 	private $request_owned = false;
 
 	/**
+	 * Told of every statement before it goes out, null when nobody listens.
+	 *
+	 * @var (callable(string): void)|null
+	 */
+	private $listener = null;
+
+	/**
+	 * Tell somebody of every statement before it goes out (CacheNotes), or nobody any more.
+	 *
+	 * @param (callable(string): void)|null $listener Listener. What it asks this connection itself is not told.
+	 */
+	public function listen( ?callable $listener ): void {
+		$this->listener = $listener;
+	}
+
+	/**
+	 * Whether this stands for a database nobody asks anything (closed_to()).
+	 *
+	 * @var bool
+	 */
+	private $closed = false;
+
+	/**
+	 * A database nobody asks anything: it never connects, and a statement is a fault in the code, never "no rows".
+	 *
+	 * @param string $prefix Table prefix of the site.
+	 */
+	public static function closed_to( string $prefix ): self {
+		$db = new self( '', '', '', '' );
+		$db->use_live_charset();
+		$db->set_prefix( $prefix );
+		$db->closed = true;
+		return $db;
+	}
+
+	/**
+	 * Run a statement.
+	 *
+	 * @param string $query Statement.
+	 * @return int|bool
+	 * @throws \LogicException When this database is closed.
+	 */
+	public function query( $query ) {
+		if ( $this->closed ) {
+			throw new \LogicException( 'An undo on live asks the staging database nothing.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+		}
+		$listener = $this->listener;
+		if ( null !== $listener ) {
+			$this->listener = null;
+			try {
+				$listener( (string) $query );
+			} finally {
+				$this->listener = $listener;
+			}
+		}
+		return parent::query( $query );
+	}
+
+	/**
 	 * Keep shared connections open until the request ends.
 	 */
 	public function retain_for_request(): void {
 		$this->request_owned = true;
+	}
+
+	/**
+	 * Close this connection now, also when the request pool kept it. Only for the one that opened it and knows
+	 * nobody else holds it (StagingTarget::release()).
+	 *
+	 * @return bool Whether the connection was closed.
+	 */
+	public function release(): bool {
+		$this->request_owned = false;
+		return $this->close();
 	}
 
 	/**

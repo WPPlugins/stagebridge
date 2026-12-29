@@ -35,6 +35,16 @@ final class Unresolved {
 	}
 
 	/**
+	 * Keep text beside the UUIDs, which export() needs to read the resource as the payload.
+	 *
+	 * @param string   $field Field, no payload field of its own.
+	 * @param string[] $lines Text.
+	 */
+	public function hold( string $field, array $lines ): void {
+		$this->refs[ $field ] = array_values( $lines );
+	}
+
+	/**
 	 * Everything recorded, sorted by field.
 	 *
 	 * @return array<string, list<string>>

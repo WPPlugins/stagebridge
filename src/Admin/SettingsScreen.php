@@ -184,8 +184,12 @@ final class SettingsScreen {
 			$this->reconnect( $pair, null !== $problem );
 			if ( $this->staging->removal_blocks( $pair->id ) ) {
 				echo '<p>' . esc_html__( 'Removal is unfinished. Retry removing staging before starting another check.', 'stagebridge' ) . '</p>';
+				$forget = Admin::delete_files_button( $this->staging, $this->staging->stopped_removal( $pair->id ), $name );
+				if ( '' !== $forget ) {
+					echo wp_kses( '<div class="sb-row"><div class="sb-row-text">' . esc_html__( 'The staging database cannot be reached', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'When it is gone for good, StageBridge can still delete the files of this staging site. It then no longer appears in StageBridge.', 'stagebridge' ) . '</p></div>' . $forget . '</div>', Markup::allowed() );
+				}
 			}
-			echo '<div class="sb-row"><div class="sb-row-text">' . esc_html__( 'Remove staging', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'Deletes the staging copy. Your live site is not touched.', 'stagebridge' ) . '</p></div>';
+			echo '<div class="sb-row"><div class="sb-row-text">' . esc_html__( 'Remove staging', 'stagebridge' ) . '<p class="sb-muted sb-small">' . esc_html__( 'Deletes the staging copy. Its pulls and pushes can then no longer be undone. Your live site is not touched.', 'stagebridge' ) . '</p></div>';
 			$unpulled = null === $problem ? $this->unpulled( $pair ) : null;
 			echo wp_kses( '<button type="button" class="sb-btn sb-btn-danger-quiet" data-stagebridge-remove="' . esc_attr( (string) $pair->id ) . '" data-name="' . esc_attr( $name ) . '"' . ( null === $unpulled ? '' : ' data-unpulled="' . esc_attr( (string) $unpulled ) . '"' ) . '>' . esc_html__( 'Remove', 'stagebridge' ) . Admin::context( $name ) . '</button></div>', Markup::allowed() );
 		}
@@ -271,8 +275,13 @@ final class SettingsScreen {
 				if ( null === $signal || (int) $signal !== $this->deployments->staging_changed( $pair->id ) ) {
 					return null;
 				}
+				// The number the review stored when it was last built, unless a choice moved it since.
+				$stored = $this->deployments->stored_change_count( $job );
+				if ( null !== $stored ) {
+					return $stored;
+				}
 				// Only the number is shown: no further row is named, so no site is read for a name.
-				return HomeScreen::change_count( $this->deployments->review( $job->id, null, 0.0 ) );
+				return HomeScreen::change_count( $this->deployments->review( $job->id, null, 0.0, false ) );
 			} catch ( \Exception $e ) {
 				return null;
 			}
@@ -375,7 +384,7 @@ final class SettingsScreen {
 		$settings = RecoverySettings::load()->to_array();
 		$fields   = array(
 			'checkpoint_days'    => array( __( 'Keep undo for (days)', 'stagebridge' ), 1, 365, __( 'How long each pull and push can be undone.', 'stagebridge' ) ),
-			'restore_points'     => array( __( 'Full backups to keep', 'stagebridge' ), 1, 50, __( 'The oldest is removed when a new one is complete.', 'stagebridge' ) ),
+			'restore_points'     => array( __( 'Full backups to keep', 'stagebridge' ), 1, 50, __( 'The oldest is removed when a new one is complete. The newest backup of each part of the site always stays, unless it gets too old.', 'stagebridge' ) ),
 			'restore_point_days' => array( __( 'Remove full backups older than (days)', 'stagebridge' ), 0, 3650, __( '0 keeps them regardless of age.', 'stagebridge' ) ),
 			'quota_mb'           => array( __( 'Storage limit (MB)', 'stagebridge' ), 0, 1048576, __( '0 for no limit. The limit counts the real space used by all backups together. Data shared between backups is counted once. A backup or pull that would go over it stops before changing anything. No backups are removed to make room.', 'stagebridge' ) ),
 		);

@@ -13,9 +13,11 @@ use StageBridge\Kernel\Contracts\BaselineStore;
 use StageBridge\Kernel\Contracts\ChecksRowIds;
 use StageBridge\Kernel\Contracts\Clock;
 use StageBridge\Kernel\Contracts\CommitsBaselines;
+use StageBridge\Kernel\Contracts\CountsRefused;
 use StageBridge\Kernel\Contracts\IdentityMap;
 use StageBridge\Kernel\Contracts\MapsIdentitiesInBulk;
 use StageBridge\Kernel\Contracts\PrimesIdentities;
+use StageBridge\Kernel\Contracts\ReadsSiblingIdentities;
 use StageBridge\Kernel\IdSpaces;
 use StageBridge\Kernel\Resources\BaselineEntry;
 use StageBridge\Kernel\Uuid;
@@ -29,7 +31,7 @@ defined( 'ABSPATH' ) || exit;
  * site that coordinates a pair also keeps the baseline in the same rows.
  * A row with a UUID and local key but no baseline fingerprint is identity only.
  */
-final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIdentitiesInBulk, BaselineStore, CommitsBaselines, \StageBridge\Kernel\Contracts\PagesBaseline, \StageBridge\Kernel\Contracts\ReadsAhead, ChecksRowIds {
+final class WpdbResourceTable implements IdentityMap, PrimesIdentities, ReadsSiblingIdentities, MapsIdentitiesInBulk, BaselineStore, CommitsBaselines, \StageBridge\Kernel\Contracts\PagesBaseline, \StageBridge\Kernel\Contracts\ReadsAhead, ChecksRowIds, CountsRefused {
 
 	/**
 	 * Name of the resources table without the site prefix.
@@ -177,7 +179,8 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 	/** Prime a bounded page of identities without creating any rows.
 	 *
 	 * Only found identities are cached for the request; misses are returned to
-	 * the caller, because another request may map them at any time.
+	 * the caller, because another request may map them at any time. Keys found
+	 * earlier in the request are answered from that cache, as uuid_for() does.
 	 *
 	 * @param array<string,list<string>> $keys Keys grouped by resource type.
 	 * @return array<string,string|null> Page results by "type:key", misses included.
@@ -191,20 +194,50 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 			if ( ! $locals ) {
 				continue;
 			}
+			$unread = array();
 			foreach ( $locals as $key ) {
-				$page[ $type . ':' . $key ] = null;
+				// A found identity read earlier in this request answers as uuid_for() would answer it.
+				$cached                     = $this->uuid_cache[ $type . ':' . $key ] ?? null;
+				$page[ $type . ':' . $key ] = $cached;
+				if ( null === $cached ) {
+					$unread[] = $key;
+				}
 			}
-			// The plain IN keeps the index, the BINARY IN keeps only the exact keys (see uuid_for()).
+			$locals = $unread;
+			if ( array() === $locals ) {
+				continue;
+			}
+			// The plain IN keeps the index, the BINARY IN keeps only the exact keys (see uuid_for()). A key that two
+			// requests once gave an identity each answers with the first one written, as settle_many() and uuid_for() do.
 			$placeholders = implode( ',', array_fill( 0, count( $locals ), '%s' ) );
-			$query        = $wpdb->prepare( 'SELECT resource_uuid, local_key FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key IN (' . $placeholders . ') AND BINARY local_key IN (' . $placeholders . ')', array_merge( array( $this->table, $this->pair_id, $type ), $locals, $locals ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only generated placeholders are concatenated.
+			$query        = $wpdb->prepare( 'SELECT resource_uuid, local_key FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key IN (' . $placeholders . ') AND BINARY local_key IN (' . $placeholders . ') ORDER BY id DESC', array_merge( array( $this->table, $this->pair_id, $type ), $locals, $locals ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only generated placeholders are concatenated.
 			$rows         = $wpdb->get_results( $query, ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared -- Bounded request-local identity cache.
-			foreach ( $rows as $row ) {
+			$this->count_refused();
+			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 				$page[ $type . ':' . $row['local_key'] ]             = $row['resource_uuid'];
 				$this->uuid_cache[ $type . ':' . $row['local_key'] ] = $row['resource_uuid'];
 				$this->key_cache[ $row['resource_uuid'] ]            = $row['local_key'];
 			}
 		}
 		return $page;
+	}
+
+	/**
+	 * Read the local keys of resources in one query for each 500, as local_key_for() reads and keeps them.
+	 *
+	 * @param string[] $uuids Resource UUIDs.
+	 */
+	public function prime_keys( array $uuids ): void {
+		$this->refresh_identity_cache();
+		$wpdb = $this->wpdb;
+		foreach ( array_chunk( array_values( array_unique( array_diff( $uuids, array_map( 'strval', array_keys( $this->key_cache ) ) ) ) ), 500 ) as $chunk ) {
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT resource_uuid, resource_type, local_key FROM %i WHERE pair_id = %d AND local_key <> '' AND resource_uuid IN (" . implode( ', ', array_fill( 0, count( $chunk ), '%s' ) ) . ')', ...array_merge( array( $this->table, $this->pair_id ), $chunk ) ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Request-local identity cache, only generated placeholders are concatenated.
+			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+				// Only what is found is kept, as with one: another request may map a missing one at any time.
+				$this->key_cache[ $row['resource_uuid'] ]                            = (string) $row['local_key'];
+				$this->uuid_cache[ $row['resource_type'] . ':' . $row['local_key'] ] = (string) $row['resource_uuid'];
+			}
+		}
 	}
 
 	/**
@@ -274,6 +307,50 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 		}
 		$this->uuid_cache[ $cache_key ] = $uuid;
 		return $uuid;
+	}
+
+	/**
+	 * UUIDs that a local key has under the given types, in one query for the types not read yet.
+	 *
+	 * Found identities stay cached for the request, misses are not cached (see prime_identities()).
+	 *
+	 * @param string[] $types     Resource types.
+	 * @param string   $local_key Local key.
+	 * @return array<string, string>
+	 */
+	public function uuids_for_key( array $types, string $local_key ): array {
+		$this->refresh_identity_cache();
+		if ( '' === $local_key ) {
+			return array();
+		}
+		$found = array();
+		$ask   = array();
+		foreach ( array_unique( $types ) as $type ) {
+			$type = (string) $type;
+			if ( isset( $this->uuid_cache[ $type . ':' . $local_key ] ) ) {
+				$found[ $type ] = (string) $this->uuid_cache[ $type . ':' . $local_key ];
+			} else {
+				$ask[] = $type;
+			}
+		}
+		if ( array() === $ask ) {
+			return $found;
+		}
+		$wpdb = $this->wpdb;
+		// The plain comparison keeps the index, BINARY keeps only the exact key (see uuid_for()).
+		$placeholders = implode( ',', array_fill( 0, count( $ask ), '%s' ) );
+		$query        = $wpdb->prepare( 'SELECT resource_type, resource_uuid FROM %i WHERE pair_id = %d AND resource_type IN (' . $placeholders . ') AND local_key = %s AND BINARY local_key = %s', array_merge( array( $this->table, $this->pair_id ), $ask, array( $local_key, $local_key ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only generated placeholders are concatenated.
+		$rows         = $wpdb->get_results( $query, ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared -- Live sync state, request-local cache.
+		Answered::check( $wpdb );
+		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+			$type = (string) $row['resource_type'];
+			if ( isset( $found[ $type ] ) || ! in_array( $type, $ask, true ) ) {
+				continue;
+			}
+			$found[ $type ]                               = (string) $row['resource_uuid'];
+			$this->uuid_cache[ $type . ':' . $local_key ] = (string) $row['resource_uuid'];
+		}
+		return $found;
 	}
 
 	/**
@@ -379,6 +456,30 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 			$this->uuid_cache[ $type . ':' . $local_key ] = $uuid;
 			$this->key_cache[ $uuid ]                     = $local_key;
 		}
+		$this->count_refused();
+	}
+
+	/**
+	 * Identities and baselines this request read or wrote that the database refused.
+	 *
+	 * @var int
+	 */
+	private $refused = 0;
+
+	/**
+	 * How many identities (map(), prime_identities()) and baselines (get(), entries_of(), type_page(), for_type(),
+	 * commit(), commit_many()) the database refused so far. Most callers go on after a refused write: the next check
+	 * finds the difference. Who writes the first baseline of a pair looks here, and so does a check for what it read.
+	 */
+	public function refused(): int {
+		return $this->refused;
+	}
+
+	/**
+	 * Count a read or write the database refused.
+	 */
+	private function count_refused(): void {
+		$this->refused += '' === (string) $this->wpdb->last_error ? 0 : 1;
 	}
 
 	/**
@@ -396,7 +497,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 	 * @param string   $type Resource type.
 	 * @param string[] $keys Local keys, empty keys are ignored.
 	 * @return array<int|string, string> UUID by local key, in the order given (PHP keeps numeric keys as integers).
-	 * @throws \RuntimeException When the identities cannot be written.
+	 * @throws \RuntimeException When the identities cannot be written or read back.
 	 */
 	public function claim_many( string $type, array $keys ): array {
 		$keys = self::bulk_keys( $keys );
@@ -418,7 +519,12 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 
 		$uuids = array();
 		foreach ( $keys as $key ) {
-			$uuids[ $key ] = $won[ $type . ':' . $key ] ?? (string) $known[ $type . ':' . $key ];
+			$uuid = $won[ $type . ':' . $key ] ?? $known[ $type . ':' . $key ] ?? '';
+			if ( '' === $uuid ) {
+				// Never an empty identity: every resource given one would be taken for the same resource.
+				throw new \RuntimeException( 'StageBridge could not read back a resource identity.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+			}
+			$uuids[ $key ] = (string) $uuid;
 		}
 		return $uuids;
 	}
@@ -484,6 +590,29 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 	}
 
 	/**
+	 * Every local key of a type that has an identity here, read a page at a time.
+	 *
+	 * @param string $type Resource type.
+	 * @return \Generator<string, string> Local key by UUID.
+	 * @throws \RuntimeException When the table cannot be read.
+	 */
+	public function mapped( string $type ): iterable {
+		$wpdb = $this->wpdb;
+		$last = 0;
+		do {
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, resource_uuid, local_key FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key <> '' AND id > %d ORDER BY id LIMIT %d", $this->table, $this->pair_id, $type, $last, $this->page_size ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Live sync state, read a page at a time.
+			if ( '' !== $wpdb->last_error || ! is_array( $rows ) ) {
+				throw new \RuntimeException( 'StageBridge could not read resource identities.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+			}
+			$count = count( $rows );
+			foreach ( $rows as $row ) {
+				$last = (int) $row['id'];
+				yield (string) $row['resource_uuid'] => (string) $row['local_key'];
+			}
+		} while ( $count === $this->page_size );
+	}
+
+	/**
 	 * Distinct non-empty keys, in order.
 	 *
 	 * @param string[] $keys Keys.
@@ -540,6 +669,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 	 *
 	 * @param list<array{0: string, 1: string, 2: string}> $rows UUID, type and key just written.
 	 * @return array<string, string> Winning UUID by "type:key".
+	 * @throws \RuntimeException When they cannot be read back.
 	 */
 	private function settle_many( array $rows ): array {
 		$wpdb    = $this->wpdb;
@@ -557,7 +687,12 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 				// Exact keys only (see uuid_for()): a name that only looks equal is another key with its own winner.
 				$placeholders = implode( ',', array_fill( 0, count( $page ), '%s' ) );
 				$query        = $wpdb->prepare( 'SELECT resource_uuid, local_key FROM %i WHERE pair_id = %d AND resource_type = %s AND local_key IN (' . $placeholders . ') AND BINARY local_key IN (' . $placeholders . ') ORDER BY id ASC', array_merge( array( $this->table, $this->pair_id, (string) $type ), $page, $page ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Only generated placeholders are concatenated.
-				foreach ( (array) $wpdb->get_results( $query, ARRAY_A ) as $found ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared -- Live sync state, never cached.
+				$read         = $wpdb->get_results( $query, ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared -- Live sync state, never cached.
+				if ( '' !== $wpdb->last_error || ! is_array( $read ) ) {
+					// Who holds each key is not known: the rows stay, and the next try reads them.
+					throw new \RuntimeException( 'StageBridge could not read back resource identities.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+				}
+				foreach ( $read as $found ) {
 					$slot = $type . ':' . $found['local_key'];
 					if ( ! isset( $won[ $slot ] ) ) {
 						$won[ $slot ] = (string) $found['resource_uuid'];
@@ -703,7 +838,11 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 			ARRAY_A
 		);
 
-		return is_array( $row ) ? $this->entry( $row ) : null;
+		if ( ! is_array( $row ) ) {
+			$this->count_refused();
+			return null;
+		}
+		return $this->entry( $row );
 	}
 
 	/**
@@ -725,6 +864,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 				),
 				ARRAY_A
 			);
+			$this->count_refused();
 			foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 				$entries[ (string) $row['resource_uuid'] ] = $this->entry( $row );
 			}
@@ -741,8 +881,8 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 	 * @return array{entries: array<string, BaselineEntry>, last: int}
 	 */
 	public function type_page( string $type, int $after_id, int $limit ): array {
-		$wpdb    = $this->wpdb;
-		$rows    = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Live sync state, read a page at a time.
+		$wpdb = $this->wpdb;
+		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Live sync state, read a page at a time.
 			$wpdb->prepare(
 				'SELECT id, resource_uuid, resource_type, state, baseline_fingerprint, field_fingerprints, baseline_job_id, tombstone_job_id
 				FROM %i WHERE pair_id = %d AND resource_type = %s AND baseline_fingerprint IS NOT NULL AND id > %d
@@ -755,6 +895,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 			),
 			ARRAY_A
 		);
+		$this->count_refused();
 		$entries = array();
 		$last    = $after_id;
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
@@ -778,7 +919,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 
 		$after = 0;
 		do {
-			$rows    = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live sync state, never cached.
+			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live sync state, never cached.
 				$wpdb->prepare(
 					'SELECT id, resource_uuid, resource_type, state, baseline_fingerprint, field_fingerprints, baseline_job_id, tombstone_job_id
 					FROM %i WHERE pair_id = %d AND resource_type = %s AND baseline_fingerprint IS NOT NULL AND id > %d
@@ -791,6 +932,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 				),
 				ARRAY_A
 			);
+			$this->count_refused();
 			$rows    = is_array( $rows ) ? $rows : array();
 			$fetched = count( $rows );
 
@@ -834,6 +976,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 					$now
 				)
 			);
+			$this->count_refused();
 			return;
 		}
 
@@ -861,6 +1004,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 				$now
 			)
 		);
+		$this->count_refused();
 	}
 
 	/**
@@ -921,6 +1065,7 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, MapsIden
 			) . implode( ', ', $values ) . ' ON DUPLICATE KEY UPDATE resource_type = VALUES(resource_type), state = VALUES(state), baseline_fingerprint = VALUES(baseline_fingerprint), field_fingerprints = VALUES(field_fingerprints),
 			baseline_job_id = VALUES(baseline_job_id), tombstoned_at = NULL, tombstone_job_id = NULL, updated_at = VALUES(updated_at)'
 		);
+		$this->count_refused();
 	}
 
 	/**

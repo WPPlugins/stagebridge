@@ -345,9 +345,10 @@ final class Preflight {
 				$report->add( 'database_separation', Check::FAIL, __( 'StageBridge cannot tell whether the staging database is the live database.', 'stagebridge' ) );
 			} elseif ( ! $target->shares_live_database() && $same_database ) {
 				$report->add( 'database_separation', Check::FAIL, __( 'The separate database is the live database. Choose another database, or use a table prefix instead.', 'stagebridge' ) );
-			} elseif ( $same_database && $prefix === $live_prefix ) {
+			} elseif ( $same_database && 0 === strcasecmp( $prefix, $live_prefix ) ) {
+				// Some servers read table names without their letter case, so WP_ and wp_ are never told apart here.
 				$report->add( 'database_separation', Check::FAIL, __( 'The staging table prefix must differ from the live table prefix.', 'stagebridge' ) );
-			} elseif ( $same_database && ( 0 === strpos( $prefix, $live_prefix ) || 0 === strpos( $live_prefix, $prefix ) ) ) {
+			} elseif ( $same_database && ( 0 === stripos( $prefix, $live_prefix ) || 0 === stripos( $live_prefix, $prefix ) ) ) {
 				$report->add( 'database_separation', Check::FAIL, __( 'The staging table prefix must not start with the live prefix, or the other way round, so live and staging tables can never be confused.', 'stagebridge' ) );
 			} else {
 				$report->add( 'database_separation', Check::PASS, __( 'Staging tables are kept apart from live tables.', 'stagebridge' ) );

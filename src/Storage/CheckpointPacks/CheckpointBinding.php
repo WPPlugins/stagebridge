@@ -14,6 +14,7 @@ defined( 'ABSPATH' ) || exit;
 
 use StageBridge\Database\Schema;
 use StageBridge\Files\ContentHash;
+use StageBridge\Files\FileRights;
 use StageBridge\Files\FileSite;
 use StageBridge\Files\SourceChanged;
 use StageBridge\Files\VaultEntries;
@@ -211,6 +212,17 @@ final class CheckpointBinding implements VaultEntries {
 	}
 
 	/**
+	 * Run a job step whose recovery copies share one short storage lease (RequestGuard::share_space()).
+	 *
+	 * @template T
+	 * @param callable():T $work Work.
+	 * @return T
+	 */
+	public function share_space( callable $work ) {
+		return $this->guard->share_space( $work );
+	}
+
+	/**
 	 * Held guard.
 	 */
 	public function guard(): RequestGuard {
@@ -310,6 +322,7 @@ final class CheckpointBinding implements VaultEntries {
 				'hash'      => $hash,
 				'chunk'     => $chunk_bytes,
 				'signature' => $stat->signature(),
+				'rights'    => FileRights::record( $source, substr_count( $path, '/' ) - 1 ), // Up to the uploads, plugins or themes folder.
 				'phase'     => 'hash',
 				'digest'    => ( new BlockDigest( $size ) )->state(),
 				'chunks'    => array(),
@@ -366,6 +379,9 @@ final class CheckpointBinding implements VaultEntries {
 			'sha256'       => $locator['sha256'],
 			'operation_id' => $operation_id,
 		);
+		if ( '' !== ( $state['rights'] ?? '' ) ) {
+			$manifest['rights'] = (string) $state['rights'];
+		}
 		$this->insert_file( $id, $locator, $manifest );
 		$this->discard_capture();
 		return self::material( $this->owner, $manifest );
@@ -458,7 +474,7 @@ final class CheckpointBinding implements VaultEntries {
 				throw new CorruptRecoveryCopy( 'The checkpoint that kept this file no longer exists.' );
 			}
 			$owner = CheckpointOwner::from_row( $row );
-			if ( ! $owner->public_undo() || $owner->destination !== $this->owner->destination ) {
+			if ( ! $owner->public_undo() || ! $owner->same_destination( $this->owner ) ) {
 				throw new CorruptRecoveryCopy( 'The checkpoint that kept this file is not available here.' );
 			}
 		}
@@ -643,7 +659,7 @@ final class CheckpointBinding implements VaultEntries {
 	 * @return array<string, mixed>
 	 */
 	private static function material( CheckpointOwner $owner, array $manifest ): array {
-		return array(
+		$material = array(
 			'format' => 2,
 			'owner'  => $owner->uuid,
 			'entry'  => (string) $manifest['entry']['id'],
@@ -652,6 +668,11 @@ final class CheckpointBinding implements VaultEntries {
 			'hash'   => (string) $manifest['hash'],
 			'sha256' => (string) $manifest['sha256'],
 		);
+		if ( isset( $manifest['rights'] ) ) {
+			// A copy of an earlier version has none.
+			$material['rights'] = (string) $manifest['rights'];
+		}
+		return $material;
 	}
 
 	/**

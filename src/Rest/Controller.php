@@ -31,6 +31,7 @@ use StageBridge\Staging\Reconnect\Reconnect;
 use StageBridge\Staging\ScheduledTasks;
 use StageBridge\Staging\StagingFailure;
 use StageBridge\Staging\StagingLogin;
+use StageBridge\Staging\Remover;
 use StageBridge\Staging\StagingProgress;
 use StageBridge\Staging\StagingRequest;
 use StageBridge\Staging\StagingService;
@@ -63,6 +64,12 @@ final class Controller {
 	public const NAMESPACE = 'stagebridge/v1';
 
 	/**
+	 * A folder directly in uploads, by any name but "." and "..". Never used as a path: it is only compared with the
+	 * folders of the check (DeploymentService::defer_folder()).
+	 */
+	private const UPLOADS_FOLDER = '^uploads/(?!\.{1,2}\z)[^/\\\\\x00-\x1F\x7F]+\z';
+
+	/**
 	 * Builds the staging service.
 	 *
 	 * @var callable(): StagingService
@@ -84,11 +91,11 @@ final class Controller {
 	private $recovery;
 
 	/**
-	 * Steps one job by one request, the same for every caller.
+	 * Steps one job by one request, the same for every caller. Built on first use (stepper()).
 	 *
-	 * @var JobStepper
+	 * @var JobStepper|null
 	 */
-	private $stepper;
+	private $stepper = null;
 
 	/**
 	 * Builds Community's background jobs, or null where there are none.
@@ -111,7 +118,6 @@ final class Controller {
 		$this->recovery    = $recovery ?? function (): RecoveryService {
 			return RecoveryService::for_current_site( $this->deployments() );
 		};
-		$this->stepper     = new JobStepper( $this->staging, $this->deployments, $this->recovery );
 		$this->background  = $background;
 	}
 
@@ -279,6 +285,16 @@ final class Controller {
 					),
 				),
 			),
+			'/staging/jobs/(?P<job_id>\d+)/delete-files'   => array(
+				array(
+					WP_REST_Server::CREATABLE,
+					'delete_staging_files',
+					array(
+						'job_id'       => $id,
+						'operation_id' => $uuid,
+					),
+				),
+			),
 			'/jobs/(?P<job_id>\d+)'                        => array(
 				array( WP_REST_Server::READABLE, 'job_status', array( 'job_id' => $id ) ),
 			),
@@ -378,7 +394,7 @@ final class Controller {
 						),
 						'folder'   => array(
 							'type'    => 'string',
-							'pattern' => '^uploads/[A-Za-z0-9._-]+$',
+							'pattern' => self::UPLOADS_FOLDER,
 						),
 						'part'     => array(
 							'type' => 'string',
@@ -392,6 +408,46 @@ final class Controller {
 						'defer'    => array(
 							'type'     => 'boolean',
 							'required' => true,
+						),
+					),
+				),
+			),
+			// Ticks made quickly after one another, saved together (DeploymentService::change_ticks()).
+			'/deployments/(?P<job_id>\d+)/ticks'           => array(
+				array(
+					WP_REST_Server::CREATABLE,
+					'change_ticks',
+					array(
+						'job_id'   => $id,
+						'expected' => $version,
+						'ticks'    => array(
+							'type'     => 'array',
+							'required' => true,
+							'minItems' => 1,
+							'maxItems' => DeploymentService::TICKS_AT_ONCE,
+							'items'    => array(
+								'type'                 => 'object',
+								'additionalProperties' => false,
+								'properties'           => array(
+									'uuid'    => array( 'required' => false ) + $uuid,
+									'package' => array(
+										'type'    => 'string',
+										'pattern' => '^(mu-plugins|(plugins|themes)/[A-Za-z0-9._-]+)$',
+									),
+									'folder'  => array(
+										'type'    => 'string',
+										'pattern' => self::UPLOADS_FOLDER,
+									),
+									'part'    => array(
+										'type' => 'string',
+										'enum' => array( 'files', 'main', 'activation' ),
+									),
+									'defer'   => array(
+										'type'     => 'boolean',
+										'required' => true,
+									),
+								),
+							),
 						),
 					),
 				),
@@ -1000,6 +1056,23 @@ final class Controller {
 	}
 
 	/**
+	 * Delete the files of a staging site whose database is gone, and end it here.
+	 *
+	 * Never under a name with forget: that request, also from a page of an earlier version, deletes nothing.
+	 *
+	 * @param WP_REST_Request $request Request.
+	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
+	 * @return WP_REST_Response|\WP_Error
+	 */
+	public function delete_staging_files( WP_REST_Request $request ) {
+		return $this->guard(
+			function () use ( $request ) {
+				return $this->progress( $this->staging()->delete_files( (int) $request['job_id'], (string) $request['operation_id'] ), 0, false );
+			}
+		);
+	}
+
+	/**
 	 * Status of any StageBridge job.
 	 *
 	 * @param WP_REST_Request $request Request.
@@ -1055,7 +1128,7 @@ final class Controller {
 
 				// A package switch ends the request at its first rename, so the answer is built just before it, with all its queries.
 				$prepared = null;
-				$step     = $this->stepper->step_job(
+				$step     = $this->stepper()->step_job(
 					$job,
 					$owner,
 					function () use ( $job_id, &$prepared ): void {
@@ -1248,7 +1321,7 @@ final class Controller {
 		return $this->guard(
 			function () use ( $request ) {
 				$job = $this->deployments()->approve( (int) $request['job_id'], (int) $request['selection'] );
-				$this->note_use( $job );
+				$this->deployments()->note_use( $job );
 				$this->approved( $job );
 				return $this->progress( $job, 0, false );
 			}
@@ -1579,6 +1652,21 @@ final class Controller {
 	}
 
 	/**
+	 * Leave out or include several changes, in the order they were ticked.
+	 *
+	 * @param WP_REST_Request $request Request.
+	 * @phpstan-param WP_REST_Request<array<string, mixed>> $request
+	 * @return WP_REST_Response|\WP_Error
+	 */
+	public function change_ticks( WP_REST_Request $request ) {
+		return $this->guard(
+			function () use ( $request ) {
+				return $this->deployments()->change_ticks( (int) $request['job_id'], (int) $request['expected'], array_values( (array) $request['ticks'] ) );
+			}
+		);
+	}
+
+	/**
 	 * Leave out or include what a defer request names, under change_selection().
 	 *
 	 * @param WP_REST_Request $request Request.
@@ -1589,19 +1677,19 @@ final class Controller {
 	private function defer_now( WP_REST_Request $request ): array {
 		$deployments = $this->deployments();
 		$job_id      = (int) $request['job_id'];
-		if ( null !== $request['folder'] ) {
-			return $deployments->defer_folder( $job_id, (string) $request['folder'], (bool) $request['defer'] );
-		}
-		if ( null !== $request['package'] ) {
-			return $deployments->defer_package( $job_id, (string) $request['package'], (bool) $request['defer'], (string) ( $request['part'] ?? '' ) );
-		}
-		if ( null === $request['uuid'] ) {
-			throw new Refusal( __( 'Choose a change.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
-		}
-		if ( null !== $request['fields'] ) {
+		if ( null === $request['folder'] && null === $request['package'] && null !== $request['uuid'] && null !== $request['fields'] ) {
 			return $deployments->select_fields( $job_id, (string) $request['uuid'], array_values( array_map( 'strval', (array) $request['fields'] ) ) );
 		}
-		return $deployments->defer( $job_id, (string) $request['uuid'], (bool) $request['defer'] );
+		return $deployments->defer_tick(
+			$job_id,
+			array(
+				'folder'  => $request['folder'],
+				'package' => $request['package'],
+				'part'    => $request['part'],
+				'uuid'    => $request['uuid'],
+				'defer'   => $request['defer'],
+			)
+		);
 	}
 
 	/**
@@ -1760,7 +1848,7 @@ final class Controller {
 			);
 		}
 
-		$progress   = array(
+		$progress = array(
 			'id'                 => $job->id,
 			'kind'               => $job->job_type,
 			'direction'          => $job->direction,
@@ -1786,6 +1874,10 @@ final class Controller {
 			'created_at'         => $job->created_at,
 			'finished_at'        => $job->finished_at,
 		);
+		if ( ! empty( $job->metrics[ Remover::UNREACHABLE ] ) && JobStatus::FAILED === $job->status ) {
+			// Its database is gone: the page offers to delete the files of the staging site.
+			$progress['can_delete_files'] = $this->staging()->can_delete_files( $job );
+		}
 		$background = $this->background();
 		if ( null !== $background && true === (bool) apply_filters( 'stagebridge_background_runner', false ) ) {
 			// Only while a runner exists: the tab then says it may close while the job runs in the background.
@@ -1961,13 +2053,24 @@ final class Controller {
 	}
 
 	/**
+	 * The job stepper, built by the first route that needs it: building it loads the sync and deployment
+	 * classes, which registering the routes does not need.
+	 */
+	private function stepper(): JobStepper {
+		if ( null === $this->stepper ) {
+			$this->stepper = new JobStepper( $this->staging, $this->deployments, $this->recovery );
+		}
+		return $this->stepper;
+	}
+
+	/**
 	 * A staging or sync job.
 	 *
 	 * @param int $job_id Job ID.
 	 * @throws Refusal When it does not exist.
 	 */
 	private function any_job( int $job_id ): Job {
-		return $this->stepper->job( $job_id );
+		return $this->stepper()->job( $job_id );
 	}
 
 	/**
@@ -2001,19 +2104,6 @@ final class Controller {
 		} catch ( \Throwable $e ) {
 			// The approval stands: the job runs while its page is open.
 			return;
-		}
-	}
-
-	/**
-	 * Note on both sites that this live site works with the staging site. The approval stands without it.
-	 *
-	 * @param Job $job Approved push, pull or update.
-	 */
-	private function note_use( Job $job ): void {
-		try {
-			$this->staging()->note_use( $job->pair_id );
-		} catch ( \Exception $e ) {
-			\StageBridge\DebugLog::write( sprintf( 'StageBridge could not note the use of staging site %d (%s).', $job->pair_id, get_class( $e ) ) );
 		}
 	}
 

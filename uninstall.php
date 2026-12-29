@@ -3,9 +3,9 @@
  * Removes StageBridge's data when the plugin is deleted from the Plugins screen.
  *
  * Removed: the six StageBridge tables, every option StageBridge 2.0 writes
- * (Installer::OPTIONS, plus the markers, nonces and records of interrupted work
- * listed narrowly in Installer::DYNAMIC_OPTIONS), working tables left by crashed
- * copies and restores (Installer::WORKING_TABLES), the color scheme preference
+ * (StoredNames::OPTIONS, plus the markers, nonces and records of interrupted work
+ * listed narrowly in StoredNames::DYNAMIC_OPTIONS), working tables left by crashed
+ * copies and restores (StoredNames::WORKING_TABLES), the color scheme preference
  * in user meta, the daily clean up schedule and the protected storage folder
  * wp-content/uploads/stagebridge-private, unless another site may use that
  * folder too (StorageOwner). Nothing else is touched: posts,
@@ -36,11 +36,16 @@ StageBridge\WordPress\HeldTrash::hold();
 // it is, and so is one that another site may use, for example the site this one was copied from.
 ( static function (): void {
 	$base = wp_get_upload_dir()['basedir'] . '/' . StageBridge\Storage\ProtectedStorage::FOLDER;
-	if ( StageBridge\Storage\StorageOwner::OWN === StageBridge\Storage\StorageOwner::state( $base, StageBridge\Staging\LiveEnvironment::for_current_site(), $GLOBALS['wpdb'] ) ) {
+	$live = StageBridge\Staging\LiveEnvironment::for_current_site();
+	$own  = StageBridge\Storage\StorageOwner::OWN === StageBridge\Storage\StorageOwner::state( $base, $live, $GLOBALS['wpdb'] );
+	if ( $own && ! StageBridge\Storage\StorageOwner::has_guests( $base, $live ) ) {
 		StageBridge\Storage\ProtectedStorage::destroy( $base, new StageBridge\Files\NativeFilesystem() );
-	} else {
-		StageBridge\DebugLog::write( 'StageBridge was deleted and left its private folder, because another site may use it.' );
+		return;
 	}
+	if ( ! $own ) {
+		StageBridge\Storage\StorageOwner::forget_guest( $base, $live );
+	}
+	StageBridge\DebugLog::write( 'StageBridge was deleted and left its private folder, because another site may use it.' );
 } )();
 
 StageBridge\Database\Installer::for_wpdb( $GLOBALS['wpdb'] )->uninstall();

@@ -228,9 +228,10 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 		if ( ! $this->site->policy()->is_portable_option( $local_key ) ) {
 			throw new \InvalidArgumentException( sprintf( 'Option "%s" is not portable on this site.', $local_key ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
+		$waiting = $this->site->pending()->waiting_options();
 		delete_option( $local_key );
 		SureOption::written( $local_key, true );
-		$this->site->pending()->set( PendingReferences::KIND_OPTION, $local_key, array() );
+		$this->site->pending()->set( PendingReferences::KIND_OPTION, $local_key, array(), $waiting );
 	}
 
 	/**
@@ -311,6 +312,26 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 	}
 
 	/**
+	 * Settings name pages, pictures and categories, which StageBridge carries.
+	 *
+	 * @param string $local_key Option name.
+	 */
+	public function opens_uncarried( string $local_key ): string {
+		unset( $local_key );
+		return '';
+	}
+
+	/**
+	 * The same (opens_uncarried()).
+	 *
+	 * @param string $local_key Option name.
+	 */
+	public function target_is_there( string $local_key ): bool {
+		unset( $local_key );
+		return false;
+	}
+
+	/**
 	 * Whether a setting holds the ID of a page, picture or category here.
 	 *
 	 * @param string $local_key Option name.
@@ -332,12 +353,18 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 	}
 
 	/**
-	 * The homepage, for the setting that switches this site from its latest posts to a fixed homepage.
+	 * The homepage and the posts page, for the setting that switches this site from its latest posts to a fixed
+	 * homepage. The posts page only when one is stored here: that page would show the list of posts instead of its text.
 	 *
 	 * @param array<string, mixed> $payload Portable payload.
+	 * @return list<string>
 	 */
-	public function relies_on( array $payload ): string {
-		return 'show_on_front' === ( $payload['name'] ?? '' ) && 'page' === ( $payload['value'] ?? null ) && 'page' !== StoredOption::get( 'show_on_front' ) ? 'page_on_front' : '';
+	public function relies_on( array $payload ): array {
+		if ( 'show_on_front' !== ( $payload['name'] ?? '' ) || 'page' !== ( $payload['value'] ?? null ) || 'page' === StoredOption::get( 'show_on_front' ) ) {
+			return array();
+		}
+		$old = $this->stored_id( 'page_for_posts' );
+		return $old > 0 && ! in_array( get_post_status( $old ), array( false, 'trash' ), true ) ? array( 'page_on_front', 'page_for_posts' ) : array( 'page_on_front' );
 	}
 
 	/**
@@ -462,6 +489,8 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 	 */
 	private function write( string $name, $value ): void {
 		$unresolved = new Unresolved();
+		// Asked before anything is written: without an answer this setting stays as it is.
+		$waiting = $this->site->pending()->waiting_options();
 
 		switch ( $this->site->policy()->options()[ $name ] ?? ContentPolicy::REF_NONE ) {
 			case ContentPolicy::REF_POST:
@@ -490,7 +519,7 @@ final class OptionAdapter implements ResourceAdapter, RewritesPending, \StageBri
 			StoredOption::update( $name, $value );
 			SureOption::written( $name, false );
 		}
-		$this->site->pending()->set( PendingReferences::KIND_OPTION, $name, $unresolved->all() );
+		$this->site->pending()->set( PendingReferences::KIND_OPTION, $name, $unresolved->all(), $waiting );
 
 		if ( in_array( $name, self::REWRITE_OPTIONS, true ) ) {
 			// WordPress rebuilds the rules on the next request.

@@ -42,7 +42,7 @@ defined( 'ABSPATH' ) || exit;
  * way Elementor does, keeping Elementor's data on the post, so a page that
  * is trashed and restored afterwards still has its design.
  */
-final class DocumentAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, PluginAdapter, RewritesPending, PagesDiscovery, WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, \StageBridge\Kernel\Contracts\ReadsCreateTarget {
+final class DocumentAdapter implements \StageBridge\Kernel\Contracts\KnowsUnregistered, \StageBridge\Kernel\Contracts\KeyedByRowId, PluginAdapter, RewritesPending, PagesDiscovery, WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\KeepsUnused {
 
 	use \StageBridge\WordPress\KeepsManagedPosts;
 
@@ -546,6 +546,20 @@ final class DocumentAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowI
 	}
 
 	/**
+	 * Fingerprint of a design set aside with "Back to WordPress Editor", or null.
+	 *
+	 * @param string $local_key Post ID.
+	 */
+	public function kept_unused( string $local_key ): ?string {
+		$id = ctype_digit( $local_key ) ? (int) $local_key : 0;
+		if ( 0 === $id || ! $this->is_post( $id ) || Documents::is_built( $id ) || in_array( get_post_meta( $id, Elementor::META_DATA, true ), array( '', '[]', array() ), true ) ) {
+			return null;
+		}
+		$post_uuid = $this->site->references()->post_uuid( $id );
+		return null === $post_uuid ? null : Fingerprint::of( $this->payload( $id, $post_uuid ) );
+	}
+
+	/**
 	 * UUID of a post the post adapter manages and that is built with Elementor, or null.
 	 *
 	 * @param int $post_id Post ID.
@@ -565,5 +579,15 @@ final class DocumentAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowI
 	private function is_post( int $post_id ): bool {
 		$post = get_post( $post_id );
 		return $post instanceof \WP_Post && ! \StageBridge\WordPress\ManagedPosts::covers( $post ) && References::TYPE_POST === $this->site->references()->post_resource_type( $post );
+	}
+
+	/**
+	 * Posts of a type nothing registers now, as while their plugin is off.
+	 *
+	 * @param string[] $local_keys Post IDs.
+	 * @return list<string>
+	 */
+	public function unregistered( array $local_keys ): array {
+		return \StageBridge\WordPress\UnregisteredTypes::posts( $local_keys );
 	}
 }

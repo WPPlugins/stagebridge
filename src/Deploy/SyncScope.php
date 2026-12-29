@@ -53,6 +53,8 @@ final class SyncScope {
 		if ( array() === $chosen ) {
 			throw new Refusal( __( 'Choose at least one part of the site.', 'stagebridge' ), Refusal::INVALID ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
+		// WordPress saves nothing when an older copy it remembers already says the same.
+		\StageBridge\WordPress\StoredOption::read_again( self::OPTION );
 		update_option( self::OPTION, $chosen, false );
 		return $chosen;
 	}

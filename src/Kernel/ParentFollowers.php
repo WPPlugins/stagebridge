@@ -10,6 +10,7 @@ namespace StageBridge\Kernel;
 use StageBridge\Kernel\Compare\Action;
 use StageBridge\Kernel\Contracts\HasNaturalKey;
 use StageBridge\Kernel\Contracts\NeedsParent;
+use StageBridge\Kernel\Contracts\ReadsTogether;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\JobItem;
@@ -46,6 +47,11 @@ final class ParentFollowers {
 	 * The person left the parent out of this job.
 	 */
 	public const LEFT_OUT = 'left_out';
+
+	/**
+	 * Children whose parents are read together.
+	 */
+	private const PAGE = 100;
 
 	/**
 	 * The receiving site has another parent with the same name, so this one is not added (Planner::follow_parents()).
@@ -144,6 +150,33 @@ final class ParentFollowers {
 	 */
 	public static function parent_of( ResourceAdapter $site_adapter, NeedsParent $adapter, string $local_key ): ?string {
 		return self::parent_in( $adapter, $site_adapter->export( $local_key ) );
+	}
+
+	/**
+	 * The parent UUIDs of many resources on a site, read a page at a time where its adapter can.
+	 *
+	 * @param ResourceAdapter $site_adapter That site's adapter of the child type.
+	 * @param NeedsParent     $adapter      Declaration.
+	 * @param string[]        $keys         Local keys of the children on that site.
+	 * @return array<string, string|null> By local key.
+	 */
+	public static function parents_of( ResourceAdapter $site_adapter, NeedsParent $adapter, array $keys ): array {
+		$parents = array();
+		if ( ! $site_adapter instanceof ReadsTogether || ! $site_adapter->reads_together() ) {
+			foreach ( $keys as $key ) {
+				$parents[ $key ] = self::parent_of( $site_adapter, $adapter, $key );
+			}
+			return $parents;
+		}
+		foreach ( array_chunk( $keys, self::PAGE ) as $page ) {
+			$parents += $site_adapter->read_together(
+				$page,
+				static function ( ResourceAdapter $reader, string $key ) use ( $adapter ): ?string {
+					return self::parent_of( $reader, $adapter, $key );
+				}
+			);
+		}
+		return $parents;
 	}
 
 	/**

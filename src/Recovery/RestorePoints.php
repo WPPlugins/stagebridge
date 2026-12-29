@@ -43,6 +43,11 @@ final class RestorePoints {
 	public const STATUS_CREATING = 'creating';
 	public const STATUS_COMPLETE = 'complete';
 	public const STATUS_FAILED   = 'failed';
+
+	/**
+	 * Summary field beside a damage mark: this version found it by reading the files, never for a move alone.
+	 */
+	public const DAMAGE_READ = 'damage_read';
 	/** A point whose references are being released before its row goes. */
 	public const STATUS_DELETING = 'deleting';
 	/** Seconds one deletion call spends releasing references before it continues later. */
@@ -289,9 +294,10 @@ final class RestorePoints {
 	 * @param string   $operation_id Job operation ID.
 	 * @param string   $label        Label.
 	 * @param string[] $parts        Parts.
+	 * @param bool     $beside       Whether it takes no place in the limit of full backups, see over_limit().
 	 * @throws \RuntimeException When the bounded operation cannot continue safely.
 	 */
-	public function open( int $job_id, string $operation_id, string $label, array $parts ): int {
+	public function open( int $job_id, string $operation_id, string $label, array $parts, bool $beside = false ): int {
 		$uuid = Uuid::derive( self::UUID_NAMESPACE, $operation_id );
 		$row  = $this->find_by_uuid( $uuid );
 		if ( null !== $row ) {
@@ -312,7 +318,7 @@ final class RestorePoints {
 					array(
 						'label' => $label,
 						'parts' => array_values( $parts ),
-					)
+					) + ( $beside ? array( 'beside' => true ) : array() )
 				),
 				'size_bytes'    => 0,
 				'created_at'    => UtcDatetime::format( (int) $this->clock->now() ),
@@ -365,7 +371,7 @@ final class RestorePoints {
 	 */
 	public function all( string $status = self::STATUS_COMPLETE ): array {
 		$wpdb = $this->wpdb;
-		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i WHERE snapshot_type = %s AND status = %s ORDER BY created_at DESC, id DESC', $this->table, self::SNAPSHOT_TYPE, $status ), ARRAY_A );
+		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i WHERE snapshot_type = %s AND status = %s ORDER BY id DESC', $this->table, self::SNAPSHOT_TYPE, $status ), ARRAY_A );
 		$out  = array();
 		foreach ( (array) $rows as $row ) {
 			$row = self::decode( (array) $row );
@@ -378,7 +384,153 @@ final class RestorePoints {
 			}
 			$out[] = $row;
 		}
+		if ( self::STATUS_COMPLETE === $status && array() !== $out ) {
+			$origins = $this->origins( $out );
+			foreach ( $out as $i => $row ) {
+				$out[ $i ]['moved']     = null === $origins ? null : in_array( $row['id'], $origins['moved'], true );
+				$out[ $i ]['unchecked'] = null !== $origins && self::unsure_mark( $row ) && in_array( $row['id'], $origins['renamed'], true );
+			}
+		}
 		return $out;
+	}
+
+	/**
+	 * Points whose backup was made while the private folder had another path, and those whose files have the names
+	 * of another key.
+	 *
+	 * @param list<array<string, mixed>> $points Point rows.
+	 * @return array{moved: list<int>, renamed: list<int>}|null Their row IDs, or null when the database did not answer.
+	 */
+	private function origins( array $points ): ?array {
+		$out   = array(
+			'moved'   => array(),
+			'renamed' => array(),
+		);
+		$packs = array();
+		foreach ( $points as $row ) {
+			if ( is_string( $row['summary']['root_pack'] ?? null ) ) {
+				$packs[ $row['summary']['root_pack'] ][] = (int) $row['id'];
+			}
+		}
+		if ( array() === $packs ) {
+			return $out;
+		}
+		$wpdb  = $this->wpdb;
+		$found = $wpdb->get_results( $wpdb->prepare( 'SELECT snapshot_uuid, manifest FROM %i WHERE snapshot_type = %s AND snapshot_uuid IN (' . implode( ', ', array_fill( 0, count( $packs ), '%s' ) ) . ')', ...array_merge( array( $this->table, 'restore_pack' ), array_map( 'strval', array_keys( $packs ) ) ) ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders -- One placeholder for each pack.
+		if ( '' !== $wpdb->last_error ) {
+			return null;
+		}
+		$here = hash( 'sha256', $this->storage->base() );
+		foreach ( (array) $found as $pack ) {
+			$descriptor = json_decode( (string) $pack['manifest'], true );
+			$ids        = $packs[ (string) $pack['snapshot_uuid'] ];
+			if ( is_array( $descriptor ) && is_string( $descriptor['site'] ?? null ) && $here !== $descriptor['site'] ) {
+				$out['moved'] = array_merge( $out['moved'], $ids );
+			}
+			if ( is_array( $descriptor ) && $this->packed()->renamed( $descriptor ) ) {
+				$out['renamed'] = array_merge( $out['renamed'], $ids );
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Whether a point is marked damaged by a version that did not note that it read the files.
+	 *
+	 * @param array<string, mixed> $row Point.
+	 */
+	private static function unsure_mark( array $row ): bool {
+		return ! empty( $row['summary']['damage'] ) && empty( $row['summary'][ self::DAMAGE_READ ] );
+	}
+
+	/**
+	 * Whether a point is marked damaged and the mark can't say only that the site's folder moved or that its key was
+	 * replaced. When the database does not say whether that is so, the mark proves nothing.
+	 *
+	 * @param array<string, mixed> $row Point.
+	 */
+	public function surely_damaged( array $row ): bool {
+		if ( ! self::unsure_mark( $row ) ) {
+			return ! empty( $row['summary']['damage'] );
+		}
+		return $this->made_here( $row );
+	}
+
+	/**
+	 * Whether the database says that a point was made under the folder path and the key used now.
+	 *
+	 * @param array<string, mixed> $row Point.
+	 */
+	private function made_here( array $row ): bool {
+		$origins = $this->origins( array( $row ) );
+		return null !== $origins && array() === array_merge( $origins['moved'], $origins['renamed'] );
+	}
+
+	/**
+	 * Take off a damage mark that may say only that the site's folder moved or that its key was replaced. After a
+	 * move earlier versions set it on the backup alone. A mark of this version (DAMAGE_READ) stays, and so does one
+	 * of an earlier version when a pack or an entry of the backup is marked too. With a replaced key those were
+	 * marked as well, so they are read again, and when one is not whole the mark becomes one of this version.
+	 * The caller reads the backup next, which marks it again when it is damaged after all.
+	 *
+	 * @param array<string, mixed> $row Marked point.
+	 * @return bool Whether the mark is gone.
+	 * @throws Packed\DatabaseUnavailable When the index cannot be read or saved.
+	 */
+	private function unmark( array $row ): bool {
+		if ( $this->surely_damaged( $row ) ) {
+			return false;
+		}
+		$wpdb    = $this->wpdb;
+		$id      = (int) $row['id'];
+		$origins = $this->origins( array( $row ) );
+		if ( null !== $origins && array() !== $origins['renamed'] ) {
+			$whole = $this->packed()->recheck( $id );
+			if ( false === $whole ) {
+				$this->packed()->bind_point( $id );
+				$this->packed()->mark_point();
+			}
+			if ( true !== $whole ) {
+				// Too much marked to read it here proves nothing, so the mark stays as it is.
+				return false;
+			}
+		}
+		$found = null === $origins ? null : $wpdb->get_var(
+			$wpdb->prepare(
+				'SELECT ( EXISTS ( SELECT 1 FROM %i AS s WHERE s.owner_id = %d AND s.snapshot_type IN (%s, %s) AND s.status = %s ) OR EXISTS ( SELECT 1 FROM %i AS e INNER JOIN %i AS o ON o.id = e.object_id WHERE e.owner_id = %d AND e.snapshot_type = %s AND o.status = %s ) OR EXISTS ( SELECT 1 FROM %i AS r INNER JOIN %i AS p ON p.id = r.pack_id WHERE r.owner_id = %d AND r.snapshot_type = %s AND p.status = %s ) )',
+				$this->table,
+				$id,
+				'restore_pack',
+				'restore_object',
+				'damaged',
+				$this->table,
+				$this->table,
+				$id,
+				'restore_entry_reference',
+				'damaged',
+				$this->table,
+				$this->table,
+				$id,
+				'restore_pack_reference',
+				'damaged'
+			)
+		);
+		if ( null === $found || '' !== $wpdb->last_error ) {
+			throw new Packed\DatabaseUnavailable( 'The restore index could not be read.' );
+		}
+		if ( 0 !== (int) $found ) {
+			return false;
+		}
+		$old     = $wpdb->get_var( $wpdb->prepare( 'SELECT manifest FROM %i WHERE snapshot_type = %s AND id = %d', $this->table, self::SNAPSHOT_TYPE, $id ) );
+		$summary = json_decode( (string) $old, true );
+		if ( ! is_array( $summary ) ) {
+			throw new Packed\DatabaseUnavailable( 'The restore index could not be read.' );
+		}
+		unset( $summary['damage'] );
+		if ( false === $wpdb->query( $wpdb->prepare( 'UPDATE %i SET manifest = %s WHERE snapshot_type = %s AND id = %d AND manifest = %s', $this->table, Packed\Catalogue::encode( $summary ), self::SNAPSHOT_TYPE, $id, (string) $old ) ) ) {
+			throw new Packed\DatabaseUnavailable( 'The restore index could not be saved.' );
+		}
+		return true;
 	}
 
 	/**
@@ -498,9 +650,10 @@ final class RestorePoints {
 	 * @param int                 $id Point ID.
 	 * @param array<string,mixed> $manifest Bounded root.
 	 * @param array<string,mixed> $ref Root locator.
+	 * @param bool                $beside Whether it takes no place in the limit of full backups.
 	 * @throws \RuntimeException When the bounded operation cannot continue safely.
 	 */
-	public function complete_packed( int $id, array $manifest, array $ref ): void {
+	public function complete_packed( int $id, array $manifest, array $ref, bool $beside = false ): void {
 		$wpdb    = $this->wpdb;
 		$pending = $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE snapshot_type = %s AND owner_id = %d AND status <> %s LIMIT 1', $this->table, 'restore_pack', $id, 'sealed' ) );
 		if ( '' !== $wpdb->last_error || null !== $pending ) {
@@ -521,7 +674,9 @@ final class RestorePoints {
 			'new_bytes'  => (int) $bytes,
 			'database'   => (int) $manifest['database_size'],
 			'part_sizes' => (array) ( $manifest['part_sizes'] ?? array() ),
-		);
+			'left_out'   => (array) ( $manifest['left_out'] ?? array() ),
+			'left_files' => Packed\LeftOutFiles::summary( (array) ( $manifest['left_out_files'] ?? array() ) ),
+		) + ( $beside ? array( 'beside' => true ) : array() );
 		\StageBridge\Storage\Packs\Format::check( false !== $wpdb->query( $wpdb->prepare( 'UPDATE %i SET status = %s, storage_ref = %s, manifest = %s, size_bytes = %d WHERE snapshot_type = %s AND id = %d', $this->table, self::STATUS_COMPLETE, $ref['id'], Packed\Catalogue::encode( $summary ), $manifest['size'], self::SNAPSHOT_TYPE, $id ) ) );
 	}
 
@@ -536,6 +691,8 @@ final class RestorePoints {
 
 	/**
 	 * The verified manifest of a complete restore point.
+	 *
+	 * A point made under another path whose files are not here ends in Packed\FolderMoved, and is not marked damaged.
 	 *
 	 * @param int $id Row ID.
 	 * @return array<string, mixed>
@@ -553,11 +710,11 @@ final class RestorePoints {
 		if ( 2 !== ( $row['summary']['format'] ?? null ) ) {
 			throw new CorruptRecoveryCopy( __( 'This full backup uses the old storage format. Make a new backup.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Reported through authenticated application responses.
 		}
-		if ( ! empty( $row['summary']['damage'] ) ) {
+		$cache_key = $id . ':' . $row['storage_ref'] . ':' . ( $row['summary']['sha256'] ?? '' );
+		if ( ! empty( $row['summary']['damage'] ) && ! $this->unmark( $row ) ) {
 			throw new CorruptRecoveryCopy( 'The restore point has recorded damage.' );
 		}
 		$this->packed()->bind_point( $id );
-		$cache_key = $id . ':' . $row['storage_ref'] . ':' . $row['summary']['sha256'];
 		if ( isset( $this->roots[ $cache_key ] ) ) {
 			return $this->roots[ $cache_key ];
 		}
@@ -606,7 +763,8 @@ final class RestorePoints {
 					return $this->packed()->json( $ref, $kind );
 				},
 				function (): void {
-					$this->packed()->report_point(); }
+					$this->packed()->report_point(); },
+				3 === $kind ? array( \StageBridge\Files\PortableName::class, 'entry' ) : null
 			);
 		}
 		return $this->iterators[ $key ];
@@ -827,6 +985,7 @@ final class RestorePoints {
 				foreach ( $this->all( self::STATUS_DELETING ) as $row ) {
 					$this->delete_admitted( (int) $row['id'] );
 				}
+				$this->check_marked( $until );
 				$inspect                    = is_array( $saved['inspect'] ?? null ) ? $saved['inspect'] : array();
 				$result['unreadable_point'] = $this->inspect( $inspect, $until );
 				$deferred                   = 0;
@@ -855,6 +1014,29 @@ final class RestorePoints {
 				return $result;
 			}
 		);
+	}
+
+	/**
+	 * Read every backup again that is marked only because its key was replaced. inspect() stops at the first damaged
+	 * backup, so a broken older one would keep the others marked.
+	 *
+	 * @param float $until Time limit.
+	 */
+	private function check_marked( float $until ): void {
+		foreach ( $this->all() as $row ) {
+			if ( empty( $row['unchecked'] ) ) {
+				continue;
+			}
+			if ( microtime( true ) > $until ) {
+				return;
+			}
+			try {
+				$this->manifest( (int) $row['id'] );
+			} catch ( \RuntimeException $e ) {
+				// Marked for sure by now, or not to be read right now: the next one has nothing to do with it.
+				unset( $e );
+			}
+		}
 	}
 
 	/**
@@ -909,7 +1091,7 @@ final class RestorePoints {
 			}
 			// Cleanup runs only after the storage reset, so a complete row without a format 2
 			// summary is a packed point whose summary is damaged: reported until it is deleted.
-			if ( 2 !== ( $row['summary']['format'] ?? null ) || ! empty( $row['summary']['damage'] ) ) {
+			if ( ( 2 !== ( $row['summary']['format'] ?? null ) || ! empty( $row['summary']['damage'] ) ) && $this->made_here( $row ) ) {
 				return $id;
 			}
 			try {
@@ -935,6 +1117,9 @@ final class RestorePoints {
 			} catch ( Packed\DatabaseUnavailable $e ) {
 				// Nothing is known about the point: inspect it again later.
 				return 0;
+			} catch ( Packed\FolderMoved $e ) {
+				// Its files are not here, which is no damage: go on with the next one.
+				unset( $e );
 			} catch ( \RuntimeException $e ) {
 				// Keep the progress at this point, so the next cleanup reports it again until it is deleted.
 				$inspect = array(
@@ -992,6 +1177,65 @@ final class RestorePoints {
 	}
 
 	/**
+	 * Restore points beyond the newest N.
+	 *
+	 * A damaged one can't be restored, so it never takes the place of a whole one, and goes once there are
+	 * N whole ones. The newest whole one that holds a part of the site stays beyond N, so backups of only
+	 * the database never push out the last backup of the files.
+	 *
+	 * One made while the site's folder had another path may be marked for the move alone, or have left its
+	 * files behind, and nobody knows before it is read. So it never takes the place of another one, and goes
+	 * only once there are N whole ones made here that hold all its parts. The same goes for one made of the tables
+	 * a full restore replaced: nobody asked for it, so no other backup goes for it. One marked for a replaced key waits for
+	 * the clean up that reads it: it takes no place and does not go before.
+	 *
+	 * @param list<array<string, mixed>> $points Complete points, newest first.
+	 * @param int                        $limit  How many to keep.
+	 * @param int[]                      $keep   Row IDs an open restore still uses.
+	 * @return list<int>
+	 */
+	public static function over_limit( array $points, int $limit, array $keep = array() ): array {
+		$over      = array();
+		$weaker    = array();
+		$elsewhere = array();
+		$kept      = 0;
+		$held      = array();
+		foreach ( $points as $row ) {
+			$id    = (int) $row['id'];
+			$parts = array_map( 'strval', (array) ( $row['summary']['parts'] ?? array() ) );
+			if ( array_key_exists( 'moved', $row ) && false !== $row['moved'] ) {
+				// Null is a database that did not answer: treated as moved, so nothing goes too early.
+				$elsewhere[ $id ] = $parts;
+				continue;
+			}
+			if ( ! empty( $row['unchecked'] ) ) {
+				continue;
+			}
+			if ( ! empty( $row['summary']['damage'] ) ) {
+				$weaker[] = $id;
+				continue;
+			}
+			if ( ! empty( $row['summary']['beside'] ) ) {
+				$elsewhere[ $id ] = $parts;
+				continue;
+			}
+			$last = array() !== array_diff( $parts, $held );
+			$held = array_merge( $held, $parts );
+			if ( $kept < $limit || $last || in_array( $id, $keep, true ) ) {
+				++$kept;
+			} else {
+				$over[] = $id;
+			}
+		}
+		foreach ( $elsewhere as $id => $parts ) {
+			if ( array() === array_diff( $parts, $held ) ) {
+				$weaker[] = $id;
+			}
+		}
+		return $kept < $limit ? $over : array_merge( $over, array_values( array_diff( $weaker, $keep ) ) );
+	}
+
+	/**
 	 * Restore points retention removes now: beyond the newest N, older than the age limit, and failed ones.
 	 *
 	 * @param RecoverySettings $settings Settings.
@@ -1000,20 +1244,15 @@ final class RestorePoints {
 	 */
 	public function expired( RecoverySettings $settings, array $keep ): array {
 		$now     = (int) $this->clock->now();
-		$expired = array();
-		$kept    = 0;
-		foreach ( $this->all() as $row ) {
-			$id = (int) $row['id'];
-			if ( in_array( $id, $keep, true ) ) {
-				++$kept;
-				continue;
+		$points  = $this->all();
+		$expired = self::over_limit( $points, $settings->restore_points(), $keep );
+		if ( $settings->restore_point_days() > 0 ) {
+			foreach ( $points as $row ) {
+				$id = (int) $row['id'];
+				if ( ! in_array( $id, $keep, true ) && ! in_array( $id, $expired, true ) && (int) $row['created_at'] + $settings->restore_point_days() * 86400 <= $now ) {
+					$expired[] = $id;
+				}
 			}
-			$too_old = $settings->restore_point_days() > 0 && (int) $row['created_at'] + $settings->restore_point_days() * 86400 <= $now;
-			if ( $kept >= $settings->restore_points() || $too_old ) {
-				$expired[] = $id;
-				continue;
-			}
-			++$kept;
 		}
 		foreach ( $this->all( self::STATUS_FAILED ) as $row ) {
 			$expired[] = (int) $row['id'];
@@ -1024,13 +1263,15 @@ final class RestorePoints {
 	/**
 	 * Restore points left half made by a job that no longer runs.
 	 *
-	 * @param int[] $open Job IDs still open.
+	 * A job is saved before its point, so asking after the points are read never takes a new backup for an old one.
+	 *
+	 * @param callable(int):bool $open Whether the job with this ID is still open.
 	 * @return list<int>
 	 */
-	public function abandoned( array $open ): array {
+	public function abandoned( callable $open ): array {
 		$ids = array();
 		foreach ( $this->all( self::STATUS_CREATING ) as $row ) {
-			if ( ! in_array( (int) $row['job_id'], $open, true ) ) {
+			if ( ! $open( (int) $row['job_id'] ) ) {
 				$ids[] = (int) $row['id'];
 			}
 		}

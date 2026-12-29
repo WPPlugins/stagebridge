@@ -36,6 +36,12 @@ final class StagingFolder {
 	public const MARKER = '.stagebridge-staging.json';
 
 	/**
+	 * What not_of() says: the folder is another staging site's, or holds files that nothing names an owner for.
+	 */
+	public const OTHER  = 'other';
+	public const NOBODY = 'nobody';
+
+	/**
 	 * Absolute root.
 	 *
 	 * @var string
@@ -133,12 +139,16 @@ final class StagingFolder {
 		if ( null === $parent || ! $parent->is_dir() ) {
 			throw new UnsafePath( function_exists( '__' ) ? __( 'The folder that holds the staging folder must exist.', 'stagebridge' ) : 'The folder that holds the staging folder must exist.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
-		$this->fs->mkdir_p( $this->root );
-		$made = FileRights::with_group( $this->root );
+		$marked = FileRights::hands_on( $this->live_root );
+		$made   = FileRights::handed_on( dirname( $this->root ) );
+		if ( null === $made ) {
+			$this->fs->mkdir_p( $this->root );
+			$made = FileRights::with_group( $this->root );
+		}
 		if ( null !== $made ) {
 			$rights = FileRights::outside( $made, $this->live_root, $this->root );
-			if ( $rights[0] !== $made[0] ) {
-				FileRights::place( $this->root, '', $rights[0], $rights[1] );
+			if ( $rights[0] !== $made[0] || null === $this->fs->stat( $this->root ) ) {
+				FileRights::make_folder( $this->fs, $this->root, $rights[0], $rights[1], $marked );
 			}
 		}
 		return true;
@@ -180,6 +190,27 @@ final class StagingFolder {
 	 */
 	public function marker(): ?array {
 		return $this->marker_in( $this->root );
+	}
+
+	/**
+	 * Whether what is in the folder is not this pair's: OTHER when its marker names another pair, NOBODY when it holds
+	 * files and no marker at all. Null in every other case, also when the marker is there and cannot be read: it may
+	 * be this pair's own.
+	 *
+	 * @param string $pair_uuid Pair UUID.
+	 * @return string|null OTHER, NOBODY or null.
+	 */
+	public function not_of( string $pair_uuid ): ?string {
+		$stat = $this->fs->stat( $this->root );
+		if ( null === $stat || ! $stat->is_dir() || $stat->is_link() ) {
+			return null;
+		}
+		$marker = $this->marker();
+		if ( null !== $marker ) {
+			return $marker['pair_uuid'] === $pair_uuid ? null : self::OTHER;
+		}
+		$names = $this->fs->list_dir( $this->root );
+		return array() === $names || in_array( self::MARKER, $names, true ) ? null : self::NOBODY;
 	}
 
 	/**

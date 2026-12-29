@@ -50,6 +50,20 @@ final class PairStore {
 	private $clock;
 
 	/**
+	 * Whether reads are served from one read of the table, until hold( false ).
+	 *
+	 * @var bool
+	 */
+	private $holding = false;
+
+	/**
+	 * Rows of that one read, or null before it and after any write through this store.
+	 *
+	 * @var list<array<string, mixed>>|null
+	 */
+	private $held = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param \wpdb  $wpdb   Database.
@@ -69,6 +83,14 @@ final class PairStore {
 	 * @param int $id Row ID.
 	 */
 	public function find( int $id ): ?Pair {
+		if ( $this->holding ) {
+			foreach ( $this->rows() as $row ) {
+				if ( (int) $row['id'] === $id ) {
+					return self::pair( $row );
+				}
+			}
+			return null;
+		}
 		$wpdb = $this->wpdb;
 		$row  = $wpdb->get_row( $wpdb->prepare( 'SELECT * FROM %i WHERE id = %d', $this->table, $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table, live state.
 		return is_array( $row ) ? self::pair( $row ) : null;
@@ -91,13 +113,42 @@ final class PairStore {
 	 * @return list<Pair>
 	 */
 	public function all(): array {
-		$wpdb  = $this->wpdb;
-		$rows  = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i ORDER BY id', $this->table ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table, live state.
 		$pairs = array();
-		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+		foreach ( $this->rows() as $row ) {
 			$pairs[] = self::pair( $row );
 		}
 		return $pairs;
+	}
+
+	/**
+	 * Serve find() and all() from one read of the table until hold( false ), for a run that only reads, such as
+	 * the idle part of the background check. Every write through this store reads the table again on the next
+	 * read. Each read returns new Pair objects, so a caller that changes one never changes what is held.
+	 * Never left on across work that writes or that runs for long: writes of other requests are not seen.
+	 *
+	 * @param bool $on Whether to hold the rows.
+	 */
+	public function hold( bool $on ): void {
+		$this->holding = $on;
+		$this->held    = null;
+	}
+
+	/**
+	 * Every row, oldest first: the held ones while holding.
+	 *
+	 * @return list<array<string, mixed>>
+	 */
+	private function rows(): array {
+		if ( $this->holding && null !== $this->held ) {
+			return $this->held;
+		}
+		$wpdb = $this->wpdb;
+		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i ORDER BY id', $this->table ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table, live state.
+		$rows = is_array( $rows ) ? $rows : array();
+		if ( $this->holding && '' === DbError::of( $wpdb ) ) {
+			$this->held = $rows;
+		}
+		return $rows;
 	}
 
 	/**
@@ -132,6 +183,7 @@ final class PairStore {
 		// The ID is chosen here, never by AUTO_INCREMENT: after a database server restart, MySQL before
 		// 8.0 hands out the ID of a removed pair again, and that pair's History would attach to the new
 		// one. Two inserts at once choose the same ID, so the second one tries the next.
+		$this->held = null;
 		for ( $attempt = 0; ; $attempt++ ) {
 			$row['id'] = $this->next_id();
 			if ( false !== $this->wpdb->insert( $this->table, $row ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom table.
@@ -178,18 +230,21 @@ final class PairStore {
 	 * pair before a rename never writes the old name back when it ends.
 	 *
 	 * @param Pair $pair Pair.
+	 * @return bool False when the database refused it.
 	 */
-	public function save( Pair $pair ): void {
+	public function save( Pair $pair ): bool {
 		$row = $this->row( $pair );
 		unset( $row['label'] );
 		$row['updated_at'] = UtcDatetime::format( (int) $this->clock->now() );
-		$this->wpdb->update( $this->table, $row, array( 'id' => $pair->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
+		$this->held        = null;
+		$saved             = $this->wpdb->update( $this->table, $row, array( 'id' => $pair->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
 		/**
 		 * Fires after a pair row is saved, so live can schedule its background check once a staging site is active.
 		 *
 		 * @param Pair $pair Pair.
 		 */
 		do_action( 'stagebridge_pair_stored', $pair );
+		return false !== $saved;
 	}
 
 	/**
@@ -199,6 +254,7 @@ final class PairStore {
 	 * @param string $label New label.
 	 */
 	public function save_label( int $id, string $label ): void {
+		$this->held = null;
 		$this->wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
 			$this->table,
 			array(
@@ -236,6 +292,7 @@ final class PairStore {
 	 * @param int $id Row ID.
 	 */
 	public function delete( int $id ): void {
+		$this->held = null;
 		$this->wpdb->delete( $this->table, array( 'id' => $id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
 		/**
 		 * Fires after a pair row is deleted, so live can stop its background check when no staging site is left.

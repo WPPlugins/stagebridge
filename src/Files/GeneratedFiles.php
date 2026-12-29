@@ -107,20 +107,24 @@ final class GeneratedFiles {
 	public static function attachments( \wpdb $db, array $paths ): array {
 		$wanted  = array();
 		$folders = array();
+		$starts  = array();
 		foreach ( $paths as $path ) {
 			if ( 0 !== strpos( $path, 'uploads/' ) ) {
 				continue;
 			}
-			$wanted[ $path ]                          = true;
-			$folders[ dirname( substr( $path, 8 ) ) ] = true;
+			$folder             = dirname( substr( $path, 8 ) );
+			$wanted[ $path ]    = true;
+			$folders[ $folder ] = true;
+			// Without month folders every picture is at the top: only those named as the file begins are read.
+			$starts[ '.' === $folder ? self::stem( substr( $path, 8 ) ) : $folder . '/' ] = true;
 		}
 		$found = array();
-		foreach ( array_chunk( array_keys( $folders ), 50 ) as $chunk ) {
+		foreach ( array_chunk( array_keys( $starts ), 50 ) as $chunk ) {
 			$where = array();
 			$args  = array( $db->posts, $db->postmeta, $db->postmeta );
-			foreach ( $chunk as $folder ) {
+			foreach ( $chunk as $start ) {
 				$where[] = 'a.meta_value LIKE %s';
-				$args[]  = ( '.' === $folder ? '' : $db->esc_like( $folder . '/' ) ) . '%';
+				$args[]  = $db->esc_like( (string) $start ) . '%';
 			}
 			$sql  = "SELECT p.ID AS id, a.meta_value AS file, m.meta_value AS metadata FROM %i p INNER JOIN %i a ON a.post_id = p.ID AND a.meta_key = '_wp_attached_file' LEFT JOIN %i m ON m.post_id = p.ID AND m.meta_key = '_wp_attachment_metadata' WHERE p.post_type = 'attachment' AND (" . implode( ' OR ', $where ) . ')';
 			$rows = $db->get_results( $db->prepare( $sql, $args ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared -- Bounded lookup, identifiers and values prepared above.
@@ -140,5 +144,15 @@ final class GeneratedFiles {
 			}
 		}
 		return $found;
+	}
+
+	/**
+	 * What the attached file and all its sizes begin with: the name without what WordPress puts behind it.
+	 *
+	 * @param string $name File name.
+	 */
+	private static function stem( string $name ): string {
+		$name = (string) preg_replace( '/\.[^.]*$/', '', $name );
+		return (string) preg_replace( '/-(?:\d+x\d+|scaled|rotated|e\d{6,}|pdf|heic|heif|avif|webp|jpe?g|png|gif)(?:\D.*)?$/i', '', $name );
 	}
 }

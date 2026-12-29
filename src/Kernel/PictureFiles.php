@@ -13,9 +13,12 @@ use StageBridge\Kernel\Compare\ConflictType;
 use StageBridge\Kernel\Compare\Reason;
 use StageBridge\Kernel\Contracts\JobStore;
 use StageBridge\Kernel\Contracts\KnowsLibraryFiles;
+use StageBridge\Kernel\Contracts\MissesAfterUndo;
 use StageBridge\Kernel\Jobs\ItemPages;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\Job;
+use StageBridge\Kernel\Jobs\JobItem;
+use StageBridge\Kernel\Jobs\Resolution;
 use StageBridge\WordPress\References;
 
 defined( 'ABSPATH' ) || exit;
@@ -29,11 +32,32 @@ defined( 'ABSPATH' ) || exit;
  * only the file there, and the tick decides as for any other file. Where it is sure that a file stays the review leaves
  * it out from the start and names it (keep_used()). The executor asks once more right before a removal (used()), after
  * the pictures of the job were written and removed.
+ *
+ * The other way round a file the destination deleted stays deleted, unless a picture that arrives needs it: a new one,
+ * one that is brought back, or one the person decides about (bring_along()). At the end of a job every picture it
+ * made is looked at once more: one without its file is named, and the job does not say it is completed when it should have
+ * brought the file (look_at_new()).
  */
 final class PictureFiles {
 
 	/**
-	 * How many files the review names.
+	 * Plan entry of a picture a person decides about: UUIDs of the files that arrive with it or stay away with it.
+	 */
+	public const FILES = 'picture_files';
+
+	/**
+	 * Plan entry of such a file: UUIDs of the pictures that use it, one of which is enough for it to arrive.
+	 */
+	private const PICTURES = 'pictures';
+
+	/**
+	 * Job metric of the look at the end: the item to go on after, how many pictures miss their file, for how
+	 * many of them the job should have brought it, and names of some.
+	 */
+	public const CHECKED = 'picture_check';
+
+	/**
+	 * How many pictures without their file, or files that stay, a note names.
 	 */
 	private const NAMED = 5;
 
@@ -112,6 +136,199 @@ final class PictureFiles {
 		if ( $kept['count'] > 0 ) {
 			$job->metrics[ self::KEPT ] = $kept;
 		}
+	}
+
+	/**
+	 * Let files the destination deleted come with a picture that arrives and uses them, before the review shows them.
+	 *
+	 * Without this the file stayed what it was alone, deleted on the destination, and the picture arrived empty.
+	 *
+	 * @param JobStore    $jobs    Job store.
+	 * @param Job         $job     Job that just finished planning.
+	 * @param SyncContext $context Its context.
+	 * @throws \RuntimeException When the media library of the source cannot be read.
+	 */
+	public static function bring_along( JobStore $jobs, Job $job, SyncContext $context ): void {
+		$files = array();
+		foreach ( ItemPages::of( $jobs, $job->id, array( ItemStatus::SKIPPED, ItemStatus::CONFLICT ), array( FileAdapter::TYPE ) ) as $item ) {
+			if ( ConflictType::MODIFY_VS_DELETE !== $item->conflict_type && ! BringBack::offered( $item ) ) {
+				continue;
+			}
+			$path = self::upload_path( $context->source(), (string) $item->plan_string( 'source_key' ) );
+			if ( '' !== $path ) {
+				$files[ $path ] = $item;
+			}
+		}
+		// Without an answer the check stops: the picture would arrive without its file, and no later check offers that file.
+		$owners  = self::owners( $context->source(), array_keys( $files ) );
+		$decided = array();
+		foreach ( $owners as $path => $keys ) {
+			$file   = $files[ $path ];
+			$new    = false;
+			$offer  = false;
+			$asked  = array();
+			$others = array();
+			foreach ( $keys as $key ) {
+				$uuid = $context->source()->identities()->uuid_for( References::TYPE_ATTACHMENT, $key );
+				if ( null !== $uuid && ! array_key_exists( $uuid, $others ) ) {
+					$others[ $uuid ] = $decided[ $uuid ] ?? $jobs->find_item( $job->id, $uuid );
+				}
+			}
+			foreach ( array_filter( $others ) as $picture ) {
+				$new   = $new || ( Action::CREATE === $picture->action && ItemStatus::PENDING === $picture->status && '' === $picture->conflict_type );
+				$offer = $offer || BringBack::offered( $picture );
+				if ( ConflictType::MODIFY_VS_DELETE === $picture->conflict_type ) {
+					$asked[] = $picture;
+				}
+			}
+			if ( ! $new && ! $offer && array() === $asked ) {
+				// Its picture is on the destination, or there is none: the file was deleted there and stays so.
+				continue;
+			}
+			$file->conflict_type = '';
+			$file->conflict_data = array();
+			BringBack::withdraw( $file );
+			if ( $new ) {
+				$file->action         = Action::CREATE;
+				$file->status         = ItemStatus::PENDING;
+				$file->plan['reason'] = Reason::NEW_RESOURCE;
+			} elseif ( $offer ) {
+				$file->plan['reason'] = Reason::DESTINATION_DELETED;
+				BringBack::offer( $file );
+			} else {
+				$file->plan['reason']          = Reason::DESTINATION_DELETED;
+				$file->plan['deferred']        = true;
+				$file->plan['planned_action']  = Action::CREATE;
+				$file->plan[ BringBack::WITH ] = $asked[0]->uuid;
+				$file->plan[ self::PICTURES ]  = array_column( $asked, 'uuid' );
+				foreach ( $asked as $picture ) {
+					$picture->plan[ self::FILES ] = array_merge( (array) ( $picture->plan[ self::FILES ] ?? array() ), array( $file->uuid ) );
+					$decided[ $picture->uuid ]    = $picture;
+					$jobs->save_item( $picture );
+				}
+			}
+			$jobs->save_item( $file );
+		}
+	}
+
+	/**
+	 * Make the files of a picture a person decided about follow that choice (bring_along()).
+	 *
+	 * @param JobStore $jobs    Job store.
+	 * @param JobItem  $picture Picture as saved.
+	 */
+	public static function align( JobStore $jobs, JobItem $picture ): void {
+		foreach ( (array) ( $picture->plan[ self::FILES ] ?? array() ) as $uuid ) {
+			$file = $jobs->find_item( $picture->job_id, (string) $uuid );
+			if ( null === $file ) {
+				continue;
+			}
+			$arrives = false;
+			foreach ( (array) ( $file->plan[ self::PICTURES ] ?? array() ) as $other ) {
+				$user    = (string) $other === $picture->uuid ? $picture : $jobs->find_item( $picture->job_id, (string) $other );
+				$arrives = $arrives || ( null !== $user && ItemStatus::PENDING === $user->status && Action::CREATE === $user->action );
+			}
+			if ( BringBack::follow( $arrives, $file ) ) {
+				$jobs->save_item( $file );
+			}
+		}
+	}
+
+	/**
+	 * Look whether every picture a job made has its file, a page of pictures at a time. A file the source does not
+	 * have either is no fault of the job.
+	 *
+	 * @param JobStore              $jobs    Job store.
+	 * @param Job                   $job     Job with nothing left to run.
+	 * @param SyncContext           $context Its context.
+	 * @param callable( int ): bool $more    Whether the request may go on, by the number of pictures looked at in it.
+	 * @return bool False when the next request goes on.
+	 */
+	public static function look_at_new( JobStore $jobs, Job $job, SyncContext $context, callable $more ): bool {
+		$state = (array) ( $job->metrics[ self::CHECKED ] ?? array() );
+		if ( ! empty( $state['done'] ) ) {
+			return true;
+		}
+		$state += array(
+			'after'   => 0,
+			'missing' => 0,
+			'failed'  => 0,
+			'names'   => array(),
+		);
+		$looked = 0;
+		$both   = in_array( References::TYPE_ATTACHMENT, $context->shared_types(), true );
+		$source = $both ? $context->source()->adapter( References::TYPE_ATTACHMENT ) : null;
+		$target = $both ? $context->destination()->adapter( References::TYPE_ATTACHMENT ) : null;
+		while ( $source instanceof MissesAfterUndo && $target instanceof MissesAfterUndo ) {
+			$page = Regeneration::changed( $jobs, $job->id, array( References::TYPE_ATTACHMENT ), (int) $state['after'] );
+			foreach ( $page as $item ) {
+				if ( ! $more( $looked ) ) {
+					$job->metrics[ self::CHECKED ] = $state;
+					return false;
+				}
+				++$looked;
+				$state['after'] = (int) $item->id;
+				$from           = (string) $item->plan_string( 'source_key' );
+				$to             = (string) $context->destination()->identities()->local_key_for( $item->uuid );
+				if ( Action::CREATE === $item->action && '' !== $from && '' !== $to && null !== $target->missing_after_undo( $to ) && null === $source->missing_after_undo( $from ) ) {
+					++$state['missing'];
+					$state['failed'] += self::left_out( $jobs, $job, $context, $from ) ? 0 : 1;
+					if ( count( $state['names'] ) < self::NAMED ) {
+						$state['names'][] = '' === (string) $item->plan_string( 'label' ) ? '#' . $to : (string) $item->plan_string( 'label' );
+					}
+				}
+			}
+			if ( array() === $page ) {
+				break;
+			}
+		}
+		$state['done']                 = true;
+		$job->metrics[ self::CHECKED ] = $state;
+		if ( $state['missing'] > 0 ) {
+			$names                    = implode( ', ', $state['names'] ) . ( $state['missing'] > count( $state['names'] ) ? ', …' : '' );
+			$job->metrics['warnings'] = array_merge(
+				(array) ( $job->metrics['warnings'] ?? array() ),
+				/* translators: 1: number of pictures, 2: their names. */
+				array( sprintf( _n( '%1$d picture arrived without its file, so it does not show: %2$s. Copy the file by hand, or upload it again.', '%1$d pictures arrived without their files, so they do not show: %2$s. Copy the files by hand, or upload them again.', (int) $state['missing'], 'stagebridge' ), (int) $state['missing'], $names ) )
+			);
+		}
+		return true;
+	}
+
+	/**
+	 * Whether a job made a picture without the file it should have brought (look_at_new()).
+	 *
+	 * @param Job $job Job.
+	 */
+	public static function incomplete( Job $job ): bool {
+		return (int) ( $job->metrics[ self::CHECKED ]['failed'] ?? 0 ) > 0;
+	}
+
+	/**
+	 * Whether the file of a picture was left out on purpose: files are no part of the job, the exclusions cover it, or
+	 * the person did not tick it or kept what the destination has.
+	 *
+	 * @param JobStore    $jobs    Job store.
+	 * @param Job         $job     Job.
+	 * @param SyncContext $context Context.
+	 * @param string      $key     Local key of the picture on the source.
+	 */
+	private static function left_out( JobStore $jobs, Job $job, SyncContext $context, string $key ): bool {
+		if ( ! in_array( FileAdapter::TYPE, $context->shared_types(), true ) ) {
+			return true;
+		}
+		$library = $context->source()->adapter( References::TYPE_ATTACHMENT );
+		$files   = $context->source()->adapter( FileAdapter::TYPE );
+		$path    = $library instanceof KnowsLibraryFiles ? $library->main_file( $key ) : '';
+		if ( '' === $path ) {
+			return false;
+		}
+		$file = FileAdapter::key_for( $path );
+		$item = $jobs->find_item( $job->id, FileAdapter::uuid_of( $file ) );
+		if ( null === $item ) {
+			return $files instanceof FileAdapter && $files->is_excluded( $file );
+		}
+		return ! empty( $item->plan['deferred'] ) || ( '' !== $item->conflict_type && Resolution::KEEP_SOURCE !== $item->plan_string( 'resolution' ) );
 	}
 
 	/**

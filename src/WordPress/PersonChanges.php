@@ -157,6 +157,13 @@ final class PersonChanges {
 	private $emptied = array();
 
 	/**
+	 * Writes that started and did not report back yet: name to the value on its way, or no value for a deletion.
+	 *
+	 * @var array<string, array{0?: mixed}>
+	 */
+	private $unfinished = array();
+
+	/**
 	 * Whether the shutdown save is queued.
 	 *
 	 * @var bool
@@ -247,7 +254,7 @@ final class PersonChanges {
 		$recorder = new self();
 		// Before the write: the in-progress marker, cheap checks only.
 		foreach ( array( 'add_option', 'update_option', 'delete_option' ) as $hook ) {
-			add_action( $hook, array( $recorder, 'before' ) );
+			add_action( $hook, array( $recorder, 'starting' ), 10, 3 );
 		}
 		// After the write: the state the person left.
 		add_action( 'added_option', array( $recorder, 'added' ), 10, 2 );
@@ -269,7 +276,7 @@ final class PersonChanges {
 	 */
 	public function stop(): void {
 		foreach ( array( 'add_option', 'update_option', 'delete_option' ) as $hook ) {
-			remove_action( $hook, array( $this, 'before' ) );
+			remove_action( $hook, array( $this, 'starting' ) );
 		}
 		remove_action( 'added_option', array( $this, 'added' ), 10 );
 		remove_action( 'updated_option', array( $this, 'updated' ), 10 );
@@ -319,6 +326,43 @@ final class PersonChanges {
 	}
 
 	/**
+	 * WordPress is about to add, update or delete an option: keep what it writes until it says that it did (save()).
+	 *
+	 * @param mixed $name   Option name.
+	 * @param mixed $second Value to add, or the value before an update.
+	 * @param mixed $third  Value to update to.
+	 */
+	public function starting( $name, $second = null, $third = null ): void {
+		$name = (string) $name;
+		if ( ! $this->recordable( $name ) ) {
+			return;
+		}
+		if ( 'update_option' === current_action() && self::same_text( $second, $third ) ) {
+			// Such as true over a stored "1": the database changes nothing, so WordPress never says that it did.
+			$this->before( $name );
+			return;
+		}
+		$writes                    = array(
+			'add_option'    => array( $second ),
+			'update_option' => array( $third ),
+		);
+		$this->unfinished[ $name ] = $writes[ (string) current_action() ] ?? array();
+		$this->before( $name );
+	}
+
+	/**
+	 * Whether two values are the same text in the database.
+	 *
+	 * @param mixed $one   Value.
+	 * @param mixed $other Value.
+	 */
+	private static function same_text( $one, $other ): bool {
+		$one   = maybe_serialize( $one );
+		$other = maybe_serialize( $other );
+		return ( is_scalar( $one ) || null === $one ) && ( is_scalar( $other ) || null === $other ) && (string) $one === (string) $other;
+	}
+
+	/**
 	 * An option is about to be added, updated or deleted: mark this
 	 * request's save as in progress before anyone can read the new value.
 	 * Cheap checks only; nothing is hashed here.
@@ -359,6 +403,7 @@ final class PersonChanges {
 	 */
 	public function added( $name, $value = null ): void {
 		$name = (string) $name;
+		unset( $this->unfinished[ $name ] );
 		if ( ! $this->recordable( $name ) ) {
 			return;
 		}
@@ -379,6 +424,7 @@ final class PersonChanges {
 	 */
 	public function updated( $name, $old_value = null, $value = null ): void {
 		$name = (string) $name;
+		unset( $this->unfinished[ $name ] );
 		if ( ! $this->recordable( $name ) ) {
 			return;
 		}
@@ -398,7 +444,7 @@ final class PersonChanges {
 	public function deleted( $name ): void {
 		$name    = (string) $name;
 		$emptied = ! empty( $this->emptied[ $name ] );
-		unset( $this->emptied[ $name ] );
+		unset( $this->emptied[ $name ], $this->unfinished[ $name ] );
 		if ( ! $emptied && $this->recordable( $name ) ) {
 			$this->note( $name, self::DELETED );
 			self::announce( $name );
@@ -432,11 +478,31 @@ final class PersonChanges {
 		$this->found  = array();
 		$this->queued = false;
 		try {
+			// A request can end between the write and WordPress's word of it, for example when a lasting object cache does
+			// not answer: the value is in the database then, and it is this person's.
+			foreach ( $this->unfinished as $name => $value ) {
+				$state  = array() === $value ? self::DELETED : self::state( (string) $name, $value[0] );
+				$stored = self::stored_state( (string) $name );
+				if ( null === $stored ) {
+					// Whether the write arrived is not known: it may be missing.
+					self::uncertain( time() );
+				} elseif ( $stored === $state ) {
+					$found[ $name ] = array(
+						't' => time(),
+						's' => $state,
+					);
+				}
+			}
+			$this->unfinished = array();
 			for ( $attempt = 0; $attempt < self::ATTEMPTS; $attempt++ ) {
 				// Again on every attempt: another request may have written an option since.
 				foreach ( $found as $name => $entry ) {
-					if ( ( isset( $this->field_readers[ $name ] ) ? ( $this->field_readers[ $name ] )() : self::stored_state( $name ) ) !== $entry['s'] ) {
+					$stored = isset( $this->field_readers[ $name ] ) ? ( $this->field_readers[ $name ] )() : self::stored_state( $name );
+					if ( $stored !== $entry['s'] ) {
 						unset( $found[ $name ] );
+						if ( null === $stored ) {
+							self::uncertain( time() );
+						}
 					}
 				}
 				if ( array() === $found ) {
@@ -445,6 +511,10 @@ final class PersonChanges {
 				$row    = $wpdb->get_row( $wpdb->prepare( 'SELECT option_value, MD5(option_value) AS guard FROM %i WHERE option_name = %s', $wpdb->options, self::OPTION ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read fresh for the compare and swap.
 				$raw    = is_array( $row ) ? (string) $row['option_value'] : null;
 				$record = self::merge( self::read( null === $raw ? null : StagingValues::read( $raw ) ), $found );
+				if ( null !== $raw && maybe_serialize( $record ) === $raw ) {
+					// Another request noted the same in this second: the database would change no row.
+					return;
+				}
 				if ( null === $raw ) {
 					$done = $wpdb->query( $wpdb->prepare( 'INSERT IGNORE INTO %i (option_name, option_value, autoload) VALUES (%s, %s, %s)', $wpdb->options, self::OPTION, maybe_serialize( $record ), self::autoload_off() ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Insert only: another request's record is never replaced.
 				} else {
@@ -507,14 +577,18 @@ final class PersonChanges {
 	}
 
 	/**
-	 * The stored state of an option now, read from the database.
+	 * The stored state of an option now, read from the database, or null when it did not answer: that is never "deleted".
 	 *
 	 * @param string $name Option name.
 	 */
-	private static function stored_state( string $name ): string {
+	private static function stored_state( string $name ): ?string {
 		global $wpdb;
-		$raw = $wpdb->get_var( $wpdb->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, $name ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- The stored value now, not a cached one.
-		return null === $raw ? self::DELETED : self::state( $name, StagingValues::read( (string) $raw ) );
+		try {
+			$raw = SureOption::read( $wpdb, $wpdb->options, $name );
+		} catch ( \RuntimeException $e ) {
+			return null;
+		}
+		return null === $raw ? self::DELETED : self::state( $name, StagingValues::read( $raw ) );
 	}
 
 	/**

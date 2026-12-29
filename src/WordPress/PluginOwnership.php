@@ -53,6 +53,20 @@ final class PluginOwnership {
 	private $recorded = array();
 
 	/**
+	 * Reads the settings of the push or pull an Undo takes back, until it was asked.
+	 *
+	 * @var callable|null
+	 */
+	private $then;
+
+	/**
+	 * Option name to package, as that push or pull recorded them.
+	 *
+	 * @var array<string, string>
+	 */
+	private $owners_then = array();
+
+	/**
 	 * Constructor.
 	 *
 	 * @param mixed    $ledger   Stored ledger value.
@@ -69,6 +83,19 @@ final class PluginOwnership {
 				}
 			}
 		}
+	}
+
+	/**
+	 * The same ownership for the Undo of a push or pull.
+	 *
+	 * @param callable $then Reads the settings that push or pull recorded, in the form of the ledger. Asked once, for
+	 *                       the first setting nothing else gives an owner.
+	 */
+	public function with( callable $then ): self {
+		$ownership              = clone $this;
+		$ownership->then        = $then;
+		$ownership->owners_then = array();
+		return $ownership;
 	}
 
 	/**
@@ -122,7 +149,8 @@ final class PluginOwnership {
 		if ( 0 === strpos( $lower, 'theme_mods_' ) ) {
 			// A theme's settings are always its own, whatever code changed them.
 			$package = 'themes/' . substr( $name, 11 );
-			return in_array( $package, $this->packages, true ) ? $package : '';
+			// An Undo may have removed a theme new to live before it comes to the theme's settings.
+			return in_array( $package, $this->packages, true ) ? $package : $this->owner_then( $name );
 		}
 		$named = $this->named_owner( $lower );
 		if ( isset( $this->recorded[ $name ] ) ) {
@@ -138,7 +166,22 @@ final class PluginOwnership {
 			}
 			return $recorded;
 		}
-		return $named;
+		return '' === $named ? $this->owner_then( $name ) : $named;
+	}
+
+	/**
+	 * Package a setting belonged to when the push or pull an Undo takes back ran, or an empty string.
+	 *
+	 * @param string $name Option name.
+	 */
+	private function owner_then( string $name ): string {
+		if ( null !== $this->then ) {
+			foreach ( self::clean( ( $this->then )() ) as $package => $owned ) {
+				$this->owners_then += array_fill_keys( array_map( 'strval', array_keys( $owned['options'] ) ), $package );
+			}
+			$this->then = null;
+		}
+		return $this->owners_then[ $name ] ?? '';
 	}
 
 	/**
@@ -235,6 +278,37 @@ final class PluginOwnership {
 	 * @return list<string>
 	 */
 	public function tables_in( string $package, \wpdb $db ): array {
+		return array_values( array_filter( $this->existing_tables( $package, $db ), array( self::class, 'is_safe_table' ) ) );
+	}
+
+	/**
+	 * Tables of a package that StageBridge cannot copy safely because of their names, so a review can name them.
+	 *
+	 * @param string $package Package.
+	 * @param \wpdb  $db      Database the package's tables are looked up in, with its prefix set.
+	 * @return list<string> Names without prefix, sorted.
+	 */
+	public function unsafe_tables_in( string $package, \wpdb $db ): array {
+		return array_values( array_filter( $this->existing_tables( $package, $db ), static fn( string $table ): bool => ! self::is_safe_table( $table ) ) );
+	}
+
+	/**
+	 * Whether StageBridge can read and write a table with this name safely.
+	 *
+	 * @param string $table Name without prefix.
+	 */
+	private static function is_safe_table( string $table ): bool {
+		return 1 === preg_match( '/^[A-Za-z0-9_$-]{1,60}$/D', $table );
+	}
+
+	/**
+	 * Tables of a package that exist, whatever their names, without StageBridge's own.
+	 *
+	 * @param string $package Package.
+	 * @param \wpdb  $db      Database.
+	 * @return list<string> Names without prefix, sorted.
+	 */
+	private function existing_tables( string $package, \wpdb $db ): array {
 		$prefix = $db->prefix;
 		$tables = array();
 		foreach ( array_keys( $this->ledger[ $package ]['tables'] ?? array() ) as $table ) {
@@ -250,7 +324,7 @@ final class PluginOwnership {
 		$out = array();
 		foreach ( array_keys( $tables ) as $table ) {
 			$table = (string) $table;
-			if ( 1 !== preg_match( '/^[A-Za-z0-9_]{1,60}$/', $table ) || 0 === strpos( strtolower( $table ), 'stagebridge' ) ) {
+			if ( '' === $table || 0 === strpos( strtolower( $table ), 'stagebridge' ) ) {
 				continue;
 			}
 			$exists = $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $prefix . $table ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Table list.
@@ -304,7 +378,7 @@ final class PluginOwnership {
 				if ( 'plugins' === $location && 1 === preg_match( '/^stagebridge(-pro)?$/', $entry ) ) {
 					continue;
 				}
-				$packages[] = $location . '/' . $entry;
+				$packages[] = $location . '/' . \StageBridge\Files\PortableName::encode( $entry );
 			}
 		}
 		sort( $packages, SORT_STRING );

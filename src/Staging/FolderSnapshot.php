@@ -7,8 +7,11 @@
 
 namespace StageBridge\Staging;
 
+use StageBridge\Files\FileRights;
 use StageBridge\Files\FileSite;
 use StageBridge\Files\Location;
+use StageBridge\Files\Packages;
+use StageBridge\Files\PortableName;
 use StageBridge\Files\UnsafePath;
 use StageBridge\Files\WorkBudget;
 use StageBridge\Storage\ProtectedStorage;
@@ -39,6 +42,11 @@ final class FolderSnapshot {
 	 * Prefix of the work folder of one Undo.
 	 */
 	private const WORK = 'stagebridge-undo-';
+
+	/**
+	 * Comment of a zip whose names are written ones (see PortableName).
+	 */
+	private const NAMES = 'stagebridge-names-1';
 
 	/**
 	 * Staging's files.
@@ -95,7 +103,7 @@ final class FolderSnapshot {
 		if ( null !== $storage->size( $path ) ) {
 			$storage->delete( $path );
 		}
-		$storage->reserve( ProtectedStorage::AREA_JOBS, $found['bytes'] + 1024 + 128 * ( count( $found['files'] ) + count( $found['dirs'] ) ) );
+		$storage->reserve( ProtectedStorage::AREA_JOBS, $found['bytes'] + 1024 + 256 * ( count( $found['files'] ) + count( $found['dirs'] ) ) );
 
 		// Marked to expire before the first byte is written, so a request that dies leaves nothing to keep for ever.
 		$storage->expire_after( $path, max( 60, $retention ), array( 'purpose' => 'staging_update' ) );
@@ -103,16 +111,24 @@ final class FolderSnapshot {
 		if ( true !== $zip->open( $path, \ZipArchive::CREATE | \ZipArchive::OVERWRITE ) ) {
 			throw new \RuntimeException( 'The zip cannot be opened.' );
 		}
+		// Says that the names inside are written ones. A copy without it was made before and holds them as they are.
+		$zip->setArchiveComment( self::NAMES );
 		foreach ( $found['files'] as $relative => $file ) {
-			if ( ! $zip->addFile( $file[0], (string) $relative ) ) {
+			// A zip name that is not UTF-8 would be read back as other letters.
+			$inside = PortableName::encode( (string) $relative );
+			if ( ! $zip->addFile( $file[0], $inside ) ) {
 				$zip->close();
 				$storage->delete( $path );
 				throw new \RuntimeException( 'A file cannot be added.' );
 			}
-			$zip->setCompressionName( (string) $relative, \ZipArchive::CM_STORE );
+			$zip->setCompressionName( $inside, \ZipArchive::CM_STORE );
+			$rights = FileRights::record( $file[0], 1 + substr_count( (string) $relative, '/' ) ); // Up to the plugin's or theme's own folder.
+			if ( '' !== $rights ) {
+				$zip->setCommentName( $inside, $rights );
+			}
 		}
 		foreach ( $found['dirs'] as $relative ) {
-			$zip->addEmptyDir( $relative );
+			$zip->addEmptyDir( PortableName::encode( $relative ) );
 		}
 		if ( ! $zip->close() ) {
 			$storage->delete( $path );
@@ -230,26 +246,27 @@ final class FolderSnapshot {
 	 * @throws \RuntimeException When the zip cannot be read or does not match its record.
 	 */
 	public function extract_batch( array $snapshot, string $package, int $job_id, int $cursor, WorkBudget $budget, int $cap ): int {
-		$base = $this->prepare( $package, $job_id );
-		$zip  = new \ZipArchive();
+		$zip = new \ZipArchive();
 		if ( true !== $zip->open( $this->path( $snapshot ), \ZipArchive::RDONLY ) ) {
 			throw new \RuntimeException( 'The backup cannot be opened.' );
 		}
 		try {
+			$base     = $this->prepare( $package, $job_id, self::folder_rights( $zip ) );
 			$total    = $zip->count();
 			$recorded = self::entries( $snapshot );
 			if ( $total !== $recorded ) {
 				throw new \RuntimeException( 'The backup does not match its record.' );
 			}
-			$done = 0;
-			$next = max( 0, $cursor );
+			$written = self::NAMES === $zip->getArchiveComment();
+			$done    = 0;
+			$next    = max( 0, $cursor );
 			while ( $next < $total && $done < max( 1, $cap ) && ( 0 === $done || ! $budget->exhausted() ) ) {
 				$name = $zip->getNameIndex( $next );
 				$stat = $zip->statIndex( $next );
 				if ( false === $name || false === $stat ) {
 					throw new \RuntimeException( 'An entry cannot be read.' );
 				}
-				$size = $this->extract_entry( $zip, $name, (int) $stat['mtime'], $base );
+				$size = $this->extract_entry( $zip, $name, $written, (int) $stat['mtime'], $base, FileRights::recorded( $zip->getCommentIndex( $next ) ) );
 				$budget->charge( $size );
 				++$next;
 				++$done;
@@ -298,7 +315,7 @@ final class FolderSnapshot {
 		if ( ! is_dir( $paths['replaced'] ) || is_dir( $paths['base'] ) || ! is_dir( $paths['current'] ) ) {
 			return false;
 		}
-		return '' === $old || trim( self::version_of( $paths['current'], $kind ) ) === trim( $old );
+		return '' === $old || self::holds_version( $paths['current'], $kind, $old );
 	}
 
 	/**
@@ -336,7 +353,7 @@ final class FolderSnapshot {
 		 * @param int $job_id Undo job.
 		 */
 		do_action( 'stagebridge_folder_undo_placed', $job_id );
-		if ( '' !== $old && trim( self::version_of( $paths['current'], $kind ) ) !== trim( $old ) ) {
+		if ( '' !== $old && ! self::holds_version( $paths['current'], $kind, $old ) ) {
 			$this->move( $paths['current'], $paths['work'] . '/undone' );
 			$this->put_back( $paths['replaced'], $paths['current'] );
 			throw new \RuntimeException( 'The old version did not come back.' );
@@ -370,22 +387,35 @@ final class FolderSnapshot {
 	}
 
 	/**
-	 * The version a plugin or theme folder declares.
+	 * Whether a plugin or theme folder declares a version, read the way WordPress reads it.
 	 *
-	 * @param string $dir  Folder.
-	 * @param string $kind plugin or theme.
+	 * A folder can hold more than one plugin, each with its own version, so any of them counts.
+	 *
+	 * @param string $dir     Folder.
+	 * @param string $kind    plugin or theme.
+	 * @param string $version Version to look for.
 	 */
-	public static function version_of( string $dir, string $kind ): string {
-		$candidates = 'theme' === $kind ? array( $dir . '/style.css' ) : (array) glob( $dir . '/*.php' );
-		foreach ( $candidates as $file ) {
-			$head = is_file( $file ) ? (string) file_get_contents( $file, false, null, 0, 8192 ) : ''; // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- A local file read, as WordPress reads plugin headers.
-			if ( 'theme' === $kind ? 1 === preg_match( '/^[ \t\/*#@]*Theme Name:/mi', $head ) : 1 === preg_match( '/^[ \t\/*#@]*Plugin Name:/mi', $head ) ) {
-				if ( 1 === preg_match( '/^[ \t\/*#@]*Version:(.*)$/mi', $head, $match ) ) {
-					return trim( preg_replace( '/\s*(?:\*\/|\?>).*$/', '', $match[1] ) ?? '' );
+	private static function holds_version( string $dir, string $kind, string $version ): bool {
+		// The reader takes portable paths. It gets one file at a time, so any name does.
+		$package = 'theme' === $kind ? Location::THEMES . '/folder' : Location::PLUGINS . '/folder';
+		$path    = $package . ( 'theme' === $kind ? '/style.css' : '/main.php' );
+		$files   = 'theme' === $kind ? array( $dir . '/style.css' ) : (array) glob( $dir . '/*.php' );
+		foreach ( $files as $file ) {
+			if ( ! is_file( $file ) ) {
+				continue;
+			}
+			$headers = Packages::headers(
+				$package,
+				array( $path => '' ),
+				static function () use ( $file ): string {
+					return (string) file_get_contents( $file, false, null, 0, 8192 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- A local file read, as WordPress reads plugin headers.
 				}
+			);
+			if ( '' !== $headers['name'] && trim( $version ) === $headers['version'] ) {
+				return true;
 			}
 		}
-		return '';
+		return false;
 	}
 
 	/**
@@ -456,38 +486,69 @@ final class FolderSnapshot {
 	 *
 	 * @param string $package Portable folder.
 	 * @param int    $job_id  Undo job.
+	 * @param array  $rights  Rights and group the folder had when it was kept, or null when the backup does not say.
+	 * @phpstan-param array{int, int}|null $rights
 	 * @throws \RuntimeException When a folder cannot be made.
 	 */
-	private function prepare( string $package, int $job_id ): string {
+	private function prepare( string $package, int $job_id, ?array $rights ): string {
 		$paths = $this->paths( $package, $job_id );
+		// The folder that takes the plugin's place is made no more open than it: a change of rights later can lose the mark that hands its group on.
+		$folder = is_link( $paths['current'] ) ? null : FileRights::with_group( $paths['current'] );
+		if ( null !== $folder && null !== $rights ) {
+			// The group belongs to the one that is not open to everybody: rights only a group has are for that group.
+			$mode   = $folder[0] & $rights[0];
+			$group  = 0 !== ( ( $mode >> 3 ) & ~$rights[0] & 0007 ) ? $rights[1] : $folder[1];
+			$folder = array( $mode, $group );
+		} elseif ( null !== $rights ) {
+			$folder = $rights;
+		}
 		foreach ( array( dirname( $paths['work'] ), $paths['work'], $paths['base'] ) as $dir ) {
-			if ( ! is_dir( $dir ) && ! mkdir( $dir, 0755 ) && ! is_dir( $dir ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- WordPress's own upgrade folder on staging.
+			$mode = $dir === $paths['base'] && null !== $folder ? ( 0755 & $folder[0] ) | 0700 : 0755;
+			if ( ! is_dir( $dir ) && ! mkdir( $dir, $mode ) && ! is_dir( $dir ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- WordPress's own upgrade folder on staging.
 				throw new \RuntimeException( 'The work folder cannot be made.' );
 			}
 		}
+		// Set here alone, on every request: the last one can hold nothing but empty folders.
+		FileRights::settle_folders( $paths['base'], 1, null === $folder ? array() : array( $folder ) );
 		return $paths['base'];
+	}
+
+	/**
+	 * Rights and group the plugin's or theme's own folder had when it was kept.
+	 *
+	 * @param \ZipArchive $zip Open zip. Its first entry is a file, and names every folder above it.
+	 * @return array{int, int}|null Null when the backup does not say, as one of an older version.
+	 */
+	private static function folder_rights( \ZipArchive $zip ): ?array {
+		$folders = FileRights::recorded( $zip->getCommentIndex( 0 ) )['folders'];
+		return $folders[ substr_count( (string) $zip->getNameIndex( 0 ), '/' ) ] ?? null;
 	}
 
 	/**
 	 * Write one zip entry below the base folder: a file, or an empty folder when the name ends with a slash.
 	 *
-	 * @param \ZipArchive $zip   Open zip.
-	 * @param string      $name  Entry name.
-	 * @param int         $mtime Modified time.
-	 * @param string      $base  Folder the entries go into.
+	 * @param \ZipArchive $zip     Open zip.
+	 * @param string      $name    Entry name.
+	 * @param bool        $written Whether the name is a written one (see PortableName).
+	 * @param int         $mtime   Modified time.
+	 * @param string      $base    Folder the entries go into.
+	 * @param array       $rights  Rights the file and the folders it is in had. An older zip has none.
+	 * @phpstan-param array{file: array{int, int}|null, folders: list<array{int, int}>} $rights
 	 * @return int Bytes written.
 	 * @throws UnsafePath When the name leaves the folder or a path is a link.
 	 * @throws \RuntimeException When the file cannot be written.
 	 */
-	private function extract_entry( \ZipArchive $zip, string $name, int $mtime, string $base ): int {
+	private function extract_entry( \ZipArchive $zip, string $name, bool $written, int $mtime, string $base, array $rights ): int {
 		$is_dir = '/' === substr( $name, -1 );
 		$clean  = $is_dir ? substr( $name, 0, -1 ) : $name;
+		$clean  = $written ? PortableName::decode( $clean ) : $clean;
 		if ( ! self::safe_entry( $clean ) ) {
 			throw new UnsafePath( function_exists( '__' ) ? __( 'The backup holds a path that is not safe.', 'stagebridge' ) : 'The backup holds a path that is not safe.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
 		$target = $base . '/' . $clean;
 		$parent = $is_dir ? $target : dirname( $target );
 		$walk   = $base;
+		$level  = $is_dir ? 0 : substr_count( $clean, '/' );
 		foreach ( explode( '/', substr( $parent, strlen( $base ) + 1 ) ) as $segment ) {
 			if ( '' === $segment ) {
 				continue;
@@ -496,9 +557,10 @@ final class FolderSnapshot {
 			if ( is_link( $walk ) || ( file_exists( $walk ) && ! is_dir( $walk ) ) ) {
 				throw new UnsafePath( function_exists( '__' ) ? __( 'Symlinks are never followed.', 'stagebridge' ) : 'Symlinks are never followed.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 			}
-			if ( ! is_dir( $walk ) && ! mkdir( $walk, 0755 ) && ! is_dir( $walk ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- Inside the work folder.
+			if ( ! is_dir( $walk ) && ! mkdir( $walk, FileRights::for_folder( $rights['folders'][ $level - 1 ] ?? null ) ) && ! is_dir( $walk ) ) { // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- Inside the work folder.
 				throw new \RuntimeException( 'A folder cannot be made.' );
 			}
+			--$level;
 		}
 		if ( $is_dir ) {
 			return 0;
@@ -506,6 +568,8 @@ final class FolderSnapshot {
 		if ( is_link( $target ) ) {
 			throw new UnsafePath( function_exists( '__' ) ? __( 'Symlinks are never followed.', 'stagebridge' ) : 'Symlinks are never followed.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
+		// The work folder is the Undo's own, so every folder in it is one it made. prepare() sees to the first.
+		FileRights::settle_folders( $parent, substr_count( $clean, '/' ), $rights['folders'] );
 		$in  = $zip->getStream( $name );
 		$out = false === $in ? false : fopen( $target, 'wb' ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Inside the work folder.
 		if ( false === $in || false === $out ) {
@@ -514,11 +578,17 @@ final class FolderSnapshot {
 			}
 			throw new \RuntimeException( 'A file cannot be written.' );
 		}
+		if ( null !== $rights['file'] ) {
+			FileRights::give( $target, 0600 );
+		}
 		$written = stream_copy_to_stream( $in, $out );
 		fclose( $in ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Stream of the zip.
 		fclose( $out ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Inside the work folder.
 		if ( false === $written ) {
 			throw new \RuntimeException( 'A file cannot be written.' );
+		}
+		if ( null !== $rights['file'] ) {
+			FileRights::place( $target, $name, FileRights::for_copy( $rights['file'][0] ), $rights['file'][1] );
 		}
 		if ( $mtime > 0 ) {
 			touch( $target, $mtime ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_touch -- Keeps the old modified time.

@@ -24,8 +24,11 @@ defined( 'ABSPATH' ) || exit;
  *   theirs with the stagebridge_shortcode_references filter.
  *
  * In a payload a reference reads stagebridge-ref-{UUID}. When the receiving
- * site does not have the target yet, the marker stays in its content and the
- * UUID is reported as unresolved, so it can be replaced once the target arrives.
+ * site does not have the target yet, the UUID is reported as unresolved, so it
+ * can be filled in once the target arrives. A picture or file is then left out
+ * of the content, as if it came from another site, and what the tag said is kept
+ * beside the unresolved UUID (HeldTags). Any other marker stays in the content:
+ * a query or navigation block without its target would show something else.
  */
 final class BlockReferences {
 
@@ -63,6 +66,12 @@ final class BlockReferences {
 			'query.taxQuery.*.*' => self::KIND_TERM,
 		),
 	);
+
+	/** Blocks that show a picture or file by its address, and work without its ID. */
+	private const MEDIA = array( 'core/image', 'core/cover', 'core/media-text', 'core/video', 'core/audio', 'core/file', 'core/gallery' );
+
+	/** Stands for a value that is left out, while content is translated. */
+	private const OMITTED = 'stagebridge-omitted';
 
 	/** Digits from which a number under a shortcode's ID may be a code instead, as Contact Form 7's hashes are. */
 	private const CODE_LENGTH = 7;
@@ -114,18 +123,62 @@ final class BlockReferences {
 	/**
 	 * Content with local IDs replaced by markers.
 	 *
-	 * @param string $content Stored content.
+	 * @param string                      $content Stored content.
+	 * @param array<string, list<string>> $pending Waiting references of the resource.
+	 * @param string                      $part    Part of the resource this content is, as given to import().
 	 */
-	public function export( string $content ): string {
-		$to_marker = function ( $value, string $kind ) {
+	public function export( string $content, array $pending = array(), string $part = '' ): string {
+		return $this->translate( HeldTags::restore( $content, $pending, $part ), $this->to_marker() );
+	}
+
+	/**
+	 * Translation of a local ID into a marker: null for an ID that names nothing StageBridge knows.
+	 *
+	 * @return callable(mixed, string): (int|string|null)
+	 */
+	private function to_marker(): callable {
+		return function ( $value, string $kind ) {
 			if ( ( ! is_int( $value ) && ! ( is_string( $value ) && ctype_digit( $value ) ) ) || (int) $value <= 0 ) {
 				return $value;
 			}
 			$uuid = self::KIND_TERM === $kind ? $this->references->term_uuid( (int) $value ) : ( $this->references->post_uuid( (int) $value ) ?? $this->references->removed_record_uuid( (int) $value, self::named_type( $kind ) ) );
 			return null === $uuid ? null : self::marker( $uuid );
 		};
+	}
 
-		return $this->translate( $content, $to_marker );
+	/**
+	 * Tags of stored content that name an ID StageBridge does not know, such as a picture deleted from the
+	 * library long ago, by what export() makes of them. A payload cannot carry such an ID, because on another
+	 * site it could name something else.
+	 *
+	 * @param string $content Stored content.
+	 * @return array<string, list<string>>
+	 */
+	private function unknown_tags( string $content ): array {
+		$found     = array();
+		$unknown   = false;
+		$to_marker = $this->to_marker();
+		$this->translate(
+			$content,
+			static function ( $value, string $kind ) use ( $to_marker, &$unknown ) {
+				$new     = $to_marker( $value, $kind );
+				$unknown = $unknown || ( null === $new && null !== $value );
+				return $new;
+			},
+			static function ( string $before, string $after ) use ( &$found, &$unknown ): string {
+				/**
+				 * Set by the translation of this tag.
+				 *
+				 * @var bool $unknown
+				 */
+				if ( $unknown ) {
+					$found[ $after ][] = $before;
+				}
+				$unknown = false;
+				return $after;
+			}
+		);
+		return $found;
 	}
 
 	/**
@@ -157,15 +210,21 @@ final class BlockReferences {
 	/**
 	 * Content with markers replaced by this site's local IDs.
 	 *
-	 * @param string     $content    Payload content.
-	 * @param Unresolved $unresolved Collects markers whose target is not here yet.
+	 * @param string      $content    Payload content.
+	 * @param Unresolved  $unresolved Collects markers whose target is not here yet.
+	 * @param string|null $existing   Content this replaces: a tag that stays as it is keeps an ID StageBridge does not know.
+	 * @param string      $part       Part of the resource this content is, when the caller gives the resource's
+	 *                                waiting references to export(). Without it every marker stays in the content.
 	 */
-	public function import( string $content, Unresolved $unresolved ): string {
-		if ( false === strpos( $content, self::MARKER_PREFIX ) ) {
+	public function import( string $content, Unresolved $unresolved, ?string $existing = null, string $part = '' ): string {
+		$known = null === $existing || '' === $existing || 1 !== preg_match( '/null|(?:(?<!\d)|u002[27])0(?!\d)/', $content ) ? array() : $this->unknown_tags( $existing );
+		if ( array() === $known && false === strpos( $content, self::MARKER_PREFIX ) ) {
 			return $content;
 		}
 
-		$to_local = function ( $value, string $kind ) use ( $unresolved ) {
+		$omit     = '' !== $part;
+		$omitted  = false;
+		$to_local = function ( $value, string $kind, bool $media ) use ( $unresolved, &$omit, &$omitted ) {
 			$uuid = is_string( $value ) ? self::uuid_of( $value ) : null;
 			if ( null === $uuid ) {
 				return $value;
@@ -173,12 +232,40 @@ final class BlockReferences {
 			$local = self::KIND_TERM === $kind ? $this->references->local_term( $uuid ) : ( $this->references->local_post( $uuid ) ?? $this->references->trashed_record( $uuid, self::named_type( $kind ) ) );
 			if ( null === $local ) {
 				$unresolved->add( 'content', $uuid );
-				return $value;
+				if ( ! $media || ! $omit ) {
+					return $value;
+				}
+				$omitted = true;
+				return self::OMITTED;
 			}
 			return 0 === strpos( $kind, self::KIND_POST_TEXT ) ? (string) $local : $local;
 		};
 
-		return $this->translate( $content, $to_local );
+		$tags  = new HeldTags();
+		$left  = $known;
+		$each  = static function ( string $before, string $after ) use ( $tags, &$left, &$omitted ): string {
+			if ( ! empty( $left[ $before ] ) ) {
+				$after   = (string) array_shift( $left[ $before ] );
+				$omitted = false;
+			}
+			$tags->add( $before, $after, $omitted );
+			$omitted = false;
+			return $after;
+		};
+		$local = $this->translate( $content, $to_local, $each );
+		if ( ! $tags->holds() ) {
+			return $local;
+		}
+
+		// Only when the content reads as the payload again: otherwise the site would look changed.
+		$held = array( HeldTags::FIELD . $part => $tags->stored() );
+		if ( $this->export( $local, $held, $part ) === $content ) {
+			$unresolved->hold( HeldTags::FIELD . $part, $tags->stored() );
+			return $local;
+		}
+		$omit = false;
+		$left = $known;
+		return $this->translate( $content, $to_local, $each );
 	}
 
 	/**
@@ -203,15 +290,20 @@ final class BlockReferences {
 	/**
 	 * Apply a value translation everywhere content holds IDs.
 	 *
-	 * @param string                                     $content   Content.
-	 * @param callable(mixed, string): (int|string|null) $translate Translates one value of a kind.
+	 * @param string                                           $content   Content.
+	 * @param callable(mixed, string, bool): (int|string|null) $translate Translates one value of a kind. The last
+	 *                                                                    argument says that the place can do without it.
+	 * @param callable(string, string): string|null            $each      Sees every tag before and after, returns what to write.
 	 */
-	private function translate( string $content, callable $translate ): string {
+	private function translate( string $content, callable $translate, ?callable $each = null ): string {
+		$each = $each ?? static function ( string $before, string $after ): string {
+			return $after;
+		};
 		if ( false !== strpos( $content, '<!-- wp:' ) ) {
 			$content = (string) preg_replace_callback(
 				self::DELIMITER,
-				function ( array $found ) use ( $translate ): string {
-					return $this->translate_delimiter( $found, $translate );
+				function ( array $found ) use ( $translate, $each ): string {
+					return $each( $found[0], $this->translate_delimiter( $found, $translate ) );
 				},
 				$content
 			);
@@ -220,16 +312,17 @@ final class BlockReferences {
 		if ( false !== strpos( $content, '<img' ) ) {
 			$content = (string) preg_replace_callback(
 				'/<img\b[^>]*>/i',
-				static function ( array $found ) use ( $translate ): string {
-					return (string) preg_replace_callback(
+				static function ( array $found ) use ( $translate, $each ): string {
+					$tag = (string) preg_replace_callback(
 						'/(\bwp-image-|\bdata-id=")((?:\d+)|(?:' . self::MARKER_PREFIX . '[0-9a-f-]{36}))(?=["\s]|$)/',
 						static function ( array $part ) use ( $translate ): string {
 							$value = ctype_digit( $part[2] ) ? (int) $part[2] : $part[2];
-							$new   = $translate( $value, self::KIND_POST );
+							$new   = $translate( $value, self::KIND_POST, true );
 							return $part[1] . ( null === $new ? '0' : (string) $new );
 						},
 						$found[0]
 					);
+					return $each( $found[0], self::without_omitted( $tag ) );
 				},
 				$content
 			);
@@ -238,42 +331,57 @@ final class BlockReferences {
 		if ( false !== strpos( $content, '[gallery' ) ) {
 			$content = (string) preg_replace_callback(
 				'/\[gallery\b[^\]]*\]/',
-				static function ( array $found ) use ( $translate ): string {
-					return (string) preg_replace_callback(
+				static function ( array $found ) use ( $translate, $each ): string {
+					$tag = (string) preg_replace_callback(
 						'/\b(ids|include)="([^"]*)"/',
 						static function ( array $part ) use ( $translate ): string {
 							$values = array();
 							foreach ( explode( ',', $part[2] ) as $value ) {
 								$value    = trim( $value );
-								$new      = $translate( ctype_digit( $value ) ? (int) $value : $value, self::KIND_POST );
+								$new      = $translate( ctype_digit( $value ) ? (int) $value : $value, self::KIND_POST, true );
 								$values[] = null === $new ? '0' : (string) $new;
 							}
-							return $part[1] . '="' . implode( ',', $values ) . '"';
+							return $part[1] . '="' . implode( ',', array_diff( $values, array( self::OMITTED ) ) ) . '"';
 						},
 						$found[0]
 					);
+					return $each( $found[0], $tag );
 				},
 				$content
 			);
 		}
 
-		return OlderForm::is_on() || false === strpos( $content, '[' ) ? $content : $this->translate_shortcodes( $content, $translate );
+		return OlderForm::is_on() || false === strpos( $content, '[' ) ? $content : $this->translate_shortcodes( $content, $translate, $each );
+	}
+
+	/**
+	 * An img tag without the parts whose value is left out.
+	 *
+	 * @param string $tag Tag.
+	 */
+	private static function without_omitted( string $tag ): string {
+		if ( false === strpos( $tag, self::OMITTED ) ) {
+			return $tag;
+		}
+		$tag = (string) preg_replace( array( '/\s*\bdata-id="' . self::OMITTED . '"/', '/\s*\bwp-image-' . self::OMITTED . '/' ), '', $tag );
+		return (string) preg_replace( array( '/\sclass="\s*"/', '/(\sclass=")\s+/' ), array( '', '$1' ), $tag );
 	}
 
 	/**
 	 * Translate the declared shortcode attributes.
 	 *
-	 * @param string                                     $content   Content.
-	 * @param callable(mixed, string): (int|string|null) $translate Translates one value of a kind.
+	 * @param string                                           $content   Content.
+	 * @param callable(mixed, string, bool): (int|string|null) $translate Translates one value of a kind.
+	 * @param callable(string, string): string                 $each      Sees every shortcode before and after.
 	 */
-	private function translate_shortcodes( string $content, callable $translate ): string {
+	private function translate_shortcodes( string $content, callable $translate, callable $each ): string {
 		foreach ( $this->shortcodes() as $tag => $attributes ) {
 			if ( false === strpos( $content, '[' . $tag ) ) {
 				continue;
 			}
 			$content = (string) preg_replace_callback(
 				'/\[' . preg_quote( $tag, '/' ) . '(?=\s)[^\]]*\]/',
-				static function ( array $found ) use ( $attributes, $translate ): string {
+				static function ( array $found ) use ( $attributes, $translate, $each ): string {
 					$text = $found[0];
 					foreach ( $attributes as $name => $post_type ) {
 						// Quoted either way, bare, or with the quotes a block's attributes escape.
@@ -283,13 +391,13 @@ final class BlockReferences {
 								if ( ctype_digit( $part[2] ) && strlen( $part[2] ) >= self::CODE_LENGTH && get_post_type( (int) $part[2] ) !== $post_type ) {
 									return $part[0];
 								}
-								$new = $translate( ctype_digit( $part[2] ) ? (int) $part[2] : $part[2], self::KIND_POST . ':' . $post_type );
+								$new = $translate( ctype_digit( $part[2] ) ? (int) $part[2] : $part[2], self::KIND_POST . ':' . $post_type, false );
 								return $part[1] . ( null === $new ? '0' : (string) $new );
 							},
 							$text
 						);
 					}
-					return $text;
+					return $each( $found[0], $text );
 				},
 				$content
 			);
@@ -327,8 +435,8 @@ final class BlockReferences {
 	/**
 	 * Rewrite the attributes of one block delimiter when they hold IDs.
 	 *
-	 * @param array<int|string, string>                  $found     Delimiter match.
-	 * @param callable(mixed, string): (int|string|null) $translate Value translation.
+	 * @param array<int|string, string>                        $found     Delimiter match.
+	 * @param callable(mixed, string, bool): (int|string|null) $translate Value translation.
 	 */
 	private function translate_delimiter( array $found, callable $translate ): string {
 		$json = isset( $found['attrs'] ) ? trim( $found['attrs'] ) : '';
@@ -348,6 +456,10 @@ final class BlockReferences {
 		}
 
 		$changed = false;
+		$media   = in_array( $name, self::MEDIA, true );
+		$value   = static function ( $node, string $kind ) use ( $translate, $media ) {
+			return $translate( $node, $kind, $media );
+		};
 		foreach ( $paths as $path => $kind ) {
 			if ( self::KIND_LINK === $kind ) {
 				$link = $attrs->kind ?? '';
@@ -356,13 +468,16 @@ final class BlockReferences {
 				}
 				$kind = 'taxonomy' === $link ? self::KIND_TERM : self::KIND_POST;
 			}
-			$attrs = $this->walk( $attrs, explode( '.', $path ), $kind, $translate, $changed );
+			$attrs = $this->walk( $attrs, explode( '.', $path ), $kind, $value, $changed );
 		}
 
 		if ( ! $changed ) {
 			return $found[0];
 		}
 
+		if ( array() === (array) $attrs ) {
+			return str_replace( (string) $found['attrs'], '', $found[0] );
+		}
 		return str_replace( $json, serialize_block_attributes( (array) $attrs ), $found[0] );
 	}
 
@@ -391,6 +506,9 @@ final class BlockReferences {
 			foreach ( get_object_vars( $node ) as $key => $child ) {
 				if ( '*' === $segment || (string) $key === $segment ) {
 					$node->{$key} = $this->walk( $child, $segments, $kind, $translate, $changed );
+					if ( self::OMITTED === $node->{$key} ) {
+						unset( $node->{$key} );
+					}
 				}
 			}
 		} elseif ( is_array( $node ) ) {
@@ -399,6 +517,13 @@ final class BlockReferences {
 					$node[ $key ] = $this->walk( $child, $segments, $kind, $translate, $changed );
 				}
 			}
+			$kept = array_filter(
+				$node,
+				static function ( $child ): bool {
+					return self::OMITTED !== $child;
+				}
+			);
+			$node = count( $kept ) === count( $node ) ? $node : array_values( $kept );
 		}
 
 		return $node;

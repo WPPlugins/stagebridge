@@ -28,6 +28,42 @@ final class DbError {
 	public const MAX_LENGTH = 300;
 
 	/**
+	 * Server error for a column the table does not have.
+	 */
+	public const NO_COLUMN = 1054;
+
+	/**
+	 * Server errors that pass by themselves: too many connections, out of memory or disk space, a server that
+	 * stops, a statement that was ended or waited too long, and a lost connection.
+	 */
+	private const PASSING = array( 1021, 1037, 1038, 1040, 1041, 1043, 1053, 1077, 1078, 1079, 1080, 1135, 1152, 1158, 1159, 1160, 1161, 1184, 1203, 1205, 1206, 1213, 1226, 1290, 1317, 1637, 1927, 1969, 2002, 2003, 2006, 2013, 2055, 3024 );
+
+	/**
+	 * Server errors that say the database, a table or its column is gone or damaged, so that only a person can bring
+	 * it back: unknown database, no such column, no such table, a table that is broken, marked as crashed or whose
+	 * data file is missing. The numbers below 1000 are the storage engine's own, for a crashed table.
+	 */
+	private const DAMAGE = array( 126, 127, 130, 144, 145, 1017, 1033, 1034, 1035, 1049, 1054, 1146, 1194, 1195, 1707, 1712, 1812, 1814, 1877, 1932 );
+
+	/**
+	 * Whether an error says that what was asked for is gone or damaged. Any other refused question may get an answer later.
+	 *
+	 * @param int $code Server error code, 0 when unknown, which is no such error.
+	 */
+	public static function damaged( int $code ): bool {
+		return in_array( $code, self::DAMAGE, true );
+	}
+
+	/**
+	 * Whether an error passes by itself, so that asking again later may get an answer.
+	 *
+	 * @param int $code Server error code, 0 when unknown, which counts as passing.
+	 */
+	public static function passes( int $code ): bool {
+		return $code < 1 || in_array( $code, self::PASSING, true );
+	}
+
+	/**
 	 * The last error of a connection, or an empty string when there is none.
 	 *
 	 * @phpstan-impure Every statement changes it.

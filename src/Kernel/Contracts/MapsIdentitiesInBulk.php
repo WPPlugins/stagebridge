@@ -37,4 +37,12 @@ interface MapsIdentitiesInBulk {
 	 * @throws \RuntimeException When a local resource already has, or was just given, another identity.
 	 */
 	public function map_many( array $mappings ): void;
+
+	/**
+	 * Every local key of a type that has an identity here, read a page at a time.
+	 *
+	 * @param string $type Resource type.
+	 * @return iterable<string, string> Local key by UUID.
+	 */
+	public function mapped( string $type ): iterable;
 }

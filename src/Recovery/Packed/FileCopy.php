@@ -66,7 +66,7 @@ final class FileCopy {
 		Format::check( null === $stat || $stat->is_file() );
 		$signature = null === $stat ? null : $stat->signature();
 		$identity  = hash( 'sha256', Catalogue::encode( array( $this->operation, $entry ) ) );
-		$temp_path = dirname( $path ) . '/.sb-' . substr( hash( 'sha256', $this->operation . ':' . $path ), 0, 32 ) . '.part';
+		$temp_path = $this->temporary( $path );
 		$temp      = $this->files->locations()->absolute( $temp_path, $fs );
 		if ( array() === $state ) {
 			$state = array(
@@ -177,6 +177,32 @@ final class FileCopy {
 				$fs->truncate( $temp, 0 );
 			}
 		}
+	}
+	/**
+	 * Take away the unfinished copy of a restore that stopped.
+	 *
+	 * Only the one name this operation gives this file, never a pattern: other jobs keep theirs in the same folder.
+	 * Anything but a plain file at that name is left alone.
+	 *
+	 * @param string $path Logical path of the file that was being restored.
+	 */
+	public function discard( string $path ): void {
+		$this->guard->check();
+		$fs = $this->files->fs();
+		// Refuses a link at the name or in one of its folders.
+		$temp = $this->files->locations()->absolute( $this->temporary( $path ), $fs );
+		$stat = $fs->stat( $temp );
+		if ( null !== $stat && $stat->is_file() ) {
+			$fs->delete( $temp );
+		}
+	}
+	/**
+	 * Logical path of the unfinished copy beside its file, the same in every request of this operation and in no other.
+	 *
+	 * @param string $path Logical path of the file.
+	 */
+	private function temporary( string $path ): string {
+		return dirname( $path ) . '/.sb-' . substr( hash( 'sha256', $this->operation . ':' . $path ), 0, 32 ) . '.part';
 	}
 	/**
 	 * Give the finished copy its rights before it is put in place, so a restore never opens a file up.

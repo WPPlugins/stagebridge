@@ -8,6 +8,7 @@
 namespace StageBridge\Staging;
 
 use StageBridge\Files\Filesystem;
+use StageBridge\Files\PortableName;
 use StageBridge\Staging\Configure\StagingWriter;
 
 defined( 'ABSPATH' ) || exit;
@@ -24,6 +25,23 @@ defined( 'ABSPATH' ) || exit;
 final class ClosedFolders {
 
 	private const LOCATION = 'uploads/';
+
+	/**
+	 * Patterns of one rule file PHP may give up on, and seconds its patterns may take together. Anyone who can write
+	 * in uploads can fill a rule file with slow ones.
+	 */
+	private const GIVEN_UP = 20;
+	private const SECONDS  = 1.0;
+
+	/**
+	 * Patterns PHP gave up on, and seconds spent on patterns, in the rule file that is read now.
+	 *
+	 * @var array{given_up: int, seconds: float}
+	 */
+	private static $spent = array(
+		'given_up' => 0,
+		'seconds'  => 0.0,
+	);
 
 	/**
 	 * Uploads folder and reader per site.
@@ -63,12 +81,13 @@ final class ClosedFolders {
 		if ( 0 !== strpos( $path, self::LOCATION ) ) {
 			return null;
 		}
-		$relative = substr( $path, strlen( self::LOCATION ) );
+		// The folders on disk and the rules in them know the real names.
+		$relative = PortableName::decode( substr( $path, strlen( self::LOCATION ) ) );
 		$folder   = $this->closed_by( 'staging', $relative );
 		if ( null === $folder || null !== $this->closed_by( 'live', $relative ) ) {
 			return null;
 		}
-		return rtrim( self::LOCATION . $folder, '/' );
+		return PortableName::encode( rtrim( self::LOCATION . $folder, '/' ) );
 	}
 
 	/**
@@ -85,7 +104,12 @@ final class ClosedFolders {
 		for ( $level = 0; $level < $count; $level++ ) {
 			$rules   = $this->rules( $site, $folder );
 			$rest    = implode( '/', array_slice( $parts, $level ) );
-			$answers = array( self::htaccess( $rules['htaccess'], $rest ), self::web_config( $rules['config'], $rest ) );
+			$answers = array();
+			foreach ( array( 'htaccess', 'config' ) as $kind ) {
+				$answer = 'htaccess' === $kind ? self::htaccess( $rules[ $kind ], $rest ) : self::web_config( $rules[ $kind ], $rest );
+				// Rules that were not all tried say nothing for sure: then the review rather warns once too often.
+				$answers[] = self::stopped() ? 'staging' === $site : $answer;
+			}
 			if ( in_array( true, $answers, true ) ) {
 				$closed = $folder;
 			} elseif ( in_array( false, $answers, true ) ) {
@@ -104,7 +128,8 @@ final class ClosedFolders {
 	 * @param string $path  Path of the file from the folder the .htaccess is in.
 	 */
 	public static function htaccess( string $rules, string $path ): ?bool {
-		$name       = basename( $path );
+		self::start_file();
+		$name       = PortableName::last( $path );
 		$folder     = null;
 		$file       = null;
 		$rewritten  = false;
@@ -158,22 +183,24 @@ final class ClosedFolders {
 	 * @param string $path  Path of the file from the folder the web.config is in.
 	 */
 	public static function web_config( string $rules, string $path ): ?bool {
-		$rules = (string) preg_replace( array( '/<!--.*?-->/s', '#<location\b[^>]*\bpath\s*=\s*"[^".][^"]*".*?</location>#is' ), '', $rules );
+		self::start_file();
+		// No "<" can stand inside a tag, and what is never closed goes to the end: so no text is read again and again.
+		$rules = (string) preg_replace( array( '/<!--.*?(?:-->|\z)/s', '#<location\b[^<>]*\bpath\s*=\s*"[^".<>][^"<>]*"[^<>]*(?:(?<=/)>|(?<!/)>.*?(?:</location>|\z))#is' ), '', $rules );
 		if ( '' === trim( $rules ) ) {
 			return null;
 		}
-		if ( 1 === preg_match( '/<deny\b[^>]*\busers\s*=\s*"[^"]*[*?]/i', $rules ) || 1 === preg_match( '/<remove\b[^>]*\busers\s*=\s*"\*"/i', $rules ) ) {
+		if ( 1 === preg_match( '/<deny\b[^<>]*\busers\s*=\s*"[^"]*[*?]/i', $rules ) || 1 === preg_match( '/<remove\b[^<>]*\busers\s*=\s*"\*"/i', $rules ) ) {
 			return true;
 		}
-		if ( 1 === preg_match( '/<add\b(?=[^>]*\baccessType\s*=\s*"Deny")(?=[^>]*\busers\s*=\s*"[^"]*[*?])/i', $rules ) ) {
+		if ( 1 === preg_match( '/<add\b(?=[^<>]*\baccessType\s*=\s*"Deny")(?=[^<>]*\busers\s*=\s*"[^"]*[*?])/i', $rules ) ) {
 			return true;
 		}
-		$extension = strtolower( (string) strrchr( basename( $path ), '.' ) );
-		if ( 1 === preg_match( '#<fileExtensions\b[^>]*\ballowUnlisted\s*=\s*"false"[^>]*?(/>|>(.*?)</fileExtensions>)#is', $rules, $found ) ) {
-			return 1 === preg_match( '/<add\b(?=[^>]*\bfileExtension\s*=\s*"' . preg_quote( $extension, '/' ) . '")(?=[^>]*\ballowed\s*=\s*"true")/i', $found[2] ?? '' ) ? null : true;
+		$extension = strtolower( (string) strrchr( PortableName::last( $path ), '.' ) );
+		if ( 1 === preg_match( '#<fileExtensions\b[^<>]*\ballowUnlisted\s*=\s*"false"[^<>]*?(/>|>(.*?)(?:</fileExtensions>|\z))#is', $rules, $found ) ) {
+			return 1 === preg_match( '/<add\b(?=[^<>]*\bfileExtension\s*=\s*"' . preg_quote( $extension, '/' ) . '")(?=[^<>]*\ballowed\s*=\s*"true")/i', $found[2] ?? '' ) ? null : true;
 		}
 		foreach ( (array) preg_split( '/<rule\b/i', $rules ) as $rule ) {
-			if ( 1 === preg_match( '/<action\b[^>]*\btype\s*=\s*"(AbortRequest|CustomResponse)"/i', (string) $rule ) && 1 === preg_match( '/<match\b[^>]*\burl\s*=\s*"([^"]*)"/i', (string) $rule, $found ) && self::matches( html_entity_decode( $found[1], ENT_QUOTES ), $path, true ) ) {
+			if ( 1 === preg_match( '/<action\b[^<>]*\btype\s*=\s*"(AbortRequest|CustomResponse)"/i', (string) $rule ) && 1 === preg_match( '/<match\b[^<>]*\burl\s*=\s*"([^"]*)"/i', (string) $rule, $found ) && self::matches( html_entity_decode( $found[1], ENT_QUOTES ), $path, true ) ) {
 				return true;
 			}
 		}
@@ -245,10 +272,11 @@ final class ClosedFolders {
 	 * @param string   $path       Path of the file.
 	 */
 	private static function rewritten( string $pattern, string $rest, array $conditions, string $path ): bool {
-		$refuses = 1 === preg_match( '/\[(?:[^\]]*,)? ?(?:F|G|forbidden|gone|R=40[0-9]|R=410)(?: ?,[^\]]*)?\]$/i', $rest );
+		$flags   = self::flags( $rest );
+		$refuses = 1 === preg_match( '/[\[,] ?(?:F|G|forbidden|gone|R=40[0-9]|R=410)(?: ?,|\]$)/i', $flags );
 		$script  = 1 === preg_match( '/^\S*\.php\b/i', $rest );
 		$negated = 0 === strpos( $pattern, '!' );
-		$any     = 1 === preg_match( '/\[(?:[^\]]*,)? ?(?:NC|nocase)(?: ?,[^\]]*)?\]$/i', $rest );
+		$any     = 1 === preg_match( '/[\[,] ?(?:NC|nocase)(?: ?,|\]$)/i', $flags );
 		if ( ( ! $refuses && ! $script ) || self::matches( $negated ? substr( $pattern, 1 ) : $pattern, $path, $any ) === $negated ) {
 			return false;
 		}
@@ -265,14 +293,57 @@ final class ClosedFolders {
 	}
 
 	/**
-	 * Whether a pattern of a server rule matches. One PHP cannot read matches nothing.
+	 * The flags at the end of a rewrite rule with their brackets, such as "[F,L]", or an empty string.
+	 *
+	 * Found without a pattern: one that looks for the first bracket takes minutes on a long line of them.
+	 *
+	 * @param string $rest Target and flags.
+	 */
+	private static function flags( string $rest ): string {
+		if ( ']' !== substr( $rest, -1 ) ) {
+			return '';
+		}
+		$before = strrpos( substr( $rest, 0, -1 ), ']' );
+		return (string) strstr( false === $before ? $rest : substr( $rest, $before + 1 ), '[' );
+	}
+
+	/**
+	 * Begin a rule file: none of its patterns was tried yet.
+	 */
+	private static function start_file(): void {
+		self::$spent = array(
+			'given_up' => 0,
+			'seconds'  => 0.0,
+		);
+	}
+
+	/**
+	 * Whether the patterns of the rule file read last took too long, so the rest was not tried.
+	 */
+	private static function stopped(): bool {
+		return self::$spent['given_up'] >= self::GIVEN_UP || self::$spent['seconds'] >= self::SECONDS;
+	}
+
+	/**
+	 * Whether a pattern of a server rule matches. One PHP cannot read matches nothing, and neither does any more
+	 * pattern of a file whose patterns took too long.
 	 *
 	 * @param string $pattern Regular expression without delimiters.
 	 * @param string $text    Text.
 	 * @param bool   $any     Whether small and capital letters are the same.
 	 */
 	private static function matches( string $pattern, string $text, bool $any ): bool {
-		return 1 === @preg_match( '#' . str_replace( '#', '\#', $pattern ) . '#' . ( $any ? 'i' : '' ), $text ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- The pattern is a person's or a plugin's.
+		if ( self::stopped() ) {
+			return false;
+		}
+		$start = microtime( true );
+		$found = @preg_match( '#' . str_replace( '#', '\#', $pattern ) . '#' . ( $any ? 'i' : '' ), $text ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- The pattern is a person's or a plugin's.
+		// A pattern with a mistake in it costs next to nothing and does not count.
+		if ( false === $found && ! in_array( preg_last_error(), array( PREG_NO_ERROR, PREG_INTERNAL_ERROR ), true ) ) {
+			++self::$spent['given_up'];
+		}
+		self::$spent['seconds'] += microtime( true ) - $start;
+		return 1 === $found;
 	}
 
 	/**

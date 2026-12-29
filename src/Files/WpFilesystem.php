@@ -159,9 +159,10 @@ final class WpFilesystem implements Filesystem {
 			$current   = dirname( $current );
 		}
 
-		$direct = $this->writable( $dir );
+		$this->writable( $dir );
 		foreach ( array_reverse( $missing ) as $path ) {
-			$direct->mkdir( $path, self::dir_mode() );
+			// Not through WordPress's own class: it always sets the rights again, and that can lose the mark that hands a group on.
+			FileRights::make_usual_folder( $path );
 		}
 
 		$stat = $this->native->stat( $dir );
@@ -239,13 +240,6 @@ final class WpFilesystem implements Filesystem {
 		}
 
 		return $this->direct;
-	}
-
-	/**
-	 * Permissions for new directories, as WP_Filesystem() defines FS_CHMOD_DIR.
-	 */
-	private static function dir_mode(): int {
-		return defined( 'FS_CHMOD_DIR' ) ? (int) FS_CHMOD_DIR : ( ( (int) fileperms( ABSPATH ) & 0777 ) | 0755 );
 	}
 
 	/**

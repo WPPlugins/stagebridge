@@ -114,6 +114,11 @@ final class WorkBudget {
 		++$this->request;
 	}
 
+	/** The time by the clock this budget is measured with. */
+	public function now(): float {
+		return $this->clock->now();
+	}
+
 	/**
 	 * Number of the current request, which changes on every restart.
 	 */

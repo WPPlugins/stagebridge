@@ -281,10 +281,13 @@ final class SyncContext {
 	 * first one the restore did not set aside.
 	 *
 	 * @param string $type Resource type.
+	 * @throws \RuntimeException When the database refused the question: "none" would adopt the type again.
 	 */
 	private function recorded( string $type ): bool {
 		if ( ! isset( $this->adoptions[ $type ] ) ) {
-			$found = false;
+			$found   = false;
+			$counts  = $this->baseline instanceof Contracts\CountsRefused ? $this->baseline : null;
+			$refused = null === $counts ? 0 : $counts->refused();
 			if ( null === $this->restored && $this->baseline instanceof Contracts\PagesBaseline ) {
 				$found = array() !== $this->baseline->type_page( $type, 0, 1 )['entries'];
 			} else {
@@ -294,6 +297,9 @@ final class SyncContext {
 						break;
 					}
 				}
+			}
+			if ( ! $found && null !== $counts && $counts->refused() !== $refused ) {
+				throw new \RuntimeException( 'The database did not answer whether a type was compared before.' );
 			}
 			$this->adoptions[ $type ] = $found;
 		}

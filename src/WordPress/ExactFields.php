@@ -142,6 +142,7 @@ final class ExactFields {
 				return $question . ' AND ' . $others . substr( $query, strlen( $question ) );
 			}
 			if ( 0 === strpos( $query, $update ) && substr( $query, -strlen( $change ) ) === $change ) {
+				// In front, so whoever reads the end of the statement finds it as WordPress wrote it (UnchangedRow).
 				return substr( $query, 0, -strlen( $change ) ) . ' WHERE ' . $others . ' AND' . substr( $change, strlen( ' WHERE' ) );
 			}
 		}

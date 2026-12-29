@@ -107,4 +107,13 @@ final class RestorePointBuilder {
 		}
 		$this->packed->save( $job );
 	}
+
+	/**
+	 * Drop what is not stored yet, because the job ends as failed or cancelled.
+	 */
+	public function give_up(): void {
+		if ( null !== $this->packed ) {
+			$this->packed->give_up();
+		}
+	}
 }

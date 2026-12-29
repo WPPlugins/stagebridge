@@ -22,6 +22,9 @@ defined( 'ABSPATH' ) || exit;
  */
 final class OwnerFollowers {
 
+	/** Plan key: a person left the row out, and it waits only because its owner is being removed. */
+	private const LEFT_OUT = 'left_out';
+
 	/**
 	 * Whether the owner's removal will be applied.
 	 *
@@ -61,6 +64,47 @@ final class OwnerFollowers {
 		$follower->action = (string) $follower->plan['planned_action'];
 		$follower->status = ItemStatus::PENDING;
 		unset( $follower->plan['deferred'], $follower->plan['deferred_with_owner'], $follower->plan['planned_action'] );
+		return true;
+	}
+
+	/**
+	 * Whether a person left the removal of a follower out.
+	 *
+	 * @param JobItem $follower Item that follows an owner.
+	 */
+	public static function left_out( JobItem $follower ): bool {
+		return ! empty( $follower->plan['deferred'] ) && ItemStatus::SKIPPED === $follower->status && '' === $follower->conflict_type
+			&& isset( $follower->plan['follows_owner'] ) && Action::DELETE === $follower->plan_string( 'planned_action' );
+	}
+
+	/**
+	 * Let a follower that was left out run after its owner, whose removal takes it along. Running it writes nothing
+	 * to the site (Executor::follow_owner()): it is recorded, so that Undo brings it back with its owner.
+	 *
+	 * @param JobItem $follower Item left_out() is true for.
+	 */
+	public static function take_along( JobItem $follower ): void {
+		$follower->plan[ self::LEFT_OUT ] = true;
+		$follower->action                 = Action::DELETE;
+		$follower->status                 = ItemStatus::PENDING;
+		unset( $follower->plan['deferred'], $follower->plan['planned_action'] );
+	}
+
+	/**
+	 * Leave a follower out as the person did, because its owner stays after all.
+	 *
+	 * @param JobItem $follower Item.
+	 * @return bool Whether the person had left it out.
+	 */
+	public static function leave_out_again( JobItem $follower ): bool {
+		if ( empty( $follower->plan[ self::LEFT_OUT ] ) ) {
+			return false;
+		}
+		unset( $follower->plan[ self::LEFT_OUT ] );
+		$follower->plan['deferred']       = true;
+		$follower->plan['planned_action'] = Action::DELETE;
+		$follower->action                 = Action::SKIP;
+		$follower->status                 = ItemStatus::SKIPPED;
 		return true;
 	}
 }

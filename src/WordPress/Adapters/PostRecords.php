@@ -13,9 +13,12 @@ use StageBridge\Kernel\Contracts\KeepsRemoved;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Fingerprint;
 use StageBridge\Kernel\Resources\DiscoveredResource;
+use StageBridge\WordPress\AddressHolder;
+use StageBridge\WordPress\ContentLanguages;
 use StageBridge\WordPress\EditorText;
 use StageBridge\WordPress\LocalSite;
 use StageBridge\WordPress\ManagedPosts;
+use StageBridge\WordPress\HeldTags;
 use StageBridge\WordPress\PendingReferences;
 use StageBridge\WordPress\Portable;
 use StageBridge\WordPress\PostCaches;
@@ -31,7 +34,10 @@ defined( 'ABSPATH' ) || exit;
  * Subclasses decide which posts they manage, how a post reads as a portable
  * payload and how a payload is written. The local key is the post ID.
  */
-abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contracts\HoldsVisitorComments, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\HoldsLinks {
+abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregistered, ResourceAdapter, \StageBridge\Kernel\Contracts\HoldsVisitorComments, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\KnowsFirstAttempt, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\HoldsLinks, \StageBridge\Kernel\Contracts\ChecksAddress, \StageBridge\Kernel\Contracts\FinishesOwnWrite, \StageBridge\Kernel\Contracts\MendsStoppedWrite, \StageBridge\Kernel\Contracts\ReadsTogether, \StageBridge\Kernel\Contracts\RefreshesUndoneTogether, \StageBridge\Kernel\Contracts\KeepsUnknownFields {
+
+	use OwnPostWrites;
+	use WarmsPages;
 
 	/**
 	 * Columns WordPress resets on an update that does not name them.
@@ -44,9 +50,26 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	protected const PAGE_SIZE = 100;
 
 	/**
+	 * Most bytes of texts and of meta warm() loads for one page. The posts past it are read one by one.
+	 */
+	protected const WARM_BYTES = 1048576;
+
+	/**
 	 * Operation that created the post, so a retried create finds it.
 	 */
 	public const OPERATION_META = '_stagebridge_op';
+
+	/**
+	 * What a new row holds as its guid, before the operation, until it has OPERATION_META (OwnPostWrites).
+	 */
+	private const UNMARKED = 'urn:stagebridge:operation:';
+
+	/**
+	 * Operation whose next apply() is its first attempt (KnowsFirstAttempt), '' for none.
+	 *
+	 * @var string
+	 */
+	private $first_attempt = '';
 
 	/**
 	 * Last operation that finished writing the post.
@@ -515,8 +538,18 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		$payload['status'] = in_array( $before, $this->writable_statuses(), true ) && 'trash' !== $before ? $before : 'draft';
 		$this->apply( $uuid, $local_key, $payload, $operation_id );
 		if ( 'trash' !== get_post_status( $post->ID ) ) {
-			// Not trashed again by an earlier attempt that stopped before the trash details were written back.
+			// Not trashed again by an earlier attempt that stopped before the trash details were written back. One that
+			// stopped before the comments were back would have the trash record them as hidden.
+			$this->finish_untrash( (int) $post->ID );
 			$this->remove( $local_key, $operation_id );
+		}
+		$slug = (string) ( $payload['slug'] ?? '' );
+		if ( '' !== $slug && get_post_field( 'post_name', $post->ID, 'raw' ) !== $slug ) {
+			// Another post in the trash has the same address there: WordPress gave this one a number. An address in the
+			// trash leads nowhere, and WordPress writes it to the row itself (wp_add_trashed_suffix_to_post_name_for_post()).
+			global $wpdb;
+			$wpdb->update( $wpdb->posts, array( 'post_name' => $slug ), array( 'ID' => $post->ID ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- No API keeps a taken address. The post cache is cleaned next.
+			clean_post_cache( $post->ID );
 		}
 		// The write and the trash dated it now. Put back before the trash details, which a retry checks: once they are back, so is the date.
 		$this->restore_modified( $post->ID, $local );
@@ -634,17 +667,76 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * in the trash StageBridge put it in: a person who restored it and trashed it again keeps it deleted here.
 	 *
 	 * @param string $local_key Post ID.
+	 * @throws DiscoveryUnreadable When the database does not give its fields or terms.
+	 * @throws \RuntimeException When the mark cannot be saved.
 	 */
 	public function refresh_undone( string $local_key ): void {
-		$mark = get_post_meta( (int) $local_key, self::UNDONE_META, true );
+		// A wrong "no fields" in a cache that lasts is no reason to leave the mark as it is.
+		PostCaches::forget_fields( self::row_ids( array( $local_key ) ) );
+		$this->refresh_mark( $local_key );
+	}
+
+	/**
+	 * Record the mark of one post again (refresh_undone()), with what this request read of it.
+	 *
+	 * @param string $local_key Post ID.
+	 * @throws DiscoveryUnreadable When the database does not give its fields or terms.
+	 * @throws \RuntimeException When the mark cannot be saved.
+	 */
+	private function refresh_mark( string $local_key ): void {
+		global $wpdb;
+		$id = (int) $local_key;
+		if ( ! PostCaches::load_meta( 'post', array( $id ) ) ) {
+			// Never "no mark": the next request asks again.
+			throw new DiscoveryUnreadable( 'fields of a post', (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is a fixed translated sentence, escaped where shown; the detail is admin only technical text.
+		}
+		$mark = get_post_meta( $id, self::UNDONE_META, true );
 		$now  = $this->undone_mark( $local_key );
 		if ( null === $now || ! is_string( $mark ) || '' === $mark || $mark === $now ) {
 			return;
 		}
 		$parts = explode( ' ', $mark );
-		if ( 2 === count( $parts ) && explode( ' ', $now )[1] === $parts[1] ) {
-			update_post_meta( (int) $local_key, self::UNDONE_META, $now );
+		if ( 2 !== count( $parts ) || explode( ' ', $now )[1] !== $parts[1] ) {
+			return;
 		}
+		// Only over the mark that was read, which may be a group ago: a person who restored the post since took it away.
+		$written = $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.SlowDBQuery -- update_post_meta() would add the mark again when it is gone. The post's cached fields are dropped below.
+			$wpdb->postmeta,
+			array( 'meta_value' => $now ), // phpcs:ignore WordPress.DB.SlowDBQuery -- One post's own row.
+			array(
+				'post_id'    => $id,
+				'meta_key'   => self::UNDONE_META, // phpcs:ignore WordPress.DB.SlowDBQuery -- One post's own row.
+				'meta_value' => $mark, // phpcs:ignore WordPress.DB.SlowDBQuery -- One post's own row.
+			)
+		);
+		wp_cache_delete( (string) $id, 'post_meta' );
+		if ( false === $written ) {
+			throw new \RuntimeException( 'The Undo mark of a post could not be saved.' );
+		}
+	}
+
+	/**
+	 * Record the marks of many posts again, their records read together a group at a time.
+	 *
+	 * @param string[]         $keys  Post IDs.
+	 * @param callable(): bool $go_on Asked before each one.
+	 * @return int How many are done.
+	 */
+	public function refresh_undone_together( array $keys, callable $go_on ): int {
+		// Dropped once for the group, so that the group is still read together.
+		PostCaches::forget_fields( self::row_ids( $keys ) );
+		$this->warm( $keys );
+		$done = 0;
+		foreach ( $keys as $key ) {
+			if ( ! $go_on() ) {
+				break;
+			}
+			$this->refresh_mark( (string) $key );
+			++$done;
+			// What was loaded for the group may go: the reads after it then ask on their own.
+			\StageBridge\Kernel\Jobs\MemoryRelief::trim();
+		}
+		return $done;
 	}
 
 	/**
@@ -674,10 +766,14 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * does. Null when the post is not in the trash.
 	 *
 	 * @param string $local_key Post ID.
+	 * @throws \RuntimeException When the database did not answer.
 	 */
 	public function removed_state( string $local_key ): ?string {
 		if ( ! $this->kept_removed( $local_key ) ) {
 			return null;
+		}
+		if ( ! PostCaches::load_meta( 'post', array( (int) $local_key ) ) ) {
+			throw new \RuntimeException( 'The database did not answer a question about what is on this site.' );
 		}
 		return self::state_of( self::trash_details( (int) $local_key )[0] );
 	}
@@ -785,7 +881,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			// Only each post's type and status are read: none of its meta is loaded.
 			_prime_post_caches( $chunk, false, false );
 			foreach ( $chunk as $id ) {
-				$post = get_post( $id );
+				$post = self::post_of( $id );
 				if ( $post instanceof \WP_Post && ! ManagedPosts::covers( $post ) && $this->owns( $post ) ) {
 					$found[] = (string) $id;
 				}
@@ -793,6 +889,20 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			PostCaches::forget( $chunk );
 		}
 		return $found;
+	}
+
+	/**
+	 * A post of the list, null when it is gone since. Without an answer the list stops: a post left out of it counts
+	 * as deleted.
+	 *
+	 * @param int $id Post ID.
+	 */
+	private static function post_of( int $id ): ?\WP_Post {
+		return Answered::by(
+			static function () use ( $id ) {
+				return get_post( $id );
+			}
+		);
 	}
 
 	/**
@@ -806,7 +916,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			$read = $this->read_page( $chunk );
 			$this->prime_page( $chunk );
 			foreach ( $chunk as $id ) {
-				$post = get_post( $id );
+				$post = self::post_of( $id );
 				if ( $post instanceof \WP_Post && ! ManagedPosts::covers( $post ) && $this->owns( $post ) ) {
 					$this->page = $chunk;
 					try {
@@ -1011,6 +1121,57 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	}
 
 	/**
+	 * Load the rows, meta, terms and term identities of posts that are read next, with a few queries for the page.
+	 *
+	 * Bounded by WARM_BYTES: a page of long designs is read one by one, as before, so it never fills the memory.
+	 *
+	 * @param string[] $keys Post IDs.
+	 */
+	public function warm( array $keys ): void {
+		$ids = self::row_ids( $keys );
+		if ( count( $ids ) < 2 ) {
+			return;
+		}
+		$ids = PostCaches::within( PostCaches::text_bytes( $ids ), self::WARM_BYTES );
+		_prime_post_caches( $ids, false, false );
+		$posts = array();
+		foreach ( $ids as $id ) {
+			$post = get_post( $id );
+			if ( $post instanceof \WP_Post ) {
+				$posts[ $id ] = $post->post_type;
+			}
+		}
+		PostCaches::load_meta( 'post', PostCaches::within( PostCaches::weights( array_keys( $posts ) ), self::WARM_BYTES ) );
+
+		$with_terms = array();
+		foreach ( $posts as $id => $type ) {
+			if ( array() !== $this->site->policy()->taxonomies_for( $type ) ) {
+				$with_terms[] = $id;
+			}
+		}
+		if ( array() === $with_terms ) {
+			return;
+		}
+		try {
+			PostCaches::keep_terms( $this->stored_terms( PostCaches::terms_missing( $with_terms ) ) );
+		} catch ( DiscoveryUnreadable $e ) {
+			// Each post's own read asks again and reports it.
+			return;
+		}
+		$terms = array();
+		foreach ( $with_terms as $id ) {
+			$stored = (array) PostCaches::kept_terms( $id );
+			foreach ( $this->site->policy()->taxonomies_for( $posts[ $id ] ) as $taxonomy ) {
+				foreach ( $stored[ $taxonomy ] ?? array() as $term ) {
+					$terms[ $term ] = true;
+				}
+			}
+		}
+		_prime_term_caches( array_keys( $terms ), false );
+		$this->site->references()->warm( array(), array_keys( $terms ) );
+	}
+
+	/**
 	 * Current fingerprint, or null when the post is gone or no longer managed.
 	 *
 	 * @param string $local_key Post ID.
@@ -1112,14 +1273,51 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * @return list<string>
 	 */
 	public function lost_links( string $local_key ): array {
-		$post = $this->post( $local_key );
-		$lost = array();
+		return array_keys( $this->unread_links( $local_key ) );
+	}
+
+	/**
+	 * The same fields with the post ID each holds (HoldsLinks).
+	 *
+	 * @param string $local_key Post ID.
+	 * @return array<string, int>
+	 */
+	public function unread_links( string $local_key ): array {
+		$post  = $this->post( $local_key );
+		$links = array();
 		foreach ( null === $post ? array() : $this->link_fields() as $field => $meta_key ) {
-			if ( $this->site->post_unread( $this->stored_link( $post, $meta_key ) ) ) {
-				$lost[] = $field;
+			$id = $this->stored_link( $post, $meta_key );
+			if ( $this->site->post_unread( $id ) ) {
+				$links[ $field ] = $id;
 			}
 		}
-		return $lost;
+		return $links;
+	}
+
+	/**
+	 * Put links back that a recovery copy could not name (HoldsLinks). Only the link is written, so no plugin sees a save.
+	 *
+	 * @param string             $local_key Post ID.
+	 * @param array<string, int> $links     Post IDs by field.
+	 */
+	public function restore_unread_links( string $local_key, array $links ): void {
+		global $wpdb;
+		$post = $this->post( $local_key );
+		if ( null === $post ) {
+			return;
+		}
+		foreach ( array_intersect_key( $this->link_fields(), $links ) as $field => $meta_key ) {
+			$id = (int) $links[ $field ];
+			if ( $this->stored_link( $post, $meta_key ) > 0 || $id === $post->ID || ! $this->site->post_unread( $id ) ) {
+				continue;
+			}
+			if ( '' === $meta_key ) {
+				$wpdb->update( $wpdb->posts, array( 'post_parent' => $id ), array( 'ID' => $post->ID ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Only this column; the cache is cleaned below.
+			} else {
+				update_post_meta( $post->ID, $meta_key, $id );
+			}
+		}
+		clean_post_cache( $post->ID );
 	}
 
 	/**
@@ -1176,14 +1374,21 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * @throws \InvalidArgumentException When the status cannot be written or the local key is another kind of resource.
 	 */
 	public function apply( string $uuid, ?string $local_key, array $payload, string $operation_id ): string {
-		$status = (string) ( $payload['status'] ?? '' );
+		$mark           = ( $this->own_mark['operation'] ?? '' ) === $operation_id ? $this->own_mark : array();
+		$this->own_mark = array();
+		$status         = (string) ( $payload['status'] ?? '' );
 		if ( ! in_array( $status, $this->writable_statuses(), true ) ) {
 			throw new \InvalidArgumentException( sprintf( 'Status "%s" cannot be written.', $status ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 
-		$existing = null === $local_key ? null : $this->post( $local_key );
-		if ( null === $existing ) {
-			$existing = $this->created_by( $operation_id );
+		$first               = '' !== $operation_id && $this->first_attempt === $operation_id;
+		$this->first_attempt = '';
+		$existing            = null === $local_key ? null : $this->post( $local_key );
+		$began               = false;
+		if ( null === $existing && ! $first ) {
+			// The first attempt has nothing to find (KnowsFirstAttempt): the lookup reads every marker of the site.
+			$existing = $this->created_by( $operation_id, empty( $mark['again'] ) ? $payload : array() );
+			$began    = null !== $existing;
 		}
 		if ( null !== $existing && ManagedPosts::covers( $existing ) ) {
 			throw new \InvalidArgumentException( sprintf( 'Local key %s is a post its plugin manages on this site.', $existing->ID ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
@@ -1192,38 +1397,135 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			throw new \InvalidArgumentException( sprintf( 'Local key %1$s is not a %2$s.', $existing->ID, $this->get_type() ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 
+		$waiting = $this->site->pending()->before_arrival( $uuid );
 		if ( null !== $existing && get_post_meta( $existing->ID, self::APPLIED_META, true ) === $operation_id ) {
 			// Written by an earlier attempt that may have stopped before resolving what waited for it.
 			$this->map_identity( $uuid, $existing->ID, $operation_id );
-			$this->site->pending()->resolve( $uuid );
+			$this->site->pending()->resolve( $uuid, $waiting, PendingReferences::KIND_POST, (string) $existing->ID );
 			return (string) $existing->ID;
 		}
+		$this->ask_for_links( $payload, $existing );
+		if ( $began ) {
+			$this->go_on_with( $existing, $payload, $mark );
+		}
 
-		$this->ask_for_links( $payload );
 		$unresolved = new Unresolved();
 		$payload    = (array) $this->site->tokens()->detokenize( $payload );
 		$id         = $this->without_kses(
-			function () use ( $existing, $payload, $unresolved, $operation_id ): int {
-				return $this->write( $existing, $payload, $unresolved, $operation_id );
+			function () use ( $existing, $mark, $payload, $unresolved, $operation_id ): int {
+				return $this->as_marked(
+					$existing,
+					$mark,
+					function () use ( $existing, $payload, $unresolved, $operation_id ): int {
+						return $this->write( $existing, $payload, $unresolved, $operation_id );
+					}
+				);
 			}
 		);
 
 		$this->site->pending()->set( PendingReferences::KIND_POST, (string) $id, $unresolved->all() );
-		if ( null !== $existing && 'trash' === $existing->post_status && 'trash' !== get_post_status( $id ) ) {
-			// Brought back from the trash: its comments come back as wp_untrash_post() brings them back, which
-			// clears their recorded statuses, and what untrashing clears goes, so a later trash records it afresh.
-			wp_untrash_post_comments( $id );
-			foreach ( self::UNTRASH_META as $key ) {
-				delete_post_meta( $id, $key );
-			}
+		// An earlier attempt of this write may have saved the row already: its mark knows the post was in the trash.
+		if ( null !== $existing && 'trash' === ( $mark['status'] ?? $existing->post_status ) && 'trash' !== get_post_status( $id ) ) {
+			$this->finish_untrash( $id );
 		}
 		update_post_meta( $id, self::APPLIED_META, $operation_id );
 		clean_post_cache( $id );
 
 		$this->map_identity( $uuid, $id, $operation_id );
-		$this->site->pending()->resolve( $uuid );
+		$this->site->pending()->resolve( $uuid, $waiting, PendingReferences::KIND_POST, (string) $id );
 
 		return (string) $id;
+	}
+
+	/**
+	 * Note what is left out of new content before the row holds it, so a request that dies in between leaves a post
+	 * that reads as what was written (HeldTags). apply() stores the whole record at the end.
+	 *
+	 * @param \WP_Post|null         $existing   Post written over, null for a new one: the row itself says whose that is.
+	 * @param Unresolved            $unresolved What the content waits for.
+	 * @param array<string, string> $contents   New content by part.
+	 */
+	protected function note_held_tags( ?\WP_Post $existing, Unresolved $unresolved, array $contents ): void {
+		if ( null === $existing ) {
+			return;
+		}
+		$key  = (string) $existing->ID;
+		$refs = HeldTags::before_write( $this->site->pending()->get( PendingReferences::KIND_POST, $key ), $unresolved->all(), $contents );
+		if ( null !== $refs ) {
+			$this->site->pending()->set( PendingReferences::KIND_POST, $key, $refs );
+		}
+	}
+
+	/**
+	 * Finish bringing a post back from the trash: its comments come back as wp_untrash_post() brings them back, which
+	 * clears their recorded statuses, and what untrashing clears goes, so a later trash records it afresh.
+	 *
+	 * @param int $id Post ID, of a post in use again.
+	 */
+	private function finish_untrash( int $id ): void {
+		$this->keep_changed_comments( $id );
+		// WordPress reads the statuses once more. Without an answer it would leave every comment hidden.
+		$this->ask_statuses( $id );
+		wp_untrash_post_comments( $id );
+		// WordPress leaves an empty record, which would hide the one the next trash makes.
+		delete_post_meta( $id, self::COMMENTS_META );
+		foreach ( self::UNTRASH_META as $key ) {
+			delete_post_meta( $id, $key );
+		}
+	}
+
+	/**
+	 * Show the comments of a post an earlier attempt brought back from the trash, when it died before that. The row
+	 * is saved long before, so the post already reads as put back.
+	 *
+	 * @param string                $local_key Post ID.
+	 * @param array<string, string> $mark      Mark of the write, which knows the post was in the trash.
+	 */
+	public function mend_write( string $local_key, array $mark ): void {
+		if ( 'trash' !== ( $mark['status'] ?? '' ) ) {
+			return;
+		}
+		clean_post_cache( (int) $local_key );
+		$post = $this->post( $local_key );
+		if ( null !== $post && 'trash' !== $post->post_status && $this->handles_post_type( $post->post_type ) && ! ManagedPosts::covers( $post ) ) {
+			$this->finish_untrash( (int) $post->ID );
+		}
+	}
+
+	/**
+	 * Load the fields of a post from the database, among them the statuses its comments had, and stop when it does not
+	 * answer: the item then runs again and finishes (mend_write()).
+	 *
+	 * @param int $id Post ID.
+	 * @throws \RuntimeException When the database did not answer.
+	 */
+	private function ask_statuses( int $id ): void {
+		wp_cache_delete( (string) $id, 'post_meta' );
+		if ( ! PostCaches::load_meta( 'post', array( $id ) ) ) {
+			throw new \RuntimeException( 'The database did not say which statuses the comments of this post had.' );
+		}
+	}
+
+	/**
+	 * Take the comments that did not wait in the trash with their post off the statuses to give back: when an earlier
+	 * attempt stopped half way, a person may have marked one as spam since.
+	 *
+	 * @param int $id Post ID.
+	 */
+	private function keep_changed_comments( int $id ): void {
+		global $wpdb;
+		$this->ask_statuses( $id );
+		$statuses = get_post_meta( $id, self::COMMENTS_META, true );
+		if ( ! is_array( $statuses ) || array() === $statuses ) {
+			return;
+		}
+		// Read directly: WordPress keeps "none" of a read that was not answered, and then every status would be dropped.
+		$hidden = $wpdb->get_col( $wpdb->prepare( 'SELECT comment_ID FROM %i WHERE comment_post_ID = %d AND comment_approved = %s', $wpdb->comments, $id, 'post-trashed' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Read right before the comments come back, never cached.
+		Answered::check( $wpdb );
+		$keep = array_intersect_key( $statuses, array_flip( array_map( 'intval', $hidden ) ) );
+		if ( count( $keep ) !== count( $statuses ) ) {
+			update_post_meta( $id, self::COMMENTS_META, $keep );
+		}
 	}
 
 	/**
@@ -1283,9 +1585,15 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		}
 
 		$unresolved = new Unresolved();
-		$payload    = $this->read( $post, $this->site->pending()->get( PendingReferences::KIND_POST, $local_key ) );
+		$pending    = $this->site->pending()->get( PendingReferences::KIND_POST, $local_key );
+		$payload    = $this->read( $post, $pending );
 		$this->without_kses(
-			function () use ( $post, $payload, $unresolved ): int {
+			function () use ( $post, $pending, $payload, $unresolved ): int {
+				if ( isset( $pending['terms:category'] ) ) {
+					// First: WordPress gives a post saved without any category the default one, and a request that dies right
+					// after that would leave it as if it had always been there.
+					$this->write_terms( $post->ID, $post->post_type, $payload['terms'] ?? array(), new Unresolved() );
+				}
 				return $this->write( $post, $payload, $unresolved, '' );
 			}
 		);
@@ -1355,7 +1663,31 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			return false;
 		}
 		$post = get_post( (int) $local_key );
-		return $post instanceof \WP_Post && $this->handles_post_type( $post->post_type ) && get_post_meta( $post->ID, self::OPERATION_META, true ) === $operation_id;
+		return $post instanceof \WP_Post && $this->handles_post_type( $post->post_type )
+			// Or its request died before the marker, and the row still says it (until_marked()).
+			&& ( get_post_meta( $post->ID, self::OPERATION_META, true ) === $operation_id || self::UNMARKED . $operation_id === $post->guid );
+	}
+
+	/**
+	 * Stop when the database did not answer the lookup of a create's earlier attempt: never a second post in its place.
+	 *
+	 * @param string $operation_id Operation ID.
+	 * @throws \RuntimeException When the last query failed.
+	 */
+	private static function throw_on_lookup_error( string $operation_id ): void {
+		global $wpdb;
+		if ( '' !== $wpdb->last_error ) {
+			throw new \RuntimeException( sprintf( 'Could not look for the post of operation %1$s: %2$s', $operation_id, $wpdb->last_error ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+		}
+	}
+
+	/**
+	 * The next apply() of this operation is its first attempt, so it has no earlier post to look for.
+	 *
+	 * @param string $operation_id Operation ID of the create, '' to forget.
+	 */
+	public function first_attempt( string $operation_id ): void {
+		$this->first_attempt = $operation_id;
 	}
 
 	/**
@@ -1363,29 +1695,103 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 *
 	 * Read from the posts and post meta tables, never through WP_Query: a plugin that hides posts
 	 * in some requests (pre_get_posts, posts_pre_query) would hide the post from a retry, which then
-	 * created a second one. It matches what get_posts() matched: any registered post type and status,
-	 * the newest first.
+	 * created a second one. It matches what get_posts() matched: any registered post type and status.
+	 * The first one made: a plugin that copies a post with all its fields copies the mark too, and the copy is a person's.
 	 *
-	 * @param string $operation_id Operation ID.
+	 * @param string               $operation_id Operation ID.
+	 * @param array<string, mixed> $payload      Payload it was made from, when no earlier attempt is known of: a row without
+	 *                                           its marker yet is then looked for by its date, which is quick.
 	 * @throws \RuntimeException When the database does not answer: never a second post in its place.
 	 */
-	private function created_by( string $operation_id ): ?\WP_Post {
+	private function created_by( string $operation_id, array $payload = array() ): ?\WP_Post {
 		global $wpdb;
 		$types = array_values( array_map( 'strval', get_post_types() ) );
 		$stati = array_values( array_map( 'strval', get_post_stati() ) );
 		if ( array() === $types || array() === $stati ) {
 			return null;
 		}
-		$id = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read as stored, past every post query filter; only runs when a create has no local key yet.
+		// The markers first, by their key's index. Joined in one query, the database walked every post of
+		// the site and looked up each one's marker: on a large pull every new post cost more than the last.
+		$ids = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read as stored, past every post query filter; only runs when a create has no local key yet.
+			$wpdb->prepare( 'SELECT post_id FROM %i WHERE meta_key = %s AND meta_value = %s', $wpdb->postmeta, self::OPERATION_META, $operation_id )
+		);
+		self::throw_on_lookup_error( $operation_id );
+		$ids = array_values( array_unique( array_filter( array_map( 'intval', (array) $ids ) ) ) );
+		if ( array() === $ids ) {
+			return '' === $operation_id ? null : $this->unmarked( $operation_id, $types, $stati, $payload );
+		}
+		$id = $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read as stored, past every post query filter.
 			$wpdb->prepare(
-				'SELECT p.ID FROM %i AS p INNER JOIN %i AS pm ON pm.post_id = p.ID WHERE pm.meta_key = %s AND pm.meta_value = %s AND p.post_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ') AND p.post_status IN (' . implode( ', ', array_fill( 0, count( $stati ), '%s' ) ) . ') ORDER BY p.post_date DESC, p.ID DESC LIMIT 1', // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are generated.
-				array_merge( array( $wpdb->posts, $wpdb->postmeta, self::OPERATION_META, $operation_id ), $types, $stati )
+				'SELECT ID FROM %i WHERE ID IN (' . implode( ', ', array_fill( 0, count( $ids ), '%d' ) ) . ') AND post_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ') AND post_status IN (' . implode( ', ', array_fill( 0, count( $stati ), '%s' ) ) . ') ORDER BY ID ASC LIMIT 1', // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are generated.
+				array_merge( array( $wpdb->posts ), $ids, $types, $stati )
 			)
 		);
-		if ( '' !== $wpdb->last_error ) {
-			throw new \RuntimeException( sprintf( 'Could not look for the post of operation %1$s: %2$s', $operation_id, $wpdb->last_error ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
-		}
+		self::throw_on_lookup_error( $operation_id );
 		return null === $id ? null : $this->post( (string) $id );
+	}
+
+	/**
+	 * What already has the address a post of this payload needs, or null.
+	 *
+	 * @param string               $uuid         Resource UUID.
+	 * @param string|null          $local_key    Post ID the write goes to, null for a new one.
+	 * @param array<string, mixed> $payload      Payload.
+	 * @param string               $operation_id Operation ID.
+	 * @return array{uuids: list<string|null>, fields: list<string>, label: string, slug: string, address: string, needs_parent: bool, meanwhile: array<string, mixed>, beside?: bool}|null
+	 */
+	public function taken_address( string $uuid, ?string $local_key, array $payload, string $operation_id ): ?array {
+		$type = $this->address_type( $payload );
+		if ( null === $type || ! isset( $payload['slug'], $payload['status'] ) ) {
+			return null;
+		}
+		$references = $this->site->references();
+		$slug       = (string) $payload['slug'];
+		$parent     = is_string( $payload['parent'] ?? null ) ? $references->local_post( $payload['parent'] ) : 0;
+		$holders    = AddressHolder::posts( $slug, (string) $payload['status'], $type, (int) $parent, (int) $local_key );
+		$languages  = $this->site->languages();
+		$uuids      = array();
+		foreach ( $holders as $holder ) {
+			if ( '' !== $operation_id && $this->created_in_operation( (string) $holder->ID, $operation_id ) ) {
+				return null;
+			}
+			if ( null !== $languages && ( $payload[ ContentLanguages::LANGUAGE ] ?? null ) !== $languages->post_language( $holder->ID ) ) {
+				// A multilingual plugin may let two languages share an address: written as before, and checked after it.
+				return null;
+			}
+			$uuids[] = $references->post_uuid( $holder->ID, false );
+		}
+		if ( array() !== $holders && $this instanceof \StageBridge\Kernel\Contracts\LinksGroupMembers && null !== $this->write_refusal( $local_key, $payload ) ) {
+			// Its languages refuse it anyway, before anything is written, and say what to do about its translations.
+			return null;
+		}
+		return array() === $holders ? null : array(
+			'uuids'        => $uuids,
+			'fields'       => array( 'slug', 'parent', 'status' ),
+			'label'        => $holders[0]->post_title,
+			'slug'         => $slug,
+			'address'      => urldecode( $slug ),
+			'needs_parent' => null === $parent && is_post_type_hierarchical( $type ),
+			'meanwhile'    => array_merge( $payload, array( 'slug' => AddressHolder::free( $slug, $operation_id ) ) ),
+			'beside'       => $this->fits_beside(),
+		);
+	}
+
+	/**
+	 * Whether a record whose address something else keeps is written with another one and still reads as on the other
+	 * site.
+	 */
+	protected function fits_beside(): bool {
+		return false;
+	}
+
+	/**
+	 * Post type whose addresses this type's payload shares, or null when it is written with no address of its own.
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 */
+	protected function address_type( array $payload ): ?string {
+		unset( $payload );
+		return null;
 	}
 
 	/**
@@ -1394,10 +1800,11 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * Updates keep the destination author: users are not synchronized. They also keep every column $postarr does
 	 * not name, such as the addresses a post already pinged: WordPress would reset those, and no review says so.
 	 *
-	 * @param array<string, mixed>       $postarr      Post fields.
-	 * @param \WP_Post|null              $existing     Post to update.
-	 * @param string                     $operation_id Operation ID, recorded on created posts.
-	 * @param array<string, string>|null $editor_meta  Meta of a Markdown editor the post gets with its typed text, null to leave it.
+	 * @param array<string, mixed>      $postarr      Post fields.
+	 * @param \WP_Post|null             $existing     Post to update.
+	 * @param string                    $operation_id Operation ID, recorded on created posts.
+	 * @param array<string, mixed>|null $editor_meta  Meta of a Markdown editor the post gets with its typed text, null to leave it. A
+	 *                                                new post gets any meta given here with its row.
 	 * @throws \RuntimeException When WordPress refuses the write.
 	 */
 	protected function save_post( array $postarr, ?\WP_Post $existing, string $operation_id, ?array $editor_meta = null ): int {
@@ -1418,13 +1825,51 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			if ( array() !== $meta ) {
 				$postarr['meta_input'] = $meta;
 			}
+			if ( '' !== $operation_id ) {
+				// A request that died right after the insert left it without its marker. Under a free address of this
+				// operation (TakenAddress) it is still known: the address holds the operation.
+				$half = AddressHolder::made_by( (string) ( $postarr['post_name'] ?? '' ), (string) ( $postarr['post_type'] ?? '' ), $operation_id );
+				if ( null !== $half ) {
+					$postarr['ID'] = $half;
+				}
+			}
 		}
 
-		$id = EditorText::save_as_given(
-			static function () use ( $postarr ) {
+		$slug    = (string) ( $postarr['post_name'] ?? '' );
+		$desired = null;
+		if ( null !== $existing && 'trash' === $existing->post_status && '' !== $slug && '__trashed' !== substr( $slug, -9 ) ) {
+			// WordPress gives a post that leaves the trash the address it had before, whatever it is saved with.
+			$own     = (int) $existing->ID;
+			$desired = static function ( $value, $object_id, $meta_key ) use ( $own ) {
+				return (int) $object_id === $own && '_wp_desired_post_slug' === $meta_key ? '' : $value;
+			};
+			add_filter( 'get_post_metadata', $desired, PHP_INT_MAX, 3 );
+		}
+		// A menu set to add new pages by itself would list the page a second time: its own menu item is copied with
+		// it, or was left out by the person.
+		$adds = has_action( 'transition_post_status', '_wp_auto_add_pages_to_menu' );
+		if ( false !== $adds ) {
+			remove_action( 'transition_post_status', '_wp_auto_add_pages_to_menu', (int) $adds );
+		}
+		try {
+			$save = static function () use ( $postarr ) {
 				return wp_insert_post( wp_slash( $postarr ), true );
+			};
+			$row  = $this->take_row_change( $existing, $operation_id );
+			$id   = $this->until_marked(
+				null === $existing ? $operation_id : '',
+				static function () use ( $save, $row ) {
+					return EditorText::save_as_given( $save, $row );
+				}
+			);
+		} finally {
+			if ( null !== $desired ) {
+				remove_filter( 'get_post_metadata', $desired, PHP_INT_MAX );
 			}
-		);
+			if ( false !== $adds ) {
+				add_action( 'transition_post_status', '_wp_auto_add_pages_to_menu', (int) $adds, 3 );
+			}
+		}
 		if ( $id instanceof \WP_Error ) {
 			throw new \RuntimeException( $id->get_error_message() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
@@ -1492,9 +1937,16 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			if ( $this->read_meta( $id, array( $key ) ) === ( array() === $values ? array() : array( $key => $values ) ) ) {
 				continue;
 			}
-			delete_post_meta( $id, $key );
-			foreach ( $values as $value ) {
-				add_post_meta( $id, $key, wp_slash( $value ) );
+			for ( $try = 1; $try <= 2; $try++ ) {
+				delete_post_meta( $id, $key );
+				foreach ( $values as $value ) {
+					add_post_meta( $id, $key, wp_slash( $value ) );
+				}
+				// On two servers without a common file lock another request can have written the field while this one stood still.
+				wp_cache_delete( (string) $id, 'post_meta' );
+				if ( count( get_post_meta( $id, $key, false ) ) <= count( $values ) ) {
+					break;
+				}
 			}
 		}
 	}
@@ -1543,7 +1995,7 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * @return array<string, list<int>>
 	 * @throws DiscoveryUnreadable When the database does not return the relationships. Nothing is kept then.
 	 */
-	private function terms_of( int $id ): array {
+	protected function terms_of( int $id ): array {
 		$kept = PostCaches::kept_terms( $id );
 		if ( null !== $kept ) {
 			return $kept;
@@ -1552,6 +2004,20 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		$read = $this->stored_terms( $ids );
 		PostCaches::keep_terms( $read );
 		return $read[ $id ];
+	}
+
+	/**
+	 * Keep the terms of posts that are read next. What the database does not answer is not kept: the post's own read
+	 * asks again and reports it.
+	 *
+	 * @param int[] $ids Post IDs.
+	 */
+	protected function keep_terms_of( array $ids ): void {
+		try {
+			PostCaches::keep_terms( $this->stored_terms( PostCaches::terms_missing( $ids ) ) );
+		} catch ( DiscoveryUnreadable $e ) {
+			return;
+		}
 	}
 
 	/**
@@ -1591,8 +2057,9 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 	 * stops the item with nothing written yet.
 	 *
 	 * @param array<string, mixed> $payload Payload.
+	 * @param \WP_Post|null        $existing The post as it is here, null for a new one.
 	 */
-	private function ask_for_links( array $payload ): void {
+	private function ask_for_links( array $payload, ?\WP_Post $existing ): void {
 		$references = $this->site->references();
 		foreach ( isset( $payload['terms'] ) && is_array( $payload['terms'] ) ? $payload['terms'] : array() as $uuids ) {
 			foreach ( is_array( $uuids ) ? $uuids : array() as $uuid ) {
@@ -1603,6 +2070,9 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 		}
 		if ( isset( $payload['featured_media'] ) && is_string( $payload['featured_media'] ) ) {
 			$references->local_post( $payload['featured_media'] );
+		} elseif ( null !== $existing ) {
+			// The link it has stays when it names something StageBridge does not read (LocalSite::import_post_over()).
+			$this->site->post_unread( (int) get_post_meta( $existing->ID, '_thumbnail_id', true ) );
 		}
 	}
 
@@ -1710,5 +2180,83 @@ abstract class PostRecords implements ResourceAdapter, \StageBridge\Kernel\Contr
 			}
 		);
 		return $ids;
+	}
+
+	/**
+	 * Posts of a type nothing registers now, as while their plugin is off.
+	 *
+	 * @param string[] $local_keys Post IDs.
+	 * @return list<string>
+	 */
+	public function unregistered( array $local_keys ): array {
+		return \StageBridge\WordPress\UnregisteredTypes::posts( $local_keys );
+	}
+
+	/**
+	 * Other plugins can keep fields on it.
+	 */
+	public function keeps_unknown_fields(): bool {
+		return true;
+	}
+
+	/**
+	 * Whether Undo brings it back out of the trash.
+	 *
+	 * @param string $local_key Post ID.
+	 */
+	public function keeps_row( string $local_key ): bool {
+		return $this->keeps_removed() && $this->kept_removed( $local_key );
+	}
+
+	/**
+	 * The stored fields StageBridge does not know, for the recovery copy of a removal.
+	 *
+	 * @param string $local_key Post ID.
+	 * @return list<array{0: string, 1: string|null}>
+	 */
+	public function unknown_fields( string $local_key ): array {
+		return \StageBridge\WordPress\UnknownFields::read( 'post', (int) $local_key, $this->written_fields() );
+	}
+
+	/**
+	 * Remove what other plugins put in these fields while an Undo made it again.
+	 *
+	 * @param string                                 $local_key Post ID.
+	 * @param list<array{0: string, 1: string|null}> $rows      Fields of the copy.
+	 * @param bool                                   $just_made Whether this very request made it.
+	 */
+	public function clear_unknown_fields( string $local_key, array $rows, bool $just_made ): bool {
+		$own = $this->own_fields( (int) $local_key );
+		return null === $own || \StageBridge\WordPress\UnknownFields::clear( 'post', (int) $local_key, $rows, $own, $just_made );
+	}
+
+	/**
+	 * Put those it does not have back.
+	 *
+	 * @param string                                 $local_key Post ID.
+	 * @param list<array{0: string, 1: string|null}> $rows      Fields of the copy.
+	 */
+	public function restore_unknown_fields( string $local_key, array $rows ): void {
+		\StageBridge\WordPress\UnknownFields::write( 'post', (int) $local_key, $rows );
+	}
+
+	/**
+	 * Fields the adapter writes itself, or null when only the plugin whose posts these are knows them.
+	 *
+	 * @param int $id Post ID.
+	 * @return string[]|null
+	 */
+	protected function own_fields( int $id ): ?array {
+		return $this->discovery_meta_keys( (string) get_post_type( $id ) );
+	}
+
+	/**
+	 * Fields write() always sets or removes itself because they hold the number of something the payload names, or a
+	 * file's place. Exactly those, for this kind of post alone: on another kind the same name is another plugin's.
+	 *
+	 * @return string[]
+	 */
+	protected function written_fields(): array {
+		return array();
 	}
 }

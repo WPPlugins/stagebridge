@@ -12,9 +12,11 @@ use StageBridge\Files\PackageChanges;
 use StageBridge\Kernel\Contracts\JobStore;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\Job;
+use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Kernel\Storage\WpdbJobStore;
 use StageBridge\Recovery\RecoveryService;
 use StageBridge\Storage\CheckpointPacks\WriterAttempts;
+use StageBridge\Staging\Configure\SafetyRefresher;
 use StageBridge\Staging\StagingService;
 
 defined( 'ABSPATH' ) || exit;
@@ -187,8 +189,14 @@ final class JobStepper {
 	 * @param string        $owner         Lease token of this request, never shared with another request.
 	 * @param callable|null $before_switch Called once a package switch is about to make its first rename.
 	 * @return array{job: Job, processed: int, busy: bool, retry_after: int|null, switched: bool}
+	 * @throws Refusal When root would write the files of another account's site. The job waits.
 	 */
 	public function step_job( Job $job, string $owner, ?callable $before_switch = null ): array {
+		// A check only reads the site. Everything else writes files, and the site could not read root's private ones.
+		// Not a final refusal, so a background job a server cron runs as root goes on by the site's own requests.
+		if ( JobStatus::PLANNING !== $job->status && ! $job->is_finished() && ( new SafetyRefresher( $this->staging() ) )->is_root_for_another_account() ) {
+			throw new Refusal( __( 'Nothing was done, because this command runs as root and the files of this site belong to another user. The site could not read private files that root writes. To go on, run the command as the site\'s own user, or press the button in your browser.', 'stagebridge' ), Refusal::RETRY, true ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
 		$switched = false;
 		PackageChanges::response_factory(
 			static function () use ( &$switched, $before_switch ): array {

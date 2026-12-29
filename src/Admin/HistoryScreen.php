@@ -14,6 +14,7 @@ use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\FailureDetails;
 use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Kernel\Recovery\Rollback;
+use StageBridge\Kernel\Recovery\UsedByNow;
 use StageBridge\Recovery\PartNames;
 use StageBridge\Recovery\RecoveryService;
 use StageBridge\Recovery\RestorePoints;
@@ -238,10 +239,10 @@ final class HistoryScreen {
 					echo '<span class="sb-muted sb-small sb-recent-undone">' . esc_html__( 'Nothing to undo', 'stagebridge' ) . '</span>';
 				}
 				echo '</div>';
-				if ( ! empty( $row['partial_undo'] ) && ! $undone ) {
-					// An Undo that only went back in part says what it put back and what it left, as a whole Undo's result does.
+				if ( ! empty( $row['partial_undo'] ) && ( ! $undone || ! empty( $row['partial_undo']['incomplete'] ) ) ) {
+					// An Undo that only went back in part, or left everything, says how much it put back and left.
 					$part = (array) $row['partial_undo'];
-					echo '<p class="sb-muted sb-small sb-partial-undo">' . esc_html( self::partial_undo_text( (int) $part['back'], (int) $part['left'] ) ) . ' <a href="' . esc_url( Admin::url( Admin::PAGE_HISTORY, array( 'rollback' => (int) $part['rollback_id'] ) ) ) . '">' . esc_html__( 'See what was left', 'stagebridge' ) . '</a></p>';
+					echo '<p class="sb-muted sb-small sb-partial-undo">' . esc_html( self::partial_undo_text( (int) $part['back'], (int) $part['left'], (int) ( $part['incomplete'] ?? 0 ) ) ) . ' <a href="' . esc_url( Admin::url( Admin::PAGE_HISTORY, array( 'rollback' => (int) $part['rollback_id'] ) ) ) . '">' . esc_html__( 'See what was left', 'stagebridge' ) . '</a></p>';
 				}
 				foreach ( (array) ( $row['failures'] ?? array() ) as $failure ) {
 					/* translators: 1: an item name, 2: what is said about it. */
@@ -293,7 +294,7 @@ final class HistoryScreen {
 		$days = (int) ( $overview['settings']['checkpoint_days'] ?? 0 );
 		if ( $days > 0 ) {
 			/* translators: %d: number of days. */
-			echo '<p class="sb-muted sb-small">' . esc_html( sprintf( _n( 'Each pull and push can be undone for %d day.', 'Each pull and push can be undone for %d days.', $days, 'stagebridge' ), $days ) ) . '</p>';
+			echo '<p class="sb-muted sb-small">' . esc_html( sprintf( _n( 'Each pull and push can be undone for %d day, as long as you keep its staging site.', 'Each pull and push can be undone for %d days, as long as you keep its staging site.', $days, 'stagebridge' ), $days ) ) . '</p>';
 		}
 	}
 
@@ -450,7 +451,7 @@ final class HistoryScreen {
 				echo '<div class="notice notice-info inline sb-open-backup"><p>' . esc_html( $what ) . ' ' . esc_html__( 'Clean up waits until it has finished. Undo works while it runs.', 'stagebridge' ) . ' <a href="' . esc_url( Admin::url( Admin::PAGE_HISTORY, array( 'tab' => 'backups' ) ) ) . '">' . esc_html__( 'Follow or cancel it on Full backups', 'stagebridge' ) . '</a></p></div>';
 				continue;
 			}
-			echo '<div class="sb-open-job"><p class="sb-open-job-what">' . esc_html( $what ) . '</p><p class="sb-actions">';
+			echo '<div class="sb-open-job" data-stagebridge-open-job="' . esc_attr( (string) $job->id ) . '"><p class="sb-open-job-what">' . esc_html( $what ) . '</p><p class="sb-actions">';
 			echo wp_kses( '<button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-resume="' . esc_attr( (string) $job->id ) . '" data-stagebridge-auto="1">' . esc_html__( 'Resume', 'stagebridge' ) . Admin::context( RecoveryService::job_name( $job ) ) . '</button>', Markup::allowed() );
 			if ( RestorePoints::JOB_CREATE === $job->job_type && empty( $job->scope['parent'] ) && 'cleanup_failed' !== $job->phase ) {
 				echo wp_kses( '<button type="button" class="sb-btn sb-btn-danger-quiet" data-stagebridge-cancel-point="' . esc_attr( (string) $job->id ) . '" data-name="' . esc_attr( RecoveryService::job_name( $job ) ) . '">' . esc_html__( 'Stop the backup', 'stagebridge' ) . Admin::context( RecoveryService::job_name( $job ) ) . '</button>', Markup::allowed() );
@@ -547,7 +548,11 @@ final class HistoryScreen {
 	private static function entry_row( array $entry, ?Job $update ): void {
 		$id = 'stagebridge-entry-' . (string) $entry['uuid'];
 		echo '<div class="sb-check-row"><input type="checkbox" id="' . esc_attr( $id ) . '" name="uuids[]" value="' . esc_attr( (string) $entry['uuid'] ) . '" data-undo="' . esc_attr( (string) $entry['action'] ) . '"' . esc_attr( self::checkpoint_choice( (string) $entry['state'] ) ) . '>';
-		echo '<label for="' . esc_attr( $id ) . '"><span class="sb-item-name">' . esc_html( (string) $entry['label'] ) . '</span> <span class="sb-muted sb-small">' . esc_html( 'kept' === $entry['state'] ? __( 'stays', 'stagebridge' ) : self::action( (string) $entry['action'] ) ) . '</span>';
+		echo '<label for="' . esc_attr( $id ) . '"><span class="sb-item-name">' . esc_html( (string) $entry['label'] ) . '</span>';
+		if ( 'kept' !== $entry['state'] ) {
+			// What Undo keeps says so in its own reason below.
+			echo ' <span class="sb-muted sb-small">' . esc_html( self::action( (string) $entry['action'] ) ) . '</span>';
+		}
 		if ( 'restorable' !== $entry['state'] ) {
 			echo ' <span class="sb-muted sb-small">' . esc_html( '' !== (string) ( $entry['reason'] ?? '' ) ? (string) $entry['reason'] : self::state( (string) $entry['state'] ) ) . '</span>';
 		}
@@ -604,7 +609,7 @@ final class HistoryScreen {
 		echo '<details class="sb-package-files"><summary><span class="sb-files-count">' . esc_html( sprintf( _n( 'Show %s file', 'Show %s files', $count, 'stagebridge' ), number_format_i18n( $count ) ) ) . '</span>' . wp_kses( Admin::context( $group['name'] ), Markup::allowed() ) . '</summary><ul>';
 		foreach ( $group['entries'] as $entry ) {
 			$key = self::path_of( $entry );
-			echo '<li><span class="sb-package-file">' . esc_html( 0 === strpos( $key, $prefix ) ? substr( $key, strlen( $prefix ) ) : $key ) . '</span>';
+			echo '<li><span class="sb-package-file">' . esc_html( \StageBridge\Files\PortableName::shown( 0 === strpos( $key, $prefix ) ? substr( $key, strlen( $prefix ) ) : $key ) ) . '</span>';
 			if ( $entry['action'] !== $group['action'] ) {
 				echo ' <span class="sb-muted sb-small">' . esc_html( self::action( (string) $entry['action'] ) ) . '</span>';
 			}
@@ -650,14 +655,19 @@ final class HistoryScreen {
 	 * A package counts as put back when any of its files was, and as left otherwise.
 	 *
 	 * @param array<int, array<string, mixed>> $items Undo items.
-	 * @return array{back: int, left: int}
+	 * @return array{back: int, left: int, incomplete: int} Those that are back but not whole count as back too.
 	 */
 	public static function undo_counts( array $items ): array {
+		$part  = 0;
 		$back  = 0;
 		$left  = 0;
 		$units = array();
 		foreach ( $items as $item ) {
-			$done    = 'committed' === $item['status'] && 'already_restored' !== $item['reason'];
+			$done = 'committed' === $item['status'] && 'already_restored' !== $item['reason'];
+			if ( 'failed' === $item['status'] && Rollback::ERROR_INCOMPLETE === ( $item['error'] ?? '' ) ) {
+				$done = true;
+				++$part;
+			}
 			$path    = 'file' === ( $item['type'] ?? '' ) && Rollback::REOPEN !== ( $item['action'] ?? '' ) ? self::path_of( $item ) : '';
 			$package = '' === $path ? '' : Packages::of( $path );
 			if ( '' === $package || ! in_array( Packages::kind( $package ), array( Packages::PLUGIN, Packages::THEME ), true ) ) {
@@ -670,8 +680,9 @@ final class HistoryScreen {
 			$done ? ++$back : ++$left;
 		}
 		return array(
-			'back' => $back,
-			'left' => $left,
+			'back'       => $back,
+			'left'       => $left,
+			'incomplete' => $part,
 		);
 	}
 
@@ -747,12 +758,23 @@ final class HistoryScreen {
 	}
 
 	/**
-	 * The result of an Undo that went back only in part: "Undo put back 1 item and left 2 items as they are."
+	 * The result of an Undo that went back only in part: "Undo put back 1 item and left 2 items as they are.", or not at all.
 	 *
 	 * @param int $back Items put back.
 	 * @param int $left Items left as they are.
+	 * @param int $part Of those put back, the ones that are not whole.
 	 */
-	public static function partial_undo_text( int $back, int $left ): string {
+	public static function partial_undo_text( int $back, int $left, int $part = 0 ): string {
+		if ( $part > 0 ) {
+			/* translators: %s: number of items. */
+			$text = 0 === $left ? sprintf( _n( 'Undo put back %s item.', 'Undo put back %s items.', $back, 'stagebridge' ), number_format_i18n( $back ) ) : self::partial_undo_text( $back, $left );
+			/* translators: %s: number of items. */
+			return $text . ' ' . sprintf( _n( '%s of them is back but not whole.', '%s of them are back but not whole.', $part, 'stagebridge' ), number_format_i18n( $part ) );
+		}
+		if ( 0 === $back ) {
+			/* translators: %s: number of items. */
+			return sprintf( _n( 'Undo changed nothing: %s item was left as it is.', 'Undo changed nothing: %s items were left as they are.', $left, 'stagebridge' ), number_format_i18n( $left ) );
+		}
 		/* translators: 1: items put back, 2: items left as they are. */
 		return sprintf( __( 'Undo put back %1$s and left %2$s.', 'stagebridge' ), sprintf( _n( '%s item', '%s items', $back, 'stagebridge' ), number_format_i18n( $back ) ), sprintf( _n( '%s item as it is', '%s items as they are', $left, 'stagebridge' ), number_format_i18n( $left ) ) );
 	}
@@ -838,6 +860,7 @@ final class HistoryScreen {
 		$whole  = false;
 		$source = null;
 		$folder = ! empty( $job->scope['folder'] );
+		$counts = array();
 
 		echo '<section class="sb-panel" aria-labelledby="sb-undo-title">';
 		echo '<h2 id="sb-undo-title" class="sb-section-title">' . esc_html( $review ? __( 'Ready to undo', 'stagebridge' ) : Admin::status( $job ) ) . '</h2>';
@@ -851,6 +874,7 @@ final class HistoryScreen {
 			$counts = self::undo_counts( $items );
 			$back   = $counts['back'];
 			$left   = $counts['left'];
+			$part   = $counts['incomplete'];
 			$source = $this->recovery->undone_job( $job );
 			if ( JobStatus::COMPLETED === $job->status && null !== $source && in_array( $source->job_type, array( DeploymentService::PACKAGE_INSTALL, DeploymentService::STAGING_UPDATE ), true ) ) {
 				// An update on staging is one plugin or theme: say which one and which version went back, not how many items.
@@ -858,7 +882,7 @@ final class HistoryScreen {
 				$left  = 0;
 				$whole = true;
 			} elseif ( 0 === $back ) {
-				$text = __( 'Undo finished, but nothing was changed. Each item below says why.', 'stagebridge' );
+				$text = __( 'Undo finished, but it put nothing back. Each item below says why.', 'stagebridge' );
 			} elseif ( $left > 0 ) {
 				/* translators: 1: items put back, 2: items left as they are. */
 				$text = sprintf( __( 'Undo finished: %1$s put back, %2$s left as they are. Each item below says why.', 'stagebridge' ), number_format_i18n( $back ), number_format_i18n( $left ) );
@@ -866,15 +890,30 @@ final class HistoryScreen {
 				/* translators: %s: number of items. */
 				$text = sprintf( _n( 'Undo finished: %s item put back.', 'Undo finished: %s items put back.', $back, 'stagebridge' ), number_format_i18n( $back ) );
 			}
-			echo '<div class="notice notice-' . ( 0 === $left ? 'success' : 'warning' ) . ' inline" role="status"><p>' . esc_html( $text ) . '</p></div>';
+			if ( $part > 0 ) {
+				/* translators: %s: number of items. */
+				$text .= ' ' . sprintf( _n( '%s of them is back but not whole. Its row below says what to check.', '%s of them are back but not whole. Their rows below say what to check.', $part, 'stagebridge' ), number_format_i18n( $part ) );
+			}
+			echo '<div class="notice notice-' . ( 0 === $left && 0 === $part ? 'success' : 'warning' ) . ' inline" role="status"><p>' . esc_html( $text ) . '</p></div>';
 			foreach ( (array) ( $job->metrics['warnings'] ?? array() ) as $warning ) {
 				echo '<div class="notice notice-warning inline"><p>' . esc_html( (string) $warning ) . '</p></div>';
 			}
+		}
+		if ( $review ? array() !== array_filter( $items, array( self::class, 'makes_again' ) ) : ( ! empty( $job->metrics[ Rollback::RENEWED ] ) && ( $counts['back'] ?? 0 ) > 0 ) ) {
+			// StageBridge can't know whether a plugin keeps any, so it says no more than that.
+			echo '<div class="notice notice-info inline"><p>' . esc_html__( 'What Undo makes again may come back without settings that other plugins keep in their own tables or options, such as the SEO texts of a category, so you may have to set those again.', 'stagebridge' ) . '</p></div>';
+		}
+		$unread = RecoveryService::unread_note( $job );
+		if ( '' !== $unread ) {
+			echo '<div class="notice notice-info inline"><p>' . esc_html( $unread ) . '</p></div>';
 		}
 		// The list of what an undo is doing is replaced by its progress while it runs.
 		$running = in_array( $job->status, array( JobStatus::READY, JobStatus::RUNNING ), true );
 		echo '<ul class="sb-items sb-undo-preview"' . ( $running ? ' hidden' : '' ) . '>';
 		$count = 0;
+		if ( $review ) {
+			$items = self::with_their_picture( $items );
+		}
 		// A finished Undo lists a plugin or theme once, with its files under a disclosure, as the choice screen does.
 		$grouped   = ! $review && ! $running && ! $folder;
 		$manifests = $grouped && null !== $source ? (array) ( $source->metrics['packages'] ?? array() ) : array();
@@ -908,6 +947,56 @@ final class HistoryScreen {
 	}
 
 	/**
+	 * The items of an Undo in review, with a word on each file that stays with its picture (UsedByNow::picture_stays()):
+	 * a file is never said to be removed when its picture is kept.
+	 *
+	 * @param array<int, array<string, mixed>> $items Undo items.
+	 * @return array<int, array<string, mixed>>
+	 */
+	public static function with_their_picture( array $items ): array {
+		$kept = array();
+		$asks = array();
+		foreach ( $items as $item ) {
+			$uuid = (string) ( $item['uuid'] ?? '' );
+			if ( ! empty( $item['blocked'] ) || self::chosen_to_stay( $item ) ) {
+				$kept[ $uuid ] = true;
+			} elseif ( 'conflict' === $item['status'] ) {
+				$asks[ $uuid ] = true;
+			}
+		}
+		foreach ( $items as $index => $item ) {
+			$picture = $item['picture'] ?? null;
+			if ( null === $picture || ! empty( $item['blocked'] ) || 'pending' !== $item['status'] ) {
+				continue;
+			}
+			if ( '' === $picture || isset( $kept[ $picture ] ) ) {
+				$items[ $index ]['blocked'] = UsedByNow::picture_note();
+			} elseif ( isset( $asks[ $picture ] ) ) {
+				$items[ $index ]['blocked'] = __( 'Stays, unless you choose to undo its picture.', 'stagebridge' );
+			}
+		}
+		return $items;
+	}
+
+	/**
+	 * Whether a person chose to keep an item of an Undo as it is.
+	 *
+	 * @param array<string, mixed> $item Undo item.
+	 */
+	private static function chosen_to_stay( array $item ): bool {
+		return 'skipped' === $item['status'] && Rollback::SKIP === ( $item['resolution'] ?? '' );
+	}
+
+	/**
+	 * Whether an Undo in review makes an item again, unless its answer or a block leaves it.
+	 *
+	 * @param array<string, mixed> $item Undo item.
+	 */
+	private static function makes_again( array $item ): bool {
+		return ! empty( $item['makes_again'] ) && empty( $item['blocked'] ) && ! self::chosen_to_stay( $item );
+	}
+
+	/**
 	 * One item of an Undo's list: what it is, what happens or happened to it, and the answers to a conflict.
 	 *
 	 * @param array<string, mixed> $item   Undo item.
@@ -927,6 +1016,13 @@ final class HistoryScreen {
 		$status = $whole ? '' : self::item_status( $item, $job->status );
 		if ( '' !== $status ) {
 			echo '<span class="sb-item-warning">' . esc_html( $status ) . '</span>';
+		}
+		if ( $review && ! empty( $item['fields_unknown'] ) && empty( $item['blocked'] ) && ! self::chosen_to_stay( $item ) ) {
+			echo '<span class="sb-item-warning">' . esc_html(
+				\StageBridge\Kernel\Recovery\CheckpointEntry::FIELDS_DELETED === $item['fields_unknown']
+					? __( 'It was deleted for good on this site since. Fields other plugins kept on it, such as a picture or an icon, went with it and will not come back.', 'stagebridge' )
+					: __( 'Fields other plugins kept on it, such as a picture or an icon, will not come back. The copy was made by an earlier version of StageBridge, which did not keep them.', 'stagebridge' )
+			) . '</span>';
 		}
 		if ( '' !== $item['conflict_type'] && $review ) {
 			echo '<span class="sb-actions">';
@@ -951,7 +1047,7 @@ final class HistoryScreen {
 	 * @param string               $job_status Status of the Undo.
 	 */
 	private static function says_action( array $item, string $job_status ): bool {
-		if ( ! empty( $item['blocked'] ) ) {
+		if ( ! empty( $item['blocked'] ) || self::chosen_to_stay( $item ) ) {
 			return false;
 		}
 		return in_array( $job_status, array( JobStatus::PLANNING, JobStatus::REVIEW, JobStatus::READY, JobStatus::RUNNING ), true )
@@ -992,7 +1088,7 @@ final class HistoryScreen {
 			echo '<details class="sb-package-files"><summary>' . esc_html( sprintf( _n( 'Show %s file', 'Show %s files', $count, 'stagebridge' ), number_format_i18n( $count ) ) ) . wp_kses( Admin::context( $group['name'] ), Markup::allowed() ) . '</summary><ul>';
 			foreach ( $group['entries'] as $entry ) {
 				$key = self::path_of( $entry );
-				echo '<li><span class="sb-package-file">' . esc_html( 0 === strpos( $key, $prefix ) ? substr( $key, strlen( $prefix ) ) : $key ) . '</span>';
+				echo '<li><span class="sb-package-file">' . esc_html( \StageBridge\Files\PortableName::shown( 0 === strpos( $key, $prefix ) ? substr( $key, strlen( $prefix ) ) : $key ) ) . '</span>';
 				if ( $entry['action'] !== $group['action'] && self::says_action( $entry, $status ) ) {
 					echo ' <span class="sb-muted sb-small">' . esc_html( self::action( (string) $entry['action'] ) ) . '</span>';
 				} elseif ( array() !== $did && ! self::says_action( $entry, $status ) ) {
@@ -1090,10 +1186,15 @@ final class HistoryScreen {
 			echo '<p><button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-restore-reset-repaired="' . esc_attr( (string) (int) $repair['job'] ) . '">' . esc_html__( 'I checked the site or recovered it from an independent backup', 'stagebridge' ) . '</button></p></div>';
 		}
 		if ( ! empty( $overview['cleanup']['unreadable_point'] ) ) {
-			echo '<div class="notice notice-warning inline"><p>' . esc_html__( 'A full backup could not be read, so nothing was cleaned up. Delete it or check the storage.', 'stagebridge' ) . '</p></div>';
+			echo '<div class="notice notice-warning inline"><p>' . esc_html__( 'A full backup could not be read, so nothing was cleaned up. Check that the private folder in uploads can be read. Delete the backup only if it is damaged.', 'stagebridge' ) . '</p></div>';
 		}
 
-		echo '<p class="sb-muted">' . esc_html__( 'A full backup is a copy of this whole site kept privately on your server: database, uploads, plugins and themes. Use one if something bigger goes wrong.', 'stagebridge' ) . '</p>';
+		echo '<p class="sb-muted">' . esc_html__( 'A full backup is a private copy, on your server, of the database, uploads, plugins, must use plugins and themes. It is not a copy of every file: WordPress itself, wp-config.php, translations and other folders are not in it. Use one if something bigger goes wrong, and keep the backups of your host as well.', 'stagebridge' ) . '</p>';
+		echo '<details class="sb-fyi sb-not-in-backup"><summary>' . esc_html__( 'What is not in a full backup', 'stagebridge' ) . '</summary><ul class="sb-items">';
+		foreach ( self::not_in_backup() as $line ) {
+			echo '<li>' . esc_html( $line ) . '</li>';
+		}
+		echo '</ul></details>';
 
 		echo '<form id="stagebridge-restore-point-form" class="sb-panel" novalidate>';
 		echo '<h2 class="sb-section-title">' . esc_html__( 'Make a full backup now', 'stagebridge' ) . '</h2>';
@@ -1129,6 +1230,9 @@ final class HistoryScreen {
 				echo '<span class="sb-muted sb-small sb-point-size">' . esc_html( $size ) . '</span><span class="sb-muted sb-small">' . esc_html( Admin::date( (int) $point['created_at'] ) ) . '</span></div>';
 				/* translators: 1: parts of the site, 2: WordPress version, 3: PHP version. */
 				echo '<p class="sb-muted sb-small">' . esc_html( sprintf( __( '%1$s. WordPress %2$s, PHP %3$s.', 'stagebridge' ), implode( ', ', $parts ), (string) ( $versions['wordpress'] ?? '' ), (string) ( $versions['php'] ?? '' ) ) ) . '</p>';
+				foreach ( (array) ( $point['left_out'] ?? array() ) as $note ) {
+					echo '<p class="sb-small sb-point-left-out">' . esc_html( (string) $note ) . '</p>';
+				}
 				$question = '';
 				$until    = Admin::date( (int) ( $point['until'] ?? 0 ) );
 				if ( 'oldest' === ( $point['way_back'] ?? '' ) ) {
@@ -1191,6 +1295,21 @@ final class HistoryScreen {
 	}
 
 	/**
+	 * What the undo review says about a page or picture live uses by now.
+	 *
+	 * @param string $used_by What uses it, or an empty text for nothing.
+	 * @param bool   $warn    Whether to say what undoing it does.
+	 */
+	private static function uses_text( string $used_by, bool $warn = true ): string {
+		if ( '' === $used_by ) {
+			return '';
+		}
+		/* translators: %s: list of what uses a page or picture, such as: it is your homepage, "Our team" uses it. */
+		$text = sprintf( __( 'Live uses it now: %s.', 'stagebridge' ), $used_by );
+		return $warn ? $text . ' ' . __( 'Undoing it moves it to the trash.', 'stagebridge' ) : $text;
+	}
+
+	/**
 	 * Why Undo asks before removing a post that has comments on live (Daniel, 2026-12-21).
 	 *
 	 * @param int $count Comments on it on live.
@@ -1213,11 +1332,21 @@ final class HistoryScreen {
 		if ( ! empty( $item['blocked'] ) ) {
 			return (string) $item['blocked'];
 		}
-		if ( 'skipped' === $item['status'] && 'skip' === ( $item['resolution'] ?? '' ) ) {
+		if ( self::chosen_to_stay( $item ) ) {
 			return __( 'Kept as it is, as you chose.', 'stagebridge' );
 		}
 		$comments      = (int) ( $item['visitor_comments'] ?? 0 );
 		$comments_only = ! empty( $item['comments_only'] );
+		$used_by       = (string) ( $item['used_by'] ?? '' );
+		$use_only      = ! empty( $item['use_only'] );
+		// It failed after it was written and was not edited after that. A save while it was written can't be told apart.
+		$part_written = ! empty( $item['part_written'] ) && 'changed_after_deployment' === $item['conflict_type'];
+		if ( $part_written && Rollback::RESTORE_ANYWAY === ( $item['resolution'] ?? '' ) && 'pending' === $item['status'] ) {
+			return __( 'The earlier version will be put back.', 'stagebridge' );
+		}
+		if ( $use_only && Rollback::RESTORE_ANYWAY === ( $item['resolution'] ?? '' ) && 'changed_after_deployment' === $item['conflict_type'] && 'pending' === $item['status'] ) {
+			return __( 'Will be moved to the trash, although live uses it.', 'stagebridge' );
+		}
 		if ( $comments_only && Rollback::RESTORE_ANYWAY === ( $item['resolution'] ?? '' ) && 'changed_after_deployment' === $item['conflict_type'] && 'pending' === $item['status'] ) {
 			return __( 'Will be moved to the trash with its comments.', 'stagebridge' );
 		}
@@ -1233,8 +1362,14 @@ final class HistoryScreen {
 		}
 		if ( 'committed' !== $item['status'] && in_array( $job_status, array( JobStatus::COMPLETED, JobStatus::PARTIAL ), true ) ) {
 			// A finished undo: the item was left as it is, so say so instead of what undoing it would have done.
+			if ( $part_written ) {
+				return __( 'Left as it is: Undo anyway was not chosen.', 'stagebridge' );
+			}
 			if ( 'changed_after_deployment' === $item['conflict_type'] && $comments_only ) {
 				return __( 'Left as it is: it has comments on live.', 'stagebridge' );
+			}
+			if ( 'changed_after_deployment' === $item['conflict_type'] && $use_only ) {
+				return __( 'Left as it is: live uses it now.', 'stagebridge' );
 			}
 			if ( 'changed_after_deployment' === $item['conflict_type'] ) {
 				return __( 'Left as it is: it was edited again since.', 'stagebridge' );
@@ -1247,12 +1382,31 @@ final class HistoryScreen {
 			// The undo stopped before it reached this row.
 			return __( 'Not undone.', 'stagebridge' );
 		}
+		if ( $part_written && 'committed' !== $item['status'] && ! empty( $item['cut_off'] ) ) {
+			return __( 'This was cut off part way and has changed since, by that or because someone edited it. Undo anyway puts the earlier version back, also over newer work.', 'stagebridge' );
+		}
+		if ( $part_written && 'committed' !== $item['status'] ) {
+			return __( 'It did not arrive as it was reviewed, for example because another plugin changed it, or because someone saved it at that moment. Undo anyway puts the earlier version back.', 'stagebridge' );
+		}
 		if ( 'changed_after_deployment' === $item['conflict_type'] && 'committed' !== $item['status'] && $comments_only ) {
-			return self::comments_text( $comments );
+			return trim( self::comments_text( $comments ) . ' ' . self::uses_text( $used_by ) );
+		}
+		if ( 'changed_after_deployment' === $item['conflict_type'] && 'committed' !== $item['status'] && $use_only ) {
+			return self::uses_text( $used_by );
 		}
 		if ( 'changed_after_deployment' === $item['conflict_type'] && 'committed' !== $item['status'] ) {
 			$edited = __( 'Edited again since. Undoing it would overwrite newer work.', 'stagebridge' );
-			return $comments > 0 ? $edited . ' ' . self::comments_text( $comments ) : $edited;
+			if ( '' !== ( $item['named_now'] ?? '' ) ) {
+				/* translators: %s: name of a page, a category or another item, as it is called on the site now. */
+				$edited .= ' ' . sprintf( __( 'It is called "%s" now.', 'stagebridge' ), (string) $item['named_now'] );
+			}
+			if ( ! empty( $item['no_trash'] ) ) {
+				$edited .= ' ' . __( 'It is deleted for good, there is no trash for it.', 'stagebridge' );
+			}
+			return trim( $edited . ' ' . ( $comments > 0 ? self::comments_text( $comments ) . ' ' : '' ) . self::uses_text( $used_by ) );
+		}
+		if ( 'destination_changed_after_review' === $item['conflict_type'] && $use_only ) {
+			return trim( __( 'Live started to use it after you asked, so it was left as it is.', 'stagebridge' ) . ' ' . self::uses_text( $used_by, false ) );
 		}
 		if ( 'destination_changed_after_review' === $item['conflict_type'] && $comments_only ) {
 			return __( 'A comment arrived after you asked, so it was left as it is.', 'stagebridge' );
@@ -1278,7 +1432,7 @@ final class HistoryScreen {
 	 * @param array<string, mixed> $item Item.
 	 */
 	private static function failed_status( array $item ): string {
-		if ( Rollback::ERROR_INCOMPLETE === $item['error'] && '' !== ( $item['message'] ?? '' ) ) {
+		if ( '' !== (string) ( $item['message'] ?? '' ) ) {
 			return (string) $item['message'];
 		}
 		switch ( (string) $item['error'] ) {
@@ -1313,13 +1467,32 @@ final class HistoryScreen {
 	 */
 	private static function state( string $state ): string {
 		$names = array(
-			'restorable'  => __( 'Can be undone', 'stagebridge' ),
-			'changed'     => __( 'Edited again since', 'stagebridge' ),
-			'resurrected' => __( 'Created again since', 'stagebridge' ),
-			'restored'    => __( 'Already as it was before', 'stagebridge' ),
-			'kept'        => __( 'Undo leaves it as it is', 'stagebridge' ),
-			'unavailable' => __( 'Cannot be undone: the kept copy or the staging site is gone', 'stagebridge' ),
+			'restorable'   => __( 'Can be undone', 'stagebridge' ),
+			'changed'      => __( 'Edited again since', 'stagebridge' ),
+			'part_written' => __( 'Did not arrive as reviewed', 'stagebridge' ),
+			'resurrected'  => __( 'Created again since', 'stagebridge' ),
+			'restored'     => __( 'Already as it was before', 'stagebridge' ),
+			'kept'         => __( 'Undo leaves it as it is', 'stagebridge' ),
+			'unavailable'  => __( 'Cannot be undone: the kept copy or the staging site is gone', 'stagebridge' ),
 		);
 		return $names[ $state ] ?? $state;
+	}
+
+	/**
+	 * What no full backup holds, by design. What one backup could not take is listed with that backup.
+	 *
+	 * @return list<string>
+	 */
+	private static function not_in_backup(): array {
+		return array(
+			__( 'WordPress itself, and in the main folder of the site wp-config.php, .htaccess and all other files and folders.', 'stagebridge' ),
+			__( 'Other files and folders in wp-content, such as languages (translations), fonts, a gallery folder of a plugin, and files like object-cache.php.', 'stagebridge' ),
+			__( 'In uploads: caches, logs, exports, backups of other plugins, folders for temporary files, styles that plugins make again, program files, .htaccess files and data of security plugins.', 'stagebridge' ),
+			__( 'Files with passwords for the server, such as .env and .htpasswd, and settings of the server, such as php.ini.', 'stagebridge' ),
+			__( 'StageBridge itself and some must use plugins that belong to your host.', 'stagebridge' ),
+			__( 'Empty folders, and linked files or folders that lead somewhere else.', 'stagebridge' ),
+			__( 'Settings that hold licence keys or access tokens, and database tables of another WordPress site.', 'stagebridge' ),
+			__( 'What a rule on this site tells StageBridge to leave out.', 'stagebridge' ),
+		);
 	}
 }

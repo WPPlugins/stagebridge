@@ -165,7 +165,8 @@ final class Locations {
 	 * Absolute path of a portable path, refusing any symlink below the root.
 	 *
 	 * Every existing component is checked with lstat. Components that do not
-	 * exist yet are fine; they are created as plain directories.
+	 * exist yet are fine; they are created as plain directories. A name that
+	 * is not UTF-8 gets its real bytes back here (see PortableName).
 	 *
 	 * @param string     $path Portable path.
 	 * @param Filesystem $fs   Filesystem.
@@ -184,7 +185,7 @@ final class Locations {
 		}
 
 		foreach ( $segments as $index => $segment ) {
-			$current .= '/' . $segment;
+			$current .= '/' . PortableName::decode( $segment );
 			if ( null === $stat ) {
 				continue;
 			}

@@ -10,10 +10,14 @@ use StageBridge\Database\Schema;
 use StageBridge\Files\WorkBudget;
 use StageBridge\Kernel\Recovery\CorruptRecoveryCopy;
 use StageBridge\Kernel\SystemClock;
+use StageBridge\Recovery\RestorePoints;
+use StageBridge\Staging\LiveEnvironment;
+use StageBridge\Storage\Packs\FilesUnavailable;
 use StageBridge\Storage\Packs\Format;
 use StageBridge\Storage\Packs\PackIO;
 use StageBridge\Storage\Packs\PackReader;
 use StageBridge\Storage\ProtectedStorage;
+use StageBridge\Storage\StorageOwner;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -58,6 +62,11 @@ final class Store {
 		$this->point = 0;
 	}
 
+	/** Most marked packs, and most marked entries, that recheck() reads in one call. */
+	private const RECHECK_ROWS = 50;
+	/** Most bytes of marked entries that recheck() reads in one call. */
+	private const RECHECK_BYTES = 67108864;
+
 	/** Read check.
 	 *
 	 * @var (callable():void)|null
@@ -95,6 +104,16 @@ final class Store {
 	 * @var string
 	 */
 	private $site;
+	/** Storage folder.
+	 *
+	 * @var string
+	 */
+	private $base;
+	/** Whether it is another site's, null before it was asked.
+	 *
+	 * @var bool|null
+	 */
+	private $foreign = null;
 	/** Readers.
 	 *
 	 * @var array<string,PackReader>
@@ -113,15 +132,41 @@ final class Store {
 		$this->table = $schema->table( 'snapshots' );
 		$this->io    = new PackIO( $storage );
 		$this->site  = hash( 'sha256', $storage->base() );
+		$this->base  = $storage->base();
+	}
+	/** Whether a pack has the name another key gave it.
+	 *
+	 * @param array<string,mixed> $pack Indexed descriptor.
+	 */
+	public function renamed( array $pack ): bool {
+		try {
+			return $this->io->renamed( $pack );
+		} catch ( \RuntimeException $error ) {
+			return false;
+		}
+	}
+	/** Whether the folder is another site's, asked once per request. */
+	private function in_another_sites_folder(): bool {
+		if ( null === $this->foreign ) {
+			$this->foreign = StorageOwner::of_another( $this->base, LiveEnvironment::for_current_site() );
+		}
+		return $this->foreign;
 	}
 	/**
 	 * Authenticate an exact sealed object and its point ownership.
+	 *
+	 * A pack made while the private folder had another path is read like any other: its name, size,
+	 * framing and checksums prove the file, and reading changes nothing. When such a file is not here,
+	 * the site or only its database went to another place, which is no damage. In a folder that is another
+	 * site's nothing is read under another path: a copy of a site brings the rows of the first one along.
 	 *
 	 * @param array<string,mixed> $ref Chosen ID and pack UUID.
 	 * @param int                 $kind Expected kind.
 	 * @return array{pack: array<string,mixed>, entry: array<string,mixed>}
 	 * @throws CorruptRecoveryCopy When the pack or its indexed entry is missing or damaged.
 	 * @throws DatabaseUnavailable When the index cannot be read; nothing is marked damaged then.
+	 * @throws FilesUnavailable When the files cannot be read right now; nothing is marked damaged then.
+	 * @throws FolderMoved When a pack made under another path is not in this folder; nothing is marked damaged then.
 	 */
 	public function resolve( array $ref, int $kind ): array {
 		$this->check_read();
@@ -143,13 +188,15 @@ final class Store {
 			$object = json_decode( $row['object_manifest'], true );
 			Format::check( is_array( $pack ) && is_array( $object ) && is_array( $object['entry'] ?? null ) );
 			$entry = $object['entry'];
-			Format::check( 1 === $pack['family'] && $pack['site'] === $this->site && ( null === $row['creator_uuid'] || ( $pack['owner'] === $row['creator_uuid'] && (int) $row['creator_job'] === (int) $row['job_id'] ) ) && $pack['uuid'] === $ref['pack'] && $entry['pack'] === $ref['pack'] && $entry['id'] === $ref['id'] && $entry['kind'] === $kind && $object['builder_job'] === (int) $row['job_id'] );
+			Format::hex( $pack['site'] ?? '' );
+			Format::check( 1 === $pack['family'] && ( null === $row['creator_uuid'] || ( $pack['owner'] === $row['creator_uuid'] && (int) $row['creator_job'] === (int) $row['job_id'] ) ) && $pack['uuid'] === $ref['pack'] && $entry['pack'] === $ref['pack'] && $entry['id'] === $ref['id'] && $entry['kind'] === $kind && $object['builder_job'] === (int) $row['job_id'] );
 			if ( isset( $ref['sha256'] ) ) {
 				Format::check( $ref['sha256'] === $entry['sha256'] );
 			}
 			if ( isset( $ref['size'] ) ) {
 				Format::check( $ref['size'] === $entry['length'] );
 			}
+			$this->here( $pack );
 			$trusted = true;
 			$this->reader( $pack )->validate( $pack );
 			$header = Format::parse_entry( $this->io->read( $pack, true, $entry['offset'] - 128, 128 ), $entry['offset'] - 128, $pack['end'], 1 );
@@ -160,7 +207,7 @@ final class Store {
 				'pack'  => $pack,
 				'entry' => $entry,
 			);
-		} catch ( DatabaseUnavailable $error ) {
+		} catch ( DatabaseUnavailable | FilesUnavailable | FolderMoved $error ) {
 			throw $error;
 		} catch ( \RuntimeException $error ) {
 			$this->report_point();
@@ -176,7 +223,8 @@ final class Store {
 	 * @param array{pack:array<string,mixed>,entry:array<string,mixed>} $resolved Bound locator.
 	 * @param int                                                       $offset Payload-relative offset.
 	 * @param int                                                       $length Bounded range length.
-	 * @throws CorruptRecoveryCopy When the selected range is unavailable.
+	 * @throws CorruptRecoveryCopy When the selected range is missing or damaged.
+	 * @throws FilesUnavailable When the files cannot be read right now; nothing is marked damaged then.
 	 */
 	public function range( array $resolved, int $offset, int $length ): string {
 		$this->check_read();
@@ -185,6 +233,8 @@ final class Store {
 			$bytes = $this->io->read( $resolved['pack'], true, Format::add( $resolved['entry']['offset'], $offset ), $length );
 			Format::check( strlen( $bytes ) === $length );
 			return $bytes;
+		} catch ( FilesUnavailable $error ) {
+			throw $error;
 		} catch ( \RuntimeException $error ) {
 			$this->report_damage( $resolved['entry'], true );
 			throw new CorruptRecoveryCopy( 'A restore entry range is unavailable.', 0, $error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail.
@@ -237,6 +287,7 @@ final class Store {
 	 * @param WorkBudget                                                $budget Request allowance.
 	 * @param callable(string):void                                     $write Bounded unpublished sink.
 	 * @throws CorruptRecoveryCopy When the bounded operation cannot continue safely.
+	 * @throws FilesUnavailable When the files cannot be read right now; nothing is marked damaged then.
 	 * @throws ReadFailure Internally wraps consumer errors before their original cause is rethrown.
 	 */
 	public function consume( array $resolved, array &$state, WorkBudget $budget, callable $write ): bool {
@@ -257,9 +308,108 @@ final class Store {
 			);
 		} catch ( ReadFailure $failure ) {
 			throw $failure->cause();
+		} catch ( FilesUnavailable $error ) {
+			throw $error;
 		} catch ( \RuntimeException $error ) {
 			$this->report_damage( $resolved['entry'] );
 			throw new CorruptRecoveryCopy( 'A restore entry failed range or checksum verification.', 0, $error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail, escaped by its consumer.
+		}
+	}
+
+	/**
+	 * Read again what an earlier version marked damaged in a backup whose files have the names of another key.
+	 *
+	 * Up to 2.3.0 a new key hid every file, so the first read of each backup marked it. The marks go when every marked
+	 * pack is whole and every marked entry has its checksum. Whatever was not marked is checked when it is read.
+	 *
+	 * @param int $point Restore point row.
+	 * @return bool|null Whether all of it is whole, or null when too much is marked to read it here.
+	 * @throws DatabaseUnavailable When the index cannot be read or saved; nothing is decided then.
+	 * @throws FilesUnavailable When the files cannot be read right now; nothing is decided then.
+	 * @throws FolderMoved When a pack made under another path is not in this folder; nothing is decided then.
+	 */
+	public function recheck( int $point ): ?bool {
+		$db    = $this->db;
+		$packs = $db->get_results( $db->prepare( 'SELECT p.id, p.manifest AS pack_manifest FROM %i AS p WHERE p.snapshot_type = %s AND p.status = %s AND ( p.owner_id = %d OR EXISTS ( SELECT 1 FROM %i AS r WHERE r.snapshot_type = %s AND r.owner_id = %d AND r.pack_id = p.id ) ) ORDER BY p.id LIMIT %d', $this->table, 'restore_pack', 'damaged', $point, $this->table, 'restore_pack_reference', $point, self::RECHECK_ROWS + 1 ), ARRAY_A );
+		$this->answered( $packs );
+		$objects = $db->get_results( $db->prepare( 'SELECT o.id, o.manifest AS object_manifest, p.manifest AS pack_manifest FROM %i AS o INNER JOIN %i AS p ON p.id = o.pack_id AND p.snapshot_type = %s WHERE o.snapshot_type = %s AND o.status = %s AND ( o.owner_id = %d OR EXISTS ( SELECT 1 FROM %i AS e WHERE e.snapshot_type = %s AND e.owner_id = %d AND e.object_id = o.id ) ) ORDER BY o.id LIMIT %d', $this->table, $this->table, 'restore_pack', 'restore_object', 'damaged', $point, $this->table, 'restore_entry_reference', $point, self::RECHECK_ROWS + 1 ), ARRAY_A );
+		$this->answered( $objects );
+		if ( count( $packs ) > self::RECHECK_ROWS || count( $objects ) > self::RECHECK_ROWS ) {
+			return null;
+		}
+		try {
+			$bytes = 0;
+			foreach ( array_merge( $packs, $objects ) as $row ) {
+				$pack = json_decode( (string) $row['pack_manifest'], true );
+				Format::check( is_array( $pack ) && 1 === ( $pack['family'] ?? null ) && is_string( $pack['site'] ?? null ) && is_string( $pack['owner'] ?? null ) && $this->io->renamed( $pack ) );
+				$this->here( $pack );
+				$this->reader( $pack )->validate( $pack );
+				if ( ! isset( $row['object_manifest'] ) ) {
+					continue;
+				}
+				$object = json_decode( (string) $row['object_manifest'], true );
+				Format::check( is_array( $object ) && is_array( $object['entry'] ?? null ) && is_int( $object['entry']['length'] ?? null ) );
+				$bytes = Format::add( $bytes, $object['entry']['length'] );
+				if ( $bytes > self::RECHECK_BYTES ) {
+					return null;
+				}
+				$state = array();
+				do {
+					$done = $this->reader( $pack )->consume(
+						$pack,
+						$object['entry'],
+						$state,
+						new WorkBudget( new SystemClock() ),
+						static function ( string $read ): void {
+							unset( $read );
+						}
+					);
+				} while ( ! $done );
+			}
+		} catch ( FilesUnavailable | FolderMoved $error ) {
+			throw $error;
+		} catch ( \RuntimeException $error ) {
+			return false;
+		}
+		foreach ( array(
+			array( $objects, 'restore_object', 'pending' ),
+			array( $packs, 'restore_pack', 'sealed' ),
+		) as list( $rows, $type, $status ) ) {
+			foreach ( $rows as $row ) {
+				if ( false === $db->query( $db->prepare( 'UPDATE %i SET status = %s WHERE snapshot_type = %s AND id = %d AND status = %s', $this->table, $status, $type, (int) $row['id'], 'damaged' ) ) ) {
+					throw new DatabaseUnavailable( 'The restore index could not be saved.' );
+				}
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Stop when the database did not answer a list of rows.
+	 *
+	 * @param mixed $rows What it gave.
+	 * @throws DatabaseUnavailable When it did not answer.
+	 * @phpstan-assert array<int,array<string,mixed>> $rows
+	 */
+	private function answered( $rows ): void {
+		if ( '' !== $this->db->last_error || ! is_array( $rows ) ) {
+			throw new DatabaseUnavailable( 'The restore index could not be read.' );
+		}
+	}
+
+	/**
+	 * Stop when a pack made under another path is not here, which is no damage.
+	 *
+	 * @param array<string,mixed> $pack Indexed descriptor.
+	 * @throws FolderMoved When the folder is another site's, or the file is not in it.
+	 */
+	private function here( array $pack ): void {
+		if ( $pack['site'] !== $this->site && $this->in_another_sites_folder() ) {
+			throw new FolderMoved( 'The backup was made in another folder, and the folder used now belongs to another site.', FolderMoved::ANOTHER_SITE ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- An integer constant, not output.
+		}
+		if ( $pack['site'] !== $this->site && null === $this->io->size( $pack, true ) ) {
+			// An empty folder is the usual case here, so no FilesUnavailable: nothing is marked damaged either way.
+			throw new FolderMoved( 'The backup was made in another folder, and its files are not here.' );
 		}
 	}
 
@@ -357,11 +507,13 @@ final class Store {
 				// Never replace a summary this code cannot read; the object and pack rows carry the damage.
 				return;
 			}
-			if ( true === ( $summary['damage'] ?? null ) ) {
+			if ( true === ( $summary['damage'] ?? null ) && true === ( $summary[ RestorePoints::DAMAGE_READ ] ?? null ) ) {
 				return;
 			}
-			$summary['damage'] = true;
-			$changed           = $db->query( $db->prepare( 'UPDATE %i SET manifest = %s WHERE snapshot_type = %s AND id = %d AND manifest = %s', $this->table, Catalogue::encode( $summary ), 'restore_point', $id, (string) $old ) );
+			$summary['damage']                     = true;
+			$summary[ RestorePoints::DAMAGE_READ ] = true;
+
+			$changed = $db->query( $db->prepare( 'UPDATE %i SET manifest = %s WHERE snapshot_type = %s AND id = %d AND manifest = %s', $this->table, Catalogue::encode( $summary ), 'restore_point', $id, (string) $old ) );
 			Format::check( false !== $changed );
 			if ( $changed > 0 ) {
 				return;
@@ -375,9 +527,9 @@ final class Store {
 	 * @param array<string,mixed> $pack Indexed descriptor.
 	 */
 	private function reader( array $pack ): PackReader {
-		$key = $pack['owner'];
+		$key = $pack['site'] . ':' . $pack['owner'];
 		if ( ! isset( $this->readers[ $key ] ) ) {
-			$this->readers[ $key ] = new PackReader( $this->io, 1, $this->site, $key );
+			$this->readers[ $key ] = new PackReader( $this->io, 1, $pack['site'], $pack['owner'] );
 		}
 		return $this->readers[ $key ];
 	}

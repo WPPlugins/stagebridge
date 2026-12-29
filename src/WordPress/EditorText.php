@@ -46,18 +46,19 @@ final class EditorText {
 	/**
 	 * The content field of a post's payload.
 	 *
-	 * @param \WP_Post        $post   Post.
-	 * @param BlockReferences $blocks Makes the IDs in it portable.
+	 * @param \WP_Post                    $post    Post.
+	 * @param BlockReferences             $blocks  Makes the IDs in it portable.
+	 * @param array<string, list<string>> $pending Waiting references of the post.
 	 * @return string|array{html: string, typed: string, editor: array<string, string>}
 	 */
-	public static function read( \WP_Post $post, BlockReferences $blocks ) {
-		$html = $blocks->export( $post->post_content );
+	public static function read( \WP_Post $post, BlockReferences $blocks, array $pending ) {
+		$html = $blocks->export( $post->post_content, $pending, self::HTML );
 		if ( '' === $post->post_content_filtered || OlderForm::is_on() ) {
 			return $html;
 		}
 		return array(
 			self::HTML  => $html,
-			self::TYPED => $blocks->export( $post->post_content_filtered ),
+			self::TYPED => $blocks->export( $post->post_content_filtered, $pending, self::TYPED ),
 			self::META  => self::meta( $post->ID ),
 		);
 	}
@@ -75,9 +76,10 @@ final class EditorText {
 	 * @return array{post_content: string, post_content_filtered: string, editor_meta: array<string, string>|null}
 	 */
 	public static function columns( $content, BlockReferences $blocks, Unresolved $unresolved, ?\WP_Post $existing ): array {
+		$stored = null === $existing ? '' : $existing->post_content;
 		if ( is_array( $content ) ) {
-			$typed = $blocks->import( self::text( $content[ self::TYPED ] ?? '' ), $unresolved );
-			$html  = $blocks->import( self::text( $content[ self::HTML ] ?? '' ), $unresolved );
+			$typed = $blocks->import( self::text( $content[ self::TYPED ] ?? '' ), $unresolved, null === $existing ? '' : $existing->post_content_filtered, self::TYPED );
+			$html  = $blocks->import( self::text( $content[ self::HTML ] ?? '' ), $unresolved, $stored, self::HTML );
 			$meta  = array();
 			foreach ( is_array( $content[ self::META ] ?? null ) ? $content[ self::META ] : array() as $key => $value ) {
 				if ( in_array( $key, self::META_KEYS, true ) && is_scalar( $value ) ) {
@@ -90,13 +92,26 @@ final class EditorText {
 				'editor_meta'           => $meta,
 			);
 		}
-		$html  = $blocks->import( self::text( $content ), $unresolved );
+		$html  = $blocks->import( self::text( $content ), $unresolved, $stored, self::HTML );
 		$typed = OlderForm::is_on() && null !== $existing && $existing->post_content === $html ? $existing->post_content_filtered : '';
 		return array(
 			'post_content'          => $html,
 			'post_content_filtered' => $typed,
 			// Without typed text the mark goes too: the post is not the editor's any more.
 			'editor_meta'           => '' !== $typed || null === $existing ? null : array_diff_key( self::meta( $existing->ID ), array_flip( self::MARKS ) ),
+		);
+	}
+
+	/**
+	 * The text of columns() by the part read() reads it as.
+	 *
+	 * @param array{post_content: string, post_content_filtered: string, editor_meta: array<string, string>|null} $columns Columns.
+	 * @return array<string, string>
+	 */
+	public static function parts( array $columns ): array {
+		return array(
+			self::HTML  => $columns['post_content'],
+			self::TYPED => $columns['post_content_filtered'],
 		);
 	}
 
@@ -115,6 +130,41 @@ final class EditorText {
 			}
 		}
 		return $meta;
+	}
+
+	/**
+	 * What a content field holds of the post's row: its HTML and typed text, without the editor's meta.
+	 *
+	 * @param mixed $content Content field.
+	 * @return array{0: string, 1: string}
+	 */
+	public static function row_of( $content ): array {
+		return is_array( $content ) ? array( self::text( $content[ self::HTML ] ?? '' ), self::text( $content[ self::TYPED ] ?? '' ) ) : array( self::text( $content ), '' );
+	}
+
+	/**
+	 * Whether each piece of the editor's meta in a content field is as it was before a write or as the write leaves
+	 * it. The meta is written piece by piece, before the row (write_meta()).
+	 *
+	 * @param mixed $now    Content field now. One without typed text says nothing about the meta.
+	 * @param mixed $before Before the write.
+	 * @param mixed $target As written.
+	 */
+	public static function meta_on_its_way( $now, $before, $target ): bool {
+		if ( ! is_array( $now ) ) {
+			return true;
+		}
+		$metas = array();
+		foreach ( array( $now, $before, $target ) as $content ) {
+			$metas[] = is_array( $content ) && is_array( $content[ self::META ] ?? null ) ? $content[ self::META ] : array();
+		}
+		foreach ( self::META_KEYS as $key ) {
+			$value = $metas[0][ $key ] ?? null;
+			if ( ( $metas[1][ $key ] ?? null ) !== $value && ( $metas[2][ $key ] ?? null ) !== $value ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -145,10 +195,11 @@ final class EditorText {
 	 * a revision WordPress saves next goes through them as always.
 	 *
 	 * @template T
-	 * @param callable(): T $save Calls wp_insert_post() once.
+	 * @param callable(): T                                               $save  Calls wp_insert_post() once.
+	 * @param (callable(array<string, mixed>): array<string, mixed>)|null $write Last change of the row's own columns, such as its times.
 	 * @return T
 	 */
-	public static function save_as_given( callable $save ) {
+	public static function save_as_given( callable $save, ?callable $write = null ) {
 		global $wp_filter;
 		$names = array( 'content_save_pre', 'content_filtered_save_pre', 'wp_insert_post_data', 'wp_insert_attachment_data' );
 		$aside = array();
@@ -167,9 +218,10 @@ final class EditorText {
 			}
 			$aside = array();
 		};
-		$row  = static function ( $data ) use ( $back ) {
+		$row  = static function ( $data ) use ( $back, $write ) {
 			$back();
-			return self::encoded( $data );
+			$data = self::encoded( $data );
+			return null !== $write && is_array( $data ) ? $write( $data ) : $data;
 		};
 		add_filter( 'wp_insert_post_data', $row );
 		add_filter( 'wp_insert_attachment_data', $row );

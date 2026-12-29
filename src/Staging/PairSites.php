@@ -78,6 +78,13 @@ final class PairSites {
 	private $ownership;
 
 	/**
+	 * Whether staging's settings table does not exist.
+	 *
+	 * @var bool
+	 */
+	private $tables_gone = false;
+
+	/**
 	 * Live identities and the pair baseline.
 	 *
 	 * @var WpdbResourceTable
@@ -156,6 +163,75 @@ final class PairSites {
 	private $live_db;
 
 	/**
+	 * Whether staging is asked nothing (for_undo_on_live()).
+	 *
+	 * @var bool
+	 */
+	private $closed = false;
+
+	/**
+	 * Whether staging's folder is gone while its database is still read (without_folder()).
+	 *
+	 * @var bool
+	 */
+	private $folder_gone = false;
+
+	/**
+	 * Sites for an Undo on live while staging cannot be read: staging holds nothing here and is asked nothing.
+	 *
+	 * Undo puts live's own kept copies back and reads nothing from the other site. The one thing staging knows that
+	 * matters on live is which setting belongs to which plugin, and the pull wrote that down on live for each setting it
+	 * brought.
+	 *
+	 * @param Pair          $pair        Live pair row.
+	 * @param StagingTarget $target      Staging site.
+	 * @param \wpdb         $live_db     Live database.
+	 * @param Schema        $live_schema Live schema.
+	 * @param Clock         $clock       Clock.
+	 * @param callable      $settings    Reads the settings of the pull (owned_then()).
+	 */
+	public static function for_undo_on_live( Pair $pair, StagingTarget $target, \wpdb $live_db, Schema $live_schema, Clock $clock, callable $settings ): self {
+		$sites            = new self( $pair, $target, $live_db, $live_schema, StagingDb::closed_to( $target->prefix() ), $clock );
+		$sites->closed    = true;
+		$sites->ownership = $sites->owned_by( array() )->with( $settings );
+		return $sites;
+	}
+
+	/**
+	 * The same sites for a pull that began and whose staging folder is gone since.
+	 *
+	 * Every file of staging reads as gone, so none is copied, and what live already got is noted for Undo. Staging's
+	 * database is as before.
+	 */
+	public function without_folder(): self {
+		$sites                = clone $this;
+		$sites->folder_gone   = true;
+		$sites->staging_files = null;
+		return $sites;
+	}
+
+	/**
+	 * The same sites for the Undo of one push or pull, knowing which plugin or theme each of its settings belonged to
+	 * when it ran.
+	 *
+	 * Staging's record may be gone or older by now (a table deleted, an older copy of the database put back). Without
+	 * an owner a setting is never read or written, so Undo would leave it behind. Where staging's record names an
+	 * owner, that one counts. A copy, so that nothing else in the request goes by what one Undo knows.
+	 *
+	 * @param callable $settings Reads the settings by plugin or theme, in the form of PluginOwnership's ledger. Asked
+	 *                           only for a setting nothing else gives an owner.
+	 */
+	public function owned_then( callable $settings ): self {
+		// Every context builds these, so rows of History that share these sites (StagingService::reuse_sites()) share them too.
+		$this->live_files();
+		$this->staging_files();
+		$sites              = clone $this;
+		$sites->ownership   = $this->ownership()->with( $settings );
+		$sites->tables_gone = $this->tables_gone;
+		return $sites;
+	}
+
+	/**
 	 * The restore markers of both sites, each read with one query on that site's options table.
 	 *
 	 * A full restore records its marker (RestoreMarker::OPTION) on the restored site before it
@@ -229,6 +305,7 @@ final class PairSites {
 	public function sites( WorkBudget $budget ): array {
 		list( $live_files, $staging_files ) = FileAdapter::for_same_host_pair( $this->live_files(), $this->staging_files(), TransferPolicy::defaults(), $budget );
 
+		$recorded  = (array) ( $this->pair->security_meta['identity_types'] ?? array() );
 		$ownership = $this->ownership();
 		// Asked only when a site's post types are read: screens that list jobs build these sites without needing it.
 		$live_table     = $this->live_db->options;
@@ -236,7 +313,8 @@ final class PairSites {
 			return EventPosts::events_manager_active_in( $this->live_db, $live_table );
 		};
 		$staging_has_em = function (): bool {
-			return EventPosts::events_manager_active_in( $this->staging_db, $this->target->prefix() . 'options' );
+			// Whatever the pull brought was carried then, so Undo may put it back.
+			return ! $this->closed && EventPosts::events_manager_active_in( $this->staging_db, $this->target->prefix() . 'options' );
 		};
 		$live_urls      = array(
 			'home'    => (string) get_option( 'home' ),
@@ -249,7 +327,7 @@ final class PairSites {
 		$live           = new Site(
 			'live',
 			$this->live_identities,
-			( new ResourceAdapters() )->for_site( $this->live_identities, $live_files, true, $ownership, wp_normalize_path( WP_CONTENT_DIR ), $staging_urls, $live_urls, $staging_has_em ),
+			( new ResourceAdapters() )->for_site( $this->live_identities, $live_files, true, $ownership, wp_normalize_path( WP_CONTENT_DIR ), $staging_urls, $live_urls, $staging_has_em, $recorded ),
 			static function ( \StageBridge\Kernel\Jobs\Job $job ): void {
 				// Live's page caches are cleared once, after the job: Deploy\LiveCache.
 				\StageBridge\Elementor\AfterChanges::run( $job, false, \StageBridge\Elementor\AfterChanges::scope( $job ), false );
@@ -259,10 +337,16 @@ final class PairSites {
 			new \StageBridge\WordPress\LinkedFiles()
 		);
 
+		if ( $this->closed ) {
+			$registry = new AdapterRegistry();
+			$registry->register( $staging_files );
+			return array( $live, new Site( 'staging', new \StageBridge\Files\IncomingIdentities(), $registry ) );
+		}
+
 		// Staging runs inside a scope in live's request: plugin code loaded for live must not act on it.
 		$registry = new AdapterRegistry();
 		$registry->register( $staging_files );
-		$inner = ( new ResourceAdapters() )->for_site( $this->staging_identities, null, false, $ownership, $this->target->root() . '/wp-content', $live_urls, $staging_urls, $live_has_em );
+		$inner = ( new ResourceAdapters() )->for_site( $this->staging_identities, null, false, $ownership, $this->target->root() . '/wp-content', $live_urls, $staging_urls, $live_has_em, $recorded );
 		foreach ( $inner->types() as $type ) {
 			$adapter = $inner->get( $type );
 			if ( null === $adapter ) {
@@ -413,14 +497,15 @@ final class PairSites {
 	 */
 	public function staging_files(): FileSite {
 		if ( null === $this->staging_files ) {
-			$content   = $this->target->root() . '/wp-content';
-			$roots     = array(
+			$content = $this->target->root() . '/wp-content';
+			$roots   = array(
 				Location::UPLOADS    => $content . '/uploads',
 				Location::PLUGINS    => $content . '/plugins',
 				Location::THEMES     => $content . '/themes',
 				Location::MU_PLUGINS => $content . '/mu-plugins',
 			);
-			$locations = new Locations( $roots, $this->target->root(), true );
+			// Without staging no folder of its is open to anyone: it may be gone, or another site's by now.
+			$locations = $this->closed || $this->folder_gone ? new Locations( array(), ABSPATH, true ) : new Locations( $roots, $this->target->root(), true );
 			$fs        = new WpFilesystem( $locations->code_roots() );
 			$clock     = new SystemClock();
 			$storage   = new ProtectedStorage( $roots[ Location::UPLOADS ] . '/' . ProtectedStorage::FOLDER, $this->storage_secret(), $fs, $clock );
@@ -447,20 +532,40 @@ final class PairSites {
 	/**
 	 * Which settings and tables belong to which plugin: the ledger staging
 	 * kept, and the plugins and themes installed on either site.
+	 *
+	 * @throws \RuntimeException When the database did not answer.
 	 */
 	public function ownership(): PluginOwnership {
 		if ( null === $this->ownership ) {
 			$db     = $this->staging_db;
 			$stored = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $this->target->prefix() . 'options', PluginOwnership::LEDGER_OPTION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
-			$ledger = is_string( $stored ) ? StagingValues::plain( $stored ) : array();
-			if ( is_object( $ledger ) ) {
-				$ledger = array();
+			// Without the record a setting only it knows looks gone on both sites, and a check would forget it.
+			// A staging site whose tables are gone (1146) has no record: Undo on live goes on without it.
+			if ( null === $stored && 1146 !== \StageBridge\Staging\Database\DbError::code( $db ) ) {
+				\StageBridge\Database\Answered::check( $db );
 			}
-
-			$packages        = array_merge( PluginOwnership::packages_in( wp_normalize_path( WP_CONTENT_DIR ) ), PluginOwnership::packages_in( $this->target->root() . '/wp-content' ) );
-			$this->ownership = new PluginOwnership( $ledger, $packages );
+			$this->tables_gone = null === $stored && 1146 === \StageBridge\Staging\Database\DbError::code( $db );
+			$ledger            = is_string( $stored ) ? StagingValues::plain( $stored ) : array();
+			$this->ownership   = $this->owned_by( is_object( $ledger ) ? array() : $ledger );
 		}
 		return $this->ownership;
+	}
+
+	/**
+	 * Whether ownership() found that staging has no settings table any more.
+	 */
+	public function tables_gone(): bool {
+		return $this->tables_gone;
+	}
+
+	/**
+	 * Ownership by a ledger and by the plugins and themes installed on either site.
+	 *
+	 * @param mixed $ledger Ledger.
+	 */
+	private function owned_by( $ledger ): PluginOwnership {
+		$staging = $this->closed ? array() : PluginOwnership::packages_in( $this->target->root() . '/wp-content' );
+		return new PluginOwnership( $ledger, array_merge( PluginOwnership::packages_in( wp_normalize_path( WP_CONTENT_DIR ) ), $staging ) );
 	}
 
 	/**
@@ -490,6 +595,9 @@ final class PairSites {
 	 * @throws \StageBridge\Recovery\DatabaseFailure When the database did not answer.
 	 */
 	private function storage_secret(): ?string {
+		if ( $this->closed ) {
+			return null;
+		}
 		try {
 			return StorageKey::of( $this->staging_db, $this->target->prefix() . 'options' );
 		} catch ( \StageBridge\Recovery\DatabaseFailure $e ) {

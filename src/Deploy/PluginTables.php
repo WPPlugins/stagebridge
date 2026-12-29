@@ -56,9 +56,21 @@ final class PluginTables {
 	private const CHUNK = 200;
 
 	/**
-	 * Allowed table and column name, without the site prefix for tables.
+	 * Allowed table name, with or without the site prefix. Written into SQL as an identifier only (%i, or
+	 * quoted in a definition), where none of these characters can end it.
 	 */
-	private const NAME = '/^[A-Za-z0-9_]{1,64}$/';
+	private const TABLE = '/^[A-Za-z0-9_$-]{1,64}$/D';
+
+	/**
+	 * Allowed column name.
+	 */
+	private const NAME = '/^[A-Za-z0-9_]{1,64}$/D';
+
+	/**
+	 * Start of a foreign key in SHOW CREATE TABLE, up to the table it points at. Each has a line of its own, so the
+	 * same text in a column's comment or default is no key.
+	 */
+	private const KEY_LINE = '^  CONSTRAINT `(?:[^`]|``)+` FOREIGN KEY \([^)]*\) \K';
 
 	/**
 	 * Queue states.
@@ -109,7 +121,7 @@ final class PluginTables {
 		$tables = self::portable( $tables );
 		$out    = array();
 		foreach ( $tables as $table ) {
-			if ( 1 === preg_match( self::NAME, $table ) && ! self::exists( $to, $to->prefix . $table ) ) {
+			if ( 1 === preg_match( self::TABLE, $table ) && ! self::exists( $to, $to->prefix . $table ) ) {
 				$out[] = $table;
 			}
 		}
@@ -127,7 +139,7 @@ final class PluginTables {
 		$tables = self::portable( $tables );
 		$out    = array();
 		foreach ( $tables as $table ) {
-			if ( 1 === preg_match( self::NAME, $table ) && array() === self::key( $from, $from->prefix . $table ) ) {
+			if ( 1 === preg_match( self::TABLE, $table ) && array() === self::key( $from, $from->prefix . $table ) ) {
 				$out[] = $table;
 			}
 		}
@@ -185,7 +197,7 @@ final class PluginTables {
 		// settled first and takes no part in a cycle.
 		foreach ( $queue as $index => $entry ) {
 			$table = (string) ( $entry['table'] ?? '' );
-			if ( self::PENDING === (string) ( $entry['state'] ?? self::PENDING ) && 1 === preg_match( self::NAME, $table ) && (string) ( $entry['job'] ?? '' ) === $job && self::exists( $to, $to->prefix . $table ) ) {
+			if ( self::PENDING === (string) ( $entry['state'] ?? self::PENDING ) && 1 === preg_match( self::TABLE, $table ) && (string) ( $entry['job'] ?? '' ) === $job && self::exists( $to, $to->prefix . $table ) ) {
 				self::mark( $queue, (int) $index, self::SKIPPED, $save );
 			}
 		}
@@ -205,7 +217,7 @@ final class PluginTables {
 				continue;
 			}
 			$table = (string) ( $entry['table'] ?? '' );
-			if ( 1 !== preg_match( self::NAME, $table ) || (string) ( $entry['job'] ?? '' ) !== $job ) {
+			if ( 1 !== preg_match( self::TABLE, $table ) || (string) ( $entry['job'] ?? '' ) !== $job ) {
 				// An unusable name, or another job's entry: never touched.
 				self::mark( $queue, $index, self::SKIPPED, $save );
 				continue;
@@ -217,7 +229,7 @@ final class PluginTables {
 			$source      = $from->prefix . $table;
 			$destination = $to->prefix . $table;
 			$temporary   = $to->prefix . self::temporary( $job, $table );
-			if ( 1 !== preg_match( self::NAME, $temporary ) || 1 !== preg_match( self::NAME, $destination ) ) {
+			if ( 1 !== preg_match( self::TABLE, $temporary ) || 1 !== preg_match( self::TABLE, $destination ) ) {
 				throw new \RuntimeException( sprintf( 'Table %s has a name too long to copy.', $destination ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 			}
 
@@ -353,7 +365,7 @@ final class PluginTables {
 		$tables = array();
 		foreach ( $queue as $index => $entry ) {
 			$table = (string) ( $entry['table'] ?? '' );
-			if ( ! self::is_finished( (string) ( $entry['state'] ?? self::PENDING ) ) && 1 === preg_match( self::NAME, $table ) ) {
+			if ( ! self::is_finished( (string) ( $entry['state'] ?? self::PENDING ) ) && 1 === preg_match( self::TABLE, $table ) ) {
 				// Names may come back in another case where the server ignores case.
 				$names[ strtolower( $from->prefix . $table ) ] = (int) $index;
 				$tables[]                                      = $from->prefix . $table;
@@ -585,7 +597,7 @@ final class PluginTables {
 	 */
 	private static function abandon( \wpdb $to, array &$queue, int $index, string $temporary, callable $save ): void {
 		self::mark( $queue, $index, self::SKIPPED, $save );
-		if ( 0 === strpos( $temporary, $to->prefix . self::TEMPORARY ) && 1 === preg_match( self::NAME, $temporary ) ) {
+		if ( 0 === strpos( $temporary, $to->prefix . self::TEMPORARY ) && 1 === preg_match( self::TABLE, $temporary ) ) {
 			$to->query( $to->prepare( 'DROP TABLE IF EXISTS %i', $temporary ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Only the job's own temporary table.
 		}
 	}
@@ -801,12 +813,13 @@ final class PluginTables {
 			throw new \RuntimeException( sprintf( 'Table %s could not be copied.', $source ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 		// Keys pointing at other tables of the source point at the destination's.
-		$out = str_replace( 'REFERENCES `' . $from->prefix, 'REFERENCES `' . $to->prefix, $out );
+		// One followed by a point names another database, which stays.
+		$out = (string) preg_replace( '/' . self::KEY_LINE . 'REFERENCES `' . preg_quote( $from->prefix, '/' ) . '(?=(?:[^`]|``)*` \\()/m', 'REFERENCES `' . $to->prefix, $out );
 		// A key of the table to itself points at its own scratch copy, which
 		// is renamed together with it, carrying the key to the final name. No
 		// key ever points at another table's scratch copy.
 		$out = (string) preg_replace_callback(
-			'/REFERENCES `([A-Za-z0-9_$]{1,64})` \(/',
+			'/' . self::KEY_LINE . 'REFERENCES `([A-Za-z0-9_$-]{1,64})` \(/m',
 			static function ( array $m ) use ( $published, $destination ): string {
 				return 'REFERENCES `' . ( 0 === strcasecmp( $m[1], $published ) ? $destination : $m[1] ) . '` (';
 			},
@@ -814,7 +827,7 @@ final class PluginTables {
 		);
 		// Constraint names are unique per database, and the source may share the destination's database.
 		$out = (string) preg_replace_callback(
-			'/CONSTRAINT `([A-Za-z0-9_$]{1,64})` FOREIGN KEY /',
+			'/^  \KCONSTRAINT `([A-Za-z0-9_$-]{1,64})` FOREIGN KEY /m',
 			static function ( array $m ) use ( $source, $destination ): string {
 				return 'CONSTRAINT `' . self::constraint_name( $m[1], $source, $destination ) . '` FOREIGN KEY ';
 			},
@@ -864,7 +877,7 @@ final class PluginTables {
 	 *
 	 * Known limits: such names differ from the source's and gain one more
 	 * prefix on each copy back and forth (cut at 64 characters); a name
-	 * with characters outside A-Z, a-z, 0-9, _ and $ is copied unchanged,
+	 * with characters outside A-Z, a-z, 0-9, _, $ and - is copied unchanged,
 	 * so it can collide in a shared database; a key pointing at a table in
 	 * another database is copied unchanged.
 	 *
@@ -1028,7 +1041,7 @@ final class PluginTables {
 	 * @throws \RuntimeException When the table cannot be read.
 	 */
 	public static function secret_setting_names( \wpdb $db, string $table ): ?array {
-		if ( 1 !== preg_match( self::NAME, $table ) ) {
+		if ( 1 !== preg_match( self::TABLE, $table ) ) {
 			return null;
 		}
 		$source = $db->prefix . $table;
@@ -1227,7 +1240,7 @@ final class PluginTables {
 	public static function validate_classifications(): void {
 		$claims = (array) apply_filters( 'stagebridge_adapter_table_classifications', array() );
 		foreach ( $claims as $table => $kind ) {
-			if ( ! is_string( $table ) || 1 !== preg_match( self::NAME, $table ) || ! in_array( $kind, array( 'derived', 'transactional', 'definitions' ), true ) ) {
+			if ( ! is_string( $table ) || 1 !== preg_match( self::TABLE, $table ) || ! in_array( $kind, array( 'derived', 'transactional', 'definitions' ), true ) ) {
 				throw new \LogicException( 'Adapter table ownership must be exclusive and classified.' );
 			}
 		}

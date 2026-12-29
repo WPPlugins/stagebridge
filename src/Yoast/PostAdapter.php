@@ -36,7 +36,7 @@ defined( 'ABSPATH' ) || exit;
  * an overlay of its owner. Reads scoped storage, writes only in a
  * destination-owned Yoast runtime.
  */
-final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\PagesDiscovery, RestoresSelectedFields, OverlayAdapter, UnsupportedFields, InvalidatesCaches, CreatesScopedAdapter, ReviewLabels, CreationData, RepairsDerivedData, RewritesPending, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
+final class PostAdapter implements \StageBridge\Kernel\Contracts\KnowsUnregistered, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\PagesDiscovery, RestoresSelectedFields, OverlayAdapter, UnsupportedFields, InvalidatesCaches, CreatesScopedAdapter, ReviewLabels, CreationData, RepairsDerivedData, RewritesPending, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
 
 	use \StageBridge\WordPress\KeepsManagedPosts;
 
@@ -1123,5 +1123,15 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 				throw new \RuntimeException( esc_html__( 'Yoast could not refresh this post indexable. Retry before committing its baseline.', 'stagebridge' ) );
 			}
 		}
+	}
+
+	/**
+	 * Posts of a type nothing registers now, as while their plugin is off.
+	 *
+	 * @param string[] $local_keys Post IDs.
+	 * @return list<string>
+	 */
+	public function unregistered( array $local_keys ): array {
+		return \StageBridge\WordPress\UnregisteredTypes::posts( $local_keys );
 	}
 }

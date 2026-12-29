@@ -62,6 +62,11 @@ final class SiteFiles {
 	private const REPORT_LIMIT = 100;
 
 	/**
+	 * Start of the summary of a bucket with a file that could not be hashed.
+	 */
+	private const UNKNOWN = 'unknown:';
+
+	/**
 	 * Deepest directory level scanned below a location root.
 	 */
 	private const MAX_DEPTH = 64;
@@ -305,6 +310,94 @@ final class SiteFiles {
 	}
 
 	/**
+	 * Make sure the loaded list of a bucket is the one a scan summarized, and scan the bucket again when it is not.
+	 *
+	 * Other requests save lists of the same folders, checks of another staging
+	 * site of this live site among them, and the last one to save wins. An older
+	 * list would hide a change, and one with unfinished hashes would make files
+	 * look deleted. The list stays in memory until another bucket is loaded.
+	 *
+	 * @param string $bucket  Bucket.
+	 * @param string $summary Its summary from buckets().
+	 * @return string|null The summary of the list loaded now, null when the bucket is empty.
+	 * @throws IncompleteWork When hashing needs another request.
+	 */
+	public function confirm( string $bucket, string $summary ): ?string {
+		if ( 0 === strpos( $summary, self::UNKNOWN ) ) {
+			// Holds a file nobody could hash: its summary equals nothing.
+			return $summary;
+		}
+		$this->load( $bucket );
+		if ( $this->hashed() && $this->summary( $this->entries ) === $summary ) {
+			return $summary;
+		}
+
+		// Without resuming a waiting file: that could put away the list of the other site, confirmed a moment ago.
+		$this->load_waiting();
+		$this->deferred = array();
+		$this->open     = array();
+		$excluded       = $this->excluded;
+		$only           = $this->only;
+		$this->only     = $bucket;
+		try {
+			$found = $this->scan( $bucket, $this->units()[ $bucket ] ?? array() );
+		} finally {
+			$this->only     = $only;
+			$this->excluded = $excluded;
+		}
+		$restless = $this->restless_in( $bucket );
+		if ( array() !== $restless ) {
+			$this->unsettled = array_values( array_unique( array_merge( $this->unsettled, $restless ) ) );
+			$this->hash_restless();
+			$found = $this->open_summary( $bucket, $restless );
+		}
+		return $found;
+	}
+
+	/**
+	 * Restless files the current scan put off in a bucket.
+	 *
+	 * @param string $bucket Bucket.
+	 * @return list<string>
+	 */
+	private function restless_in( string $bucket ): array {
+		return $this->open[ $bucket ] ?? array();
+	}
+
+	/**
+	 * Size and content hash of every file of a folder that exists, scanned again when the saved list is empty or unfinished.
+	 *
+	 * Another request may have saved such a list, and the folder would then look deleted.
+	 *
+	 * @param string $bucket Bucket.
+	 * @return array<string, array{size: int, hash: string}>
+	 */
+	public function finished_entries( string $bucket ): array {
+		$this->load( $bucket );
+		if ( array() === $this->entries || ! $this->hashed() ) {
+			try {
+				$this->confirm( $bucket, '' );
+			} catch ( IncompleteWork $e ) {
+				// Out of time: what is known now, as before.
+				unset( $e );
+			}
+		}
+		return $this->entries( $bucket );
+	}
+
+	/**
+	 * Whether every file of the loaded list has its content hash.
+	 */
+	private function hashed(): bool {
+		foreach ( $this->entries as $entry ) {
+			if ( ! is_string( $entry['h'] ?? null ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
 	 * Restless files the last scan could not hash. They are unknown, not absent.
 	 *
 	 * @return list<string> Portable paths.
@@ -340,6 +433,17 @@ final class SiteFiles {
 			}
 		}
 		return $files;
+	}
+
+	/**
+	 * Metadata of a file now, or null when it is absent, excluded or not a regular file. Reads no manifest and hashes nothing.
+	 *
+	 * @param string $path Portable path.
+	 */
+	public function stat( string $path ): ?FileStat {
+		$file = $this->resolve( $path );
+		$stat = null === $file ? null : $this->site->fs()->stat( $file );
+		return null === $stat || ! $stat->is_file() ? null : $stat;
 	}
 
 	/**
@@ -671,7 +775,7 @@ final class SiteFiles {
 			}
 		}
 		if ( $unknown || array() === $hashed ) {
-			return 'unknown:' . bin2hex( random_bytes( 16 ) );
+			return self::UNKNOWN . bin2hex( random_bytes( 16 ) );
 		}
 		return $this->summary( $hashed );
 	}
@@ -862,7 +966,7 @@ final class SiteFiles {
 	private function children( string $dir, string $path ): array {
 		$children = array();
 		foreach ( $this->site->fs()->list_dir( $dir ) as $name ) {
-			$child = $path . '/' . $name;
+			$child = $path . '/' . PortableName::encode( $name );
 			try {
 				PathGuard::normalize( $child );
 			} catch ( UnsafePath $e ) {

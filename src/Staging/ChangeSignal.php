@@ -56,6 +56,11 @@ final class ChangeSignal {
 	public const LIVE_OPTION = 'stagebridge_live_changed';
 
 	/**
+	 * Fields of a picture a pull copies (AttachmentAdapter). WordPress saves them without saving the picture.
+	 */
+	private const MEDIA_KEYS = array( '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_image_alt' );
+
+	/**
 	 * Option this listener writes: OPTION on a staging site, LIVE_OPTION on live.
 	 *
 	 * @var string
@@ -176,6 +181,9 @@ final class ChangeSignal {
 		foreach ( array( 'added_post_meta', 'updated_post_meta', 'deleted_post_meta' ) as $hook ) {
 			$hooks[ $hook ] = array( 'meta', 3 );
 		}
+		// Only fired for a term that was not there before, or is gone: a save that keeps the terms counts by its post.
+		$hooks['added_term_relationship']    = array( 'terms', 3 );
+		$hooks['deleted_term_relationships'] = array( 'terms', 3 );
 		// PersonChanges noted a person's change of an option, on a person's save only.
 		$hooks['stagebridge_person_changed_option'] = array( 'setting', 1 );
 		foreach ( $this->carriers() as $carrier ) {
@@ -243,17 +251,45 @@ final class ChangeSignal {
 			return;
 		}
 		$taxonomy = (string) $taxonomy;
-		$carried  = $this->policy()->is_portable_taxonomy( $taxonomy );
-		foreach ( $carried ? array() : $this->carriers() as $carrier ) {
-			if ( $carrier->carries_taxonomy( $taxonomy ) ) {
-				$carried = true;
-				break;
-			}
-		}
-		$hook = (string) current_action();
-		if ( $carried && self::may_change_terms( $taxonomy, 'delete_term' === $hook ) ) {
+		$hook     = (string) current_action();
+		if ( $this->carried_taxonomy( $taxonomy ) && self::may_change_terms( $taxonomy, 'delete_term' === $hook ) ) {
 			$this->mark();
 		}
+	}
+
+	/**
+	 * A post got a category or another term, or lost one, also when the post itself was not saved.
+	 *
+	 * @param int    $post_id  Post ID, or the ID of something else that has terms.
+	 * @param mixed  $tt_ids   Term taxonomy ID or IDs.
+	 * @param string $taxonomy Taxonomy.
+	 */
+	public function terms( $post_id, $tt_ids, $taxonomy = '' ): void {
+		if ( $this->changed || (int) $post_id < 1 || ! self::by_person() ) {
+			return;
+		}
+		$taxonomy = (string) $taxonomy;
+		$type     = get_post_type( (int) $post_id );
+		if ( false !== $type && in_array( $taxonomy, get_object_taxonomies( $type ), true ) && $this->carried_post_type( $type ) && $this->carried_taxonomy( $taxonomy ) && self::may_edit( (int) $post_id ) ) {
+			$this->mark();
+		}
+	}
+
+	/**
+	 * Whether a pull copies terms of a taxonomy, itself or through a module.
+	 *
+	 * @param string $taxonomy Taxonomy.
+	 */
+	private function carried_taxonomy( string $taxonomy ): bool {
+		if ( $this->policy()->is_portable_taxonomy( $taxonomy ) ) {
+			return true;
+		}
+		foreach ( $this->carriers() as $carrier ) {
+			if ( $carrier->carries_taxonomy( $taxonomy ) ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -275,7 +311,8 @@ final class ChangeSignal {
 
 	/**
 	 * Post metadata was added, changed or removed. Only keys a pull copies,
-	 * of posts a pull copies, count: the post adapter's portable keys, and
+	 * of posts a pull copies, count: the post adapter's portable keys, the
+	 * featured picture, the file and alt text of a picture, and
 	 * keys a module carries for portable posts or for its own post types,
 	 * and only when the person may edit the post. Every other key, of every
 	 * post, stops at the first checks.
@@ -303,7 +340,8 @@ final class ChangeSignal {
 				break;
 			}
 		}
-		$carried = $carried || ( $portable && in_array( $key, $this->policy()->post_meta_keys( $type ), true ) );
+		$carried = $carried || ( $portable && ( '_thumbnail_id' === $key || in_array( $key, $this->policy()->post_meta_keys( $type ), true ) ) )
+			|| ( 'attachment' === $type && in_array( $key, self::MEDIA_KEYS, true ) );
 		// The capability check last: only for a key a pull copies.
 		if ( $carried && self::may_edit( (int) $object_id ) ) {
 			$this->mark();
@@ -424,6 +462,27 @@ final class ChangeSignal {
 			$db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $db->options, self::OPTION )
 		);
 		return null === $value ? 0 : max( 0, (int) $value );
+	}
+
+	/**
+	 * The value this site holds, whichever of the two it writes, read fresh. Two equal answers mean nobody who may
+	 * edit the site changed anything it copies in between. Null when the database does not answer.
+	 */
+	public static function stored(): ?string {
+		global $wpdb;
+		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT option_name, option_value FROM %i WHERE option_name IN (%s, %s) ORDER BY option_name', $wpdb->options, self::OPTION, self::LIVE_OPTION ), ARRAY_N ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Written by other requests, read fresh on purpose.
+		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+			return null;
+		}
+		return implode(
+			',',
+			array_map(
+				static function ( array $row ): string {
+					return $row[0] . '=' . $row[1];
+				},
+				$rows
+			)
+		);
 	}
 
 	/**

@@ -27,6 +27,20 @@ final class FieldSelection {
 	private const UNKNOWN = 'stagebridge:unknown-baseline-value';
 
 	/**
+	 * Key beside the field times of a baseline that only says how far a failed job came with something new
+	 * (Executor::keep_partial_create()), so the sites never agreed on it. What the other site holds was reviewed and not
+	 * brought whole, so every field no job decided on since (a field time) counts there, whoever wrote it and whenever.
+	 * Its value says which site has it whole. A job stores that by direction (Executor::HALF_MADE).
+	 */
+	public const HALF_MADE = '@half_made';
+
+	/** The source has it whole. */
+	public const WHOLE_ON_SOURCE = 1;
+
+	/** The destination has it whole. */
+	public const WHOLE_ON_DESTINATION = 2;
+
+	/**
 	 * Compare only authored states, retaining prior evidence for suppressed fields.
 	 *
 	 * Blocked fields (UnsupportedFields on either site, plus fields blocked for
@@ -51,8 +65,14 @@ final class FieldSelection {
 		$destination_fields = null === $to ? array() : $destination->field_fingerprints( $to->local_key() );
 		// A newly discovered resource has no approved history to filter against.
 		// Identity assignment during discovery must not suppress its initial values.
+		$whole  = (int) ( $times[ self::HALF_MADE ] ?? 0 );
 		$ours   = ( null === $baseline || $baseline->is_tombstoned() ) ? $source_fields : self::authored( $source, $from->local_key(), $base, $since, $times, $source_fields );
 		$theirs = null === $to ? array() : self::authored( $destination, $to->local_key(), $base, $since, $times, $destination_fields );
+		if ( self::WHOLE_ON_SOURCE === $whole ) {
+			$ours = self::undecided( $source_fields, $times ) + array_intersect_key( $ours, $times );
+		} elseif ( self::WHOLE_ON_DESTINATION === $whole && null !== $to ) {
+			$theirs = self::undecided( $destination_fields, $times ) + array_intersect_key( $theirs, $times );
+		}
 
 		if ( $source instanceof Contracts\ReconcilesRelationships && null !== $to ) {
 			// A relationship whose source target was deleted flows as a source change.
@@ -91,8 +111,8 @@ final class FieldSelection {
 						$destination->authored_fields( $to->local_key(), $time ),
 					);
 				}
-				$by_source      = in_array( $field, $authors[0], true );
-				$by_destination = in_array( $field, $authors[1], true );
+				$by_source      = ( self::WHOLE_ON_SOURCE === $whole && ! isset( $times[ $field ] ) ) || in_array( $field, $authors[0], true );
+				$by_destination = ( self::WHOLE_ON_DESTINATION === $whole && ! isset( $times[ $field ] ) ) || in_array( $field, $authors[1], true );
 				if ( $by_source !== $by_destination ) {
 					// Only one site has a person's change since the baseline: the other side stays as it was.
 					$kept = $by_source ? $value[1] : $value[0];
@@ -170,6 +190,17 @@ final class FieldSelection {
 			'baseline_fields'      => $base,
 			'adopt_fields'         => $adopt,
 		);
+	}
+
+	/**
+	 * Fields of something half made that no job decided on since.
+	 *
+	 * @param array<string,string> $fields Field hashes of the site that has it whole.
+	 * @param array<string,int>    $times  Approved times per field.
+	 * @return array<string,string>
+	 */
+	public static function undecided( array $fields, array $times ): array {
+		return array_diff_key( $fields, $times );
 	}
 
 	/**

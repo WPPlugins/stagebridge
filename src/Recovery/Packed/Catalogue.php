@@ -34,14 +34,21 @@ final class Catalogue {
 	 * @var (callable():void)|null
 	 */
 	private $damage;
+	/** Read an entry of an older backup as one made now.
+	 *
+	 * @var (callable(array<string,mixed>):array<string,mixed>)|null
+	 */
+	private $entry;
 	/**
 	 * Restore saved hashing state.
 	 *
-	 * @param callable               $read Authenticated bounded JSON reader.
-	 * @param (callable():void)|null $damage Persist semantic damage in the authenticated owner.
+	 * @param callable                                                 $read Authenticated bounded JSON reader.
+	 * @param (callable():void)|null                                   $damage Persist semantic damage in the authenticated owner.
+	 * @param (callable(array<string,mixed>):array<string,mixed>)|null $entry Reads an entry of an older backup as one made now.
 	 * @phpstan-param callable(array<string,mixed>):array<string,mixed> $read
 	 */
-	public function __construct( callable $read, ?callable $damage = null ) {
+	public function __construct( callable $read, ?callable $damage = null, ?callable $entry = null ) {
+		$this->entry  = $entry;
 		$this->read   = $read;
 		$this->damage = $damage;
 	}
@@ -81,7 +88,7 @@ final class Catalogue {
 					Format::check( is_array( $entry ) );
 					++$cursor['position'];
 					++$cursor['count'];
-					return $entry;
+					return null === $this->entry ? $entry : ( $this->entry )( $entry );
 				}
 				$cursor['ref']      = $page['next'] ?? null;
 				$cursor['page']     = Format::add( $cursor['page'], 1 );

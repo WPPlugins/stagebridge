@@ -183,7 +183,7 @@ final class WpdbAttemptStore implements AttemptStore {
 	 * @param array<string,mixed> $next New cursor.
 	 * @throws RowChanged When only the fenced row changed: the cursor and lease still match.
 	 * @throws \StageBridge\Recovery\Packed\DatabaseUnavailable When the connection was lost.
-	 * @throws \RuntimeException When the database refused the query.
+	 * @throws SaveRefused When the database refused the save.
 	 */
 	public function compare_save( array $old, array $next ): bool {
 		// The UPDATE below compares the exact stored bytes and the unexpired lease itself.
@@ -204,7 +204,9 @@ final class WpdbAttemptStore implements AttemptStore {
 			$job = $this->state_job;
 			// A job that ended: what the listener adds is part of this write.
 			\StageBridge\Kernel\Jobs\JobEnds::ending( $job );
-			$fields = array(
+			// This write holds the scope, so what the job's row held when it was read counts no longer.
+			$job->stored_scope = null;
+			$fields            = array(
 				'status'        => $job->status,
 				'phase'         => $job->phase,
 				'scope'         => (string) json_encode( $job->scope, JSON_INVALID_UTF8_SUBSTITUTE ),
@@ -243,7 +245,7 @@ final class WpdbAttemptStore implements AttemptStore {
 			if ( 1 === preg_match( "/gone away|lost connection|can't connect/i", $error ) ) {
 				throw new \StageBridge\Recovery\Packed\DatabaseUnavailable( 'The database connection was lost while the job was saved.' );
 			}
-			throw new \RuntimeException( 'The job could not be saved.' );
+			throw new SaveRefused( 'The job could not be saved.' );
 		}
 		$saved = 1 === $result;
 		if ( $saved ) {
@@ -457,6 +459,14 @@ final class WpdbAttemptStore implements AttemptStore {
 	 */
 	public function batch( callable $work ) {
 		return $this->space->batch( $work );
+	}
+	/** Let the allocations of the writer calls that follow share one short storage lease, until let_space_go(). */
+	public function keep_space(): void {
+		$this->space->keep();
+	}
+	/** End keep_space() and release the storage lease it kept. */
+	public function let_space_go(): void {
+		$this->space->let_go();
 	}
 	/**
 	 * Serialize quota admission on the affected registered storage.

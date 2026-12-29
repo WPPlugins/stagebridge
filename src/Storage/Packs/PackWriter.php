@@ -21,6 +21,16 @@ final class PackWriter {
 	 */
 	private const SEAL_ROUNDS = 20;
 	/**
+	 * Most entries whose public index rows are written together while a pack is sealed.
+	 */
+	private const PUBLISH_ROWS = 100;
+	/**
+	 * Bounds of a group of entries that share one flush and one save: entries, payload bytes and age in seconds.
+	 */
+	private const GROUP_ENTRIES = 64;
+	private const GROUP_BYTES   = 4194304;
+	private const GROUP_SECONDS = 1.0;
+	/**
 	 * Io.
 	 *
 	 * @var PackIO
@@ -92,6 +102,20 @@ final class PackWriter {
 	 * @var array{0:string,1:int}|null
 	 */
 	private $indexed;
+	/**
+	 * Whether finished entries may wait in a group.
+	 *
+	 * @var bool
+	 */
+	private $grouping = false;
+	/**
+	 * Finished and verified entries whose bytes are not forced to disk and not saved yet, with the descriptor that
+	 * holds them. The saved cursor still ends before the first of them, so to a later request they are an unsaved
+	 * tail, as a half written entry is. Whoever names one of them durably calls settle() first.
+	 *
+	 * @var array{pack:array<string,mixed>,entries:array<string,array<string,mixed>>,bytes:int,since:float}|null
+	 */
+	private $group;
 
 	/**
 	 * Bind to authenticated orchestration, never a recovery payload's root.
@@ -133,7 +157,7 @@ final class PackWriter {
 	 * @param callable():bool          $unchanged Recheck source signature before and after capture.
 	 * @param WorkBudget               $budget Shared request budget.
 	 * @param string|null              $expected_sha Optional reviewed raw digest, also checked on duplicate capture.
-	 * @return array<string,mixed>|null Verified private locator.
+	 * @return array<string,mixed>|null Verified private locator. While group_small() is on it is stored for good only after settle().
 	 */
 	public function append( int $kind, string $id, int $length, string $source, callable $read, callable $unchanged, WorkBudget $budget, ?string $expected_sha = null ): ?array {
 		if ( $budget->charged() > 0 && $budget->exhausted() ) {
@@ -156,6 +180,90 @@ final class PackWriter {
 				return $this->append_batch( $kind, $id, $length, $source, $read, $unchanged, $budget, $expected_sha );
 			}
 		);
+	}
+
+	/**
+	 * Let entries appended from now on share one flush and one save, or stop that and settle what waits.
+	 *
+	 * Only for a caller that names an entry durably after settle(), never on the return of append() alone.
+	 *
+	 * @param bool $on Whether to group.
+	 */
+	public function group_small( bool $on ): void {
+		if ( ! $on ) {
+			$this->settle();
+		}
+		$this->grouping = $on;
+	}
+
+	/**
+	 * Force the waiting entries to disk, save the cursor that holds them and store their private index rows.
+	 *
+	 * In that order, as for a single entry: a death after the save leaves rows the next request makes again from
+	 * the headers. When the flush or the save fails the group stays and nothing of it counts as stored.
+	 */
+	public function settle(): void {
+		if ( null === $this->group ) {
+			return;
+		}
+		$this->checkpoint( $this->group['pack'] );
+		$this->publish_group();
+	}
+
+	/**
+	 * Drop the waiting entries of a writer that ends as failed. Their bytes are an unsaved tail.
+	 *
+	 * Only when nothing that names one of them is written afterwards.
+	 */
+	public function forget(): void {
+		$this->group    = null;
+		$this->grouping = false;
+	}
+
+	/** Store the private rows of a group whose descriptor was just saved. */
+	private function publish_group(): void {
+		$group = $this->group;
+		if ( null === $group ) {
+			return;
+		}
+		$this->group = null;
+		$this->emit( 'cursor_save' );
+		// The save just made proved the lease and the exact cursor in the database.
+		$this->guard->hold();
+		$entries = array_values( $group['entries'] );
+		$this->index->put_many( $group['pack'], $entries, false );
+		$this->emit( 'pending_insert' );
+		$last          = $entries[ count( $entries ) - 1 ];
+		$this->indexed = array( $group['pack']['uuid'], Format::add( $last['offset'], $last['length'] ) );
+	}
+
+	/**
+	 * Keep a finished entry in the group instead of saving it, when it follows what is indexed or waiting.
+	 *
+	 * @param array<string,mixed> $pack Descriptor that ends with the entry.
+	 * @param array<string,mixed> $entry Verified locator.
+	 * @param WorkBudget          $budget Shared request budget, for its clock.
+	 * @return bool Whether the entry waits or was settled with its group.
+	 */
+	private function hold_entry( array $pack, array $entry, WorkBudget $budget ): bool {
+		if ( ! $this->grouping || ( null === $this->group && $pack['indexed'] !== $entry['offset'] - 128 ) ) {
+			return false;
+		}
+		$group                            = $this->group ?? array(
+			'pack'    => $pack,
+			'entries' => array(),
+			'bytes'   => 0,
+			'since'   => $budget->now(),
+		);
+		$group['pack']                    = $pack;
+		$group['entries'][ $entry['id'] ] = $entry;
+		$group['bytes']                  += $entry['length'];
+		$this->group                      = $group;
+		$this->emit( 'held' );
+		if ( count( $group['entries'] ) >= self::GROUP_ENTRIES || $group['bytes'] >= self::GROUP_BYTES || $budget->now() - $group['since'] >= self::GROUP_SECONDS ) {
+			$this->settle();
+		}
+		return true;
 	}
 
 	/**
@@ -203,10 +311,11 @@ final class PackWriter {
 			$pack = null;
 		}
 		if ( null !== $pack ) {
-			if ( ! $this->index_gap( $pack, $budget ) ) {
+			// A group begins only where nothing is left to index, and its own entries get their rows in settle().
+			if ( null === $this->group && ! $this->index_gap( $pack, $budget ) ) {
 				return null;
 			}
-			$found = $this->index->find( $pack, $id );
+			$found = $this->group['entries'][ $id ] ?? $this->index->find( $pack, $id );
 			if ( null !== $found ) {
 				Format::check( $found['kind'] === $kind && $found['length'] === $length && ( null === $expected_sha || hash_equals( $expected_sha, $found['sha256'] ) ) );
 				return $found;
@@ -275,7 +384,9 @@ final class PackWriter {
 		$worked = false;
 		while ( true ) {
 			if ( $worked && $budget->exhausted() ) {
+				// The descriptor saved here holds the waiting entries too.
 				$this->checkpoint( $pack );
+				$this->publish_group();
 				return null;
 			}
 			if ( 'source' === $entry['phase'] ) {
@@ -361,6 +472,9 @@ final class PackWriter {
 			++$pack['count'];
 			$pack['entry_bytes'] = $pack['end'] - 96;
 			unset( $entry, $pack['entry'] );
+			if ( $this->hold_entry( $pack, $locator + array( 'pack' => $pack['uuid'] ), $budget ) ) {
+				return $locator + array( 'pack' => $pack['uuid'] );
+			}
 			$this->checkpoint( $pack );
 			$this->emit( 'cursor_save' );
 			$this->publish_pending( $pack, $locator + array( 'pack' => $pack['uuid'] ) );
@@ -447,6 +561,13 @@ final class PackWriter {
 	}
 
 	/**
+	 * Whether no pack is being written, so seal() has nothing to do and never will.
+	 */
+	public function is_empty(): bool {
+		return null === $this->active();
+	}
+
+	/**
 	 * The body of seal(), inside one storage allocation batch.
 	 *
 	 * @param WorkBudget $budget Shared request budget.
@@ -457,6 +578,7 @@ final class PackWriter {
 			return null;
 		}
 		$this->resume();
+		$this->settle();
 		$pack = $this->active();
 		if ( null === $pack ) {
 			return null;
@@ -503,8 +625,8 @@ final class PackWriter {
 			$this->save( $pack );
 		}
 		if ( 'publish' === $pack['phase'] ) {
-			// One fenced check, then a batch of idempotent inserts whose progress is saved
-			// once per batch; a death inside it repeats the same comparing inserts.
+			// One fenced check, then a batch of idempotent inserts, a group at a time, whose progress is
+			// saved once per batch; a death inside it repeats the same comparing inserts.
 			$units = 0;
 			$this->guard->check();
 			while ( $pack['publish'] < $pack['end'] ) {
@@ -512,19 +634,27 @@ final class PackWriter {
 					$this->save( $pack );
 					return null;
 				}
-				$header        = $this->exact( $pack, true, $pack['publish'], 128 );
-				$entry         = Format::parse_entry( $header, $pack['publish'], $pack['end'], $this->family );
-				$entry['pack'] = $pack['uuid'];
-				$this->guard->hold();
-				$this->index->put( $pack, $entry, true );
+				$entries   = array();
+				$group     = 0;
+				$at        = $pack['publish'];
 				$published = new Sha256( $pack['publish_hash'] );
-				$published->update( $header );
-				$pack['publish_hash'] = $published->state();
-				++$pack['publish_count'];
-				$pack['publish'] = Format::add( $entry['offset'], $entry['length'] );
+				do {
+					$header        = $this->exact( $pack, true, $at, 128 );
+					$entry         = Format::parse_entry( $header, $at, $pack['end'], $this->family );
+					$entry['pack'] = $pack['uuid'];
+					$entries[]     = $entry;
+					$published->update( $header );
+					$at = Format::add( $entry['offset'], $entry['length'] );
+					$budget->charge( 128 );
+					++$units;
+					++$group;
+				} while ( $at < $pack['end'] && $group < self::PUBLISH_ROWS && $units < Format::PACK_INDEX_BATCH && ! $budget->exhausted() );
+				$this->guard->hold();
+				$this->index->put_many( $pack, $entries, true );
+				$pack['publish_hash']   = $published->state();
+				$pack['publish_count'] += $group;
+				$pack['publish']        = $at;
 				$this->emit( 'index_batch' );
-				$budget->charge( 128 );
-				++$units;
 			}
 			Format::check( $pack['publish_count'] === $pack['count'] && hash_equals( ( new Sha256( $pack['headers'] ) )->digest(), ( new Sha256( $pack['publish_hash'] ) )->digest() ) );
 			$pack['phase'] = 'cleanup';
@@ -637,6 +767,9 @@ final class PackWriter {
 	 * @return array<string,mixed>|null
 	 */
 	private function active(): ?array {
+		if ( null !== $this->group ) {
+			return $this->group['pack'];
+		}
 		$pack = $this->guard->cursor()[ self::CURSOR_KEY ] ?? null;
 		if ( is_array( $pack ) && null !== $this->indexed && $this->indexed[0] === $pack['uuid'] && $this->indexed[1] > $pack['indexed'] && $this->indexed[1] <= $pack['end'] && 'writing' === $pack['phase'] ) {
 			// A private row this request inserted after its entry's save; the next save records it.

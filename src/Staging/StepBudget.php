@@ -99,6 +99,13 @@ final class StepBudget {
 	private $lost = false;
 
 	/**
+	 * Whether a write is allowed although the job is lost.
+	 *
+	 * @var bool
+	 */
+	private $undoing = false;
+
+	/**
 	 * Constructor. The request starts now.
 	 *
 	 * @param Clock $clock        Clock.
@@ -128,11 +135,12 @@ final class StepBudget {
 	 * Stop this request once it no longer holds the job's lease.
 	 *
 	 * @param callable $renew Renews the lease and tells whether this request still holds it.
+	 * @param float    $since When the lease was taken, or just before.
 	 * @phpstan-param callable(): bool $renew
 	 */
-	public function hold( callable $renew ): void {
+	public function hold( callable $renew, float $since ): void {
 		$this->renew   = $renew;
-		$this->held_at = $this->started;
+		$this->held_at = $since;
 	}
 
 	/**
@@ -152,6 +160,48 @@ final class StepBudget {
 		$this->held_at = $now;
 		$this->lost    = ! ( $this->renew )();
 		return ! $this->lost;
+	}
+
+	/**
+	 * Go on only while this request holds the job.
+	 *
+	 * @throws LostJob When another request took the job over.
+	 */
+	public function require_held(): void {
+		if ( ! $this->held() ) {
+			throw new LostJob( 'Another request went on with this job.' );
+		}
+	}
+
+	/**
+	 * Look at the lease right before each statement that changes a database, on live or on staging.
+	 *
+	 * A WordPress "query" filter, added for the length of one step, so that no write is left out.
+	 *
+	 * @param mixed $query SQL.
+	 * @return mixed The same SQL.
+	 * @throws LostJob When another request took the job over.
+	 */
+	public function guard_query( $query ) {
+		if ( ! $this->undoing && is_string( $query ) && 1 === preg_match( '/^\s*(?:INSERT|REPLACE|UPDATE|DELETE|CREATE|DROP|ALTER|RENAME|TRUNCATE)\b/i', $query ) ) {
+			$this->require_held();
+		}
+		return $query;
+	}
+
+	/**
+	 * Take back what this request did to another site, although it lost the job.
+	 *
+	 * @param callable $work Work.
+	 * @phpstan-param callable(): void $work
+	 */
+	public function undo( callable $work ): void {
+		$this->undoing = true;
+		try {
+			$work();
+		} finally {
+			$this->undoing = false;
+		}
 	}
 
 	/**

@@ -134,6 +134,14 @@ final class PluginRequirements {
 		return sprintf( __( 'Choose Check again to compare %s.', 'stagebridge' ), $platform['resource_name'] ?? $platform['name'] ?? $type );
 	}
 
+	/**
+	 * The note for a new resource made on both sites that the background check leaves for a check a person
+	 * starts (Planner::match_new()).
+	 */
+	public static function match_waits(): string {
+		return __( 'Added on both sites. Choose Check again to match them.', 'stagebridge' );
+	}
+
 	/** Resource-specific type/history guards, without loading unchanged payloads.
 	 *
 	 * @param SyncContext $context Sites.
@@ -157,14 +165,32 @@ final class PluginRequirements {
 					return $requirement;
 				}
 			}
-			if ( $adapter instanceof \StageBridge\Kernel\Contracts\ResourceGuard && null !== $key && null !== $adapter->fingerprint( $key ) ) {
-				$requirement = $adapter->resource_requirement( $key, Action::DELETE === $item->action && $site === $context->destination() );
+			if ( $adapter instanceof \StageBridge\Kernel\Contracts\ResourceGuard && null !== $key ) {
+				$deleting    = Action::DELETE === $item->action && $site === $context->destination();
+				$requirement = self::at_once(
+					$adapter,
+					static function () use ( $adapter, $key, $deleting ): ?string {
+						return null === $adapter->fingerprint( $key ) ? null : $adapter->resource_requirement( $key, $deleting );
+					}
+				);
 				if ( null !== $requirement ) {
 					return $requirement;
 				}
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * Run reads of one adapter that belong together, as one where the adapter can (ReadsAtOnce).
+	 *
+	 * @template T
+	 * @param object        $adapter Adapter read.
+	 * @param callable(): T $reads   Reads of this adapter only.
+	 * @return T
+	 */
+	public static function at_once( $adapter, callable $reads ) {
+		return $adapter instanceof \StageBridge\Kernel\Contracts\ReadsAtOnce ? $adapter->at_once( $reads ) : $reads();
 	}
 
 	/**

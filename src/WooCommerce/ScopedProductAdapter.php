@@ -24,7 +24,7 @@ defined( 'ABSPATH' ) || exit;
  * cannot be asked to remove a variation. A variation removed on live, and
  * undoing a pull that created one, are blocked with a note on staging.
  */
-final class ScopedProductAdapter extends RuntimeSelectedAdapter implements \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers, \StageBridge\Kernel\Contracts\StaysAfterUndo {
+final class ScopedProductAdapter extends RuntimeSelectedAdapter implements \StageBridge\Kernel\Contracts\PlanningSnapshot, \StageBridge\Kernel\Contracts\RequiresIdentityCoverage, \StageBridge\Kernel\Contracts\ReconcilesRelationships, \StageBridge\WordPress\RewritesPending, \StageBridge\Kernel\Contracts\CreationData, PreservesRecoveryMaterial, \StageBridge\Kernel\Contracts\RestoresSelectedFields, \StageBridge\Kernel\Contracts\RepairsDerivedData, \StageBridge\Kernel\Contracts\UnsupportedFields, \StageBridge\Kernel\Contracts\ReviewLabels, \StageBridge\Kernel\Contracts\RowIdentifiers, \StageBridge\Kernel\Contracts\StaysAfterUndo, \StageBridge\Kernel\Contracts\SeedsInPages, \StageBridge\Kernel\Contracts\PagesPlanningSnapshot {
 
 	/** Typed catalog reader, also used for protected local before-images.
 	 *
@@ -75,9 +75,53 @@ final class ScopedProductAdapter extends RuntimeSelectedAdapter implements \Stag
 		);
 	}
 
+	/** Keys of the staging catalog, read inside the scope.
+	 *
+	 * @return list<string>
+	 */
+	public function seeding_keys(): array {
+		return $this->scope->run(
+			function (): array {
+				return $this->product->seeding_keys();
+			}
+		);
+	}
+
+	/** One page of the staging catalog, read inside the scope.
+	 *
+	 * @param string[] $keys Local keys.
+	 * @return array<string,array{fingerprint:string,fields:array<string,string>}>
+	 */
+	public function seeding_page( array $keys ): array {
+		return $this->scope->run(
+			function () use ( $keys ): array {
+				return $this->product->seeding_page( $keys );
+			}
+		);
+	}
+
 	/** Later staging reads are fresh again. */
 	public function end_planning(): void {
 		$this->product->end_planning();
+	}
+
+	/** Paged like the staging adapter it wraps. */
+	public function pages_planning(): bool {
+		return $this->product->pages_planning();
+	}
+
+	/**
+	 * Keep one page's payloads in the staging adapter.
+	 *
+	 * @param bool $first Whether this is the first page of the type.
+	 */
+	public function begin_page( bool $first ): void {
+		$this->product->begin_page( $first );
+	}
+
+	/** Forget the page's payloads. */
+	public function end_page(): void {
+		$this->product->end_page();
 	}
 
 	/** Coverage is a declaration; it reads no storage.

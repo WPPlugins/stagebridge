@@ -25,8 +25,14 @@ defined( 'ABSPATH' ) || exit;
  * job, PAGE_SECONDS a page, and the request's deadline, which is passed to
  * the checker so it stops between files and shortens its timeouts. The
  * position is in the job metrics (METRIC) and saved before each page, so a
- * request that ends resumes there and a page whose request died is skipped. It never fails the job. When the site cannot reach
- * itself the check stops for the job with one note.
+ * request that ends resumes there and a page whose request died is skipped.
+ * It never fails the job. When the site cannot reach itself the check stops
+ * for the job with one note.
+ *
+ * Pages are opened AT_ONCE at a time, then checked one after the other as
+ * if each had been opened alone. The first time that goes slowly or badly,
+ * or the request dies while it is tried, the job goes on one page at a time
+ * and no page is lost by it.
  */
 final class LinkedFilesCheck {
 
@@ -38,6 +44,12 @@ final class LinkedFilesCheck {
 
 	/** Most pages opened for one job. */
 	public const MAX_PAGES = 100;
+
+	/** Pages opened at the same time. Few: each one takes a PHP process of the host. */
+	public const AT_ONCE = 3;
+
+	/** Most seconds opening them may take. */
+	public const AT_ONCE_SECONDS = 5.0;
 
 	/** Pages checked after creating staging, besides the home page. */
 	public const RECENT = 10;
@@ -82,29 +94,43 @@ final class LinkedFilesCheck {
 			$job->metrics[ self::METRIC ] = $state;
 			$jobs->save( $job );
 		};
-		self::forget_attempt( $state );
+		self::forget_attempt( $state, 'after' );
 		$rebuild = $context->destination()->rebuild();
 		$done    = 0;
 		while ( true ) {
-			$page = Regeneration::changed( $jobs, $job->id, $files->types(), (int) ( $state['after'] ?? 0 ) );
-			foreach ( $page as $item ) {
+			$page   = Regeneration::changed( $jobs, $job->id, $files->types(), (int) ( $state['after'] ?? 0 ) );
+			$keys   = array_map( array( self::class, 'key_of' ), $page );
+			$opened = 0;
+			foreach ( $page as $i => $item ) {
 				if ( $done > 0 && ( microtime( true ) >= $deadline || ( null !== $more && ! $more( $done ) ) ) ) {
+					self::lost( $state, $done, $opened - $i );
 					$job->metrics[ self::METRIC ] = $state;
 					return false;
 				}
+				$before         = (int) ( $state['after'] ?? 0 );
 				$state['after'] = $item->id;
-				if ( 'already_restored' === $item->plan_string( 'reason' ) ) {
-					continue;
-				}
-				$key = $item->result['local_key'] ?? null;
-				$key = is_string( $key ) ? $key : $item->plan_string( 'destination_key' );
-				if ( null === $key || '' === $key ) {
+				if ( '' === $keys[ $i ] ) {
 					continue;
 				}
 				++$done;
 				$state['attempting'] = $item->id;
+				$urls                = $i < $opened ? array() : self::next_urls( $state, $files, array_slice( $keys, $i, self::AT_ONCE ), $deadline );
+				if ( array() !== $urls ) {
+					$opened           = $i + self::AT_ONCE;
+					$state['opening'] = $before;
+				}
 				$save( $state );
-				$go = self::one( $job, $state, $files, $rebuild, $key, self::page_deadline( $deadline ) );
+				unset( $state['opening'] );
+				if ( array() !== $urls && ! self::open( $state, $files, $urls, $deadline ) ) {
+					$state['after'] = $before;
+					unset( $state['attempting'] );
+					$job->metrics[ self::METRIC ] = $state;
+					return false;
+				}
+				if ( array() !== $urls ) {
+					$save( $state ); // Opened: from here a request that ends is this page's doing.
+				}
+				$go = self::one( $job, $state, $files, $rebuild, $keys[ $i ], self::page_deadline( $deadline ) );
 				unset( $state['attempting'] );
 				if ( ! $go ) {
 					break 2;
@@ -139,21 +165,39 @@ final class LinkedFilesCheck {
 		if ( ! isset( $state['keys'] ) ) {
 			$state['keys'] = array_values( array_unique( array_merge( array( ChecksLinkedFiles::HOME ), $files->recent( self::RECENT ) ) ) );
 		}
-		self::forget_attempt( $state );
+		self::forget_attempt( $state, 'index' );
 		$keys  = array_map( 'strval', (array) $state['keys'] );
 		$done  = 0;
 		$total = count( $keys );
+		$ahead = 0;
 		for ( $i = (int) ( $state['index'] ?? 0 ); $i < $total; $i++ ) {
 			if ( $done > 0 && ( microtime( true ) >= $deadline || ( null !== $more && ! $more( $done ) ) ) ) {
+				self::lost( $state, $done, $ahead - $i );
 				$job->metrics[ self::METRIC ] = $state;
 				return false;
 			}
 			$state['index']      = $i + 1;
 			$state['attempting'] = $i + 1;
 			++$done;
+			$urls = $i < $ahead ? array() : self::next_urls( $state, $files, array_slice( $keys, $i, self::AT_ONCE ), $deadline );
+			if ( array() !== $urls ) {
+				$ahead            = $i + self::AT_ONCE;
+				$state['opening'] = $i;
+			}
 			$job->metrics[ self::METRIC ] = $state;
 			if ( null !== $save ) {
 				$save( $job );
+			}
+			unset( $state['opening'] );
+			if ( array() !== $urls && ! self::open( $state, $files, $urls, $deadline ) ) {
+				$state['index'] = $i;
+				unset( $state['attempting'] );
+				$job->metrics[ self::METRIC ] = $state;
+				return false;
+			}
+			if ( array() !== $urls && null !== $save ) {
+				$job->metrics[ self::METRIC ] = $state;
+				$save( $job ); // Opened: from here a request that ends is this page's doing.
 			}
 			$go = self::one( $job, $state, $files, $rebuild, $keys[ $i ], self::page_deadline( $deadline ) );
 			unset( $state['attempting'] );
@@ -167,12 +211,86 @@ final class LinkedFilesCheck {
 	}
 
 	/**
-	 * A page marked as attempted by a request that ended there: its position
-	 * is already past it, so it only counts as interrupted.
+	 * Local key of a changed item's page, '' when it has none to check.
+	 *
+	 * @param \StageBridge\Kernel\Jobs\JobItem $item Item.
+	 */
+	private static function key_of( \StageBridge\Kernel\Jobs\JobItem $item ): string {
+		$key = $item->result['local_key'] ?? null;
+		$key = is_string( $key ) ? $key : (string) $item->plan_string( 'destination_key' );
+		return 'already_restored' === $item->plan_string( 'reason' ) ? '' : $key;
+	}
+
+	/**
+	 * Addresses of the next pages to open at the same time, none when the next one is to be opened alone.
+	 *
+	 * @param array<string, mixed> $state    Position.
+	 * @param ChecksLinkedFiles    $files    Pages of the destination.
+	 * @param string[]             $keys     Local keys of the next pages, '' for one that is not checked.
+	 * @param float                $deadline End of the request.
+	 * @return list<string>
+	 */
+	private static function next_urls( array $state, ChecksLinkedFiles $files, array $keys, float $deadline ): array {
+		if ( ! empty( $state['one_by_one'] ) || $deadline - microtime( true ) < self::AT_ONCE_SECONDS ) {
+			return array();
+		}
+		$urls = array();
+		foreach ( $keys as $key ) {
+			$url = '' === $key ? '' : $files->page( $key )['url'];
+			if ( '' !== $url ) {
+				$urls[] = $url;
+			}
+		}
+		$urls = array_slice( array_values( array_unique( $urls ) ), 0, max( 0, self::MAX_PAGES - (int) ( $state['pages'] ?? 0 ) ) );
+		return count( $urls ) > 1 ? $urls : array();
+	}
+
+	/**
+	 * Open pages at the same time. Once that goes badly the job goes on one page at a time.
+	 *
+	 * @param array<string, mixed> $state    Position, changed in place.
+	 * @param ChecksLinkedFiles    $files    Pages of the destination.
+	 * @param string[]             $urls     Addresses.
+	 * @param float                $deadline End of the request.
+	 * @return bool False when this took the time a page needs alone: the next request goes on at the same page.
+	 */
+	private static function open( array &$state, ChecksLinkedFiles $files, array $urls, float $deadline ): bool {
+		if ( $files->open( array_values( $urls ), min( $deadline, microtime( true ) + self::AT_ONCE_SECONDS ) ) ) {
+			return true;
+		}
+		$state['one_by_one'] = true;
+		return $deadline - microtime( true ) >= self::PAGE_SECONDS;
+	}
+
+	/**
+	 * A request that ends loses the pages it opened and did not check. One too short to check even the pages it
+	 * opened together would open most pages twice, so then the job goes on one page at a time.
 	 *
 	 * @param array<string, mixed> $state Position, changed in place.
+	 * @param int                  $done  Pages checked in this request.
+	 * @param int                  $left  Pages opened and not checked, none when below 1.
 	 */
-	private static function forget_attempt( array &$state ): void {
+	private static function lost( array &$state, int $done, int $left ): void {
+		if ( $left > 0 && $done < self::AT_ONCE ) {
+			$state['one_by_one'] = true;
+		}
+	}
+
+	/**
+	 * A page marked as attempted by a request that ended there: its position
+	 * is already past it, so it only counts as interrupted. Unless the request
+	 * was opening several: then the page is not checked yet, and from now on
+	 * pages are opened one by one.
+	 *
+	 * @param array<string, mixed> $state    Position, changed in place.
+	 * @param string               $position Key of the position in it.
+	 */
+	private static function forget_attempt( array &$state, string $position ): void {
+		if ( isset( $state['opening'] ) ) {
+			$state[ $position ]  = (int) $state['opening'];
+			$state['one_by_one'] = true;
+			unset( $state['opening'], $state['attempting'] );
+		}
 		if ( isset( $state['attempting'] ) ) {
 			$state['interrupted'] = (int) ( $state['interrupted'] ?? 0 ) + 1;
 			unset( $state['attempting'] );

@@ -60,6 +60,19 @@ final class SaveEvents implements RebuildsOnSave {
 	 */
 	public function rebuild( array $keys, ?float $until = null ): array {
 		unset( $until );
+		return $this->rebuild_while( $keys )['failed'];
+	}
+
+	/**
+	 * Fire the save events for posts in the order given, for as long as the caller allows.
+	 *
+	 * @param string[]      $keys Post IDs.
+	 * @param callable|null $go   Called before each post with the posts ended and the failures so far; false stops before it.
+	 * @phpstan-param (callable(int, array<string, string>): bool)|null $go
+	 * @return array{ended: int, failed: array<string, string>} Posts that ended, worked or failed, and the messages of the failed ones by post ID.
+	 */
+	public function rebuild_while( array $keys, ?callable $go = null ): array {
+		$ended  = 0;
 		$failed = array();
 		++self::$running;
 		PersonChanges::pause();
@@ -67,18 +80,25 @@ final class SaveEvents implements RebuildsOnSave {
 		add_filter( 'wp_revisions_to_keep', '__return_zero', PHP_INT_MAX );
 		try {
 			foreach ( $keys as $key ) {
+				if ( null !== $go && ! $go( $ended, $failed ) ) {
+					break;
+				}
 				try {
 					$this->fire( (int) $key );
 				} catch ( \Throwable $e ) {
 					$failed[ (string) $key ] = \StageBridge\Kernel\Jobs\FailureDetails::clean( $e->getMessage() );
 				}
+				++$ended;
 			}
 		} finally {
 			remove_filter( 'wp_revisions_to_keep', '__return_zero', PHP_INT_MAX );
 			PersonChanges::resume();
 			--self::$running;
 		}
-		return $failed;
+		return array(
+			'ended'  => $ended,
+			'failed' => $failed,
+		);
 	}
 
 	/**

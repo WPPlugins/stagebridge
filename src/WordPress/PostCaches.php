@@ -207,6 +207,28 @@ final class PostCaches {
 	}
 
 	/**
+	 * Drop the fields of some posts, those of the posts they belong to and the terms kept for them, so that the
+	 * reads after it come from the database. As read_again() does, for many posts with one small query and nothing
+	 * loaded yet.
+	 *
+	 * @param int[] $ids Post IDs.
+	 * @throws \RuntimeException When the database did not answer.
+	 */
+	public static function forget_fields( array $ids ): void {
+		if ( array() === $ids ) {
+			return;
+		}
+		global $wpdb;
+		$parents = $wpdb->get_col( $wpdb->prepare( 'SELECT DISTINCT post_parent FROM %i WHERE post_parent > 0 AND ID IN (' . implode( ', ', array_fill( 0, count( $ids ), '%d' ) ) . ')', $wpdb->posts, ...array_values( $ids ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders -- Only placeholders are added, one for each ID. A cached answer is what this avoids.
+		if ( array() === $parents ) {
+			\StageBridge\Database\Answered::check( $wpdb );
+		}
+		// A variation reads the attributes of its product.
+		wp_cache_delete_multiple( array_values( array_unique( array_map( 'intval', array_merge( $ids, $parents ) ) ) ), 'post_meta' );
+		self::forget_terms_of( $ids );
+	}
+
+	/**
 	 * Load the row of one post or term from the database. A visitor who opens a page while a person saves it can leave
 	 * the older row in a lasting cache until the next save.
 	 *
@@ -360,8 +382,7 @@ final class PostCaches {
 		$isolated = isset( $GLOBALS['wp_object_cache'] ) && $GLOBALS['wp_object_cache'] instanceof \StageBridge\Staging\IsolatedObjectCache;
 		if ( ! $isolated && function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache() ) {
 			$used = memory_get_usage();
-			if ( $used - self::$flushed_at >= 8 * 1048576 && function_exists( 'wp_cache_supports' ) && wp_cache_supports( 'flush_runtime' ) && function_exists( 'wp_cache_flush_runtime' ) ) {
-				wp_cache_flush_runtime();
+			if ( $used - self::$flushed_at >= 8 * 1048576 && \StageBridge\Kernel\Jobs\MemoryRelief::drop_persistent_copy() ) {
 				self::$flushed_at = memory_get_usage();
 			}
 			return;
@@ -426,6 +447,47 @@ final class PostCaches {
 			$rows[ (int) $row[0] ][ (string) $row[1] ][] = (string) $row[2];
 		}
 		return $rows;
+	}
+
+	/**
+	 * Bytes of the texts of each post, read without loading them. A post that is not there is missing.
+	 *
+	 * @param int[] $ids Post IDs, at least one.
+	 * @return array<int, int> Post ID to bytes.
+	 */
+	public static function text_bytes( array $ids ): array {
+		global $wpdb;
+		$ids   = array_map( 'intval', array_values( $ids ) );
+		$found = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Sizes only, read once for a page.
+			$wpdb->prepare(
+				'SELECT ID, LENGTH(post_content) + LENGTH(post_content_filtered) + LENGTH(post_excerpt) FROM %i WHERE ID IN (' . implode( ', ', array_fill( 0, count( $ids ), '%d' ) ) . ')', // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are generated.
+				array_merge( array( $wpdb->posts ), $ids )
+			),
+			ARRAY_N
+		);
+		$bytes = array();
+		foreach ( is_array( $found ) ? $found : array() as $row ) {
+			$bytes[ (int) $row[0] ] = (int) $row[1];
+		}
+		return $bytes;
+	}
+
+	/**
+	 * The posts that fit a number of bytes together. One that does not fit is left out, the others still go in.
+	 *
+	 * @param array<int, int> $bytes Post ID to bytes.
+	 * @param int             $limit Most bytes.
+	 * @return list<int> Post IDs.
+	 */
+	public static function within( array $bytes, int $limit ): array {
+		$fit = array();
+		foreach ( $bytes as $id => $size ) {
+			if ( $size <= $limit ) {
+				$fit[]  = $id;
+				$limit -= $size;
+			}
+		}
+		return $fit;
 	}
 
 	/**

@@ -36,6 +36,22 @@ interface HoldsLinks {
 	public function lost_links( string $local_key ): array;
 
 	/**
+	 * What lost_links() finds with the local ID each holds, to keep beside a recovery copy, which cannot name it.
+	 *
+	 * @param string $local_key Local key.
+	 * @return array<string, int>
+	 */
+	public function unread_links( string $local_key ): array;
+
+	/**
+	 * Undo: put such links back where the resource has none now. One whose target can be read again, or is gone, stays out.
+	 *
+	 * @param string             $local_key Local key.
+	 * @param array<string, int> $links     What unread_links() returned.
+	 */
+	public function restore_unread_links( string $local_key, array $links ): void;
+
+	/**
 	 * A payload about to be written over a resource here, with the links it would lose for no reason as they are here.
 	 *
 	 * @param string               $local_key Local key of the resource it is written over.

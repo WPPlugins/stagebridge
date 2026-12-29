@@ -28,9 +28,9 @@ defined( 'ABSPATH' ) || exit;
  * wp-config.php with every copy of it, database dumps in the root and the
  * content folder, server configuration, object and page cache drop ins
  * that could share a cache with live, and symlinks, which are never
- * followed. wp-settings.php is held back for configure, which puts it in
- * place last, so the staging guard (StagingGuard) stops every request until
- * staging is ready. The StageBridge plugin folder is copied, and so are
+ * followed. wp-settings.php is held back and put in place last, once the
+ * first baseline is complete, so the staging guard (StagingGuard) stops
+ * every request until staging is ready. The StageBridge plugin folder is copied, and so are
  * .htaccess and web.config files in uploads, which usually protect them. The folders of extensions such as Pro are not copied here:
  * StagingCompanions copies the ones an extension lists, while they are active on live.
  *
@@ -324,7 +324,7 @@ final class CopyPlan {
 			return Exclusions::STAGEBRIDGE;
 		}
 		if ( self::HELD_ROOT_FILE === $name ) {
-			// Configure puts it in place last. Until then the staging guard holds this name (StagingGuard).
+			// It is put in place last, when staging opens (StagingConfigurator::open()). Until then the staging guard holds this name (StagingGuard).
 			return '';
 		}
 		if ( 1 === preg_match( self::ROOT_ENVIRONMENT, $name ) ) {

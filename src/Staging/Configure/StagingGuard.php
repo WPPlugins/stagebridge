@@ -36,9 +36,11 @@ defined( 'ABSPATH' ) || exit;
  * an extra layer where the server reads them.
  *
  * The copy never writes these four names at the root (CopyPlan). Configure
- * replaces each placeholder in one rename, never deleting first, and
- * puts the real wp-settings.php in place last, so staging runs nothing
- * until its wp-config.php, settings and safety profile are complete.
+ * replaces each placeholder but wp-settings.php in one rename, never
+ * deleting first. The real wp-settings.php goes in last, once the first
+ * baseline is complete (Provisioner), so staging runs nothing until its
+ * wp-config.php, settings and safety profile are in place, and nobody
+ * works there while StageBridge writes down what both sites have in common.
  * Removal puts the guard back first and deletes it last.
  */
 final class StagingGuard {
@@ -135,7 +137,7 @@ final class StagingGuard {
 
 	/**
 	 * Put the guard in place before anything is copied, and again on every
-	 * later request until configure.
+	 * later request until configure, which leaves the placeholder wp-settings.php.
 	 *
 	 * A missing file is written and a guard file is left as it is, except a
 	 * web.config of an earlier release, which gets the current rules. Any

@@ -286,6 +286,14 @@ final class WriterAttempts implements AttemptStore {
 	public function batch( callable $work ) {
 		return $this->space->batch( $work );
 	}
+	/** Let the allocations of the writer calls that follow share one short storage lease, until let_space_go(). */
+	public function keep_space(): void {
+		$this->space->keep();
+	}
+	/** End keep_space() and release the storage lease it kept. */
+	public function let_space_go(): void {
+		$this->space->let_go();
+	}
 
 	/**
 	 * Serialize quota admission on the destination storage, under the same

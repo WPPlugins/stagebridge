@@ -34,6 +34,16 @@ interface PackIndex {
 	 */
 	public function put( array $pack, array $entry, bool $sealed ): void;
 	/**
+	 * Insert or compare several entries of one pack, each exactly as put() does.
+	 *
+	 * All are checked before the first one is written.
+	 *
+	 * @param array<string,mixed>       $pack Pack.
+	 * @param list<array<string,mixed>> $entries Locators, at most one index batch.
+	 * @param bool                      $sealed Public sealed entries.
+	 */
+	public function put_many( array $pack, array $entries, bool $sealed ): void;
+	/**
 	 * Delete at most one batch after publication or authorized abandonment.
 	 *
 	 * @param array<string,mixed> $pack Pack.

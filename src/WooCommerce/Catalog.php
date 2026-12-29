@@ -55,6 +55,12 @@ final class Catalog {
 		return in_array( self::PLUGIN, (array) get_option( 'active_plugins', array() ), true );
 	}
 
+	/** Whether WooCommerce itself runs in this request. Another plugin can have a content type named "product" too.
+	 */
+	public static function runs(): bool {
+		return post_type_exists( 'product' ) && class_exists( 'WooCommerce', false );
+	}
+
 	/** Whether this site's product storage has a structure StageBridge recognises.
 	 * Reads the lookup table structure only, so it also works in a staging scope.
 	 *

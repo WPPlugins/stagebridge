@@ -15,6 +15,7 @@ use StageBridge\WordPress\EditorText;
 use StageBridge\WordPress\Portable;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\Unresolved;
+use StageBridge\WordPress\UsesOnSite;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -28,15 +29,65 @@ defined( 'ABSPATH' ) || exit;
  * The file itself is a file resource of the file engine. Removing a record
  * moves it to the trash and never deletes files.
  */
-final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, FillsUnsaidFields, \StageBridge\Kernel\Contracts\MissesAfterUndo, \StageBridge\Kernel\Contracts\KnowsLibraryFiles {
+final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, \StageBridge\Kernel\Contracts\SearchesUses, FillsUnsaidFields, \StageBridge\Kernel\Contracts\KnowsPictureUse, \StageBridge\Kernel\Contracts\MissesAfterUndo, \StageBridge\Kernel\Contracts\KnowsLibraryFiles {
 
 	use LinksTranslations;
+
+	/**
+	 * Meta of a record that has another address here than on the other site, because something else keeps that one:
+	 * both of them. It counts only while the record has the one WordPress gave it.
+	 */
+	private const ADDRESS_META = '_stagebridge_other_address';
 
 	/**
 	 * Resource type.
 	 */
 	public function get_type(): string {
 		return References::TYPE_ATTACHMENT;
+	}
+
+	/**
+	 * What shows these pictures on this site (NamesUses).
+	 *
+	 * @param string[] $local_keys IDs.
+	 * @return array<int, list<array{as: string, of: string, keys: list<string>, name: string}>>
+	 */
+	public function uses_of( array $local_keys ): array {
+		return UsesOnSite::of_pictures( array_map( 'intval', $local_keys ) );
+	}
+
+	/**
+	 * The same search in steps (SearchesUses).
+	 *
+	 * @param string[]                $local_keys IDs, for a new search.
+	 * @param array<string, mixed>    $state      State, empty for a new search.
+	 * @param (callable(): bool)|null $spent      Whether to stop, asked between steps.
+	 * @return array<string, mixed>
+	 */
+	public function search_uses( array $local_keys, array $state, ?callable $spent ): array {
+		return UsesOnSite::search_pictures( array_map( 'intval', $local_keys ), $state, $spent );
+	}
+
+	/**
+	 * Bring a finished search up to date (SearchesUses).
+	 *
+	 * @param array<string, mixed> $state State.
+	 * @return array<string, mixed>|null
+	 */
+	public function refresh_uses( array $state ): ?array {
+		return UsesOnSite::refresh_pictures( $state );
+	}
+
+	/**
+	 * What a finished search found (SearchesUses).
+	 *
+	 * @param array<string, mixed> $state      State.
+	 * @param string[]             $local_keys IDs asked about.
+	 * @param bool                 $still      Whether to read again what was found.
+	 * @return array<int, list<array{as: string, of: string, keys: list<string>, name: string}>>
+	 */
+	public function found_uses( array $state, array $local_keys, bool $still ): array {
+		return UsesOnSite::found_pictures( $state, array_map( 'intval', $local_keys ), $still );
 	}
 
 	/**
@@ -98,7 +149,16 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 	 * @return string[]
 	 */
 	protected function discovery_weight_keys(): array {
-		return array_merge( array( '_wp_attachment_metadata', '_wp_attached_file', '_wp_attachment_image_alt' ), $this->site->policy()->post_meta_keys( 'attachment' ) );
+		return array_merge( array( '_wp_attachment_metadata', '_wp_attached_file', '_wp_attachment_image_alt', self::ADDRESS_META ), $this->site->policy()->post_meta_keys( 'attachment' ) );
+	}
+
+	/**
+	 * Fields write() saves with the row, in one query.
+	 *
+	 * @return list<string>
+	 */
+	protected function row_fields(): array {
+		return array( 'status', 'title', 'content', 'excerpt', 'slug', 'parent', 'menu_order', 'date', 'date_gmt', 'mime_type' );
 	}
 
 	/**
@@ -122,9 +182,9 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 		$payload   = array(
 			'status'     => $post->post_status,
 			'title'      => $post->post_title,
-			'content'    => $this->site->blocks()->export( $post->post_content ),
+			'content'    => $this->site->blocks()->export( $post->post_content, $pending, 'content' ),
 			'excerpt'    => $post->post_excerpt,
-			'slug'       => $post->post_name,
+			'slug'       => self::own_address( (int) $post->ID, $post->post_name ),
 			'parent'     => $this->site->post_ref( (int) $post->post_parent, $pending, 'parent' ),
 			'menu_order' => (int) $post->menu_order,
 			'date'       => $post->post_date,
@@ -205,23 +265,36 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 			$languages->write_post_language( $existing->ID, $payload );
 		}
 
+		$content = $this->site->blocks()->import( (string) ( $payload['content'] ?? '' ), $unresolved, null === $existing ? '' : $existing->post_content, 'content' );
+		$this->note_held_tags( $existing, $unresolved, array( 'content' => $content ) );
+		$slug   = (string) ( $payload['slug'] ?? '' );
+		$status = (string) ( $payload['status'] ?? 'inherit' );
+		$parent = $this->site->import_post_over( null === $existing ? 0 : (int) $existing->post_parent, $payload['parent'] ?? null, 'parent', $unresolved );
+		$given  = wp_unique_post_slug( $slug, null === $existing ? 0 : (int) $existing->ID, $status, 'attachment', $parent );
+		$note   = '' === $slug || $given === $slug ? null : self::address_note( $slug, $given );
+		if ( null !== $note && null !== $existing ) {
+			// Before the row: a request that dies after it leaves a record that reads as what was written.
+			update_post_meta( $existing->ID, self::ADDRESS_META, wp_slash( $note ) );
+		}
 		$id = $this->save_post(
 			array(
 				'post_type'      => 'attachment',
-				'post_status'    => (string) ( $payload['status'] ?? 'inherit' ),
+				'post_status'    => $status,
 				'post_title'     => (string) ( $payload['title'] ?? '' ),
-				'post_content'   => $this->site->blocks()->import( (string) ( $payload['content'] ?? '' ), $unresolved ),
+				'post_content'   => $content,
 				'post_excerpt'   => (string) ( $payload['excerpt'] ?? '' ),
-				'post_name'      => (string) ( $payload['slug'] ?? '' ),
-				'post_parent'    => $this->site->import_post_over( null === $existing ? 0 : (int) $existing->post_parent, $payload['parent'] ?? null, 'parent', $unresolved ),
+				'post_name'      => $slug,
+				'post_parent'    => $parent,
 				'menu_order'     => (int) ( $payload['menu_order'] ?? 0 ),
 				'post_date'      => (string) ( $payload['date'] ?? '' ),
 				'post_date_gmt'  => (string) ( $payload['date_gmt'] ?? '' ),
 				'post_mime_type' => (string) ( $payload['mime_type'] ?? '' ),
 			),
 			$existing,
-			$operation_id
+			$operation_id,
+			null === $existing && null !== $note ? array( self::ADDRESS_META => $note ) : null
 		);
+		self::settle_address( $id, $slug, $status, $parent );
 
 		if ( null !== $languages ) {
 			// A new record has Polylang's default language now: its own comes before its terms.
@@ -240,6 +313,118 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 		}
 
 		return $id;
+	}
+
+	/**
+	 * The address a record has on the other site: its own one here, unless WordPress gave it another because something
+	 * else had that one (ADDRESS_META). One a person gave it since is its own.
+	 *
+	 * @param int    $id   Attachment ID.
+	 * @param string $slug Address it has here.
+	 */
+	private static function own_address( int $id, string $slug ): string {
+		$note = get_post_meta( $id, self::ADDRESS_META, true );
+		return is_array( $note ) && is_string( $note['wanted'] ?? null ) && '' !== $slug && ( $note['given'] ?? null ) === $slug ? $note['wanted'] : $slug;
+	}
+
+	/**
+	 * What ADDRESS_META holds.
+	 *
+	 * @param string $wanted Address on the other site.
+	 * @param string $given  Address WordPress gave it here.
+	 * @return array<string, string>
+	 */
+	private static function address_note( string $wanted, string $given ): array {
+		return array(
+			'wanted' => $wanted,
+			'given'  => $given,
+		);
+	}
+
+	/**
+	 * Make the note agree with the address a record was saved under.
+	 *
+	 * @param int    $id        Attachment ID.
+	 * @param string $slug      Address it was to get.
+	 * @param string $status    Status it was saved with.
+	 * @param int    $parent_id What it is attached to here, 0 for nothing.
+	 */
+	private static function settle_address( int $id, string $slug, string $status, int $parent_id ): void {
+		$now = (string) get_post_field( 'post_name', $id, 'raw' );
+		if ( '__trashed' === substr( $slug, -9 ) ) {
+			// One the trash is given back (restore_removed()): the note is about the address it had in use.
+			return;
+		}
+		if ( '' === $slug || $now === $slug ) {
+			delete_post_meta( $id, self::ADDRESS_META );
+		} elseif ( self::own_address( $id, $now ) !== $slug && wp_unique_post_slug( $slug, $id, $status, 'attachment', $parent_id ) === $now ) {
+			// Taken by something else between the question and the save.
+			update_post_meta( $id, self::ADDRESS_META, wp_slash( self::address_note( $slug, $now ) ) );
+		}
+	}
+
+	/**
+	 * Payload of a record in the trash as it read in use, with the address it has on the other site.
+	 *
+	 * @param string $local_key Attachment ID.
+	 * @return array<string, mixed>|null
+	 */
+	public function removed_in_use( string $local_key ): ?array {
+		$payload = parent::removed_in_use( $local_key );
+		if ( null !== $payload && is_string( $payload['slug'] ?? null ) ) {
+			$payload['slug'] = self::own_address( (int) $local_key, $payload['slug'] );
+		}
+		return $payload;
+	}
+
+	/**
+	 * A file's address leads to nothing people see beside the file itself, so where something else keeps it the record
+	 * is written with the one WordPress gives it, and still reads as on the other site (ADDRESS_META).
+	 */
+	protected function fits_beside(): bool {
+		return true;
+	}
+
+	/**
+	 * What a pull or push must not remove here, in steps (KnowsPictureUse).
+	 *
+	 * @param string[]                $keys  Attachment IDs or portable paths, for a new search.
+	 * @param bool                    $files Whether they are paths.
+	 * @param array<string, mixed>    $state State, empty for a new search.
+	 * @param (callable(): bool)|null $spent Whether to stop, asked between steps.
+	 * @return array<string, mixed>
+	 */
+	public function search_picture_use( array $keys, bool $files, array $state, ?callable $spent ): array {
+		return UsesOnSite::search_kept( $keys, $files, $state, $spent );
+	}
+
+	/**
+	 * Bring such a search up to date (KnowsPictureUse).
+	 *
+	 * @param array<string, mixed> $state State.
+	 * @return array<string, mixed>|null
+	 */
+	public function refresh_picture_use( array $state ): ?array {
+		return UsesOnSite::refresh_pictures( $state );
+	}
+
+	/**
+	 * Whether such a search found a use that still is one (KnowsPictureUse).
+	 *
+	 * @param array<string, mixed> $state State.
+	 * @param string               $key   Attachment ID or portable path.
+	 */
+	public function picture_in_use( array $state, string $key ): bool {
+		return UsesOnSite::is_kept( $state, $key );
+	}
+
+	/**
+	 * Have the next read of an item come from the database (KnowsPictureUse).
+	 *
+	 * @param string $local_key Attachment ID.
+	 */
+	public function forget_picture( string $local_key ): void {
+		clean_post_cache( (int) $local_key );
 	}
 
 	/**
@@ -308,6 +493,16 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 	}
 
 	/**
+	 * Portable path of a record's attached file, '' when it has none in the uploads folder.
+	 *
+	 * @param string $local_key Attachment ID.
+	 */
+	public function main_file( string $local_key ): string {
+		$file = (string) get_post_meta( (int) $local_key, '_wp_attached_file', true );
+		return '' === $file || '/' === $file[0] ? '' : 'uploads/' . $file;
+	}
+
+	/**
 	 * Set or delete one meta value.
 	 *
 	 * @param int    $id    Post ID.
@@ -369,5 +564,24 @@ final class AttachmentAdapter extends PostRecords implements LinksGroupMembers, 
 			throw new \InvalidArgumentException( 'Attachment original image names must not contain directories.' );
 		}
 		return $metadata;
+	}
+
+	/**
+	 * Post type whose addresses these share.
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 */
+	protected function address_type( array $payload ): string {
+		unset( $payload );
+		return 'attachment';
+	}
+
+	/**
+	 * The file and its text are in the payload.
+	 *
+	 * @return string[]
+	 */
+	protected function written_fields(): array {
+		return array( '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_image_alt' );
 	}
 }

@@ -130,6 +130,7 @@ final class Module implements AdapterModule, KeepsLocalSettings, CarriesContent 
 	public function register_adapters( AdapterRegistry $registry, LocalSite $site, bool $running_site ): void {
 		$site->references()->claim_post_type( 'product', ProductAdapter::TYPE );
 		$site->references()->claim_post_type( 'product_variation', 'woocommerce_variation' );
+		$site->references()->claim_linked_terms( array( AttributeTaxonomies::class, 'linked' ), AttributeTermAdapter::TYPE );
 		$registry->register( new AttributeAdapter( $site, $running_site ) );
 		$registry->register( new AttributeTermAdapter( $site, $running_site ) );
 		$registry->register( new ProductAdapter( $site, $running_site ) );

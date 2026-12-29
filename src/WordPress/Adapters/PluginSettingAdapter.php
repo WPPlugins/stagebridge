@@ -32,7 +32,7 @@ defined( 'ABSPATH' ) || exit;
  * addresses inside values travel as tokens. Values PHP objects would need
  * to be rebuilt from are left alone.
  */
-final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPerSite, ComparesEmptyAlike, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\WordPress\ReadsStoredSettings {
+final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPerSite, ComparesEmptyAlike, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\LosesOwners, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\WordPress\ReadsStoredSettings {
 
 	public const TYPE = 'plugin_setting';
 
@@ -152,6 +152,16 @@ final class PluginSettingAdapter implements TellsPersonChanges, KeepsSettingsPer
 	 */
 	public function rollback_mode( bool $on ): void {
 		$this->rollback = $on;
+	}
+
+	/**
+	 * Whether the option is no plugin's setting any more, and none each site keeps either (LosesOwners).
+	 *
+	 * @param string $local_key Option name.
+	 * @param bool   $was_here  Whether it existed before the push or pull.
+	 */
+	public function lost_owner( string $local_key, bool $was_here ): bool {
+		return '' === $this->owner( $local_key ) && ! $this->kept_per_site( $local_key ) && ( $was_here || $this->exists( $local_key ) );
 	}
 
 	/**

@@ -14,9 +14,13 @@ defined( 'ABSPATH' ) || exit;
 /**
  * A journal is written before any rename. Recovery infers a rename completed
  * from the three paths, even if the process died before saving its receipt.
- * Rollback intent is durable before any reverse rename.
+ * Rollback intent is durable before any reverse rename. Only when it cannot be
+ * written at all, on a full disk, the old folders go back without it: moving a
+ * folder needs no room, and a site without its plugin is worse than a journal
+ * that is behind. Room for the notes is set aside before anything moves.
  *
  * @phpstan-type Rename array{target:string,build:string,old:string,existed:bool,install:bool}
+ * @phpstan-type Journal array{phase:string,renames:list<Rename>,completed?:int,installing?:int,set_aside?:list<string>,again?:bool,stopped?:int}
  */
 final class PackageJournal {
 
@@ -33,6 +37,28 @@ final class PackageJournal {
 	 * @var string
 	 */
 	private $file;
+
+	/** Bytes set aside in the lock file during a switch, for the notes a rollback has to write. */
+	private const ROOM = 65536;
+
+	/** Mark of an ended switch that its job may start again, after it compared the folders again. */
+	private const AGAIN = 'again';
+
+	/** Code of a refusal of the moved aside folders that may be over at the next try. */
+	public const TRY_AGAIN = 1;
+
+	/** Journal key: how often this switch stopped or went back before anything new was in place. */
+	private const STOPPED = 'stopped';
+
+	/** After so many of those the job ends without the change, so a server that stops every try ends somewhere. */
+	private const MOST_STOPS = 3;
+
+	/**
+	 * Lock file while locked() runs.
+	 *
+	 * @var resource|null
+	 */
+	private $lock = null;
 
 	/** Journal key: files written while a folder was away and set aside, by portable path. */
 	private const SET_ASIDE = 'set_aside';
@@ -51,8 +77,13 @@ final class PackageJournal {
 	/**
 	 * Finish a switch or its rollback. No cleanup, activation or commit here.
 	 *
+	 * A switch that has every folder in place, because it never moved one or put all of them back without room to
+	 * note it, never goes forward from here: nobody compared the folders since. Its job may start it again (AGAIN).
+	 * Nor does one that stopped with old folders moved aside and nothing new in place yet: its last look at them
+	 * (start()) may not have ended, so a file written at the last moment could be missing in the new folder.
+	 *
 	 * @param array<string,mixed> $state Journal.
-	 * @phpstan-param array{phase:string,renames:list<Rename>,completed?:int,installing?:int} $state
+	 * @phpstan-param Journal $state
 	 * @throws \RuntimeException When a rename fails, after attempting rollback.
 	 */
 	public function recover( array $state ): void {
@@ -64,15 +95,56 @@ final class PackageJournal {
 				/**
 				 * State read from protected storage.
 				 *
-				 * @var array{phase:string,renames:list<Rename>,completed?:int,installing?:int}|null $latest
+				 * @var Journal|null $latest
 				 */
 				$latest = $this->site->storage()->read_json( $this->file );
 				if ( null === $latest || ! self::valid_state( $latest ) ) {
 					throw new \RuntimeException( 'The package switch journal is unreadable and needs attention.' );
 				}
+				$this->clear_links( $latest );
+				if ( 'switching' === $latest['phase'] && $this->all_in_place( $latest['renames'] ) ) {
+					$latest['phase']       = 'rolled_back';
+					$latest[ self::AGAIN ] = true;
+					unset( $latest['installing'], $latest['completed'] );
+					$this->site->storage()->write_json( $this->file, $latest );
+					return;
+				}
+				if ( 'switching' === $latest['phase'] && 0 === ( $latest['completed'] ?? 0 ) && ! isset( $latest['installing'] ) ) {
+					$latest['phase'] = 'rollback';
+					self::count_stop( $latest );
+					$this->noted( $latest );
+				}
 				$this->perform( $latest );
 			}
 		);
+	}
+
+	/**
+	 * Count a switch that ends before anything new was in place. Its job may start it again, a few times.
+	 *
+	 * @param array<string,mixed> $state Journal.
+	 * @phpstan-param Journal $state
+	 */
+	private static function count_stop( array &$state ): void {
+		$state[ self::STOPPED ] = ( $state[ self::STOPPED ] ?? 0 ) + 1;
+		$state[ self::AGAIN ]   = $state[ self::STOPPED ] < self::MOST_STOPS;
+	}
+
+	/**
+	 * Whether every old folder is where it was and every new one still waits beside it.
+	 *
+	 * @param array<string,mixed>[] $renames Rename plan.
+	 * @phpstan-param list<Rename> $renames
+	 */
+	private function all_in_place( array $renames ): bool {
+		$fs = $this->site->fs();
+		foreach ( $renames as $rename ) {
+			$this->validate( $rename );
+			if ( null !== $fs->stat( $this->path( $rename['old'] ) ) || ( $rename['install'] && null === $fs->stat( $this->path( $rename['build'] ) ) ) ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -90,20 +162,23 @@ final class PackageJournal {
 				/**
 				 * State read from protected storage.
 				 *
-				 * @var array{phase:string,renames:list<Rename>,completed?:int,installing?:int}|null $state
+				 * @var Journal|null $state
 				 */
 				$state = $this->site->storage()->read_json( $this->file );
 				if ( null === $state && null !== $this->site->fs()->stat( $this->file ) ) {
 					throw new \RuntimeException( 'The package switch journal is unreadable and needs attention.' );
 				}
-				if ( null === $state ) {
+				if ( null === $state || ( null !== $recheck && self::may_start_again( $state ) ) ) {
 					if ( null !== $recheck ) {
 						$recheck();
 					}
-					$state = array(
+					// A switch that starts again still names what its first try set aside.
+					$aside   = self::files_set_aside( $state ?? array() );
+					$stopped = (int) ( $state[ self::STOPPED ] ?? 0 );
+					$state   = array(
 						'phase'   => 'switching',
 						'renames' => $renames,
-					);
+					) + ( array() === $aside ? array() : array( self::SET_ASIDE => $aside ) ) + ( 0 === $stopped ? array() : array( self::STOPPED => $stopped ) );
 					$this->site->storage()->write_json( $this->file, $state );
 				} else {
 					// A switch an earlier request started: what that request's check read is gone with it.
@@ -113,9 +188,19 @@ final class PackageJournal {
 					throw new \RuntimeException( 'The package switch journal is invalid and needs attention.' );
 				}
 				$this->site->announce_switch( $this->file );
+				$this->clear_links( $state );
 				$this->perform( $state, $moved );
 			}
 		);
+	}
+
+	/**
+	 * Whether a switch ended with every folder in place and only waits for its job to compare them again.
+	 *
+	 * @param array<string,mixed> $state Journal.
+	 */
+	public static function may_start_again( array $state ): bool {
+		return 'rolled_back' === ( $state['phase'] ?? null ) && ! empty( $state[ self::AGAIN ] );
 	}
 
 	/**
@@ -131,7 +216,7 @@ final class PackageJournal {
 	 * Run rename work with the journal lock held.
 	 *
 	 * @param array<string,mixed> $state Journal.
-	 * @phpstan-param array{phase:string,renames:list<Rename>,completed?:int,installing?:int} $state
+	 * @phpstan-param Journal $state
 	 * @param callable|null       $moved Validation once every old folder is moved aside (start()).
 	 * @throws \Exception When switching fails, after rollback was attempted.
 	 * @throws \RuntimeException When a required build is missing.
@@ -149,6 +234,7 @@ final class PackageJournal {
 				$this->rollback( $state );
 				return;
 			}
+			$this->set_room_aside();
 			// Phase one removes every old package before any new code becomes visible.
 			foreach ( $state['renames'] as $index => $rename ) {
 				$target = $this->path( $rename['target'] );
@@ -168,6 +254,7 @@ final class PackageJournal {
 			}
 			// Phase two installs builds. Path evidence covers a crash before a receipt.
 			foreach ( $state['renames'] as $index => $rename ) {
+				$this->clear_links( $state );
 				$target = $this->path( $rename['target'] );
 				$build  = $this->path( $rename['build'] );
 				if ( $rename['install'] && null !== $fs->stat( $build ) ) {
@@ -185,10 +272,64 @@ final class PackageJournal {
 			$state['phase'] = 'switched';
 			$this->site->storage()->write_json( $this->file, $state );
 		} catch ( \Exception $e ) {
+			$this->free_room();
 			$state['phase'] = 'rollback';
-			$this->site->storage()->write_json( $this->file, $state );
-			$this->rollback( $state );
+			if ( $e instanceof SourceChanged && self::TRY_AGAIN === $e->getCode() ) {
+				self::count_stop( $state );
+			}
+			$noted = $this->noted( $state );
+			$this->reverse( $state );
+			$state['phase'] = 'rolled_back';
+			if ( $noted ) {
+				$this->site->storage()->write_json( $this->file, $state );
+			} else {
+				// Still "switching" on the disk. A later request with room finds every folder in place (recover()).
+				$this->noted( $state );
+			}
 			throw $e;
+		} finally {
+			$this->free_room();
+		}
+	}
+
+	/**
+	 * Take room on the disk before anything moves, so a full disk stops the switch while every folder is in place.
+	 *
+	 * @throws \RuntimeException When there is none.
+	 */
+	private function set_room_aside(): void {
+		if ( null === $this->lock ) {
+			return;
+		}
+		// phpcs:disable WordPress.WP.AlternativeFunctions,WordPress.PHP.NoSilencedErrors.Discouraged -- The lock's own descriptor; a full disk is the answer asked for, not a warning.
+		$written = @fwrite( $this->lock, str_repeat( ' ', self::ROOM ) );
+		if ( self::ROOM !== $written || ! @fflush( $this->lock ) || ( function_exists( 'fsync' ) && ! @fsync( $this->lock ) ) ) {
+			throw new \RuntimeException( 'The disk has no room left, so the packages were not switched.' );
+		}
+		// phpcs:enable
+	}
+
+	/**
+	 * Give the room back.
+	 */
+	private function free_room(): void {
+		if ( null !== $this->lock ) {
+			ftruncate( $this->lock, 0 );
+			rewind( $this->lock );
+		}
+	}
+
+	/**
+	 * Save the journal, or say that it could not be saved.
+	 *
+	 * @param array<string,mixed> $state Journal.
+	 */
+	private function noted( array $state ): bool {
+		try {
+			$this->site->storage()->write_json( $this->file, $state );
+			return true;
+		} catch ( \RuntimeException $e ) {
+			return false;
 		}
 	}
 
@@ -218,8 +359,10 @@ final class PackageJournal {
 			if ( ! flock( $lock, LOCK_EX ) ) {
 				throw new \RuntimeException( 'Cannot acquire the package switch lock.' );
 			}
+			$this->lock = $lock;
 			$work();
 		} finally {
+			$this->lock = null;
 			flock( $lock, LOCK_UN );
 			fclose( $lock ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the lock descriptor.
 		}
@@ -229,10 +372,23 @@ final class PackageJournal {
 	 * Reverse all completed renames, including earlier packages.
 	 *
 	 * @param array<string,mixed> $state Journal.
-	 * @phpstan-param array{phase:string,renames:list<Rename>,completed?:int,installing?:int} $state
+	 * @phpstan-param Journal $state
 	 */
 	private function rollback( array $state ): void {
+		$this->reverse( $state );
+		$state['phase'] = 'rolled_back';
+		$this->site->storage()->write_json( $this->file, $state );
+	}
+
+	/**
+	 * The renames of a rollback.
+	 *
+	 * @param array<string,mixed> $state Journal, which names what was set aside.
+	 * @phpstan-param Journal $state
+	 */
+	private function reverse( array &$state ): void {
 		$fs = $this->site->fs();
+		$this->clear_links( $state );
 		foreach ( array_reverse( $state['renames'], true ) as $index => $rename ) {
 			$target = $this->path( $rename['target'] );
 			$build  = $this->path( $rename['build'] );
@@ -243,6 +399,7 @@ final class PackageJournal {
 		}
 		// Remove all new code before restoring any old code, also during rollback.
 		foreach ( array_reverse( $state['renames'] ) as $rename ) {
+			$this->clear_links( $state );
 			$target = $this->path( $rename['target'] );
 			$old    = $this->path( $rename['old'] );
 			if ( $rename['existed'] && null !== $fs->stat( $old ) ) {
@@ -250,8 +407,6 @@ final class PackageJournal {
 			}
 		}
 		$this->invalidate( $state['renames'] );
-		$state['phase'] = 'rolled_back';
-		$this->site->storage()->write_json( $this->file, $state );
 	}
 
 	/**
@@ -265,19 +420,26 @@ final class PackageJournal {
 	 * @param string              $to      Absolute place.
 	 * @param string              $package Portable path of the place.
 	 * @param array<string,mixed> $state   Journal, which names what was set aside.
+	 * @phpstan-param Journal $state
 	 * @throws \RuntimeException When it cannot be moved.
 	 */
 	private function put_in_place( string $from, string $to, string $package, array &$state ): void {
 		$fs = $this->site->fs();
 		for ( $try = 1; ; $try++ ) {
 			try {
-				if ( null !== $fs->stat( $to ) ) {
+				$there = $fs->stat( $to );
+				if ( 5 === $try && null !== $there && $there->is_dir() ) {
+					// PHP cannot empty it, such as a folder another account of the server made. It can still be renamed.
+					// Beside the plugins it is named on Home until a person takes it away (PackageCleanup::collect()).
+					$this->name( $package, $state );
+					$fs->replace( $to, dirname( $to ) . '/.sb-old-' . bin2hex( random_bytes( 16 ) ) );
+				} elseif ( null !== $there ) {
 					$this->take_in( $to, $from, $package, $state );
 				}
 				$fs->replace( $from, $to );
 				return;
 			} catch ( \RuntimeException $e ) {
-				if ( $try >= 5 || null === $fs->stat( $from ) || null === $fs->stat( $to ) ) {
+				if ( $try >= 8 || null === $fs->stat( $from ) || null === $fs->stat( $to ) ) {
 					throw $e;
 				}
 				// Made once more in between.
@@ -297,6 +459,7 @@ final class PackageJournal {
 	 * @param string              $into    Absolute path in the folder that belongs there.
 	 * @param string              $path    Portable path of both on the site.
 	 * @param array<string,mixed> $state   Journal.
+	 * @phpstan-param Journal $state
 	 */
 	private function take_in( string $written, string $into, string $path, array &$state ): void {
 		$fs    = $this->site->fs();
@@ -306,8 +469,15 @@ final class PackageJournal {
 			return;
 		}
 		if ( null !== $there && $new->is_dir() && $there->is_dir() ) {
-			foreach ( $fs->list_dir( $written ) as $name ) {
-				$this->take_in( $written . '/' . $name, $into . '/' . $name, $path . '/' . $name, $state );
+			// Last names first: what belongs to a file that is set aside, such as the log of a small database beside it,
+			// goes with it, also when the request dies in between.
+			$names = array_reverse( $fs->list_dir( $written ) );
+			foreach ( $names as $name ) {
+				if ( $this->goes_with_another( $written, $into, $name, $names ) ) {
+					$this->set_aside( $written . '/' . $name, $into . '/' . $name, $path . '/' . PortableName::encode( $name ), $state );
+					continue;
+				}
+				$this->take_in( $written . '/' . $name, $into . '/' . $name, $path . '/' . PortableName::encode( $name ), $state );
 			}
 			$fs->remove_empty_dir( $written );
 			return;
@@ -323,12 +493,39 @@ final class PackageJournal {
 	}
 
 	/**
+	 * Whether a new file belongs to one that will be set aside: its name is that name and more, as in data.db-wal. Put
+	 * beside the data.db that stays, it would change it.
+	 *
+	 * @param string   $written Absolute folder of what was written.
+	 * @param string   $into    Absolute folder that belongs there.
+	 * @param string   $name    File name.
+	 * @param string[] $names   All names in the written folder.
+	 */
+	private function goes_with_another( string $written, string $into, string $name, array $names ): bool {
+		$fs = $this->site->fs();
+		if ( null !== $fs->stat( $into . '/' . $name ) ) {
+			return false;
+		}
+		foreach ( $names as $other ) {
+			if ( strlen( $other ) >= strlen( $name ) || 0 !== strpos( $name, $other ) || ctype_alnum( $name[ strlen( $other ) ] ) ) {
+				continue;
+			}
+			$there = $fs->stat( $into . '/' . $other );
+			if ( null !== $there && $there->is_file() && ! $this->same_file( $written . '/' . $other, $into . '/' . $other ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * Set aside what was written where the folder has a file of its own, and note its name for the result.
 	 *
 	 * @param string              $written Absolute path of what was written.
 	 * @param string              $into    Absolute path of the file that stays.
 	 * @param string              $path    Portable path of both on the site.
 	 * @param array<string,mixed> $state   Journal.
+	 * @phpstan-param Journal $state
 	 */
 	private function set_aside( string $written, string $into, string $path, array &$state ): void {
 		$fs   = $this->site->fs();
@@ -338,7 +535,7 @@ final class PackageJournal {
 		}
 		if ( $stat->is_dir() ) {
 			foreach ( $fs->list_dir( $written ) as $name ) {
-				$this->set_aside( $written . '/' . $name, $into . '/' . $name, $path . '/' . $name, $state );
+				$this->set_aside( $written . '/' . $name, $into . '/' . $name, $path . '/' . PortableName::encode( $name ), $state );
 			}
 			$fs->remove_empty_dir( $written );
 			return;
@@ -347,21 +544,56 @@ final class PackageJournal {
 			$fs->delete( $written );
 			return;
 		}
-		$path = self::readable( $path );
-		if ( ! in_array( $path, (array) ( $state[ self::SET_ASIDE ] ?? array() ), true ) ) {
-			// Noted before the file goes, so a request that dies here still names it.
-			$state[ self::SET_ASIDE ][] = $path;
-			try {
-				$this->site->storage()->write_json( $this->file, $state );
-			} catch ( \RuntimeException $e ) {
-				unset( $e ); // A full disk: the next note of the switch has it too.
-			}
-		}
+		$this->name( $path, $state );
 		if ( $stat->is_file() ) {
 			$this->keep( $written, $path );
 		} else {
 			// A link is taken away itself, never what it points to.
 			$fs->delete( $written );
+		}
+	}
+
+	/**
+	 * Note the name of something set aside before it goes, so a request that dies there still names it. On a full disk
+	 * the next note of the switch has it too.
+	 *
+	 * @param string              $path  Portable path.
+	 * @param array<string,mixed> $state Journal.
+	 * @phpstan-param Journal $state
+	 */
+	private function name( string $path, array &$state ): void {
+		if ( ! in_array( $path, self::files_set_aside( $state ), true ) ) {
+			$state[ self::SET_ASIDE ][] = $path;
+			$this->noted( $state );
+		}
+	}
+
+	/**
+	 * Take away a link that stands where a folder was moved aside. It would stop every path of the switch, the way
+	 * back too. Only the link itself goes, never what it points to, and only while the old folder waits beside it. At
+	 * the place of a package that is new to the site it goes only while another old folder waits for the switch.
+	 *
+	 * @param array<string,mixed> $state Journal.
+	 * @phpstan-param Journal $state
+	 */
+	private function clear_links( array &$state ): void {
+		$fs   = $this->site->fs();
+		$away = false;
+		foreach ( $state['renames'] as $rename ) {
+			$away = $away || ( $rename['existed'] && null !== $fs->stat( $this->path( $rename['old'] ) ) );
+		}
+		foreach ( $state['renames'] as $rename ) {
+			$target = explode( '/', PathGuard::normalize( $rename['target'] ) );
+			$root   = $this->site->locations()->get( $target[0] );
+			if ( ! $away || 2 !== count( $target ) || null === $root ) {
+				continue;
+			}
+			$link = $root->root() . '/' . PortableName::decode( $target[1] );
+			$stat = $fs->stat( $link );
+			if ( null !== $stat && $stat->is_link() && null !== $fs->stat( $this->path( $rename['existed'] ? $rename['old'] : $rename['build'] ) ) ) {
+				$this->name( $rename['target'], $state );
+				$fs->delete( $link );
+			}
 		}
 	}
 
@@ -381,20 +613,15 @@ final class PackageJournal {
 		$size = $a->size();
 		for ( $offset = 0; $offset < $size; $offset += TransferPolicy::DEFAULT_CHUNK ) {
 			$length = min( TransferPolicy::DEFAULT_CHUNK, $size - $offset );
-			if ( $fs->read( $one, $offset, $length ) !== $fs->read( $other, $offset, $length ) ) {
-				return false;
+			try {
+				if ( $fs->read( $one, $offset, $length ) !== $fs->read( $other, $offset, $length ) ) {
+					return false;
+				}
+			} catch ( \RuntimeException $e ) {
+				return false; // Not readable, such as a file of another account: it is set aside and never stops the switch.
 			}
 		}
 		return true;
-	}
-
-	/**
-	 * A path the journal can hold: a name that is not UTF-8 would stop every later note of the switch.
-	 *
-	 * @param string $path Path.
-	 */
-	public static function readable( string $path ): string {
-		return 1 === preg_match( '//u', $path ) ? $path : (string) preg_replace( '/[^\x20-\x7E]/', '?', $path );
 	}
 
 	/**
@@ -415,20 +642,8 @@ final class PackageJournal {
 	 * @param string $path Portable path on the site.
 	 */
 	private function keep( string $file, string $path ): void {
-		$storage = $this->site->storage();
 		try {
-			// A random name: early request recovery has no storage key to make one with.
-			$copy = $storage->path( ProtectedStorage::AREA_JOBS, bin2hex( random_bytes( 16 ) ) . '.bin' );
-			$storage->expire_after(
-				$copy,
-				$this->site->retention(),
-				array(
-					'path'            => self::readable( $path ),
-					'package_journal' => basename( $this->file ),
-				)
-			);
-			$this->site->fs()->replace( $file, $copy );
-			$storage->seal( $copy );
+			PackageCleanup::store( $this->site, $file, $path, $this->file );
 		} catch ( \RuntimeException $e ) {
 			$this->site->fs()->delete( $file );
 		}

@@ -132,7 +132,17 @@ final class BringBack {
 		if ( ! self::is( $follower ) ) {
 			return false;
 		}
-		$ticked  = self::is( $owner ) && empty( $owner->plan['deferred'] ) && ItemStatus::PENDING === $owner->status;
+		return self::follow( self::is( $owner ) && empty( $owner->plan['deferred'] ) && ItemStatus::PENDING === $owner->status, $follower );
+	}
+
+	/**
+	 * Create an item left out so far with what it belongs to, or leave it out again.
+	 *
+	 * @param bool    $ticked   Whether what it belongs to arrives.
+	 * @param JobItem $follower Item that belongs to it.
+	 * @return bool Whether the follower changed.
+	 */
+	public static function follow( bool $ticked, JobItem $follower ): bool {
 		$follows = empty( $follower->plan['deferred'] );
 		if ( $follows === $ticked ) {
 			return false;

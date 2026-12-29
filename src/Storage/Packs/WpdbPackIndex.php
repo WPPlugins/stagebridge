@@ -19,6 +19,8 @@ use StageBridge\Kernel\Storage\UtcDatetime;
 
 /** Builder-private pending rows and immutable sealed object identities. */
 final class WpdbPackIndex implements PackIndex {
+	/** Most rows one INSERT holds. A row takes about 700 bytes, so it stays far below any packet limit. */
+	private const INSERT_ROWS = 100;
 	/**
 	 * Wpdb.
 	 *
@@ -49,6 +51,14 @@ final class WpdbPackIndex implements PackIndex {
 	 * @var array<string,array<string,mixed>>
 	 */
 	private $verified = array();
+	/**
+	 * Content IDs with a private row in the pack being written, read once per request and kept with every insert.
+	 *
+	 * Only the holder of the builder's job guard writes these rows. Anything that fails drops the list.
+	 *
+	 * @var array{pack:string,ids:array<string,bool>}|null
+	 */
+	private $waiting;
 	/**
 	 * Bind owner row and builder job.
 	 *
@@ -94,6 +104,9 @@ final class WpdbPackIndex implements PackIndex {
 	 */
 	public function find( array $pack, string $id ): ?array {
 		Format::hex( $id );
+		if ( ! $this->waits( $pack, $id ) ) {
+			return null;
+		}
 		$row = $this->row( 'restore_pending_object', self::identity( $pack, $id, false ) );
 		if ( null === $row ) {
 			return null;
@@ -106,6 +119,41 @@ final class WpdbPackIndex implements PackIndex {
 		return $manifest['entry'];
 	}
 	/**
+	 * Whether the pack being written has a private row of some content. The row itself is always read and compared.
+	 *
+	 * @param array<string,mixed> $pack Descriptor.
+	 * @param string              $id Content ID.
+	 */
+	private function waits( array $pack, string $id ): bool {
+		if ( null === $this->waiting || $this->waiting['pack'] !== $pack['uuid'] ) {
+			$pack_row = $this->require_pack( $pack );
+			$wpdb     = $this->wpdb;
+			$ids      = $wpdb->get_col( $wpdb->prepare( 'SELECT content_id FROM %i WHERE snapshot_type = %s AND pack_id = %d', $this->table, 'restore_pending_object', (int) $pack_row['id'] ) );
+			Format::check( '' === $wpdb->last_error );
+			$this->waiting = array(
+				'pack' => $pack['uuid'],
+				'ids'  => array_fill_keys( $ids, true ),
+			);
+		}
+		return isset( $this->waiting['ids'][ $id ] );
+	}
+	/**
+	 * Keep the private IDs true after rows of a pack were stored or found there.
+	 *
+	 * @param array{pack:string,ids:array<string,bool>}|null $waiting The list from before the write.
+	 * @param array<string,mixed>                            $pack Descriptor.
+	 * @param list<array<string,mixed>>                      $entries Entries that have a row now.
+	 * @param bool                                           $sealed Public rows, which the list does not name.
+	 */
+	private function stored( ?array $waiting, array $pack, array $entries, bool $sealed ): void {
+		if ( ! $sealed && null !== $waiting && $waiting['pack'] === $pack['uuid'] ) {
+			foreach ( $entries as $entry ) {
+				$waiting['ids'][ $entry['id'] ] = true;
+			}
+		}
+		$this->waiting = $waiting;
+	}
+	/**
 	 * Insert without replacing a conflicting locator.
 	 *
 	 * @param array<string,mixed> $pack Descriptor.
@@ -114,6 +162,76 @@ final class WpdbPackIndex implements PackIndex {
 	 */
 	public function put( array $pack, array $entry, bool $sealed ): void {
 		$pack_row = $this->require_pack( $pack );
+		$this->admit( $pack, $entry, $sealed );
+		$waiting       = $this->waiting;
+		$this->waiting = null;
+		$type          = $sealed ? 'restore_object' : 'restore_pending_object';
+		$uuid          = self::identity( $pack, $entry['id'], $sealed );
+		$manifest      = array(
+			'builder_job' => $this->job,
+			'entry'       => $entry,
+		);
+		if ( 1 === $this->insert( $type, $uuid, (int) $pack_row['id'], $entry['id'], $manifest, $entry['length'] ) ) {
+			// This statement created the row from exactly these values.
+			$this->stored( $waiting, $pack, array( $entry ), $sealed );
+			return;
+		}
+		$row = $this->row( $type, $uuid );
+		Format::check( null !== $row && (int) $row['owner_id'] === $this->owner && (int) $row['pack_id'] === (int) $pack_row['id'] && (int) $row['job_id'] === $this->job && $row['content_id'] === $entry['id'] && self::decode( $row['manifest'] ) === $manifest );
+		$this->stored( $waiting, $pack, array( $entry ), $sealed );
+	}
+	/**
+	 * Insert or compare several entries of one pack, with few statements.
+	 *
+	 * When a statement created every row it holds, they are exactly these values. When any row was there
+	 * already, each entry goes through put(), which compares the stored row in full.
+	 *
+	 * @param array<string,mixed>       $pack Descriptor.
+	 * @param list<array<string,mixed>> $entries Locators, at most one index batch.
+	 * @param bool                      $sealed Public rows.
+	 */
+	public function put_many( array $pack, array $entries, bool $sealed ): void {
+		Format::check( count( $entries ) <= Format::PACK_INDEX_BATCH );
+		if ( array() === $entries ) {
+			return;
+		}
+		$pack_row = $this->require_pack( $pack );
+		foreach ( $entries as $entry ) {
+			$this->admit( $pack, $entry, $sealed );
+		}
+		$waiting       = $this->waiting;
+		$this->waiting = null;
+		$wpdb          = $this->wpdb;
+		$type          = $sealed ? 'restore_object' : 'restore_pending_object';
+		$now           = UtcDatetime::format( time() );
+		foreach ( array_chunk( $entries, self::INSERT_ROWS ) as $chunk ) {
+			$values = array();
+			foreach ( $chunk as $entry ) {
+				$manifest = array(
+					'builder_job' => $this->job,
+					'entry'       => $entry,
+				);
+				array_push( $values, self::identity( $pack, $entry['id'], $sealed ), $type, $this->owner, $this->job, (int) $pack_row['id'], $entry['id'], self::encode( $manifest ), $entry['length'], $now );
+			}
+			$rows   = implode( ', ', array_fill( 0, count( $chunk ), '(%s, %s, %d, %d, %d, %s, %s, %d, %s)' ) );
+			$result = $wpdb->query( $wpdb->prepare( 'INSERT IGNORE INTO %i (snapshot_uuid, snapshot_type, owner_id, job_id, pack_id, content_id, manifest, size_bytes, created_at) VALUES ' . $rows, $this->table, ...$values ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Fixed columns and placeholders only.
+			Format::check( false !== $result && '' === $wpdb->last_error );
+			if ( count( $chunk ) !== (int) $result ) {
+				foreach ( $chunk as $entry ) {
+					$this->put( $pack, $entry, $sealed );
+				}
+			}
+		}
+		$this->stored( $waiting, $pack, $entries, $sealed );
+	}
+	/**
+	 * Refuse a locator that does not belong to the pack, before it is written.
+	 *
+	 * @param array<string,mixed> $pack Descriptor.
+	 * @param array<string,mixed> $entry Locator.
+	 * @param bool                $sealed Public row.
+	 */
+	private function admit( array $pack, array $entry, bool $sealed ): void {
 		Format::check( $entry['pack'] === $pack['uuid'] && Format::add( $entry['offset'], $entry['length'] ) <= $pack['end'] );
 		Format::kind( $entry['kind'], 1 );
 		Format::hex( $entry['id'] );
@@ -122,18 +240,6 @@ final class WpdbPackIndex implements PackIndex {
 		if ( $sealed ) {
 			Format::check( isset( $pack['footer_digest'], $pack['size'] ) && in_array( $pack['phase'], array( 'publish', 'cleanup', 'sealed' ), true ) );
 		}
-		$type     = $sealed ? 'restore_object' : 'restore_pending_object';
-		$uuid     = self::identity( $pack, $entry['id'], $sealed );
-		$manifest = array(
-			'builder_job' => $this->job,
-			'entry'       => $entry,
-		);
-		if ( 1 === $this->insert( $type, $uuid, (int) $pack_row['id'], $entry['id'], $manifest, $entry['length'] ) ) {
-			// This statement created the row from exactly these values.
-			return;
-		}
-		$row = $this->row( $type, $uuid );
-		Format::check( null !== $row && (int) $row['owner_id'] === $this->owner && (int) $row['pack_id'] === (int) $pack_row['id'] && (int) $row['job_id'] === $this->job && $row['content_id'] === $entry['id'] && self::decode( $row['manifest'] ) === $manifest );
 	}
 	/**
 	 * Remove one pending batch only for an authenticated published pack.
@@ -142,7 +248,8 @@ final class WpdbPackIndex implements PackIndex {
 	 * @param int                 $limit Maximum rows.
 	 */
 	public function remove_pending( array $pack, int $limit ): bool {
-		$row = $this->require_pack( $pack );
+		$this->waiting = null;
+		$row           = $this->require_pack( $pack );
 		Format::check( in_array( $pack['phase'], array( 'cleanup', 'sealed', 'abandoned' ), true ) && $limit > 0 && $limit <= Format::PACK_INDEX_BATCH );
 		$wpdb   = $this->wpdb;
 		$result = $wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE snapshot_type = %s AND pack_id = %d AND job_id = %d ORDER BY id LIMIT %d', $this->table, 'restore_pending_object', (int) $row['id'], $this->job, $limit ) );

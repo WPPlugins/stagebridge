@@ -7,6 +7,8 @@
 
 namespace StageBridge\Staging;
 
+use StageBridge\Database\Answer;
+use StageBridge\Recovery\DatabaseFailure;
 use StageBridge\WordPress\ContentPolicy;
 use StageBridge\WordPress\PluginOwnership;
 
@@ -86,6 +88,7 @@ final class PluginLedger {
 	 * Remember what exists before a plugin's activation code runs.
 	 */
 	public function before_activation(): void {
+		// Null when the database did not answer: with a part missing, everything on the site would look new.
 		$this->before = $this->snapshot();
 	}
 
@@ -100,6 +103,10 @@ final class PluginLedger {
 		}
 		$package = self::package_of_basename( (string) $plugin );
 		$after   = $this->snapshot();
+		if ( null === $after ) {
+			$this->before = null;
+			return;
+		}
 		foreach ( array( 'options', 'tables' ) as $kind ) {
 			foreach ( array_keys( array_diff_key( $after[ $kind ], $this->before[ $kind ] ) ) as $name ) {
 				$this->add( $package, $kind, (string) $name );
@@ -155,10 +162,11 @@ final class PluginLedger {
 	 */
 	public function query( $sql ) {
 		global $wpdb;
-		if ( is_string( $sql ) && 1 === preg_match( '/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([A-Za-z0-9_]+)`?/i', $sql, $match ) ) {
+		if ( is_string( $sql ) && 1 === preg_match( '/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:`([^`]+)`|([A-Za-z0-9_$]+))/i', $sql, $match ) ) {
 			$prefix = isset( $wpdb->prefix ) ? (string) $wpdb->prefix : '';
-			if ( '' !== $prefix && 0 === strpos( $match[1], $prefix ) ) {
-				$this->add( $this->caller(), 'tables', substr( $match[1], strlen( $prefix ) ) );
+			$table  = (string) end( $match );
+			if ( '' !== $prefix && 0 === strpos( $table, $prefix ) ) {
+				$this->add( $this->caller(), 'tables', substr( $table, strlen( $prefix ) ) );
 			}
 		}
 		return $sql;
@@ -168,7 +176,12 @@ final class PluginLedger {
 	 * Store what this request found, merged with what was stored. Public for the shutdown hook only.
 	 */
 	public function save(): void {
-		$stored = get_option( PluginOwnership::LEDGER_OPTION, array() );
+		try {
+			$stored = Answer::option( PluginOwnership::LEDGER_OPTION );
+		} catch ( DatabaseFailure $e ) {
+			// Better to miss what this request found than to forget everything recorded before.
+			return;
+		}
 		$stored = is_array( $stored ) ? $stored : array();
 		$owners = array();
 		foreach ( $stored as $package => $owned ) {
@@ -341,15 +354,22 @@ final class PluginLedger {
 	}
 
 	/**
-	 * Option names and tables of this site now.
+	 * Option names and tables of this site now, or null when the database did not answer.
 	 *
-	 * @return array{options: array<string, true>, tables: array<string, true>}
+	 * @return array{options: array<string, true>, tables: array<string, true>}|null
 	 */
-	private function snapshot(): array {
+	private function snapshot(): ?array {
 		global $wpdb;
 		$options = (array) $wpdb->get_col( $wpdb->prepare( 'SELECT option_name FROM %i', $wpdb->options ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Names only, once per activation.
-		$tables  = array();
-		foreach ( (array) $wpdb->get_col( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $wpdb->prefix ) . '%' ) ) as $table ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Table list, once per activation.
+		if ( Answer::missing( $wpdb ) ) {
+			return null;
+		}
+		$tables = array();
+		$names  = (array) $wpdb->get_col( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $wpdb->prefix ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Table list, once per activation.
+		if ( Answer::missing( $wpdb ) ) {
+			return null;
+		}
+		foreach ( $names as $table ) {
 			$tables[ substr( (string) $table, strlen( $wpdb->prefix ) ) ] = true;
 		}
 		return array(

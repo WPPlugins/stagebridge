@@ -2,7 +2,7 @@
 /**
  * Plugin Name: StageBridge staging safety
  * Description: Keeps this StageBridge staging site from being indexed, cached, sending email, taking payments, calling webhooks or running live cron jobs.
- * Version:     2.3.4
+ * Version:     2.4.0
  * Author:      StageBridge
  * License:     GPL-2.0-or-later
  * Text Domain: stagebridge
@@ -227,6 +227,7 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		 * Load the settings, ask for HTTP authentication when set, and register every hook.
 		 */
 		public static function boot(): void {
+			self::drop_stale_entries();
 			$settings = self::settings();
 			$testing  = self::cache_testing( $settings );
 
@@ -245,6 +246,77 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 			}
 
 			self::register( $settings );
+		}
+
+		/**
+		 * Start of the names of the rows live leaves about object cache entries of this site (CacheNotes on live).
+		 */
+		const STALE_PREFIX = 'stagebridge_stale_';
+
+		/**
+		 * Drop the object cache entries of this site that a push, or the Undo of one, made old.
+		 *
+		 * Live writes this site's database directly and lists what it changed in rows of the options table. Each
+		 * entry is dropped by its name through this site's own cache, which puts this site's prefix in front. Never a
+		 * flush: that can empty a server other sites use too. And nothing at all in a cache that is live's too.
+		 */
+		public static function drop_stale_entries(): void {
+			global $wpdb;
+			if ( ! wp_using_ext_object_cache() ) {
+				return;
+			}
+			$after = self::STALE_PREFIX;
+			$end   = self::STALE_PREFIX . 'z';
+			$other = null;
+			$there = null;
+			$shown = $wpdb->suppress_errors( true );
+			do {
+				$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT option_name, option_value FROM %i WHERE option_name > %s AND option_name < %s ORDER BY option_name LIMIT 100', $wpdb->options, $after, $end ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read past the object cache on purpose.
+				$rows = is_array( $rows ) ? $rows : array();
+				$more = 100 === count( $rows );
+				foreach ( $rows as $row ) {
+					$after = (string) $row->option_name;
+					$note  = json_decode( (string) $row->option_value, true );
+					$note  = is_array( $note ) ? $note : array();
+					$live  = (string) ( $note['live'] ?? '' );
+					$other = $other ?? self::cache_has_another_address();
+					$there = $there ?? self::cache_answers();
+					$keys  = $other || ( '' !== $live && false !== wp_cache_get( $live, 'stagebridge_live_cache', true ) ) ? array() : (array) ( $note['keys'] ?? array() );
+					foreach ( $keys as $entry ) {
+						if ( is_array( $entry ) && is_string( $entry[0] ?? null ) && is_array( $entry[1] ?? null ) ) {
+							wp_cache_delete_multiple( array_filter( $entry[1], 'is_string' ), $entry[0] );
+						}
+					}
+					// An open one may still get more. After a minute the request that wrote it is dead, or writes it again.
+					if ( $there && ( empty( $note['open'] ) || (int) ( $note['at'] ?? 0 ) < time() - 60 ) ) {
+						// Only as it was read: live may have added to it since.
+						$wpdb->query( $wpdb->prepare( 'DELETE FROM %i WHERE option_name = %s AND option_value = %s', $wpdb->options, $row->option_name, $row->option_value ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Never leaves a cache entry of its own.
+					}
+				}
+			} while ( $more );
+			$wpdb->suppress_errors( $shown );
+		}
+
+		/**
+		 * Whether the cache is there: some are set to go on without a word while their server is away, and then
+		 * nothing was dropped and the rows stay for a later request.
+		 */
+		private static function cache_answers(): bool {
+			$now = uniqid( '', true );
+			wp_cache_set( 'answers', $now, 'stagebridge_notes', 60 );
+			return wp_cache_get( 'answers', 'stagebridge_notes', true ) === $now;
+		}
+
+		/**
+		 * Whether the cache holds the address of another site, because somebody gave both the same names.
+		 *
+		 * An entry dropped then comes back with this site's values, its address too, and the other site's visitors
+		 * get them. The entry live leaves in its own cache tells it as well, unless Redis dropped it.
+		 */
+		private static function cache_has_another_address(): bool {
+			global $wpdb;
+			$cached = wp_cache_get( 'alloptions', 'options', true );
+			return is_array( $cached ) && isset( $cached['siteurl'] ) && $wpdb->get_var( "SELECT option_value FROM {$wpdb->options} WHERE option_name = 'siteurl'" ) !== $cached['siteurl']; // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Compared with the cache.
 		}
 
 		/**
@@ -311,6 +383,7 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 			// Payments, renewals, webhooks and outgoing calls.
 			self::hook( 'pre_http_request', array( __CLASS__, 'filter_http' ), 1 );
 			self::hook( 'pre_http_request', array( __CLASS__, 'end_update_check' ), PHP_INT_MAX );
+			self::hook( 'requests-requests.before_redirect', array( __CLASS__, 'filter_redirect' ), 10, 4 );
 			self::hook( 'woocommerce_webhook_should_deliver', '__return_false', 99 );
 			self::hook( 'woocommerce_subscriptions_is_duplicate_site', '__return_true', 99 );
 			self::hook( 'action_scheduler_allow_async_request_runner', '__return_false', 99 );
@@ -328,6 +401,10 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 
 			// WordPress, plugins and themes never update themselves here: staging would drift from live without anyone asking.
 			self::hook( 'automatic_updater_disabled', '__return_true', 99 );
+
+			// Paid plugins that carry the fs_ licence kit keep their licence record here. The kit looks on init at 10,
+			// so just before it, after every other place where the site may make this setting itself.
+			self::hook( 'init', array( __CLASS__, 'temporary_copy' ), 9 );
 
 			// Analytics and payment scripts.
 			self::hook( 'script_loader_tag', array( __CLASS__, 'filter_script' ), 99 );
@@ -347,6 +424,20 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 			self::hook( 'plugins_loaded', array( __CLASS__, 'open_early' ), PHP_INT_MIN );
 			self::hook( 'admin_enqueue_scripts', array( __CLASS__, 'marker_style' ) );
 			self::hook( 'wp_enqueue_scripts', array( __CLASS__, 'marker_style' ) );
+		}
+
+		/**
+		 * Tell the fs_ licence kit inside paid plugins that this site is a temporary copy of live.
+		 *
+		 * Without it the kit tries to register some staging addresses (such as staging.example.com) as a site of
+		 * their own. That request is blocked here, the kit then saves an empty record, and the plugin's paid
+		 * functions switch off on staging. With it the kit keeps the record that came from live. What it still
+		 * sends stays blocked, so nothing changes at the licence service. Kits before 2.5.0 do not know the setting.
+		 */
+		public static function temporary_copy(): void {
+			if ( defined( 'STAGEBRIDGE_STAGING' ) && '' !== (string) STAGEBRIDGE_STAGING && ! defined( 'FS__RESOLVE_CLONE_AS' ) ) {
+				define( 'FS__RESOLVE_CLONE_AS', 'temporary_duplicate' ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound -- The kit's own name.
+			}
 		}
 
 		/**
@@ -615,7 +706,8 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		/**
 		 * Block payment, Google account and analytics hosts for every method, and outgoing writes such as webhooks.
 		 *
-		 * This sees only requests made through the WordPress HTTP API. Reading
+		 * This sees only requests made through the WordPress HTTP API, and where they are
+		 * sent on to (see filter_redirect()). Reading
 		 * (GET and HEAD) other hosts stays possible, so updates and embeds work. Requests to the staging site itself, to hosts in the
 		 * allowed_hosts setting and to the live routes in the allowed_live_routes
 		 * setting pass. Every other write to live is blocked, also when staging
@@ -654,6 +746,34 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		}
 
 		/**
+		 * Judge the address a request is sent on to, as filter_http() judged the first one.
+		 *
+		 * WordPress follows redirects without asking the filters again. A read may still go anywhere but to the
+		 * blocked services. A write may only be sent on to where staging may write. WordPress turns the thrown
+		 * error into its usual WP_Error.
+		 *
+		 * @param mixed $location Address of the next request.
+		 * @param mixed $headers  Request headers, not used.
+		 * @param mixed $data     Request data, not used.
+		 * @param mixed $options  Request options, with the method of the next request.
+		 * @throws \WpOrg\Requests\Exception When the address is blocked.
+		 */
+		public static function filter_redirect( $location, $headers = array(), $data = array(), $options = array() ): void {
+			unset( $headers, $data );
+			$method  = is_array( $options ) && isset( $options['type'] ) ? (string) $options['type'] : 'GET';
+			$verdict = self::judge( array( 'method' => $method ), (string) $location );
+			if ( is_wp_error( $verdict ) ) {
+				$host    = self::host( (string) $location );
+				$message = $verdict->get_error_message();
+				if ( '' !== $host ) {
+					/* translators: %s: host name. */
+					$message = sprintf( __( 'This request was sent on to %s, which the staging site does not contact. On the live site it would go on.', 'stagebridge' ), $host );
+				}
+				throw new \WpOrg\Requests\Exception( esc_html( $message ), 'stagebridge_staging_blocked' );
+			}
+		}
+
+		/**
 		 * Judge one URL for filter_http(), without changing anything.
 		 *
 		 * @param array<string, mixed> $args Request arguments.
@@ -685,10 +805,22 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 				return '';
 			}
 
-			$allowed = (array) self::$settings['allowed_hosts'];
+			$live    = self::without_www( self::host( (string) self::$settings['live_url'] ) );
+			$allowed = array();
+			foreach ( (array) self::$settings['allowed_hosts'] as $name ) {
+				// A name that only holds live, such as example.net for shop.example.net, does not open live.
+				if ( self::without_www( $host ) !== $live || strtolower( (string) $name ) === $host ) {
+					$allowed[] = $name;
+				}
+			}
 			if ( ! self::on_live_path( $host, $url ) ) {
-				$allowed[] = (string) self::$settings['staging_host'];
-				$allowed[] = strtolower( (string) wp_parse_url( home_url(), PHP_URL_HOST ) );
+				foreach ( array( (string) self::$settings['staging_host'], (string) wp_parse_url( home_url(), PHP_URL_HOST ) ) as $own ) {
+					$own = strtolower( $own );
+					// Where live has staging's host or one below it, what belongs to live's host is live's and not staging's.
+					if ( $own === $host || ! self::matches( $live, array( self::without_www( $own ) ) ) || ! self::matches( $host, array( $live ) ) ) {
+						$allowed[] = $own;
+					}
+				}
 			}
 			if ( self::matches( $host, array_filter( array_map( 'strval', $allowed ) ) ) ) {
 				return '';
@@ -703,6 +835,15 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		 */
 		private static function host( string $url ): string {
 			return rtrim( strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) ), '.' );
+		}
+
+		/**
+		 * A host without a leading "www.", as example.net and www.example.net are nearly always one site.
+		 *
+		 * @param string $host Host.
+		 */
+		private static function without_www( string $host ): string {
+			return 0 === strpos( $host, 'www.' ) ? substr( $host, 4 ) : $host;
 		}
 
 		/**
@@ -952,8 +1093,8 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		 * @param string $url  URL of the request.
 		 */
 		private static function on_live_path( $host, $url ): bool {
-			$live_host = strtolower( (string) wp_parse_url( (string) self::$settings['live_url'], PHP_URL_HOST ) );
-			if ( '' === $live_host || $host !== $live_host ) {
+			$live_host = self::without_www( self::host( (string) self::$settings['live_url'] ) );
+			if ( '' === $live_host || self::without_www( $host ) !== $live_host ) {
 				return false;
 			}
 			$base = trim( (string) wp_parse_url( home_url(), PHP_URL_PATH ), '/' );
@@ -1187,9 +1328,10 @@ if ( ! class_exists( 'StageBridge_Staging_Safety_Profile', false ) ) {
 		 * @param string   $hook     Hook.
 		 * @param callable $callback Callback.
 		 * @param int      $priority Priority.
+		 * @param int      $args     Arguments the callback takes.
 		 */
-		private static function hook( $hook, $callback, $priority = 10 ): void {
-			add_filter( $hook, $callback, $priority, 3 );
+		private static function hook( $hook, $callback, $priority = 10, $args = 3 ): void {
+			add_filter( $hook, $callback, $priority, $args );
 			self::$hooks[] = array( $hook, $callback, $priority );
 		}
 

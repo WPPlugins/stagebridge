@@ -72,28 +72,38 @@ final class MemoryRelief {
 	/**
 	 * Drop the request's copy of the object cache, where that is only this request's.
 	 */
-	private static function drop(): bool {
+	public static function drop(): bool {
 		$cache = $GLOBALS['wp_object_cache'] ?? null;
 		if ( $cache instanceof \StageBridge\Staging\IsolatedObjectCache ) {
 			return $cache->flush_runtime();
 		}
 		if ( function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache() ) {
-			// A persistent cache is shared with the site's visitors. Only its own runtime flush is called, never one
-			// of WordPress's: for a drop in that has none, WordPress adds one that empties the whole cache through
-			// wp_cache_flush(), also when the drop in claims to support it.
-			if ( self::drop_in_function( 'wp_cache_flush_runtime' ) && self::drop_in_function( 'wp_cache_supports' ) && wp_cache_supports( 'flush_runtime' ) ) {
-				return (bool) wp_cache_flush_runtime();
-			}
-			if ( is_object( $cache ) && method_exists( $cache, 'flush_runtime' ) ) {
-				return (bool) $cache->flush_runtime();
-			}
-			return false;
+			return self::drop_persistent_copy();
 		}
 		// WordPress's default cache lives only in this request: emptying it is dropping the request's copy.
 		if ( ! function_exists( 'wp_cache_supports' ) || ! function_exists( 'wp_cache_flush_runtime' ) || ! wp_cache_supports( 'flush_runtime' ) ) {
 			return false;
 		}
 		return (bool) wp_cache_flush_runtime();
+	}
+
+	/**
+	 * Drop the request's copy of a persistent object cache, where its drop in can do only that.
+	 *
+	 * @return bool Whether it was dropped.
+	 */
+	public static function drop_persistent_copy(): bool {
+		$cache = $GLOBALS['wp_object_cache'] ?? null;
+		// A persistent cache is shared with the site's visitors. Only its own runtime flush is called, never one
+		// of WordPress's: for a drop in that has none, WordPress adds one that empties the whole cache through
+		// wp_cache_flush(), also when the drop in claims to support it.
+		if ( self::drop_in_function( 'wp_cache_flush_runtime' ) && self::drop_in_function( 'wp_cache_supports' ) && wp_cache_supports( 'flush_runtime' ) ) {
+			return (bool) wp_cache_flush_runtime();
+		}
+		if ( is_object( $cache ) && method_exists( $cache, 'flush_runtime' ) ) {
+			return (bool) $cache->flush_runtime();
+		}
+		return false;
 	}
 
 	/**

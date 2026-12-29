@@ -71,6 +71,16 @@ final class Job {
 	public $scope = array();
 
 	/**
+	 * The scope the job's row held when this job was read from it, null when that is not known.
+	 *
+	 * Kept by the job stores alone: a save leaves the scope out while it still equals this. The scope of
+	 * an undo lists everything it touches, and it was sent again with every page the undo finished.
+	 *
+	 * @var array<string, mixed>|null
+	 */
+	public $stored_scope = null;
+
+	/**
 	 * Persistent cursor.
 	 *
 	 * @var array<string, mixed>

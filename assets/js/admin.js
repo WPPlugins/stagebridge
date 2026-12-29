@@ -492,7 +492,7 @@
 		var stepText = stopped ? strings.stopped : ( finished ? strings.done : ( report.now || phase ) );
 		// Another request holding the job is still working on it: its real step and percent stay on show,
 		// with the wait named under them, instead of a message that hides the progress.
-		var detail = finished ? '' : ( job.busy ? strings.waiting : ( report.detail || '' ) );
+		var detail = finished ? '' : ( job.busy ? ( report.waiting || strings.waiting ) : ( report.detail || '' ) );
 		area.querySelector( '.sb-progress-step' ).textContent = stepText;
 		area.querySelector( '.sb-progress-detail' ).textContent = detail;
 
@@ -993,6 +993,44 @@
 	}
 
 	/**
+	 * What a finished backup, restore or new staging site says on the next page: that it is done, then what it
+	 * left out or left as it was (the job's warnings), which must not go away with the page.
+	 *
+	 * @param {Object} job Last progress of the job.
+	 * @return {{text: string, type: string}} Message and notice type. An empty text when there is nothing to keep.
+	 */
+	function databaseFinished( job ) {
+		var metrics = job.metrics || {};
+		var notes = Array.isArray( metrics.warnings ) ? metrics.warnings.map( String ).filter( Boolean ) : [];
+		var done = 'full_restore' === job.kind ? String( ( metrics.report || {} ).message || strings.restoreFinished ) : '';
+		if ( '' === done && notes.length ) {
+			done = strings.done;
+		}
+		return {
+			text: [ done ].concat( notes ).filter( Boolean ).join( ' ' ),
+			type: notes.length ? 'warning' : 'success'
+		};
+	}
+
+	/**
+	 * Take away what a screen offers for an open job, once the job has failed: the page stays, and there is nothing
+	 * left to resume.
+	 *
+	 * @param {number} jobId Job ID.
+	 */
+	function leaveOpen( jobId ) {
+		[ 'data-stagebridge-open-job', 'data-stagebridge-resume' ].forEach( function ( name ) {
+			Array.prototype.forEach.call( document.querySelectorAll( '.stagebridge [' + name + '="' + jobId + '"]' ), function ( part ) {
+				part.hidden = true;
+			} );
+		} );
+		var ended = document.querySelector( '.stagebridge [data-stagebridge-ended-job="' + jobId + '"]' );
+		if ( ended ) {
+			ended.hidden = false;
+		}
+	}
+
+	/**
 	 * Where to go when a job ends or needs a person.
 	 *
 	 * @param {Object} job  Last progress.
@@ -1023,14 +1061,11 @@
 			}
 		}
 		// A finished restore says so after the page reloads, with what it put back (the progress line goes with the reload).
-		if ( 'full_restore' === job.kind && ( 'completed' === job.status || 'partial' === job.status ) && window.sessionStorage ) {
-			var report = job.metrics && job.metrics.report ? job.metrics.report : {};
-			var restoreNotes = job.metrics && Array.isArray( job.metrics.warnings ) ? job.metrics.warnings.map( String ) : [];
-			if ( restoreNotes.length ) {
-				// What the person has to know, such as files that were kept, stays readable after the reload.
-				window.sessionStorage.setItem( 'stagebridge-completed-warning', [ report.message || strings.restoreFinished ].concat( restoreNotes ).join( ' ' ) );
-			} else {
-				window.sessionStorage.setItem( 'stagebridge-completed-text', String( report.message || strings.restoreFinished ) );
+		// So do a finished backup and a new staging site when something was left out.
+		if ( -1 !== [ 'full_restore', 'restore_point', 'staging_provision' ].indexOf( job.kind ) && ( 'completed' === job.status || 'partial' === job.status ) && window.sessionStorage ) {
+			var ended = databaseFinished( job );
+			if ( ended.text ) {
+				window.sessionStorage.setItem( 'warning' === ended.type ? 'stagebridge-completed-warning' : 'stagebridge-completed-text', ended.text );
 			}
 		}
 
@@ -1043,6 +1078,7 @@
 			return;
 		}
 		if ( 'failed' === job.status ) {
+			leaveOpen( job.id );
 			// A detail the message already says is not printed twice.
 			var showDetail = job.error_detail && -1 === String( job.error ).indexOf( job.error_detail );
 			notice( ( 'full_restore' === job.kind ? strings.restoreFailed : strings.failed ) + ' ' + job.error + ( showDetail ? ' ' + strings.details + ' ' + job.error_detail : '' ), 'error', function ( box ) {
@@ -1054,6 +1090,19 @@
 					link.textContent = strings.backupsLink;
 					back.appendChild( link );
 					box.appendChild( back );
+				}
+				if ( job.can_delete_files ) {
+					// Its database is gone: a step of its own, which asks once more.
+					var row = document.createElement( 'div' );
+					var remove = document.createElement( 'button' );
+					row.className = 'sb-actions';
+					remove.type = 'button';
+					remove.className = 'sb-btn sb-btn-danger-quiet';
+					remove.dataset.stagebridgeDeleteFiles = String( job.id );
+					remove.dataset.return = removeReturn;
+					remove.textContent = strings.deleteFiles;
+					row.appendChild( remove );
+					box.appendChild( row );
 				}
 				if ( job.error_technical ) {
 					// Sent to administrators only, shown as text and collapsed.
@@ -1073,8 +1122,9 @@
 			notice( 'staging_remove' === job.kind && job.error ? String( job.error ) : strings.cancelled, 'info' );
 		} else if ( 'partial' === job.status ) {
 			// Only conflicts left for a person to decide are not a failure.
-			var failedItems = job.metrics && job.metrics.items ? parseInt( job.metrics.items.failed || 0, 10 ) : -1;
-			notice( 0 === failedItems ? strings.partialConflicts : strings.partial, 0 === failedItems ? 'info' : 'warning' );
+			var ended = job.metrics && job.metrics.items ? job.metrics.items : {};
+			var undecided = parseInt( ended.conflict || 0, 10 ) > 0 && 0 === parseInt( ended.failed || 0, 10 );
+			notice( undecided ? strings.partialConflicts : strings.partial, undecided ? 'info' : 'warning' );
 		} else if ( ! document.querySelector( '#stagebridge-progress:not([hidden])' ) ) {
 			// A visible progress line already shows the tick, so no banner repeats it.
 			notice( strings.done, 'success' );
@@ -1354,15 +1404,13 @@
 	 * What removing staging loses: the count from the pull Home prepared, when there is one.
 	 *
 	 * @param {DOMStringMap} data The remove button's data.
-	 * @return {string} A sentence to add, starting with a space, or nothing.
+	 * @return {string} A sentence to add, starting with a space.
 	 */
 	function removeWarning( data ) {
-		if ( undefined === data.unpulled ) {
-			return ' ' + strings.unpulledUnknown;
-		}
 		var count = parseInt( data.unpulled, 10 ) || 0;
 		if ( count <= 0 ) {
-			return '';
+			// Not known, or none counted: files put on staging over FTP or by a script are never in the count.
+			return ' ' + strings.unpulledUnknown;
 		}
 		return ' ' + ( 1 === count ? strings.unpulledOne : strings.unpulledMany.replace( '%s', count.toLocaleString() ) );
 	}
@@ -1780,6 +1828,12 @@
 				if ( ! box ) {
 					return;
 				}
+				if ( box.dataset.saving ) {
+					// The person clicked this box again, or its own tick is still waiting: that one is saved next and
+					// settles it. How the row is saved until then is kept for that (settleBox()).
+					box.dataset.saved = JSON.stringify( rows[ uuid ] );
+					return;
+				}
 				box.checked = ! rows[ uuid ].deferred;
 				box.disabled = !! rows[ uuid ].held;
 				var item = box.closest ? box.closest( '.sb-item' ) : null;
@@ -1809,7 +1863,125 @@
 			refreshApprove();
 		}
 
+		// Ticks that wait for the save in progress go together in the next request, in the order they were made.
+		var waitingTicks = null;
+		// Most ticks one request takes: DeploymentService::TICKS_AT_ONCE.
+		var TICKS_AT_ONCE = 20;
+
+		/**
+		 * Save a tick. The first one is sent at once. Ticks made while it is being saved wait and are sent
+		 * together. The pull button stays off until every one of them is answered.
+		 *
+		 * @param {string} jobId Job ID.
+		 * @param {Object} what What is ticked: uuid, package with its part, or folder, and defer.
+		 * @param {Object} pending Change in the button's counts.
+		 * @return {Promise} The answer for this tick.
+		 */
+		function saveTick( jobId, what, pending ) {
+			var tick = { what: what, pending: pending, seq: ++choiceSeq };
+			choicesSaving++;
+			pendingChanges += pending.changes;
+			pendingLeft += pending.left;
+			pendingRemovals += pending.removals;
+			refreshApprove();
+			var answer = new Promise( function ( resolve, reject ) {
+				tick.resolve = resolve;
+				tick.reject = reject;
+			} );
+			if ( waitingTicks && waitingTicks.length < TICKS_AT_ONCE ) {
+				waitingTicks.push( tick );
+				return answer;
+			}
+			var ticks = [ tick ];
+			waitingTicks = ticks;
+			choiceQueue = choiceQueue.then( function () {
+				if ( waitingTicks === ticks ) {
+					waitingTicks = null;
+				}
+				return sendTicks( jobId, ticks );
+			} );
+			return answer;
+		}
+
+		/** A tick was answered: it no longer waits, and the server's counts hold it. */
+		function tickAnswered( tick ) {
+			choicesSaving--;
+			pendingChanges -= tick.pending.changes;
+			pendingLeft -= tick.pending.left;
+			pendingRemovals -= tick.pending.removals;
+		}
+
+		/**
+		 * Send ticks in one request, then those the server did not get to in another.
+		 *
+		 * @param {string} jobId Job ID.
+		 * @param {Array} ticks Ticks in the order they were made.
+		 * @return {Promise} Settled when every tick is answered. It never fails.
+		 */
+		function sendTicks( jobId, ticks ) {
+			function failed( error ) {
+				ticks.forEach( tickAnswered );
+				var data = error && error.data;
+				if ( data && true === data.unchanged && 'number' === typeof data.selection && approveButton ) {
+					// Refused before anything changed: the screen still shows what is saved, so the
+					// review stays usable with the version the server now holds.
+					approveButton.dataset.selection = String( data.selection );
+					notice( error.message, 'error' );
+					refreshApprove();
+				} else {
+					choiceError( error && error.message );
+				}
+				ticks.forEach( function ( tick ) { tick.reject( error ); } );
+			}
+			if ( choiceFailed ) {
+				// The screen no longer shows what is saved, so nothing more is sent until it is reloaded.
+				failed( new Error( '' ) );
+				return Promise.resolve();
+			}
+			// The version this page shows, read when the ticks are sent: the server refuses them all
+			// if another tab changed the check since (DeploymentService::change_selection()).
+			var expected = parseInt( approveButton.dataset.selection, 10 ) || 0;
+			var seconds = config.choiceSeconds || 45;
+			var sent = 1 === ticks.length
+				? request( 'POST', 'deployments/' + jobId + '/defer', Object.assign( {}, ticks[ 0 ].what, { expected: expected } ), seconds )
+				: request( 'POST', 'deployments/' + jobId + '/ticks', { expected: expected, ticks: ticks.map( function ( tick ) { return tick.what; } ) }, seconds );
+			return sent.then( function ( result ) {
+				var answers = 1 === ticks.length ? [ { saved: true, conflicts: result && result.conflicts } ] : ( result && result.results ) || [];
+				if ( ! answers.length ) {
+					failed( new Error( '' ) );
+					return undefined;
+				}
+				var answered = ticks.slice( 0, answers.length );
+				var rest = ticks.slice( answers.length );
+				answered.forEach( tickAnswered );
+				if ( approveButton && 'number' === typeof ( result && result.selection ) ) {
+					approveButton.dataset.selection = String( result.selection );
+				}
+				takeCounts( result, answered[ answered.length - 1 ].seq );
+				takeRows( result );
+				refreshApprove();
+				answered.forEach( function ( tick, index ) {
+					var one = answers[ index ];
+					if ( one.saved ) {
+						tick.resolve( { conflicts: one.conflicts, counts: result && result.counts, row: one.row } );
+						return;
+					}
+					if ( one.unchanged ) {
+						notice( one.message, 'error' );
+					} else {
+						choiceError( one.message );
+					}
+					var refused = new Error( one.message );
+					refused.row = one.row;
+					tick.reject( refused );
+				} );
+				return rest.length ? sendTicks( jobId, rest ) : undefined;
+			}, failed );
+		}
+
 		function saveChoice( path, body, pending ) {
+			// A tick made after this choice is never sent before it.
+			waitingTicks = null;
 			var seq = ++choiceSeq;
 			var changes = pending ? pending.changes : 0;
 			var left = pending ? pending.left : 0;
@@ -1874,6 +2046,25 @@
 			}, function () {} );
 		} );
 
+		/**
+		 * Show a box as its row is saved, once its own tick is answered. Another tick may have moved the row
+		 * while this one waited, so what was clicked is not always what is saved.
+		 *
+		 * @param {HTMLElement} box The box.
+		 * @param {HTMLElement} row Its row.
+		 * @param {Object|null} answer How the server says the row ended, when it does.
+		 * @param {boolean} otherwise Whether it is ticked when nothing says so.
+		 */
+		function settleBox( box, row, answer, otherwise ) {
+			var saved = answer || ( box.dataset.saved ? JSON.parse( box.dataset.saved ) : null );
+			delete box.dataset.saved;
+			box.checked = saved ? ! saved.deferred : otherwise;
+			if ( saved ) {
+				box.disabled = !! saved.held;
+			}
+			row.classList.toggle( 'sb-item-later', ! box.checked );
+		}
+
 		// Unticking a change leaves it for later. It is saved at once and the button counts what goes.
 		// The box stays clickable while its tick is saving: a click made meanwhile waits, the row
 		// shows it is saving, and once the first save is done the box's latest state is saved too.
@@ -1901,17 +2092,19 @@
 			// A box to bring an item back was never a change left for later, and a removal is counted apart too.
 			// An overlay removal listed with its page, post or product is counted on that row only.
 			var pending = box.dataset.withOwner ? { changes: 0, left: 0, removals: 0 } : { changes: include ? 1 : -1, left: box.dataset.bringBack ? 0 : ( include ? -1 : 1 ), removals: box.dataset.removal ? ( include ? 1 : -1 ) : 0 };
-			saveChoice( 'deployments/' + box.dataset.job + '/defer', what, pending ).then( function ( result ) {
+			saveTick( box.dataset.job, what, pending ).then( function ( result ) {
 				if ( result && result.conflicts > 0 ) {
 					// Files changed on both sites are now asked about. The button is locked first, so the review that is going away cannot be approved.
+					// Ticks made meanwhile are saved before the page goes.
 					reviewReloading = true;
 					refreshApprove();
-					window.location.reload();
+					choiceQueue.then( function () { window.location.reload(); } );
 					return;
 				}
 				done();
-				row.classList.toggle( 'sb-item-later', ! include );
 				if ( ! result || ! result.counts ) {
+					// The server could not say which rows moved, so what it said before this tick is out of date.
+					delete box.dataset.saved;
 					var count = ( parseInt( approveButton.dataset.count, 10 ) || 0 ) + pending.changes;
 					approveButton.dataset.count = String( Math.max( 0, count ) );
 					approveButton.dataset.left = String( Math.max( 0, ( parseInt( approveButton.dataset.left, 10 ) || 0 ) + pending.left ) );
@@ -1922,11 +2115,12 @@
 					saveInclude( box );
 					return;
 				}
+				settleBox( box, row, result && result.row, include );
 				refreshApprove();
-			}, function () {
-				// The box shows what is saved: as it was before the click.
+			}, function ( error ) {
+				// The box shows what is saved: as it was before the click, or as another tick left it.
 				done();
-				box.checked = ! include;
+				settleBox( box, row, error && error.row, ! include );
 			} );
 		}
 
@@ -2812,6 +3006,11 @@
 			confirmOnPage( button, strings.confirmRemove.replace( '%s', data.name || '' ) + removeWarning( data ), strings.remove, true, function () {
 				removeReturn = sameSite( data.return || '' );
 				startJob( 'staging/' + data.stagebridgeRemove + '/remove', { operation_id: uuid() } ).catch( fail );
+			} );
+		} else if ( data.stagebridgeDeleteFiles ) {
+			confirmOnPage( button, strings.confirmDeleteFiles, strings.deleteFiles, true, function () {
+				removeReturn = sameSite( data.return || '' );
+				startJob( 'staging/jobs/' + data.stagebridgeDeleteFiles + '/delete-files', { operation_id: uuid() } ).catch( fail );
 			} );
 		} else if ( data.stagebridgeCleanUp ) {
 			confirmOnPage( button, strings.confirmCleanUp, strings.cleanUp, true, function () {

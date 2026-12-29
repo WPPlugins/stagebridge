@@ -10,7 +10,9 @@ namespace StageBridge\Recovery;
 defined( 'ABSPATH' ) || exit;
 
 use StageBridge\Admin\HistoryScreen;
+use StageBridge\Database\Answer;
 use StageBridge\Database\Installer;
+use StageBridge\Database\LeftOutTables;
 use StageBridge\Database\Schema;
 use StageBridge\Deploy\DeploymentService;
 use StageBridge\Deploy\LiveCache;
@@ -22,8 +24,11 @@ use StageBridge\Files\FileSite;
 use StageBridge\Files\FilesystemUnavailable;
 use StageBridge\Files\UnsafePath;
 use StageBridge\Kernel\Compare\Action;
+use StageBridge\Kernel\Compare\ConflictType;
 use StageBridge\Kernel\Contracts\Clock;
 use StageBridge\Kernel\Contracts\ReadsAhead;
+use StageBridge\Kernel\Contracts\ReadsTogether;
+use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\FailureDetails;
 use StageBridge\Kernel\Jobs\Job;
@@ -36,6 +41,7 @@ use StageBridge\Kernel\Recovery\CorruptRecoveryCopy;
 use StageBridge\Kernel\Recovery\Rollback;
 use StageBridge\Kernel\Storage\WpdbJobStore;
 use StageBridge\Kernel\Storage\WpdbLeaseStore;
+use StageBridge\Kernel\Contracts\KnowsUnregistered;
 use StageBridge\Kernel\Contracts\LegacySelectedFields;
 use StageBridge\Kernel\FieldSelection;
 use StageBridge\Kernel\Fingerprint;
@@ -139,6 +145,13 @@ final class RecoveryService {
 	private $safety_job;
 
 	/**
+	 * Request-local backup of the tables a full restore replaced, including its unsaved cursor.
+	 *
+	 * @var Job|null
+	 */
+	private $changes_job;
+
+	/**
 	 * Lease key prefix of a person's request to cancel a backup that is being made.
 	 */
 	public const CANCEL_KEY = 'cancel-backup:job:';
@@ -227,6 +240,11 @@ final class RecoveryService {
 	 * Seconds the backups made before tries that stopped stay after a restore has finished, for a person who regrets it.
 	 */
 	private const REGRET = 7 * 86400;
+
+	/**
+	 * The backups a full restore makes itself, each named like the phase that makes it.
+	 */
+	private const CHILDREN = array( 'safety', 'changes' );
 
 	/**
 	 * Committed items of a deployment read and compared at a time when its checkpoint is listed.
@@ -326,11 +344,23 @@ final class RecoveryService {
 	private $clock;
 
 	/**
+	 * What state() found absent, by type and local key: UUIDs. Emptied for each group of entries.
+	 *
+	 * @var array<string, array<int|string, string>>
+	 */
+	private $absent = array();
+
+	/**
 	 * What Undo of the deployment being listed leaves with a product that stays (KeptByUndo), read once per request.
 	 *
 	 * @var array{job: int, uuids: array<string, true>}|null
 	 */
 	private $kept = null;
+
+	/**
+	 * Job metric: why an Undo on live went on without staging.
+	 */
+	public const UNREAD = 'staging_unread';
 
 	/**
 	 * Constructor.
@@ -473,8 +503,19 @@ final class RecoveryService {
 		// The jobs and their unapplied counts of every row are read together, not once for each row.
 		$listed     = $pair_id > 0 ? $this->checkpoints->all( 50, $pair_id ) : $this->checkpoints->all();
 		$found      = $this->deployments->jobs_by_id( array_column( $listed, 'job_id' ) );
-		$unapplieds = $this->jobs->unapplied_counts_many( array_keys( array_filter( $found, array( self::class, 'undoable' ) ) ) );
-		$index      = -1;
+		$ended      = array_keys( array_filter( $found, array( self::class, 'undoable' ) ) );
+		$unapplieds = $this->jobs->unapplied_counts_many( $ended );
+		// Only a committed deletion can come back (CheckpointEntry::of()): the items of the other jobs are not read for it.
+		$newest = array();
+		foreach ( array_column( $listed, 'job_id' ) as $id ) {
+			if ( isset( $found[ (int) $id ] ) && ( $pair_id < 1 || $found[ (int) $id ]->pair_id === $pair_id ) ) {
+				$newest[] = (int) $id;
+			}
+		}
+		$removers = $this->jobs->jobs_with_removals( array_slice( $newest, 0, self::DELETED_CHECKPOINTS ) );
+		// Each row looks for an item with an undo: where the items of these ended jobs lie is read once for all rows.
+		$this->jobs->read_spans( array_intersect( $newest, $ended ) );
+		$index = -1;
 		foreach ( $listed as $row ) {
 			$deployment = $found[ (int) $row['job_id'] ] ?? null;
 			if ( $pair_id > 0 && ( null === $deployment || $deployment->pair_id !== $pair_id ) ) {
@@ -502,7 +543,7 @@ final class RecoveryService {
 				$room          = 0 === $removed_limit ? 0 : $removed_limit - count( $deleted );
 				// Once the limit is reached the older jobs' removed items are not built at all.
 				if ( ( 0 === $removed_limit || $room > 0 ) && empty( $listed_row['unreadable'] ) && empty( $listed_row['gone'] ) ) {
-					$entries = $this->entries( $deployment, Rollback::RECREATE, $room );
+					$entries = in_array( $deployment->id, $removers, true ) ? $this->entries( $deployment, Rollback::RECREATE, $room ) : array();
 					if ( $room > 0 ) {
 						$entries = array_slice( HistoryScreen::bring_back_rows( $entries ), 0, $room );
 					}
@@ -589,8 +630,9 @@ final class RecoveryService {
 	 */
 	private function mark_undone( Job $deployment ): void {
 		try {
-			// More than 500 entries never count as all restored (all_restored()): one more is all that is listed then.
-			if ( ! self::all_restored( $this->checkpoint( $deployment->id, '', 501 )['entries'] ) ) {
+			// More than 500 entries are not compared with the site one by one: what the finished undos put back decides.
+			$entries = $this->checkpoint( $deployment->id, '', 501 )['entries'];
+			if ( count( $entries ) > 500 ? ! $this->deployments->undone_as_a_whole( $deployment ) : ! self::all_restored( $entries ) ) {
 				return;
 			}
 		} catch ( \Exception $e ) {
@@ -627,11 +669,11 @@ final class RecoveryService {
 		$undone = $this->deployments->fully_undone( $deployment, $rollbacks[ $deployment->pair_id ] );
 		// Written when an undo finishes and found nothing left to undo (mark_undone()), so History never works it out again.
 		$undone = $undone || ! empty( $deployment->metrics['undone'] );
-		if ( ! $undone && ! isset( $partials[ $deployment->pair_id ] ) ) {
-			// Read once per pair, and only when a row has something left to undo.
+		if ( ! isset( $partials[ $deployment->pair_id ] ) ) {
+			// Read once per pair. A row where everything is back may still say that some of it is not whole.
 			$partials[ $deployment->pair_id ] = $this->deployments->partial_rollbacks( $deployment->pair_id );
 		}
-		$partial = $undone ? null : $this->deployments->partial_undo( $deployment->id, $deployment->pair_id, $partials[ $deployment->pair_id ] );
+		$partial = $undone && ! $this->deployments->undone_incomplete( $deployment->id, $rollbacks[ $deployment->pair_id ], $partials[ $deployment->pair_id ] ) ? null : $this->deployments->partial_undo( $deployment->id, $deployment->pair_id, array_merge( $partials[ $deployment->pair_id ], $rollbacks[ $deployment->pair_id ] ) );
 		$gone    = $deployment->pair_id > 0 && ! $this->deployments->pair_exists( $deployment->pair_id );
 		return self::checkpoint_row( $deployment, $row ) + ( null === $partial ? array() : array( 'partial_undo' => $partial ) ) + ( $gone ? array( 'gone' => true ) : array() ) + array(
 			'undo_available' => ! $gone && $this->undo_available( $deployment ),
@@ -1137,7 +1179,7 @@ final class RecoveryService {
 		$this->label( $deployment, $context );
 		try {
 			// A large undo compares its items over several requests: the browser steps it until its review.
-			return $this->rollback->plan( $context, $deployment, array_values( array_map( 'strval', $uuids ) ), $operation_id, RequestBudget::kernel() );
+			return $this->note_unread( $this->rollback->plan( $context, $deployment, array_values( array_map( 'strval', $uuids ) ), $operation_id, RequestBudget::kernel() ) );
 		} catch ( Packed\DatabaseUnavailable $e ) {
 			throw new Refusal( self::retry_message(), Refusal::RETRY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		} catch ( CorruptRecoveryCopy $e ) {
@@ -1159,6 +1201,7 @@ final class RecoveryService {
 	 */
 	private function plan_folder_rollback( Job $update, array $uuids, string $operation_id ): Job {
 		$this->refuse_when_busy( $update->pair_id );
+		$this->staging->require_folder( $update->pair_id );
 		$state = $this->deployments->staging_undo_state( $update );
 		if ( 'ok' !== $state ) {
 			throw new Refusal( $this->folder_refusal( $update, $state ), 'none' === $state ? Refusal::NOT_FOUND : Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
@@ -1202,7 +1245,8 @@ final class RecoveryService {
 	 *
 	 * Only when the fresh plan waits for review and every item simply goes
 	 * back: nothing changed since the push or pull, nothing is blocked, failed
-	 * or skipped, and no item or the job carries a note. Approval still checks
+	 * or skipped, nothing has to be made again (the review says what that can
+	 * lack), and no item or the job carries a note. Approval still checks
 	 * every item's current fingerprint again before it changes anything.
 	 *
 	 * @param Job $job Rollback job.
@@ -1214,7 +1258,7 @@ final class RecoveryService {
 		$any = false;
 		foreach ( $this->jobs->each_item( $job->id ) as $item ) {
 			$any = true;
-			if ( ItemStatus::PENDING !== $item->status || '' !== $item->conflict_type || '' !== $item->error || '' !== (string) $item->plan_string( 'blocked' ) || array() !== (array) ( $item->plan['warnings'] ?? array() ) || ! empty( $item->plan['notes'] ) ) {
+			if ( ItemStatus::PENDING !== $item->status || '' !== $item->conflict_type || '' !== $item->error || '' !== (string) $item->plan_string( 'blocked' ) || array() !== (array) ( $item->plan['warnings'] ?? array() ) || ! empty( $item->plan['notes'] ) || ! empty( $item->plan[ CheckpointEntry::MAKES_AGAIN ] ) ) {
 				return false;
 			}
 		}
@@ -1416,10 +1460,7 @@ final class RecoveryService {
 			}
 			throw new Refusal( $message, Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
-		$sites = $this->staging->sites( $job->pair_id );
-		foreach ( array( $sites->live_files(), $sites->staging_files() ) as $site ) {
-			\StageBridge\Files\PackageCleanup::cancelled( $site, $cancelled, $this->leases, $this->jobs );
-		}
+		$this->deployments->clean_up_cancelled( $cancelled );
 		return $cancelled;
 	}
 
@@ -1468,7 +1509,8 @@ final class RecoveryService {
 	 * removed inside protected storage. Packs an earlier backup shares are kept.
 	 *
 	 * @param int $job_id Restore point job ID.
-	 * @throws Refusal When there is no such backup, it is part of a full restore, or it is no longer being made.
+	 * @throws Refusal When there is no such backup, it is part of a full restore, it is no longer being made, or the
+	 *                 request could not be recorded.
 	 */
 	public function cancel_restore_point( int $job_id ): Job {
 		$this->fresh_reads();
@@ -1482,8 +1524,9 @@ final class RecoveryService {
 		}
 		$leases = WpdbLeaseStore::for_schema( $this->wpdb, $this->schema );
 		$key    = self::CANCEL_KEY . $job->id;
-		if ( null === $leases->holder( $key ) ) {
-			$leases->insert( $key, Uuid::v4(), $job->id, (int) $this->clock->now() + DAY_IN_SECONDS );
+		if ( null === $leases->holder( $key ) && ! $leases->insert( $key, Uuid::v4(), $job->id, (int) $this->clock->now() + DAY_IN_SECONDS ) && ! $this->cancel_requested( $job ) ) {
+			// Not recorded, so a request that works on the backup would never hear of it.
+			throw new Refusal( self::retry_message(), Refusal::RETRY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		// Nothing from an earlier request of this service is reused: the save goes through this request's guard.
 		$this->builders     = array();
@@ -1497,9 +1540,9 @@ final class RecoveryService {
 		try {
 			$job->cursor = $guard->cursor();
 			$this->apply_cancel( $job );
-		} catch ( \StageBridge\Storage\Packs\WriterBusy | \StageBridge\Storage\Packs\RowChanged $busy ) {
-			// The recorded request still stops it at its next step.
-			return $job;
+		} catch ( \Exception $e ) {
+			// Another request was faster, or a write failed. The recorded request still stops it at its next step.
+			return $this->jobs->find( $job->id ) ?? $job;
 		} finally {
 			$guard->close();
 			unset( $this->guards[ $job->id ] );
@@ -1523,6 +1566,9 @@ final class RecoveryService {
 	 * @param Job $job Guarded restore point job.
 	 */
 	private function apply_cancel( Job $job ): void {
+		if ( isset( $this->guards[ $job->id ] ) ) {
+			$this->guards[ $job->id ]->let_space_go();
+		}
 		if ( 'cleanup_failed' === $job->phase ) {
 			// Already stopping, cancelled or failed: its clean up runs anyway, and a failure keeps its own reason.
 			$this->forget_cancel( $job );
@@ -1545,6 +1591,7 @@ final class RecoveryService {
 		$job->metrics['error_user_facing'] = true;
 		$job->error                        = __( 'You cancelled this backup. Nothing on the site was changed.', 'stagebridge' );
 		$job->phase                        = 'cleanup_failed';
+		$this->give_up_builder( $job );
 		$this->save_guarded( $job );
 	}
 
@@ -1614,11 +1661,16 @@ final class RecoveryService {
 		// An update staging never finished settles now. Otherwise a restore would wait for it as for an open job.
 		$this->deployments->settle_staging_updates( 5 );
 		$this->checkpoints->cancel_expired_reviews( $this->rollback );
-		if ( array() !== $this->jobs->latest( array( Rollback::JOB_TYPE ), array( JobStatus::REVIEW ), 0, 1 ) ) {
+		if ( array() !== $this->open_job( array( Rollback::JOB_TYPE ), array( JobStatus::REVIEW ) ) ) {
 			throw new Refusal( __( 'An undo is waiting for review in History. Finish or cancel it first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
-		if ( $this->recovery_busy()
-			|| array() !== $this->jobs->latest( array( StagingService::JOB_PROVISION, StagingService::JOB_REMOVE ), DeploymentService::OPEN, 0, 1 ) ) {
+		foreach ( $this->open_job( array( StagingService::JOB_PROVISION, StagingService::JOB_REMOVE ), DeploymentService::OPEN ) as $work ) {
+			$message = StagingService::JOB_REMOVE === $work->job_type
+				? __( 'A staging site is being removed. Let that finish, then start the restore.', 'stagebridge' )
+				: __( 'A staging site is being made. Let that finish, or clean it up, then start the restore.', 'stagebridge' );
+			throw new Refusal( $message, Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+		if ( $this->recovery_busy() ) {
 			throw new Refusal( __( 'Another job is in progress. Finish or cancel every push, pull, undo and full backup first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		foreach ( $this->jobs->latest( DeploymentService::JOB_TYPES, array( JobStatus::PLANNING, JobStatus::REVIEW ), 0, PHP_INT_MAX ) as $check ) {
@@ -1629,7 +1681,7 @@ final class RecoveryService {
 				continue;
 			}
 		}
-		if ( $this->recovery_busy() || array() !== $this->jobs->latest( DeploymentService::JOB_TYPES, array( JobStatus::PLANNING, JobStatus::REVIEW ), 0, 1 ) ) {
+		if ( $this->recovery_busy() || array() !== $this->open_job( DeploymentService::JOB_TYPES, array( JobStatus::PLANNING, JobStatus::REVIEW ) ) ) {
 			throw new Refusal( __( 'Another job is in progress. Finish or cancel every push, pull, undo and full backup first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 
@@ -1646,7 +1698,9 @@ final class RecoveryService {
 			'storage_format' => StorageReset::FORMAT,
 		);
 		$job->cursor   = array( self::WORKED_KEY => (int) $this->clock->now() );
-		return $this->jobs->create( $job );
+		$created       = $this->jobs->create( $job );
+		OpenRestore::mark( $created );
+		return $created;
 	}
 
 	/**
@@ -1747,6 +1801,10 @@ final class RecoveryService {
 		} catch ( Packed\DatabaseUnavailable $e ) {
 			// A failed read says nothing about the point: it is not damaged, and the download can be tried again.
 			throw new Refusal( self::retry_message(), Refusal::RETRY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		} catch ( \StageBridge\Storage\Packs\FilesUnavailable $e ) {
+			throw new Refusal( self::unreadable_message(), Refusal::RETRY ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		} catch ( Packed\FolderMoved $e ) {
+			throw new Refusal( self::moved_message( $e ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		} catch ( CorruptRecoveryCopy $e ) {
 			// Includes a point deleted after its root was read but before its pin was admitted.
 			throw new Refusal( __( 'This full backup does not exist or is damaged.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
@@ -1760,6 +1818,25 @@ final class RecoveryService {
 	 */
 	private static function retry_message(): string {
 		return __( 'StageBridge could not read its records because of a temporary database problem. Nothing was changed. Try again in a moment.', 'stagebridge' );
+	}
+
+	/**
+	 * Why a full backup whose files can't be read right now can't be used.
+	 */
+	private static function unreadable_message(): string {
+		return __( 'StageBridge cannot read the files of this full backup right now. Check that its private folder in uploads is there and can be read, then try again.', 'stagebridge' );
+	}
+
+	/**
+	 * Why a full backup made before the site's folder moved can't be used: its files are not here, or the folder is another site's.
+	 *
+	 * @param Packed\FolderMoved $e What stopped it.
+	 */
+	private static function moved_message( Packed\FolderMoved $e ): string {
+		if ( Packed\FolderMoved::ANOTHER_SITE === $e->getCode() ) {
+			return __( 'This full backup was made in another folder on the server, and the storage folder this site uses now belongs to another site. So StageBridge does not read it from there. It works again when this site uses its own uploads folder with the files in it.', 'stagebridge' );
+		}
+		return __( 'This full backup was made when the site was in another folder on the server, and its files are not in this site\'s storage folder. It works again when the files are back.', 'stagebridge' );
 	}
 
 	/**
@@ -1802,8 +1879,13 @@ final class RecoveryService {
 		if ( ! StorageReset::restore_ready() ) {
 			return 0;
 		}
+		try {
+			$keep = $this->saved_meanwhile();
+		} catch ( Packed\DatabaseUnavailable $e ) {
+			$keep = array(); // This is only a number on the screen. The clean up asks again, and removes nothing without an answer.
+		}
 		// Only the finished backups over the limit: not failed ones, and not those that are too old.
-		return max( 0, count( $this->points->all() ) - RecoverySettings::load()->restore_points() );
+		return count( RestorePoints::over_limit( $this->points->all(), RecoverySettings::load()->restore_points(), $keep ) );
 	}
 
 	/**
@@ -1842,6 +1924,10 @@ final class RecoveryService {
 		if ( Rollback::JOB_TYPE === $job->job_type ) {
 			return $this->rollback_step( $job, $owner );
 		}
+		if ( in_array( $job->job_type, array( CheckpointReset::JOB_TYPE, StorageReset::JOB_TYPE ), true ) && ! $this->storage_is_own() ) {
+			// It removes every file of the old kind by its name, and those may be another site's.
+			throw new Refusal( \StageBridge\Storage\StorageOwner::message( $this->files->storage()->base() ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
 		if ( CheckpointReset::JOB_TYPE === $job->job_type ) {
 			return $this->checkpoint_reset()->step( $job );
 		}
@@ -1872,14 +1958,22 @@ final class RecoveryService {
 	 *                     mark yet. That can take long on a crowded server, so a step of a job never does it.
 	 */
 	public function storage_is_own( bool $search = true ): bool {
-		return \StageBridge\Storage\StorageOwner::OWN === \StageBridge\Storage\StorageOwner::state(
-			$this->files->storage()->base(),
-			\StageBridge\Staging\LiveEnvironment::for_current_site(),
+		$base  = $this->files->storage()->base();
+		$live  = \StageBridge\Staging\LiveEnvironment::for_current_site();
+		$state = \StageBridge\Storage\StorageOwner::state(
+			$base,
+			$live,
 			$this->staging->live_db(),
 			$search ? function (): bool {
 				return ! $this->staging->seems_a_copy();
 			} : null
 		);
+		if ( \StageBridge\Storage\StorageOwner::OWN === $state ) {
+			return true;
+		}
+		// Every backup and every daily clean up ends here, so the owner of the folder knows of this site's files.
+		\StageBridge\Storage\StorageOwner::sign_guest( $base, $live );
+		return false;
 	}
 
 	/**
@@ -1981,7 +2075,12 @@ final class RecoveryService {
 			$result['skipped'] = true;
 			return $result;
 		}
-		foreach ( array_merge( $this->points->abandoned( array() ), $this->points->expired( $settings, $in_use ) ) as $id ) {
+		$open = function ( int $id ): bool {
+			$job = $this->jobs->find( $id );
+			// No answer from the database never means that the job is over.
+			return null === $job ? '' !== (string) $this->wpdb->last_error : in_array( $job->status, DeploymentService::OPEN, true );
+		};
+		foreach ( array_merge( $this->points->abandoned( $open ), $this->points->expired( $settings, $in_use ) ) as $id ) {
 			// A live download pin keeps its point; the decision is made under catalogue admission.
 			if ( $this->points->delete_unless_held( $id ) && null === $this->points->get( $id ) ) {
 				++$result['restore_points'];
@@ -2046,7 +2145,7 @@ final class RecoveryService {
 		return ( isset( $summary['new_bytes'] ) ? array( 'new_bytes' => (int) $summary['new_bytes'] ) : array() ) + array(
 			'part_bytes'         => $parts,
 			'available'          => 2 === ( $summary['format'] ?? null ) && empty( $summary['damage'] ),
-			'unavailable_reason' => 2 !== ( $summary['format'] ?? null ) ? __( 'This full backup uses the old storage format. Make a new backup.', 'stagebridge' ) : ( ! empty( $summary['damage'] ) ? __( 'Restore data is missing or damaged. Make a new backup.', 'stagebridge' ) : '' ),
+			'unavailable_reason' => 2 !== ( $summary['format'] ?? null ) ? __( 'This full backup uses the old storage format. Make a new backup.', 'stagebridge' ) : ( ! empty( $summary['damage'] ) ? ( ! empty( $point['unchecked'] ) ? __( 'An earlier version could not read this full backup and marked it damaged. The next clean up reads it again. Keep it until then.', 'stagebridge' ) : __( 'Restore data is missing or damaged. Make a new backup.', 'stagebridge' ) ) : '' ),
 			'id'                 => (int) $point['id'],
 			'job_id'             => (int) $point['job_id'],
 			'label'              => SafetyName::display( (string) ( $summary['label'] ?? '' ) ),
@@ -2055,6 +2154,8 @@ final class RecoveryService {
 			'size'               => (int) $point['size'],
 			'files'              => (int) ( $summary['files'] ?? 0 ),
 			'tables'             => (int) ( $summary['tables'] ?? 0 ),
+			// Sentences: what of the database and the files this backup does not hold. Empty for a backup made before this was recorded.
+			'left_out'           => array_merge( LeftOutTables::backup_notes( (array) ( $summary['left_out'] ?? array() ) ), Packed\LeftOutFiles::notes( (array) ( $summary['left_files'] ?? array() ) ) ),
 			'versions'           => (array) ( $summary['versions'] ?? array() ),
 			'activation'         => (array) ( $summary['activation'] ?? array() ),
 			'created_at'         => (int) $point['created_at'],
@@ -2093,6 +2194,11 @@ final class RecoveryService {
 		if ( null === $deployment ) {
 			return $this->stop( $job, __( 'The push or pull this undo belongs to no longer exists.', 'stagebridge' ) );
 		}
+		$problem = SyncKernel::DIRECTION_PUSH === $deployment->direction || JobStatus::PLANNING === $job->status ? null : $this->staging->folder_problem( $job->pair_id );
+		if ( null !== $problem ) {
+			// Only an Undo on live does without staging. An approved one cannot be cancelled, so it ends here.
+			return $this->stop( $job, $problem );
+		}
 		if ( DeploymentService::STAGING_UPDATE === $deployment->job_type ) {
 			return $this->folder_undo_step( $job, $deployment, $owner );
 		}
@@ -2110,7 +2216,7 @@ final class RecoveryService {
 				if ( JobStatus::PLANNING !== $job->status ) {
 					throw new Refusal( __( 'This job is no longer ready to run.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 				}
-				$job = $this->rollback->plan( $this->context( $deployment ), $deployment, array_map( 'strval', (array) $job->scope['uuids'] ), $job->operation_id, RequestBudget::kernel() );
+				$job = $this->note_unread( $this->rollback->plan( $this->context( $deployment ), $deployment, array_map( 'strval', (array) $job->scope['uuids'] ), $job->operation_id, RequestBudget::kernel() ) );
 				if ( JobStatus::PLANNING !== $job->status && JobStatus::REVIEW !== $job->status ) {
 					throw new Refusal( __( 'This job is no longer ready to run.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 				}
@@ -2171,12 +2277,20 @@ final class RecoveryService {
 		// StageBridge's own writes are never a person's change, whatever started this request.
 		PersonChanges::pause();
 		try {
-			$progress = $this->rollback->step( $job->id, $context, $owner, RequestBudget::kernel() );
+			// This site's term counts are counted once when the step ends, not after every post it puts back or trashes.
+			\StageBridge\WordPress\DeferredTermCounts::start();
+			// The step's recovery copies share one storage lease while it is young, not one claim per copy.
+			$progress = $binding->share_space(
+				function () use ( $job, $context, $owner ) {
+					return $this->rollback->step( $job->id, $context, $owner, RequestBudget::kernel() );
+				}
+			);
 		} catch ( UnsafePath $e ) {
 			return $this->stop( $job, __( 'StageBridge stopped because a path was unsafe, for example a symlink.', 'stagebridge' ) );
 		} catch ( FilesystemUnavailable $e ) {
 			return $this->stop( $job, __( 'WordPress needs FTP or SSH credentials to write these files, so StageBridge stopped.', 'stagebridge' ) );
 		} finally {
+			\StageBridge\WordPress\DeferredTermCounts::finish();
 			PersonChanges::resume();
 			DeploymentService::unbind_checkpoint( $binding, $context, $this->copies );
 		}
@@ -2190,7 +2304,7 @@ final class RecoveryService {
 			);
 		}
 
-		$job = $this->jobs->find( $job->id ) ?? $job;
+		$job = $this->note_unread( $this->jobs->find( $job->id ) ?? $job );
 		if ( in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::PARTIAL ), true ) ) {
 			$this->mark_undone( $deployment );
 		}
@@ -2378,6 +2492,7 @@ final class RecoveryService {
 		$this->builders       = array();
 		$this->restore_worker = null;
 		$this->safety_job     = null;
+		$this->changes_job    = null;
 		try {
 			$job->cursor = $guard->cursor();
 			if ( JobStatus::READY === $job->status ) {
@@ -2452,10 +2567,10 @@ final class RecoveryService {
 			if ( $processed > 0 && ( isset( $job->cursor[ self::ROW_CHANGES_KEY ] ) || isset( $job->cursor[ self::LEASE_EXPIRED_KEY ] ) ) ) {
 				// A request that finished units clears the counts of refused saves and expired requests in a row.
 				unset( $job->cursor[ self::ROW_CHANGES_KEY ], $job->cursor[ self::LEASE_EXPIRED_KEY ] );
-				$this->checkpoint_work( $job, true );
+				$this->save_pending( $job );
 			}
 			foreach ( $this->pending_jobs as $pending ) {
-				$this->save_guarded( $pending );
+				$this->save_pending( $pending );
 			}
 		} catch ( Packed\DirectoryLimit $error ) {
 			throw new Refusal( $this->directory_limit( $job ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Authenticated report detail.
@@ -2539,6 +2654,7 @@ final class RecoveryService {
 		$this->pending_jobs   = array();
 		$this->restore_worker = null;
 		$this->safety_job     = null;
+		$this->changes_job    = null;
 		try {
 			$guard = $this->open_guard( $fresh );
 		} catch ( \StageBridge\Storage\Packs\WriterBusy | \StageBridge\Storage\Packs\RowChanged $error ) {
@@ -2572,6 +2688,20 @@ final class RecoveryService {
 				$fresh->metrics['error_user_facing'] = true;
 				$this->save_guarded( $fresh );
 				$failed = true;
+			} elseif ( $count >= self::LEASE_EXPIRIES && 'changes' === $fresh->phase && empty( $fresh->cursor['changes']['looked'] ) && empty( $fresh->cursor['changes']['done'] ) ) {
+				// Looking into the replaced tables does not fit a request here. They are backed up in smaller steps.
+				$fresh->cursor['changes'] = array( 'looked' => true );
+				unset( $fresh->cursor[ self::LEASE_EXPIRED_KEY ] );
+				$this->save_guarded( $fresh );
+			} elseif ( $count >= self::LEASE_EXPIRIES && 'changes' === $fresh->phase ) {
+				// The site is restored. It goes on without looking for changes, and the result says so.
+				$fresh->cursor['changes'] = array(
+					'done'   => true,
+					'failed' => true,
+					'detail' => $cause->getMessage(),
+				);
+				unset( $fresh->cursor[ self::LEASE_EXPIRED_KEY ] );
+				$this->save_guarded( $fresh );
 			} elseif ( $count >= self::LEASE_EXPIRIES && 'cleanup_failed' !== $fresh->phase ) {
 				if ( RestorePoints::JOB_CREATE === $fresh->job_type ) {
 					$this->fail_point( $fresh, $message, $cause );
@@ -2609,8 +2739,8 @@ final class RecoveryService {
 	 */
 	private function progress_signature( Job $job, array $cursor ): string {
 		$parts = array( self::without_markers( $cursor ), $job->phase, $job->status );
-		if ( RestorePoints::JOB_RESTORE === $job->job_type && 'safety' === $job->phase ) {
-			$child   = $this->jobs->find_by_operation( Uuid::derive( $job->operation_id, 'safety' ) );
+		if ( RestorePoints::JOB_RESTORE === $job->job_type && in_array( $job->phase, self::CHILDREN, true ) ) {
+			$child   = $this->jobs->find_by_operation( Uuid::derive( $job->operation_id, $job->phase ) );
 			$parts[] = null === $child ? array() : array( self::without_markers( $child->cursor ), $child->phase, $child->status );
 		}
 		return hash( 'sha256', (string) wp_json_encode( $parts ) );
@@ -2650,6 +2780,25 @@ final class RecoveryService {
 		$saved = $wpdb->get_var( $wpdb->prepare( 'SELECT updated_at FROM %i WHERE id = %d', $this->schema->table( 'jobs' ), $job->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state, never cached.
 		$this->answered();
 		return (int) UtcDatetime::parse( (string) $saved );
+	}
+
+	/**
+	 * Whether the next request ends this full restore because it was paused too long (run()). For the screens, which only
+	 * say so: they change nothing, and run() looks again. In the short step in which the tables change places this says no,
+	 * as only the request itself can tell whether they did.
+	 *
+	 * @param Job $job Full restore as saved.
+	 */
+	public function paused_too_long( Job $job ): bool {
+		if ( RestorePoints::JOB_RESTORE !== $job->job_type || 'swap' === $job->phase ) {
+			return false;
+		}
+		try {
+			$since = $this->worked_at( $job );
+			return null !== $since && $this->clock->now() - $since > self::RESTORE_PAUSE && $this->would_lose_changes( $job );
+		} catch ( Packed\DatabaseUnavailable $error ) {
+			return false;
+		}
 	}
 
 	/**
@@ -2735,9 +2884,11 @@ final class RecoveryService {
 	 * @param Job $restore Stopped full restore.
 	 */
 	private function close_safety_point( Job $restore ): void {
-		$child = $this->jobs->find_by_operation( Uuid::derive( $restore->operation_id, 'safety' ) );
-		if ( null !== $child ) {
-			$this->close_left_point( $child, $restore->error );
+		foreach ( self::CHILDREN as $name ) {
+			$child = $this->jobs->find_by_operation( Uuid::derive( $restore->operation_id, $name ) );
+			if ( null !== $child ) {
+				$this->close_left_point( $child, $restore->error );
+			}
 		}
 	}
 
@@ -2918,6 +3069,31 @@ final class RecoveryService {
 	}
 
 	/**
+	 * One unit of a backup. The units of a request share one storage lease while it is young, not one claim per file.
+	 *
+	 * It is given back before anything else goes on: finishing, failing and cleaning up touch the storage
+	 * under guards of their own, which would wait for it.
+	 *
+	 * @param Job             $job  Running backup job.
+	 * @param callable():void $unit The unit.
+	 */
+	private function sharing_space( Job $job, callable $unit ): void {
+		$guard = $this->guards[ $job->id ] ?? null;
+		$goes  = false;
+		try {
+			if ( null !== $guard ) {
+				$guard->keep_space();
+			}
+			$unit();
+			$goes = JobStatus::RUNNING === $job->status && 'cleanup' !== $job->phase;
+		} finally {
+			if ( ! $goes && null !== $guard ) {
+				$guard->let_space_go();
+			}
+		}
+	}
+
+	/**
 	 * Save replayable work periodically; transitions and terminal states are durable immediately.
 	 *
 	 * @param Job  $job   Completed work.
@@ -2984,29 +3160,35 @@ final class RecoveryService {
 	/**
 	 * One unit of a restore point, failing it cleanly when it cannot go on.
 	 *
-	 * @param Job $job Restore point job.
+	 * @param Job                $job      Restore point job.
+	 * @param LocalDatabase|null $database Tables it reads, or null for the site's own.
 	 * @throws Packed\DirectoryLimit When a request cannot safely continue.
 	 * @throws \StageBridge\Storage\Packs\RowChanged When another writer changed the job; the request ends busy.
 	 * @throws \StageBridge\Storage\Packs\WriterBusy When another writer keeps the storage; the request ends busy.
 	 */
-	private function point_unit( Job $job ): void {
+	private function point_unit( Job $job, ?LocalDatabase $database = null ): void {
 		if ( 'cleanup_failed' === $job->phase ) {
 			$this->failed_cleanup_unit( $job );
 			return;
 		}
-		$builder = $this->builders[ $job->id ] ?? new RestorePointBuilder( $this->points, $this->files->for_backups(), $this->database, RequestBudget::kernel()->memory_bytes() );
+		$builder = $this->builders[ $job->id ] ?? new RestorePointBuilder( $this->points, $this->files->for_backups(), $database ?? $this->database, RequestBudget::kernel()->memory_bytes() );
 		if ( ! isset( $this->builders[ $job->id ] ) ) {
 			$guard = $this->guards[ $job->id ] ?? $this->open_guard( $job );
 			if ( 'start' === $job->phase && null === $this->points->for_job( $job->id ) ) {
 				// The request that made this job died before it stored the restore point (create_point_job()).
-				$this->points->open( $job->id, $job->operation_id, (string) ( $job->scope['label'] ?? '' ), (array) ( $job->scope['parts'] ?? array() ) );
+				$this->points->open( $job->id, $job->operation_id, (string) ( $job->scope['label'] ?? '' ), (array) ( $job->scope['parts'] ?? array() ), ! empty( $job->scope['beside'] ) );
 			}
 			$builder->bind( $job, $guard, $this->pack_budget ?? RequestBudget::files( $this->clock ) );
 		}
 		$this->builders[ $job->id ] = $builder;
 		$phase                      = $job->phase;
 		try {
-			$builder->unit( $job );
+			$this->sharing_space(
+				$job,
+				static function () use ( $builder, $job ): void {
+					$builder->unit( $job );
+				}
+			);
 		} catch ( Packed\DirectoryLimit $e ) {
 			$this->checkpoint_work( $job, true );
 			throw $e;
@@ -3129,7 +3311,11 @@ final class RecoveryService {
 			$this->database,
 			function ( Job $restore ): bool {
 				return $this->safety_unit( $restore );
-			}
+			},
+			function ( Job $restore, LocalDatabase $replaced ): int {
+				return $this->replaced_unit( $restore, $replaced );
+			},
+			$this->clock
 		);
 
 		if ( null === $this->restore_worker ) {
@@ -3156,7 +3342,16 @@ final class RecoveryService {
 			$this->checkpoint_work( $job, true );
 			$this->pack_yield = true;
 			return;
-		} catch ( Packed\DatabaseUnavailable $e ) {
+		} catch ( \StageBridge\Storage\Packs\SaveRefused | Packed\DatabaseUnavailable $e ) {
+			if ( 'cleanup' === $phase ) {
+				// Everything is restored and saved as such, only the end is not. The next request ends it, so it never says it stopped part way.
+				$this->pack_yield = true;
+				return;
+			}
+			if ( $e instanceof \StageBridge\Storage\Packs\SaveRefused ) {
+				$this->fail_restore( $job, $changed ? __( 'The restore stopped part way.', 'stagebridge' ) : __( 'The restore could not be completed. Nothing was changed.', 'stagebridge' ), $e );
+				return;
+			}
 			// A brief database failure is not damage: the point stays unflagged and can be used again.
 			$this->fail_restore(
 				$job,
@@ -3165,6 +3360,13 @@ final class RecoveryService {
 					: __( 'The restore could not continue because of a temporary database problem. Nothing was changed. Try the restore again.', 'stagebridge' ),
 				$e
 			);
+			return;
+		} catch ( \StageBridge\Storage\Packs\FilesUnavailable $e ) {
+			// The files may be whole: the point stays unflagged and can be used again.
+			$this->fail_restore( $job, $changed ? __( 'The restore stopped part way because StageBridge could not read the files of the full backup right now. Try the restore again, or use the backup made just before the restore to go back.', 'stagebridge' ) : self::unreadable_message() . ' ' . __( 'Nothing was changed.', 'stagebridge' ), $e );
+			return;
+		} catch ( Packed\FolderMoved $e ) {
+			$this->fail_restore( $job, $changed ? __( 'The restore stopped part way. Use the backup made just before the restore to go back.', 'stagebridge' ) : self::moved_message( $e ) . ' ' . __( 'Nothing was changed.', 'stagebridge' ), $e );
 			return;
 		} catch ( CorruptRecoveryCopy $e ) {
 			$this->points->packed()->bind_point( (int) $job->scope['restore_point'] );
@@ -3191,16 +3393,22 @@ final class RecoveryService {
 			return;
 		}
 
+		// The unit saved the job as it left it. Only what is added here is saved again.
+		$added = false;
 		if ( ! empty( $job->cursor['key_failed'] ) ) {
 			$cursor                 = $job->cursor;
 			$cursor['key_retry_at'] = (int) ceil( $this->clock->now() ) + FullRestore::KEY_RETRY_SECONDS;
 			unset( $cursor['key_failed'] );
 			$job->cursor = $cursor;
+			$added       = true;
 		}
 		if ( in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::PARTIAL ), true ) ) {
 			$job->finished_at = (int) $this->clock->now();
+			$added            = true;
 		}
-		$this->checkpoint_work( $job, $phase !== $job->phase || in_array( $phase, array( RestorePoints::DATABASE, 'swap', 'keys' ), true ) );
+		if ( $added ) {
+			$this->checkpoint_work( $job, true );
+		}
 	}
 
 	/**
@@ -3250,6 +3458,45 @@ final class RecoveryService {
 	}
 
 	/**
+	 * Save a job when its request ends. A backup whose last files or rows are refused now ends as failed, as in the
+	 * middle of the request: the next request would only be refused the same again.
+	 *
+	 * A refused save of the job itself is passed on. The next request goes on from the save before it.
+	 *
+	 * @param Job $job Guarded job with unsaved work.
+	 * @throws \StageBridge\Storage\Packs\RowChanged When another writer changed the job.
+	 * @throws \StageBridge\Storage\Packs\WriterBusy When another writer has the job or the storage.
+	 * @throws \StageBridge\Storage\Packs\SaveRefused When the database did not take the save of the job.
+	 * @throws Packed\DatabaseUnavailable When the database is gone.
+	 * @throws \StageBridge\Kernel\IncompleteWork When the work has to go on in the next request.
+	 * @throws \RuntimeException When a job that is no backup cannot be saved.
+	 */
+	private function save_pending( Job $job ): void {
+		unset( $this->pending_jobs[ $job->id ] );
+		try {
+			$this->save_guarded( $job );
+		} catch ( \StageBridge\Storage\Packs\RowChanged | \StageBridge\Storage\Packs\WriterBusy | \StageBridge\Storage\Packs\SaveRefused | Packed\DatabaseUnavailable | \StageBridge\Kernel\IncompleteWork $e ) {
+			throw $e;
+		} catch ( \RuntimeException $e ) {
+			if ( RestorePoints::JOB_CREATE !== $job->job_type ) {
+				throw $e;
+			}
+			$this->fail_point( $job, $e instanceof StorageFull ? __( 'There is not enough space for this full backup. Free some disk space or raise the storage limit under Undo and backups in Settings, then try again.', 'stagebridge' ) : __( 'The full backup could not be made.', 'stagebridge' ), $e );
+		}
+	}
+
+	/**
+	 * The builder of a backup that ends without being finished stores nothing more.
+	 *
+	 * @param Job $job Backup, or another job, which has no builder.
+	 */
+	private function give_up_builder( Job $job ): void {
+		if ( isset( $this->builders[ $job->id ] ) ) {
+			$this->builders[ $job->id ]->give_up();
+		}
+	}
+
+	/**
 	 * Keep failure cleanup runnable under its existing guard.
 	 *
 	 * @param Job    $job Failed guarded work.
@@ -3260,6 +3507,7 @@ final class RecoveryService {
 			$this->stop( $job, $message );
 			return;
 		}
+		$this->give_up_builder( $job );
 		$job->error                        = $message;
 		$job->metrics['error_user_facing'] = true;
 		$job->phase                        = 'cleanup_failed';
@@ -3270,6 +3518,7 @@ final class RecoveryService {
 	 * Remove one owned shadow or one bounded staging batch before terminal failure.
 	 *
 	 * @param Job $job Guarded failed owner.
+	 * @throws \StageBridge\Storage\Packs\WriterBusy When this request no longer has the job.
 	 */
 	private function failed_cleanup_unit( Job $job ): void {
 		$guard = $this->guards[ $job->id ];
@@ -3289,6 +3538,17 @@ final class RecoveryService {
 				$job->cursor['cleanup_after'] = $row['id'];
 				$this->checkpoint_work( $job, true );
 				return;
+			}
+		}
+		if ( RestorePoints::JOB_RESTORE === $job->job_type && isset( $job->cursor['pending_file']['path'] ) ) {
+			$guard->check();
+			try {
+				( new Packed\FileCopy( $this->files->for_backups(), $guard, $job->operation_id ) )->discard( (string) $job->cursor['pending_file']['path'] );
+			} catch ( \StageBridge\Storage\Packs\WriterBusy $e ) {
+				throw $e;
+			} catch ( \RuntimeException | UnsafePath $e ) {
+				// A hidden file nothing reads. It never keeps the job from ending.
+				unset( $e );
 			}
 		}
 		if ( $work->cleanup() ) {
@@ -3326,9 +3586,7 @@ final class RecoveryService {
 	 * @throws DatabaseFailure When it could not be made otherwise.
 	 */
 	private function safety_unit( Job $restore ): bool {
-		if ( isset( $this->guards[ $restore->id ] ) ) {
-			$this->guards[ $restore->id ]->check();
-		}
+		// The restore's lock was looked at right before this, at the start of its unit (FullRestore::unit()).
 		$operation = Uuid::derive( $restore->operation_id, 'safety' );
 		$child     = $this->safety_job ?? $this->jobs->find_by_operation( $operation );
 		if ( null === $child ) {
@@ -3369,7 +3627,49 @@ final class RecoveryService {
 	}
 
 	/**
-	 * Whether the safety backup is in the database as a complete backup that the list offers, whatever its job says.
+	 * One unit of the backup of the tables a full restore has just replaced.
+	 *
+	 * @param Job           $restore  Full restore job.
+	 * @param LocalDatabase $replaced Those tables.
+	 * @return int Its restore point once it is complete, else 0.
+	 * @throws DatabaseFailure When it could not be made.
+	 */
+	private function replaced_unit( Job $restore, LocalDatabase $replaced ): int {
+		$operation = Uuid::derive( $restore->operation_id, 'changes' );
+		$child     = $this->changes_job ?? $this->jobs->find_by_operation( $operation );
+		if ( null === $child ) {
+			/* translators: %s: name of the full backup that was restored. */
+			$label = sprintf( __( 'Database right before it was replaced by %s', 'stagebridge' ), SafetyName::display( (string) ( $restore->scope['label'] ?? '' ) ) );
+			$child = $this->create_point_job( array( RestorePoints::DATABASE ), $label, $operation, $restore->id, null, true );
+		}
+		if ( in_array( $child->status, array( JobStatus::READY, JobStatus::RUNNING ), true ) && ! isset( $this->guards[ $child->id ] ) ) {
+			$this->open_guard( $child );
+		}
+		$this->changes_job = $child;
+		if ( JobStatus::READY === $child->status ) {
+			$child->status     = JobStatus::RUNNING;
+			$child->started_at = (int) $this->clock->now();
+		}
+		if ( JobStatus::RUNNING === $child->status ) {
+			$this->point_unit( $child, $replaced );
+		}
+		$restore->cursor['changes_percent'] = (int) \StageBridge\Rest\JobProgress::of( $child )['percent'];
+		if ( JobStatus::FAILED === $child->status ) {
+			throw new DatabaseFailure( __( 'The database as it was right before it was replaced could not be saved.', 'stagebridge' ), FailureDetails::clean( $child->error . ' ' . (string) ( $child->metrics['detail_admin'] ?? $child->metrics['detail'] ?? '' ) ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+		if ( JobStatus::COMPLETED !== $child->status ) {
+			return 0;
+		}
+		$row = $this->is_way_back( $child ) ? $this->points->for_job( $child->id ) : null;
+		$this->answered();
+		if ( null === $row ) {
+			throw new DatabaseFailure( __( 'The database as it was right before it was replaced could not be saved.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+		return (int) $row['id'];
+	}
+
+	/**
+	 * Whether a backup a restore made is in the database as a complete backup that the list offers, whatever its job says.
 	 *
 	 * A full restore changes nothing before this holds: after it, the safety backup is the only way back.
 	 *
@@ -3391,8 +3691,9 @@ final class RecoveryService {
 	 * @param string      $operation_id Operation ID.
 	 * @param int         $restore      Full restore it runs inside, or 0.
 	 * @param string|null $base      Original name of the point a safety point stands for.
+	 * @param bool        $beside       Whether it takes no place in the limit of full backups, see RestorePoints::over_limit().
 	 */
-	private function create_point_job( array $parts, string $label, string $operation_id, int $restore, ?string $base = null ): Job {
+	private function create_point_job( array $parts, string $label, string $operation_id, int $restore, ?string $base = null, bool $beside = false ): Job {
 		$job           = new Job( $operation_id, 0, '', (int) $this->clock->now() );
 		$job->job_type = RestorePoints::JOB_CREATE;
 		$job->status   = JobStatus::READY;
@@ -3410,8 +3711,11 @@ final class RecoveryService {
 			// The original point's name, so the next safety name never depends on this one's wording.
 			$job->scope['base_label'] = sanitize_text_field( $base );
 		}
+		if ( $beside ) {
+			$job->scope['beside'] = true;
+		}
 		$job = $this->jobs->create( $job );
-		$this->points->open( $job->id, $operation_id, (string) $job->scope['label'], $parts );
+		$this->points->open( $job->id, $operation_id, (string) $job->scope['label'], $parts, $beside );
 		return $job;
 	}
 
@@ -3433,7 +3737,39 @@ final class RecoveryService {
 	 */
 	private function in_use(): array {
 		$tries = $this->stopped_restores();
-		return array_merge( $this->points->active_downloads(), $this->restores_using(), array_keys( $this->ways_back( $tries ) ), self::tried( $tries ) );
+		return array_merge( $this->points->active_downloads(), $this->restores_using(), array_keys( $this->ways_back( $tries ) ), self::tried( $tries ), $this->saved_meanwhile() );
+	}
+
+	/**
+	 * The backups that hold what was saved while a full restore ran. They stay some days, whatever the limit and the age of
+	 * full backups say, so a person has time to read the result and get something back. A person may delete them.
+	 * They take no place in that limit, so no other backup goes earlier for them (RestorePoints::over_limit()). One of
+	 * a restore that failed later stays as long, also when nobody knows any more whether it holds something new.
+	 *
+	 * @return list<int> Restore point IDs.
+	 * @throws Packed\DatabaseUnavailable When the database does not answer. No answer never means that nothing is kept.
+	 */
+	private function saved_meanwhile(): array {
+		$ids  = array();
+		$jobs = $this->jobs->latest( array( RestorePoints::JOB_RESTORE ), array( JobStatus::COMPLETED, JobStatus::PARTIAL, JobStatus::FAILED ), 0, self::RESTORES_READ );
+		$this->answered();
+		foreach ( $jobs as $job ) {
+			if ( (int) $job->finished_at + self::REGRET <= (int) $this->clock->now() ) {
+				continue;
+			}
+			$point = (int) ( $job->metrics['report']['changes']['restore_point'] ?? 0 );
+			if ( JobStatus::FAILED === $job->status ) {
+				$child = $this->jobs->find_by_operation( Uuid::derive( $job->operation_id, 'changes' ) );
+				$this->answered();
+				$row = null === $child ? null : $this->points->for_job( $child->id );
+				$this->answered();
+				$point = (int) ( $row['id'] ?? 0 );
+			}
+			if ( $point > 0 ) {
+				$ids[] = $point;
+			}
+		}
+		return $ids;
 	}
 
 	/**
@@ -3499,7 +3835,7 @@ final class RecoveryService {
 		foreach ( $tries as $try ) {
 			$row = $this->points->for_job( (int) $try['job']->cursor['safety_job'] );
 			$this->answered();
-			if ( null === $row || RestorePoints::STATUS_COMPLETE !== $row['status'] || ! empty( $row['summary']['damage'] ) ) {
+			if ( null === $row || RestorePoints::STATUS_COMPLETE !== $row['status'] || $this->points->surely_damaged( $row ) ) {
 				continue; // A damaged one can't be restored, so it is no way back.
 			}
 			$oldest = false;
@@ -3555,12 +3891,14 @@ final class RecoveryService {
 		$this->answered();
 		foreach ( $jobs as $job ) {
 			$ids[] = (int) ( $job->scope['restore_point'] ?? 0 );
-			$child = $this->jobs->find_by_operation( Uuid::derive( $job->operation_id, 'safety' ) );
-			$this->answered();
-			$row = null === $child ? null : $this->points->for_job( $child->id );
-			$this->answered();
-			if ( null !== $row ) {
-				$ids[] = (int) $row['id'];
+			foreach ( self::CHILDREN as $name ) {
+				$child = $this->jobs->find_by_operation( Uuid::derive( $job->operation_id, $name ) );
+				$this->answered();
+				$row = null === $child ? null : $this->points->for_job( $child->id );
+				$this->answered();
+				if ( null !== $row ) {
+					$ids[] = (int) $row['id'];
+				}
 			}
 		}
 		return $ids;
@@ -3607,7 +3945,7 @@ final class RecoveryService {
 		$count   = 0;
 		$last    = null;
 		foreach ( $this->jobs->each_from( $deployment->id, $seq, $id, false, self::ENTRY_PAGE ) as $item ) {
-			if ( ItemStatus::COMMITTED !== $item->status ) {
+			if ( ! CheckpointEntry::changed( $item ) ) {
 				continue;
 			}
 			$is_entry = null !== CheckpointEntry::of( $item );
@@ -3685,7 +4023,10 @@ final class RecoveryService {
 		foreach ( $groups as $group ) {
 			$kept = array();
 			try {
-				$kept = null === $context ? array() : $this->read_ahead( $group, $committed, $deployment, $context );
+				$kept         = null === $context ? array() : $this->read_ahead( $group, $committed, $deployment, $context );
+				$now          = null === $context ? array() : self::now_together( $group, $kept, $context );
+				$this->absent = array();
+				$first        = count( $entries );
 				foreach ( $group as $entry ) {
 					$row   = array(
 						'uuid'   => $entry->uuid(),
@@ -3693,12 +4034,17 @@ final class RecoveryService {
 						'action' => $entry->action(),
 						'label'  => $entry->label(),
 						'key'    => (string) $entry->destination_key(),
-						'state'  => null === $context ? 'unavailable' : $this->state( $entry, $deployment, $context, $committed, $kept[ $entry->uuid() ] ?? null ),
+						'state'  => null === $context ? 'unavailable' : $this->state( $entry, $deployment, $context, $committed, $kept[ $entry->uuid() ] ?? null, $now[ $entry->uuid() ] ?? null ),
 					);
-					$stays = null === $context || ! in_array( $row['state'], array( 'restorable', 'changed' ), true ) ? null : $this->stays( $entry, $deployment, $context );
+					$stays = null === $context || ! in_array( $row['state'], array( 'restorable', 'changed', CheckpointEntry::PART_WRITTEN ), true ) ? null : $this->stays( $entry, $deployment, $context );
 					if ( null !== $stays ) {
 						$row['state']  = 'kept';
 						$row['reason'] = $stays;
+					}
+					if ( null !== $context && PluginSettingAdapter::TYPE === $entry->type() && Rollback::REOPEN !== $entry->action() && 'unavailable' !== $row['state']
+						&& Rollback::unowned( $context->destination()->adapter( $entry->type() ), Rollback::current_key( $context, $entry ), $entry->checkpoint_fingerprint() ) ) {
+						$row['state']  = 'kept';
+						$row['reason'] = Rollback::unowned_note();
 					}
 					if ( FileAdapter::TYPE === $entry->type() ) {
 						// A long path is kept under a hash key: the panel groups files by their real path.
@@ -3707,6 +4053,14 @@ final class RecoveryService {
 					$entries[] = $row;
 					// What WordPress cached to compare this entry is not kept for the rest of the request.
 					MemoryRelief::trim();
+				}
+				foreach ( null === $context ? array() : $this->plugin_off( $context ) as $uuid => $off ) {
+					for ( $at = $first, $end = count( $entries ); $at < $end; $at++ ) {
+						if ( $uuid === $entries[ $at ]['uuid'] && 'unavailable' !== $entries[ $at ]['state'] ) {
+							$entries[ $at ]['state']  = 'kept';
+							$entries[ $at ]['reason'] = KeptByUndo::plugin_off_note();
+						}
+					}
 				}
 			} finally {
 				if ( null !== $context ) {
@@ -3818,6 +4172,29 @@ final class RecoveryService {
 	}
 
 	/**
+	 * Of the entries state() just found absent, those that only read so because their plugin is off. Asked once for each type.
+	 *
+	 * @param SyncContext $context Context.
+	 * @return array<string, true> By UUID.
+	 */
+	private function plugin_off( SyncContext $context ): array {
+		$off = array();
+		foreach ( $this->absent as $type => $uuids ) {
+			$adapter = $context->destination()->adapter( (string) $type );
+			try {
+				foreach ( $adapter instanceof KnowsUnregistered ? $adapter->unregistered( array_map( 'strval', array_keys( $uuids ) ) ) : array() as $key ) {
+					$off[ $uuids[ $key ] ] = true;
+				}
+			} catch ( \RuntimeException $e ) {
+				// The list is shown without it. Undo itself asks again, and stops when it gets no answer.
+				continue;
+			}
+		}
+		$this->absent = array();
+		return $off;
+	}
+
+	/**
 	 * Why Undo leaves something the pull or push created on this site, as its plan will say (Rollback), or null
 	 * when Undo removes it.
 	 *
@@ -3834,7 +4211,7 @@ final class RecoveryService {
 		}
 		$adapter = $context->destination()->adapter( $entry->type() );
 		$key     = $context->destination()->identities()->local_key_for( $entry->uuid() ) ?? $entry->destination_key();
-		return Rollback::REMOVE === $entry->action() && null !== $key && $adapter instanceof \StageBridge\Kernel\Contracts\ResourceGuard ? $adapter->resource_requirement( $key, true ) : null;
+		return Rollback::REMOVE === $entry->action() && null !== $key ? KeptByUndo::refusal( $adapter, $key ) : null;
 	}
 
 	/**
@@ -3878,8 +4255,9 @@ final class RecoveryService {
 	 * @param SyncContext                 $context    Context.
 	 * @param array<string, JobItem>|null $committed Committed items of the deployment by resource UUID, or null to read the owner's item.
 	 * @param bool|null                   $kept       Whether its copies are kept, when already known.
+	 * @param string|null                 $now        Its fingerprint, when now_together() just read it.
 	 */
-	private function state( CheckpointEntry $entry, Job $deployment, SyncContext $context, ?array $committed = null, ?bool $kept = null ): string {
+	private function state( CheckpointEntry $entry, Job $deployment, SyncContext $context, ?array $committed = null, ?bool $kept = null, ?string $now = null ): string {
 		if ( Rollback::REOPEN === $entry->action() ) {
 			// A Keep choice compares no site content: only whose baseline it is now.
 			try {
@@ -3898,10 +4276,13 @@ final class RecoveryService {
 			return 'unavailable';
 		}
 		try {
-			$key     = $context->destination()->identities()->local_key_for( $entry->uuid() ) ?? $entry->destination_key();
+			$key     = Rollback::current_key( $context, $entry );
 			$adapter = null === $key ? null : $context->destination()->adapter( $entry->type() );
-			$current = null === $key || null === $adapter ? null : $adapter->fingerprint( $key );
-			$fields  = Rollback::REMOVE === $entry->action() ? null : $entry->selected_fields();
+			$current = null === $key || null === $adapter ? null : ( $now ?? $adapter->fingerprint( $key ) );
+			if ( null !== $key && null === $current && $adapter instanceof KnowsUnregistered ) {
+				$this->absent[ $entry->type() ][ $key ] = $entry->uuid();
+			}
+			$fields = Rollback::REMOVE === $entry->action() ? null : $entry->selected_fields();
 			if ( null !== $fields && null !== $adapter && null !== $current ) {
 				// Only the fields the pull or push wrote are compared, as Rollback compares them. The marks it
 				// recorded are of those fields, so the whole product never matches them.
@@ -3929,10 +4310,57 @@ final class RecoveryService {
 			// Relinked here only by StageBridge keeping a group together.
 			return 'restorable';
 		}
-		if ( null === $entry->deployed_fingerprint() && null !== $current ) {
+		if ( null !== $current && $entry->removed_it() ) {
 			return 'resurrected';
 		}
-		return 'changed';
+		return $entry->still_as_left( $current, $baseline ) ? CheckpointEntry::PART_WRITTEN : 'changed';
+	}
+
+	/**
+	 * Fingerprints of the resources of some entries as they are now, a page read together where the adapter can.
+	 *
+	 * Only for the list, which asks nothing twice: an Undo compares each resource itself. One that is gone, that
+	 * could not be read or whose adapter reads one at a time is missing, and state() reads it on its own.
+	 *
+	 * @param CheckpointEntry[]   $entries Entries, their identities read ahead.
+	 * @param array<string, bool> $kept    Whether the copies of an entry are kept (read_ahead()).
+	 * @param SyncContext         $context Context.
+	 * @return array<string, string> Fingerprint by resource UUID.
+	 */
+	private static function now_together( array $entries, array $kept, SyncContext $context ): array {
+		$groups = array();
+		foreach ( $entries as $entry ) {
+			if ( Rollback::REOPEN === $entry->action() || ! ( $kept[ $entry->uuid() ] ?? false ) ) {
+				continue;
+			}
+			$key = $context->destination()->identities()->local_key_for( $entry->uuid() ) ?? $entry->destination_key();
+			if ( null !== $key ) {
+				$groups[ $entry->type() ][ $entry->uuid() ] = $key;
+			}
+		}
+		$now = array();
+		foreach ( $groups as $type => $keys ) {
+			$adapter = $context->destination()->adapters()->get( (string) $type );
+			if ( count( $keys ) < 2 || ! $adapter instanceof ReadsTogether || ! $adapter->reads_together() ) {
+				continue;
+			}
+			$read = $adapter->read_together(
+				array_values( $keys ),
+				static function ( ResourceAdapter $reader, string $key ): ?string {
+					try {
+						return $reader->fingerprint( $key );
+					} catch ( \Exception $e ) {
+						return null;
+					}
+				}
+			);
+			foreach ( $keys as $uuid => $key ) {
+				if ( isset( $read[ $key ] ) ) {
+					$now[ $uuid ] = $read[ $key ];
+				}
+			}
+		}
+		return $now;
 	}
 
 	/**
@@ -4018,7 +4446,7 @@ final class RecoveryService {
 	}
 
 	/**
-	 * Why items of a deployment failed, at most five, as plain text. A message written for
+	 * Why items of a deployment failed or were left as they were, at most five, as plain text. A message written for
 	 * people (UserFacingFailure) is shown as it is; any other failure text stays in the database
 	 * and the item gets a plain reason for its kind of failure instead (browser test 2026-11-17,
 	 * issue 4: History said only "1 change failed").
@@ -4029,8 +4457,8 @@ final class RecoveryService {
 	private function failures( Job $job ): array {
 		$failures = array();
 		$context  = null;
-		foreach ( array_merge( $this->jobs->items( $job->id, array( ItemStatus::FAILED ), 20 ), $this->jobs->not_read_back( $job->id, 5 ) ) as $item ) {
-			$message = ! empty( $item->result['user_facing'] ) && isset( $item->result['error_message'] ) && is_string( $item->result['error_message'] ) ? $item->result['error_message'] : self::plain_failure( $item );
+		foreach ( array_merge( $this->jobs->items( $job->id, array( ItemStatus::FAILED ), 20 ), $this->jobs->not_confirmed( $job->id, 5 ) ) as $item ) {
+			$message = ItemStatus::CONFLICT === $item->status ? self::left_text( $item, $job ) : ( ! empty( $item->result['user_facing'] ) && isset( $item->result['error_message'] ) && is_string( $item->result['error_message'] ) ? $item->result['error_message'] : self::plain_failure( $item ) );
 			if ( PluginSettingAdapter::TYPE !== $item->type && '' === (string) $item->plan_string( 'label' ) ) {
 				// Name the item as the review did, once: read from the site only for a failed item without a saved name.
 				try {
@@ -4050,6 +4478,20 @@ final class RecoveryService {
 			}
 		}
 		return $failures;
+	}
+
+	/**
+	 * Why a push or pull left an item as it was: somebody changed it after the check, or it has a conflict.
+	 *
+	 * @param JobItem $item Item with a conflict found while the job ran.
+	 * @param Job     $job  Deployment.
+	 */
+	private static function left_text( JobItem $item, Job $job ): string {
+		if ( ConflictType::SOURCE_CHANGED_AFTER_REVIEW !== $item->conflict_type && ConflictType::DESTINATION_CHANGED_AFTER_REVIEW !== $item->conflict_type ) {
+			return __( 'It has a conflict, so it was left as it is. The next check shows it again.', 'stagebridge' );
+		}
+		$staging = ( 'push' === $job->direction ) === ( ConflictType::SOURCE_CHANGED_AFTER_REVIEW === $item->conflict_type );
+		return $staging ? __( 'It changed on staging after the check, so it was left as it is. The next check shows it again.', 'stagebridge' ) : __( 'It changed on live after the check, so it was left as it is. The next check shows it again.', 'stagebridge' );
 	}
 
 	/**
@@ -4100,8 +4542,26 @@ final class RecoveryService {
 	 * @param JobItem[]|null   $items      Its committed items, labelled in place, or null to read them.
 	 */
 	private function label( Job $deployment, ?SyncContext $context, ?array $items = null ): void {
-		foreach ( $items ?? $this->jobs->each_item( $deployment->id ) as $item ) {
-			if ( ItemStatus::COMMITTED !== $item->status ) {
+		if ( '' !== $this->unread ) {
+			// Staging is asked nothing now: a name only it knows is read another time.
+			$context = null;
+		}
+		if ( null === $items ) {
+			// The whole deployment, a page at a time: never every item in memory.
+			$page = array();
+			foreach ( $this->jobs->each_item( $deployment->id ) as $item ) {
+				$page[] = $item;
+				if ( count( $page ) >= self::ENTRY_PAGE ) {
+					$this->label( $deployment, $context, $page );
+					$page = array();
+				}
+			}
+			$this->label( $deployment, $context, $page );
+			return;
+		}
+		$unnamed = array();
+		foreach ( $items as $item ) {
+			if ( ! CheckpointEntry::changed( $item ) ) {
 				continue;
 			}
 			$saved_label = DeploymentService::saved_label( $item, $deployment );
@@ -4111,27 +4571,42 @@ final class RecoveryService {
 			if ( isset( $item->plan['label'] ) && is_string( $item->plan['label'] ) && '' !== $item->plan['label'] && ( null === $saved_label || $saved_label === $item->plan['label'] ) && ( PluginSettingAdapter::TYPE !== $item->type || ! empty( $item->plan['setting_label_plain'] ) ) ) {
 				continue;
 			}
-			$item->plan['label'] = $saved_label ?? $this->label_of( $item, $context );
+			$unnamed[] = array( $item, $saved_label );
+		}
+		if ( array() === $unnamed ) {
+			return;
+		}
+		$to_read = array();
+		foreach ( $unnamed as $row ) {
+			if ( null === $row[1] ) {
+				$to_read[] = $row[0];
+			}
+		}
+		// Read together, a page of posts costs a few queries instead of several for each post.
+		$named = null === $context || array() === $to_read ? array() : DeploymentService::named_together( $to_read, $context );
+		foreach ( $unnamed as list( $item, $saved_label ) ) {
+			$item->plan['label'] = $saved_label ?? $this->label_of( $item, $context, $named[ $item->id ] ?? null );
 			if ( PluginSettingAdapter::TYPE === $item->type ) {
 				$item->plan['setting_label_plain'] = true;
 			}
-			$this->jobs->save_item( $item );
 		}
+		$this->jobs->save_plans( array_column( $unnamed, 0 ) );
 	}
 
 	/**
 	 * Label of one deployment item.
 	 *
-	 * @param JobItem     $item    Item.
-	 * @param SyncContext $context Context.
+	 * @param JobItem                   $item    Item.
+	 * @param SyncContext               $context Context.
+	 * @param array<string, mixed>|null $named   What DeploymentService::named_together() read of it, null to read it here.
 	 */
-	private function label_of( JobItem $item, SyncContext $context ): string {
+	private function label_of( JobItem $item, SyncContext $context, ?array $named = null ): string {
 		$key = (string) ( $item->plan_string( 'source_key' ) ?? $item->plan_string( 'destination_key' ) ?? '' );
 		if ( ( FileAdapter::TYPE === $item->type && '' !== $key && '#' !== $key[0] ) || 'option' === $item->type ) {
-			return $key;
+			return \StageBridge\Files\PortableName::shown( $key );
 		}
 		if ( Action::DELETE !== $item->action ) {
-			return DeploymentService::label_of( $item, $context );
+			return DeploymentService::label_of( $item, $context, $named );
 		}
 
 		$reference = $item->result['recovery_ref'] ?? null;
@@ -4140,7 +4615,7 @@ final class RecoveryService {
 				$payload = $this->copies->load( $reference )['payload'];
 				foreach ( array( 'title', 'name', 'path' ) as $field ) {
 					if ( isset( $payload[ $field ] ) && is_string( $payload[ $field ] ) && '' !== $payload[ $field ] ) {
-						return $payload[ $field ];
+						return 'path' === $field ? \StageBridge\Files\PortableName::shown( $payload[ $field ] ) : $payload[ $field ];
 					}
 				}
 			} catch ( CorruptRecoveryCopy $e ) {
@@ -4160,7 +4635,13 @@ final class RecoveryService {
 	 */
 	private function checkpointed( int $deployment_id, bool $reviewed = false ): array {
 		$deployment = $this->deployments->job( $deployment_id );
-		$row        = $this->checkpoints->get( $deployment_id, $reviewed );
+		if ( null === $deployment ) {
+			Answer::sure( $this->wpdb );
+		}
+		$row = $this->checkpoints->get( $deployment_id, $reviewed );
+		if ( null === $row ) {
+			Answer::sure( $this->wpdb );
+		}
 		if ( null === $deployment || null === $row || ! self::undoable( $deployment ) ) {
 			throw new Refusal( __( 'This safety copy does not exist or has expired.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
@@ -4280,8 +4761,25 @@ final class RecoveryService {
 				|| array() !== $this->jobs->latest( array( Rollback::JOB_TYPE ), array_values( array_diff( DeploymentService::OPEN, array( JobStatus::PLANNING, JobStatus::REVIEW ) ) ), 0, 1 )
 				|| $this->checkpoints->has_held_review();
 		}
-		return array() !== $this->jobs->latest( DeploymentService::JOB_TYPES, array( JobStatus::READY, JobStatus::RUNNING ), 0, 1 )
-			|| array() !== $this->jobs->latest( array( Rollback::JOB_TYPE, RestorePoints::JOB_CREATE, RestorePoints::JOB_RESTORE ), DeploymentService::OPEN, 0, 1 );
+		return array() !== $this->open_job( DeploymentService::JOB_TYPES, array( JobStatus::READY, JobStatus::RUNNING ) )
+			|| array() !== $this->open_job( array( Rollback::JOB_TYPE, RestorePoints::JOB_CREATE, RestorePoints::JOB_RESTORE ), DeploymentService::OPEN );
+	}
+
+	/**
+	 * The newest job of some types and statuses, for a full restore that must not start beside it: an unanswered
+	 * question is no "none".
+	 *
+	 * @param string[] $types    Job types.
+	 * @param string[] $statuses Statuses.
+	 * @return Job[] One job, or none.
+	 * @throws DatabaseFailure When the database did not answer.
+	 */
+	private function open_job( array $types, array $statuses ): array {
+		$found = $this->jobs->latest( $types, $statuses, 0, 1 );
+		if ( array() === $found ) {
+			Answer::sure( $this->wpdb );
+		}
+		return $found;
 	}
 
 	/**
@@ -4360,13 +4858,54 @@ final class RecoveryService {
 	 * @throws Refusal When its sites cannot be reached.
 	 */
 	private function context( Job $deployment, ?\StageBridge\Files\WorkBudget $budget = null ): SyncContext {
+		$this->unread = '';
 		try {
-			return $this->deployments->context_for( $deployment, $budget );
+			list( $context, $this->unread ) = $this->deployments->undo_context( $deployment, $budget );
+			return $context;
 		} catch ( \StageBridge\Files\IncomingRefused $e ) {
 			throw new Refusal( __( 'The package of this update is no longer available.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		} catch ( \InvalidArgumentException $e ) {
 			throw new Refusal( __( 'The staging site of this push or pull no longer exists.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
+	}
+
+	/**
+	 * Why the context context() built last leaves staging out: "away", "damaged", "folder", or an empty string when it does not.
+	 *
+	 * @var string
+	 */
+	private $unread = '';
+
+	/**
+	 * Remember on an Undo that it went on without staging, so its review and its result say so.
+	 *
+	 * @param Job $job Undo.
+	 */
+	private function note_unread( Job $job ): Job {
+		if ( '' !== $this->unread && ! isset( $job->metrics[ self::UNREAD ] ) ) {
+			$job->metrics[ self::UNREAD ] = $this->unread;
+			$this->jobs->merge_metrics( $job->id, array( self::UNREAD => $this->unread ), $job->status );
+		}
+		return $job;
+	}
+
+	/**
+	 * What a person reads about staging when an Undo on live went on without it, or an empty string.
+	 *
+	 * @param Job $job Undo.
+	 */
+	public static function unread_note( Job $job ): string {
+		$why = (string) ( $job->metrics[ self::UNREAD ] ?? '' );
+		if ( 'away' === $why ) {
+			return __( 'The staging database could not be reached. This undo changes only this site and does not need it, so it can go on. Staging stays as it is. To use staging again, use Reconnect staging in the StageBridge settings. Removing the staging site also ends its earlier undos, so do that only when you need none of them.', 'stagebridge' );
+		}
+		if ( 'folder' === $why ) {
+			return __( 'The folder of the staging site is gone, or another site may be in it by now. This undo changes only this site and does not need staging, so it can go on. Nothing in that folder is read or changed. To use staging again, put its folder back from a backup. Removing the staging site also ends its earlier undos, so do that only when you need none of them.', 'stagebridge' );
+		}
+		if ( 'damaged' === $why ) {
+			return __( 'The settings table of the staging site is missing or damaged. This undo changes only this site and does not need it, so it can go on. Staging stays as it is. To use staging again, ask your host to repair or restore its database tables. Removing the staging site also ends its earlier undos, so do that only when you need none of them.', 'stagebridge' );
+		}
+		return '';
 	}
 
 	/**
@@ -4378,6 +4917,9 @@ final class RecoveryService {
 	 */
 	private function typed( int $job_id, string $type ): Job {
 		$job = $this->job( $job_id );
+		if ( null === $job ) {
+			Answer::sure( $this->wpdb );
+		}
 		if ( null === $job || $type !== $job->job_type ) {
 			throw new Refusal( __( 'This job does not exist.', 'stagebridge' ), Refusal::NOT_FOUND ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
@@ -4465,6 +5007,23 @@ final class RecoveryService {
 			// Comments left on live on a resource Undo would remove, and whether they alone are why it asks.
 			'visitor_comments' => (int) ( $item->plan['visitor_comments'] ?? 0 ),
 			'comments_only'    => ! empty( $item->plan['comments_conflict'] ),
+			// Its name on the site when Undo asked, when it is another one than in the review.
+			'named_now'        => (string) $item->plan_string( 'named_now' ),
+			// Whether Undo would delete it for good: WordPress has no trash for categories, tags and menus.
+			'no_trash'         => Rollback::REMOVE === $item->plan_string( 'rollback' ) && \StageBridge\Kernel\IdSpaces::TERMS === \StageBridge\Kernel\IdSpaces::space( $item->type ),
+			// Whether it is as an item that failed after its write left it, so it was not edited since.
+			'part_written'     => ! empty( $item->plan[ CheckpointEntry::PART_WRITTEN ] ),
+			// Whether it was cut off part way, so that a person may have changed it before the job went on.
+			'cut_off'          => ! empty( $item->plan[ CheckpointEntry::CUT_OFF ] ),
+			// Why it comes back without fields other plugins kept on it, or '' when it does not.
+			'fields_unknown'   => (string) $item->plan_string( CheckpointEntry::FIELDS_UNKNOWN ),
+			// Whether Undo makes it again, so that what other plugins keep about it elsewhere does not come back.
+			'makes_again'      => ! empty( $item->plan[ CheckpointEntry::MAKES_AGAIN ] ),
+			// What on live uses a page or picture Undo would remove, in words, and whether that alone is why it asks.
+			'used_by'          => \StageBridge\Kernel\Recovery\UsedByNow::text( $item ),
+			'use_only'         => ! empty( $item->plan['use_conflict'] ),
+			// The picture a file belongs to and stays with (UsedByNow::picture_of()).
+			'picture'          => \StageBridge\Kernel\Recovery\UsedByNow::picture_of( $item ),
 			'resolution'       => (string) $item->plan_string( 'resolution' ),
 			'error'            => $item->error,
 			// Only a sentence written for people, such as a picture that came back without its file.

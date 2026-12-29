@@ -17,6 +17,7 @@ use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\FailureDetails;
 use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Kernel\SyncKernel;
+use StageBridge\Recovery\RecoveryService;
 use StageBridge\Recovery\RecoverySettings;
 use StageBridge\Staging\Configure\SafetyRefresher;
 use StageBridge\Staging\Pair;
@@ -94,16 +95,25 @@ final class HomeScreen {
 	private $elementor;
 
 	/**
+	 * Builds the recovery service, only while a full restore is open.
+	 *
+	 * @var (callable(): RecoveryService)|null
+	 */
+	private $recovery;
+
+	/**
 	 * Constructor.
 	 *
-	 * @param StagingService        $staging     Staging service.
-	 * @param DeploymentService     $deployments Deployment service.
-	 * @param ElementorAddress|null $elementor   The address recommended for Elementor Pro, read from WordPress when null.
+	 * @param StagingService                     $staging     Staging service.
+	 * @param DeploymentService                  $deployments Deployment service.
+	 * @param ElementorAddress|null              $elementor   The address recommended for Elementor Pro, read from WordPress when null.
+	 * @param (callable(): RecoveryService)|null $recovery    Builds the recovery service, which tells whether an open restore can go on.
 	 */
-	public function __construct( StagingService $staging, DeploymentService $deployments, ?ElementorAddress $elementor = null ) {
+	public function __construct( StagingService $staging, DeploymentService $deployments, ?ElementorAddress $elementor = null, ?callable $recovery = null ) {
 		$this->staging     = $staging;
 		$this->deployments = $deployments;
 		$this->elementor   = $elementor;
+		$this->recovery    = $recovery;
 	}
 
 	/**
@@ -156,6 +166,15 @@ final class HomeScreen {
 			echo '<div class="sb-admin-notice sb-admin-notice-' . esc_attr( $refreshed['type'] ) . '"><p>' . esc_html( $refreshed['message'] ) . '</p></div>';
 		}
 
+		$restore = $this->deployments->restore_found_open();
+		if ( null !== $restore ) {
+			// Live can be partly restored: nothing else is shown or offered until the restore is finished.
+			echo '<div class="sb-home">';
+			self::restoring( $restore, null !== $this->recovery && ( $this->recovery )()->paused_too_long( $restore ) );
+			echo '</div>';
+			return;
+		}
+
 		$pairs = $this->live_pairs();
 		$pair  = $this->chosen_pair( $pairs );
 		$this->open_storage( $pairs );
@@ -198,11 +217,11 @@ final class HomeScreen {
 			$broken = $broken === $foreign ? null : $broken;
 		}
 		if ( null !== $gone ) {
-			$this->removing( $gone );
+			$this->removing( $gone, $this->forget( $gone ) );
 		} elseif ( null === $pair && null !== $making ) {
 			$this->creating( $making );
 		} elseif ( null === $pair ) {
-			$this->first_visit( $broken );
+			$this->first_visit( $broken, null === $broken ? '' : $this->forget( $this->staging->stopped_clean_up( $broken->id ) ) );
 		} else {
 			/**
 			 * Above the staging site Home shows, for example a way to switch to another one.
@@ -230,7 +249,9 @@ final class HomeScreen {
 			if ( null !== $broken ) {
 				// Another staging site that could not be finished still holds files and tables.
 				echo '<div class="sb-panel sb-leftover"><p>' . esc_html__( 'Another staging site could not be finished. Clean it up to remove what it left behind.', 'stagebridge' ) . '</p>';
-				echo '<div class="sb-actions"><button type="button" class="sb-btn sb-btn-secondary sb-btn-small" data-stagebridge-clean-up="' . esc_attr( (string) $broken->id ) . '">' . esc_html__( 'Clean up', 'stagebridge' ) . '</button></div></div>';
+				echo '<div class="sb-actions"><button type="button" class="sb-btn sb-btn-secondary sb-btn-small" data-stagebridge-clean-up="' . esc_attr( (string) $broken->id ) . '">' . esc_html__( 'Clean up', 'stagebridge' ) . '</button></div>';
+				echo wp_kses( $this->forget( $this->staging->stopped_clean_up( $broken->id ) ), Markup::allowed() );
+				echo '</div>';
 			}
 		}
 		echo '</div>';
@@ -253,8 +274,9 @@ final class HomeScreen {
 	 * No staging site yet: one button, with the setup options folded away.
 	 *
 	 * @param Job|null $broken A staging site that could not be finished.
+	 * @param string   $forget The way to forget it when its database is gone (forget()), or empty.
 	 */
-	private function first_visit( ?Job $broken ): void {
+	private function first_visit( ?Job $broken, string $forget = '' ): void {
 		self::title( __( 'Try changes in private', 'stagebridge' ), __( 'before anyone sees them.', 'stagebridge' ) );
 
 		echo '<div class="sb-sites">';
@@ -273,6 +295,7 @@ final class HomeScreen {
 				echo '<p class="sb-muted sb-small">' . esc_html( sprintf( __( 'Details: %s', 'stagebridge' ), FailureDetails::for_person( $broken ) ) ) . '</p>';
 			}
 			echo '<div class="sb-actions"><button type="button" class="sb-btn sb-btn-secondary" data-stagebridge-clean-up="' . esc_attr( (string) $broken->id ) . '">' . esc_html__( 'Clean up first', 'stagebridge' ) . '</button></div>';
+			echo wp_kses( $forget, Markup::allowed() );
 			FailureDetails::render_technical( $broken );
 			echo '</div>';
 		} else {
@@ -323,11 +346,54 @@ final class HomeScreen {
 	}
 
 	/**
+	 * A full restore that has not finished. admin.js presses the button as soon as the screen opens, so it goes on here.
+	 * One that was paused too long is ended by the server instead (RecoveryService::run()), and the screen says so first.
+	 * When it stops without reaching its end, admin.js shows the last part in place of the rest.
+	 *
+	 * @param Job  $job     Full restore job.
+	 * @param bool $expired Whether it was paused too long to go on.
+	 */
+	private static function restoring( Job $job, bool $expired ): void {
+		$name = RecoveryService::job_name( $job );
+		echo '<div data-stagebridge-open-job="' . esc_attr( (string) $job->id ) . '">';
+		if ( $expired ) {
+			self::title( __( 'A full restore was paused too long.', 'stagebridge' ), __( 'StageBridge ends it now.', 'stagebridge' ) );
+			/* translators: %s: what is ended, such as: The full restore of "Before the update". */
+			$text   = sprintf( __( '%s cannot go on, because that would replace what was saved on this site since it paused. You can start it again afterwards.', 'stagebridge' ), $name );
+			$button = __( 'End the restore', 'stagebridge' );
+		} else {
+			self::title( __( 'A full restore is not finished.', 'stagebridge' ), __( 'Live may be partly restored until then.', 'stagebridge' ) );
+			/* translators: %s: what goes on, such as: The full restore of "Before the update". */
+			$text   = sprintf( __( '%s goes on while this page is open and pauses when you close it. Keep the page open until it is finished.', 'stagebridge' ), $name );
+			$button = __( 'Continue the restore', 'stagebridge' );
+		}
+		echo '<div class="sb-restoring"><p>' . esc_html( $text ) . '</p>';
+		self::progress_slot( false );
+		echo wp_kses( '<p><button type="button" class="sb-btn sb-btn-primary" data-stagebridge-resume="' . esc_attr( (string) $job->id ) . '" data-stagebridge-auto="1">' . esc_html( $button ) . '</button></p>', Markup::allowed() );
+		echo '</div></div>';
+		echo '<div data-stagebridge-ended-job="' . esc_attr( (string) $job->id ) . '" hidden>';
+		self::title( __( 'The full restore has stopped.', 'stagebridge' ), '' );
+		echo '<p><a class="sb-btn sb-btn-secondary" href="' . esc_url( Admin::url( Admin::PAGE_HOME ) ) . '">' . esc_html__( 'Back to Home', 'stagebridge' ) . '</a></p>';
+		echo '</div>';
+	}
+
+	/**
+	 * The row with "Delete the files of this staging site", escaped, or empty when it is not offered.
+	 *
+	 * @param Job|null $stopped Removal that stopped.
+	 */
+	private function forget( ?Job $stopped ): string {
+		$button = Admin::delete_files_button( $this->staging, $stopped, __( 'Staging', 'stagebridge' ) );
+		return '' === $button ? '' : '<div class="sb-actions">' . $button . '</div>';
+	}
+
+	/**
 	 * Staging being removed.
 	 *
-	 * @param Job $job Removal job.
+	 * @param Job    $job    Removal job.
+	 * @param string $forget The way to forget the staging site when its database is gone (forget()), or empty.
 	 */
-	private function removing( Job $job ): void {
+	private function removing( Job $job, string $forget = '' ): void {
 		self::title( __( 'Removing staging', 'stagebridge' ), __( 'Your live site is not touched.', 'stagebridge' ) );
 		echo '<div class="sb-sites">';
 		$this->live_card( '' );
@@ -340,6 +406,7 @@ final class HomeScreen {
 			echo '<p>' . esc_html( FailureDetails::error_for_person( $job ) ) . '</p>';
 			FailureDetails::render_technical( $job );
 			echo '<button type="button" class="sb-btn sb-btn-danger-quiet" data-stagebridge-remove="' . esc_attr( (string) $job->pair_id ) . '" data-name="' . esc_attr__( 'Staging', 'stagebridge' ) . '">' . esc_html__( 'Retry removal', 'stagebridge' ) . '</button>';
+			echo wp_kses( $forget, Markup::allowed() );
 		} else {
 			self::resume( $job, __( 'Removing staging', 'stagebridge' ) );
 		}
@@ -433,7 +500,7 @@ final class HomeScreen {
 		$review = null;
 		if ( null !== $job && JobStatus::REVIEW === $job->status ) {
 			try {
-				$review = $this->deployments->review( $job->id );
+				$review = $this->deployments->review( $job->id, null, null, false );
 			} catch ( Refusal $e ) {
 				echo '<div class="notice notice-error inline"><p>' . esc_html( $e->getMessage() ) . '</p></div>';
 				// A check that cannot be shown is dropped, an update that cannot be shown can still be cancelled.
@@ -521,7 +588,7 @@ final class HomeScreen {
 				$push ? __( 'Nothing is ready to pull in.', 'stagebridge' ) : __( 'Nothing is ready to push to staging.', 'stagebridge' ),
 				$push ? __( 'Live stays as it is until you choose.', 'stagebridge' ) : __( 'Staging stays as it is until you choose.', 'stagebridge' )
 			);
-			self::waiting_lines( $job, $now );
+			self::waiting_lines( $job, $now, ! empty( $review['restored'] ) );
 			$this->own_changes_line( $job, $own );
 			self::offers_line( $job, $offers );
 		} elseif ( null !== $review && 0 === $count ) {
@@ -542,7 +609,7 @@ final class HomeScreen {
 					: sprintf( _n( '%s change on live', '%s changes on live', $count, 'stagebridge' ), number_format_i18n( $count ) ),
 				$push ? _n( 'is ready to pull in.', 'are ready to pull in.', $count, 'stagebridge' ) : _n( 'is ready to push to staging.', 'are ready to push to staging.', $count, 'stagebridge' )
 			);
-			self::waiting_lines( $job, $now );
+			self::waiting_lines( $job, $now, ! empty( $review['restored'] ) );
 			self::offers_line( $job, $offers );
 		} else {
 			self::title(
@@ -776,8 +843,9 @@ final class HomeScreen {
 	 *
 	 * @param Job                                                                                   $job Open check.
 	 * @param array{ready: int, removals: int, switches: int, left: int, choices: int, offers: int} $now What Home counted (now()).
+	 * @param bool                                                                                  $restored Whether a full restore caused these choices.
 	 */
-	private static function waiting_lines( Job $job, array $now ): void {
+	private static function waiting_lines( Job $job, array $now, bool $restored ): void {
 		$push  = SyncKernel::DIRECTION_PUSH === $job->direction;
 		$lines = array();
 		if ( $now['removals'] > 0 ) {
@@ -795,8 +863,11 @@ final class HomeScreen {
 			$lines[] = sprintf( _n( '%s plugin switched off on staging waits for your choice.', '%s plugins switched off on staging wait for your choice.', $now['switches'], 'stagebridge' ), number_format_i18n( $now['switches'] ) );
 		}
 		if ( $now['choices'] > 0 ) {
-			/* translators: %s: number of items. */
-			$lines[] = sprintf( _n( '%s item edited on both sites waits for your choice.', '%s items edited on both sites wait for your choice.', $now['choices'], 'stagebridge' ), number_format_i18n( $now['choices'] ) );
+			$lines[] = $restored
+				/* translators: %s: number of items. */
+				? sprintf( _n( '%s item differs after the full restore and waits for your choice.', '%s items differ after the full restore and wait for your choice.', $now['choices'], 'stagebridge' ), number_format_i18n( $now['choices'] ) )
+				/* translators: %s: number of items. */
+				: sprintf( _n( '%s item edited on both sites waits for your choice.', '%s items edited on both sites wait for your choice.', $now['choices'], 'stagebridge' ), number_format_i18n( $now['choices'] ) );
 		}
 		if ( $now['left'] > 0 ) {
 			/* translators: %s: number of changes. */
@@ -1015,6 +1086,7 @@ final class HomeScreen {
 					echo ' <span class="sb-muted sb-small">' . esc_html( (string) $item['key'] ) . '</span>';
 				}
 				self::target_note( $item, $push );
+				self::below_note( $item, $push );
 				if ( ! empty( $item['restore_note'] ) ) {
 					// A removal a full restore caused starts unticked (DeploymentService::defer_restore_removals()).
 					echo ' <span class="sb-muted sb-small sb-restore-note">' . esc_html( (string) $item['restore_note'] ) . '</span>';
@@ -1025,8 +1097,9 @@ final class HomeScreen {
 					echo ' <span class="sb-item-warning sb-small sb-closed-folder">' . esc_html( sprintf( __( 'Closed to visitors on staging: %s. Live has no such rule yet, so anyone who knows the address of a file could open it there.', 'stagebridge' ), implode( ', ', (array) $item['closed'] ) ) ) . '</span>';
 				}
 				if ( ! empty( $item['failure'] ) ) {
-					// Why it failed, in words for people (DeploymentService::failure_note()), never the stored error text.
-					echo ' <span class="sb-item-warning sb-small sb-item-failure">' . esc_html( (string) $item['failure'] ) . '</span>';
+					// Why it failed, in words for people: the reason written for them when there is one (UserFacingFailure), else
+					// DeploymentService::failure_note(). Never any other stored error text.
+					echo ' <span class="sb-item-warning sb-small sb-item-failure">' . esc_html( (string) ( ! empty( $item['error_message'] ) ? $item['error_message'] : $item['failure'] ) ) . '</span>';
 				}
 				if ( ! empty( $item['owner_held'] ) ) {
 					echo ' <span class="sb-muted sb-small">' . esc_html__( 'Held: it goes only when the page, post or product it belongs to is removed.', 'stagebridge' ) . '</span>';
@@ -1230,7 +1303,7 @@ final class HomeScreen {
 		echo '<button type="button" class="sb-btn sb-btn-primary sb-btn-large sb-btn-block" data-stagebridge-approve="' . esc_attr( (string) $job->id ) . '" data-direction="' . esc_attr( $push ? 'pull' : 'push' ) . '" data-count="' . esc_attr( (string) $included ) . '" data-choices="' . esc_attr( (string) $choices ) . '" data-left="' . esc_attr( (string) $deferred ) . '" data-removals="' . esc_attr( (string) $removals ) . '" data-selection="' . esc_attr( (string) DeploymentService::selection( $job ) ) . '"' . ( empty( $review['closed'] ) ? '' : ' data-closed="' . esc_attr( implode( ', ', (array) $review['closed'] ) ) . '"' ) . disabled( $included < 1 && $choices < 1 && $deferred < 1, true, false ) . '>' . esc_html( $label ) . '</button>';
 		$days = RecoverySettings::load()->checkpoint_days();
 		/* translators: %d: number of days. */
-		echo '<p class="sb-muted sb-small sb-center">' . esc_html( sprintf( _n( 'A safety copy is saved first. You can undo this for %d day.', 'A safety copy is saved first. You can undo this for %d days.', $days, 'stagebridge' ), $days ) ) . '</p>';
+		echo '<p class="sb-muted sb-small sb-center">' . esc_html( sprintf( _n( 'A safety copy is saved first. You can undo this for %d day, as long as you keep this staging site.', 'A safety copy is saved first. You can undo this for %d days, as long as you keep this staging site.', $days, 'stagebridge' ), $days ) ) . '</p>';
 		echo '<button type="button" class="sb-btn-link sb-small sb-center" data-stagebridge-cancel="' . esc_attr( (string) $job->id ) . '">' . esc_html__( 'Not now, discard this check', 'stagebridge' ) . '</button>';
 		echo '</div></div></div>';
 	}
@@ -1403,6 +1476,7 @@ final class HomeScreen {
 		}
 		echo '<p class="sb-small">' . esc_html( self::parent_conflict_text( $item, $push ) ?? self::conflict_text( (string) $item['conflict_type'], $push ) ) . '</p>';
 		self::target_note( $item, $push );
+		self::below_note( $item, $push );
 		$which = $bundled ? self::conflict_versions( $item, $push ) : '';
 		if ( '' !== $which ) {
 			echo '<p class="sb-small sb-muted">' . esc_html( $which ) . '</p>';
@@ -1740,6 +1814,24 @@ final class HomeScreen {
 	}
 
 	/**
+	 * The pages below a removed one that only the destination has.
+	 *
+	 * @param array<string, mixed> $item Review row.
+	 * @param bool                 $push Whether live is written to.
+	 */
+	private static function below_note( array $item, bool $push ): void {
+		$names = (string) ( $item['left_below'] ?? '' );
+		if ( '' !== $names ) {
+			$text = $push
+				/* translators: %s: names of pages. */
+				? __( 'Below it is something that only live has: %s. That stays on live, but its address can change, because the address of the page above it is part of it.', 'stagebridge' )
+				/* translators: %s: names of pages. */
+				: __( 'Below it is something that only staging has: %s. That stays on staging, but its address can change, because the address of the page above it is part of it.', 'stagebridge' );
+			echo ' <span class="sb-item-warning sb-small sb-left-below">' . esc_html( sprintf( $text, $names ) ) . '</span>';
+		}
+	}
+
+	/**
 	 * One item of the result list, with why it failed or was left when that is known.
 	 *
 	 * @param array<string, string> $row  Row of ResultRows::lists().
@@ -1757,8 +1849,8 @@ final class HomeScreen {
 			echo ' <span class="sb-muted sb-small">' . esc_html( $note ) . '</span>';
 		}
 		if ( '' !== $row['error'] ) {
-			// In words for people, never the stored error text.
-			echo ' <span class="sb-item-warning sb-small sb-item-failure">' . esc_html( DeploymentService::failure_note( $row['error'] ) ) . '</span>';
+			// The reason written for people when there is one, never any other stored error text.
+			echo ' <span class="sb-item-warning sb-small sb-item-failure">' . esc_html( '' !== ( $row['why'] ?? '' ) ? $row['why'] : DeploymentService::failure_note( $row['error'] ) ) . '</span>';
 		} elseif ( '' !== ( $row['target'] ?? '' ) ) {
 			echo ' <span class="sb-item-warning sb-small">' . esc_html( TargetNotes::text( $row['target'], $row['names'] ?? '', $push, $row['type'] ?? '' ) ) . '</span>';
 		} elseif ( '' !== $row['late'] ) {
@@ -2321,8 +2413,10 @@ final class HomeScreen {
 		);
 		foreach ( self::CHANGE_GROUPS as $group ) {
 			$rows = (array) ( $review['groups'][ $group ] ?? array() );
-			// Rows the review counted but did not list (REVIEW_LIMIT) are ticked as far as Home can tell.
-			$counts['ready'] += max( 0, (int) ( $review['totals'][ $group ] ?? 0 ) - count( $rows ) );
+			if ( ! isset( $review['unlisted'] ) ) {
+				// Rows the review counted but did not list (REVIEW_LIMIT) are ticked as far as Home can tell.
+				$counts['ready'] += max( 0, (int) ( $review['totals'][ $group ] ?? 0 ) - count( $rows ) );
+			}
 			foreach ( $rows as $item ) {
 				if ( ! is_array( $item ) || isset( $folded[ (string) ( $item['uuid'] ?? '' ) ] ) ) {
 					continue;
@@ -2345,6 +2439,9 @@ final class HomeScreen {
 					++$counts['left'];
 				}
 			}
+		}
+		foreach ( (array) ( $review['unlisted'] ?? array() ) as $key => $number ) {
+			$counts[ $key ] += (int) $number;
 		}
 		foreach ( (array) ( $review['groups']['bring_back'] ?? array() ) as $item ) {
 			if ( is_array( $item ) && ! empty( $item['bring_back'] ) ) {

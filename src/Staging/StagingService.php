@@ -7,6 +7,7 @@
 
 namespace StageBridge\Staging;
 
+use StageBridge\Database\Answer;
 use StageBridge\Database\Installer;
 use StageBridge\Database\Schema;
 use StageBridge\Deploy\Refusal;
@@ -29,6 +30,8 @@ use StageBridge\Kernel\Storage\WpdbResourceTable;
 use StageBridge\Kernel\SyncKernel;
 use StageBridge\Kernel\SystemClock;
 use StageBridge\Kernel\Uuid;
+use StageBridge\Recovery\DatabaseFailure;
+use StageBridge\Recovery\RestorePoints;
 use StageBridge\Staging\Configure\StagingGuard;
 use StageBridge\Staging\Database\DatabaseChoice;
 use StageBridge\Staging\Database\DatabaseDetector;
@@ -243,7 +246,7 @@ final class StagingService {
 	 *
 	 * @param StagingRequest $request      Request.
 	 * @param string         $operation_id Immutable operation ID chosen by the caller.
-	 * @throws Refusal When this site is itself a staging site.
+	 * @throws Refusal When this site is itself a staging site, or a full restore is open.
 	 * @throws \InvalidArgumentException When the operation ID is not a UUID or no database was chosen.
 	 */
 	public function start( StagingRequest $request, string $operation_id ): Job {
@@ -267,12 +270,14 @@ final class StagingService {
 			if ( null !== $existing ) {
 				return $existing;
 			}
-			if ( $this->staging_site_count() >= \StageBridge\Contracts\StagingSites::LIMIT ) {
+			$this->require_no_full_restore();
+			if ( $this->staging_site_count( true ) >= \StageBridge\Contracts\StagingSites::LIMIT ) {
 				throw new Refusal( self::limit_message(), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 			}
 			$job = $this->create_provision( $request, $operation_id );
-			if ( $this->staging_site_count() > \StageBridge\Contracts\StagingSites::LIMIT ) {
+			if ( $this->staging_site_count( true ) > \StageBridge\Contracts\StagingSites::LIMIT ) {
 				// The database check outlived the lease and another request started one meanwhile: this one stands down.
+				self::forget_passwords( $job );
 				$job->status      = JobStatus::CANCELLED;
 				$job->phase       = 'done';
 				$job->finished_at = (int) $this->clock->now();
@@ -294,12 +299,14 @@ final class StagingService {
 	private function create_provision( StagingRequest $request, string $operation_id ): Job {
 		list( $request, $choice ) = $this->choose_database( $request, $this->busy( 0 ) );
 		$target                   = StagingTarget::resolve( $request, $this->live, Uuid::v4(), $choice->creates_database() );
+		$live_uuid                = $this->pairs->site_uuid();
+		Answer::sure( $this->wpdb );
+		$live_uuid = $live_uuid ?? Uuid::v4();
 
 		$job           = new Job( $operation_id, 0, '', (int) $this->clock->now() );
 		$job->job_type = self::JOB_PROVISION;
 		$job->status   = JobStatus::READY;
 		$job->phase    = 'preflight';
-		$live_uuid     = $this->pairs->site_uuid() ?? Uuid::v4();
 		$job->scope    = array(
 			'request'           => $request->to_array(),
 			'target'            => $target->to_array( $this->box ),
@@ -316,18 +323,28 @@ final class StagingService {
 	 * pair row stays until then.
 	 *
 	 * @phpstan-impure It reads the tables again on every call.
+	 * @param bool $sure Whether to stop when the database does not answer, for a caller that makes another one.
+	 * @throws DatabaseFailure When asked to be sure and the database did not answer.
 	 */
-	public function staging_site_count(): int {
+	public function staging_site_count( bool $sure = false ): int {
 		$ids   = array();
 		$uuids = array();
-		foreach ( $this->pairs() as $pair ) {
+		$pairs = $this->pairs();
+		if ( $sure ) {
+			Answer::sure( $this->wpdb );
+		}
+		foreach ( $pairs as $pair ) {
 			if ( Pair::ROLE_LIVE === $pair->role && $pair->same_host ) {
 				$ids[ $pair->id ]          = true;
 				$uuids[ $pair->pair_uuid ] = true;
 			}
 		}
 		$count = count( $ids );
-		foreach ( $this->jobs->latest( array( self::JOB_PROVISION ), array( JobStatus::READY, JobStatus::RUNNING ), 0, 20 ) as $job ) {
+		$jobs  = $this->jobs->latest( array( self::JOB_PROVISION ), array( JobStatus::READY, JobStatus::RUNNING ), 0, 20 );
+		if ( $sure ) {
+			Answer::sure( $this->wpdb );
+		}
+		foreach ( $jobs as $job ) {
 			// A provision counts once: before its pair row exists, the job stands for it. The pair row carries the
 			// pair UUID of the provision's target from the moment it is written.
 			$uuid = (string) ( $job->scope['target']['pair_uuid'] ?? '' );
@@ -426,6 +443,8 @@ final class StagingService {
 		}
 		$this->require_own_job( $job );
 
+		// From before the lease is taken. A request that hangs between here and its first write then looks at the lease again.
+		$taken = $this->clock->now();
 		$lease = 'job:' . $job->id;
 		if ( ! $this->leases->acquire( $lease, $owner, SyncKernel::JOB_LEASE_TTL, $job->id ) ) {
 			return new StagingProgress( $job, 0, true );
@@ -452,21 +471,21 @@ final class StagingService {
 			$budget->hold(
 				function () use ( $lease, $owner ): bool {
 					return $this->leases->renew( $lease, $owner, SyncKernel::JOB_LEASE_TTL );
-				}
+				},
+				$taken
 			);
 			// StageBridge's own writes are never a person's change, whatever started this request.
 			PersonChanges::pause();
+			// Last, so nothing another filter does comes between the look and the statement.
+			$guard = array( $budget, 'guard_query' );
+			add_filter( 'query', $guard, PHP_INT_MAX - 1 );
 			try {
 				if ( self::JOB_PROVISION === $job->job_type ) {
 					$jobs = $this->jobs;
 					$this->provisioner()->run(
 						$job,
 						$budget,
-						static function ( Job $saved ) use ( $jobs, $budget ): void {
-							if ( ! $budget->held() ) {
-								// Saved before a table is made. The job, and maybe its place, is another request's now.
-								throw new StagingFailure( 'Another request went on with this job.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Never stored or shown.
-							}
+						static function ( Job $saved ) use ( $jobs ): void {
 							$jobs->save( $saved );
 						}
 					);
@@ -487,10 +506,14 @@ final class StagingService {
 					) )->run( $job, $budget );
 				}
 				unset( $job->metrics['waiting'] );
+			} catch ( LostJob $e ) {
+				unset( $e ); // Nothing is saved below.
 			} catch ( IncompleteWork $e ) {
 				$job->metrics['waiting'] = $e->progress();
 			} catch ( StagingFailure $e ) {
 				$this->fail( $job, $e->getMessage(), $e->detail(), $e );
+			} catch ( DatabaseFailure $e ) {
+				$this->fail( $job, __( 'The database did not answer for a moment, so StageBridge stopped. Try again in a minute.', 'stagebridge' ), $e->detail(), $e );
 			} catch ( UnsafePath $e ) {
 				$this->fail( $job, __( 'StageBridge stopped because a path in the staging site was unsafe, for example a symlink.', 'stagebridge' ), '', $e );
 			} catch ( FilesystemUnavailable $e ) {
@@ -498,14 +521,24 @@ final class StagingService {
 			} catch ( \Exception $e ) {
 				$this->fail( $job, __( 'The staging setup or cleanup could not be completed. Please try again.', 'stagebridge' ), '', $e );
 			} finally {
+				remove_filter( 'query', $guard, PHP_INT_MAX - 1 );
 				PersonChanges::resume();
 			}
 
-			if ( ! $budget->held() ) {
+			if ( JobStatus::COMPLETED === $job->status ) {
+				// A finished job never connects again. The pair row keeps what later pulls need.
+				self::forget_passwords( $job );
+			}
+			add_filter( 'query', $guard, PHP_INT_MAX - 1 );
+			try {
+				$budget->require_held();
+				$this->jobs->save( $job );
+			} catch ( LostJob $e ) {
 				// Another request went on with the job: what it saved stands.
 				return new StagingProgress( $this->staging_job( $job_id ), 0, true );
+			} finally {
+				remove_filter( 'query', $guard, PHP_INT_MAX - 1 );
 			}
-			$this->jobs->save( $job );
 		} catch ( \Exception $e ) {
 			// Freed when a save or a step fails, so the next request is not locked out until the lease expires.
 			// A request that dies (an \Error, a fatal or a timeout) keeps it until it expires.
@@ -608,6 +641,69 @@ final class StagingService {
 		if ( self::JOB_REMOVE === $job->job_type && $provision_id > 0 ) {
 			$this->close_cleaned_up( $provision_id, $job->id );
 		}
+		if ( self::JOB_REMOVE === $job->job_type ) {
+			try {
+				$this->forget_unneeded_passwords();
+			} catch ( DatabaseFailure $e ) {
+				// This removal is done. The next one looks at the other jobs again.
+				unset( $e );
+			}
+		}
+	}
+
+	/**
+	 * Empty the sealed passwords a staging job carries, changed in place.
+	 *
+	 * @param Job $job Provision or removal job.
+	 * @return bool Whether it held one.
+	 */
+	private static function forget_passwords( Job $job ): bool {
+		$target = $job->scope['target'] ?? null;
+		if ( ! is_array( $target ) ) {
+			return false;
+		}
+		$held = false;
+		foreach ( StagingTarget::SECRETS as $secret ) {
+			if ( '' !== ( $target[ $secret ] ?? '' ) ) {
+				$target[ $secret ] = '';
+				$held              = true;
+			}
+		}
+		$job->scope['target'] = $target;
+		return $held;
+	}
+
+	/**
+	 * Empty the passwords in every staging job that never needs them again: finished and cancelled jobs, and a
+	 * failed removal whose staging site is gone by now. A failed creation keeps them for its clean up, and a
+	 * failed removal for the next try, as long as there is something left to remove.
+	 *
+	 * @throws DatabaseFailure When the database did not answer: a staging site must not look gone then.
+	 */
+	private function forget_unneeded_passwords(): void {
+		$pairs = array();
+		$all   = $this->pairs->all();
+		Answer::sure( $this->wpdb );
+		foreach ( $all as $pair ) {
+			$pairs[ $pair->pair_uuid ] = true;
+		}
+		foreach ( $this->jobs->ids( array( self::JOB_PROVISION, self::JOB_REMOVE ), array( JobStatus::COMPLETED, JobStatus::CANCELLED, JobStatus::FAILED ) ) as $id ) {
+			$job = $this->job( $id );
+			if ( null === $job || ! self::is_over( $job ) ) {
+				continue;
+			}
+			if ( JobStatus::FAILED === $job->status ) {
+				$provision = $this->job( (int) ( $job->scope['provision_job_id'] ?? 0 ) );
+				Answer::sure( $this->wpdb );
+				$unfinished = null !== $provision && JobStatus::FAILED === $provision->status;
+				if ( self::JOB_PROVISION === $job->job_type || $unfinished || isset( $pairs[ (string) ( $job->scope['target']['pair_uuid'] ?? '' ) ] ) ) {
+					continue;
+				}
+			}
+			if ( self::forget_passwords( $job ) ) {
+				$this->jobs->save_if_status( $job, $job->status );
+			}
+		}
 	}
 
 	/**
@@ -621,6 +717,7 @@ final class StagingService {
 		if ( null === $provision || self::JOB_PROVISION !== $provision->job_type || JobStatus::FAILED !== $provision->status ) {
 			return;
 		}
+		self::forget_passwords( $provision );
 		$provision->status                   = JobStatus::CANCELLED;
 		$provision->metrics['cleaned_up_by'] = $cleanup_id;
 		if ( 0 === $provision->finished_at ) {
@@ -639,7 +736,8 @@ final class StagingService {
 	 * that are unfinished or failed, whose folder carries this pair's marker
 	 * and has no wp-config.php yet (StagingGuard). Folders without the
 	 * marker, or another pair's, are never touched. Runs once per build;
-	 * guarding again changes nothing.
+	 * guarding again changes nothing. Also empties passwords that jobs of
+	 * older builds kept without need.
 	 *
 	 * @param string $build Key of the running build.
 	 * @return int Folders guarded by this call.
@@ -668,6 +766,13 @@ final class StagingService {
 				// One folder that cannot be guarded never stops the others or the admin request.
 				unset( $e );
 			}
+		}
+		try {
+			// Versions up to 2.3 left the passwords in finished jobs.
+			$this->forget_unneeded_passwords();
+		} catch ( \RuntimeException $e ) {
+			// The next removal tries again.
+			unset( $e );
 		}
 		return $guarded;
 	}
@@ -751,6 +856,16 @@ final class StagingService {
 	}
 
 	/**
+	 * Read the pairs table once and serve every pair read from that, until hold_pairs( false ). For the idle
+	 * reads of the background check only: a write through this service reads the table again (PairStore::hold()).
+	 *
+	 * @param bool $on Whether to hold the pairs.
+	 */
+	public function hold_pairs( bool $on ): void {
+		$this->pairs->hold( $on );
+	}
+
+	/**
 	 * Every pair this site stores.
 	 *
 	 * @return list<Pair>
@@ -791,7 +906,7 @@ final class StagingService {
 		if ( null !== $this->sites_memo && isset( $this->sites_memo[ $pair_id ] ) ) {
 			return $this->sites_memo[ $pair_id ];
 		}
-		$pair = $this->pairs->find( $pair_id );
+		$pair = $this->row( $pair_id );
 		if ( null === $pair ) {
 			throw new \InvalidArgumentException( 'Unknown pair.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
@@ -812,6 +927,27 @@ final class StagingService {
 	 */
 	public function reuse_sites( bool $on ): void {
 		$this->sites_memo = $on ? array() : null;
+		$this->rows       = array();
+	}
+
+	/**
+	 * Pair rows read since reuse_sites( true ).
+	 *
+	 * @var array<int, Pair>
+	 */
+	private $rows = array();
+
+	/**
+	 * A pair, read once while reuse_sites() is on.
+	 *
+	 * @param int $pair_id Live pair ID.
+	 */
+	private function row( int $pair_id ): ?Pair {
+		$pair = $this->rows[ $pair_id ] ?? $this->pairs->find( $pair_id );
+		if ( null !== $pair && null !== $this->sites_memo ) {
+			$this->rows[ $pair_id ] = $pair;
+		}
+		return $pair;
 	}
 
 	/**
@@ -885,6 +1021,80 @@ final class StagingService {
 	}
 
 	/**
+	 * Delete the files of a staging site whose database is gone, and end it here.
+	 *
+	 * A step of its own that a person confirms, offered only after a normal removal stopped because the
+	 * staging database cannot be reached. The tables cannot be deleted: they stay if the database comes back.
+	 *
+	 * @param int    $job_id       The removal that stopped.
+	 * @param string $operation_id Immutable operation ID.
+	 * @throws Refusal When the staging site's last removal did not stop for that reason, or another live site made it.
+	 */
+	public function delete_files( int $job_id, string $operation_id ): Job {
+		$existing = $this->checked_job( $operation_id );
+		if ( null !== $existing ) {
+			return $existing;
+		}
+		$stopped = $this->staging_job( $job_id );
+		if ( self::JOB_REMOVE === $stopped->job_type ) {
+			$this->require_own_job( $stopped );
+		}
+		if ( ! $this->can_delete_files( $stopped ) ) {
+			throw new Refusal( __( 'This is only possible after removing the staging site stopped because its database cannot be reached. Remove staging in the normal way first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+		$name = $stopped->scope['name'] ?? null;
+		return $this->removal( $operation_id, (array) $stopped->scope['target'], $stopped->pair_id, (int) ( $stopped->scope['provision_job_id'] ?? 0 ), false, is_string( $name ) ? $name : null, true );
+	}
+
+	/**
+	 * Whether a stopped removal may go on without the staging database: it stopped and could not reach that
+	 * database, it is the last removal of what this live site made, and that is still there to be removed.
+	 *
+	 * @param Job $job Any job.
+	 */
+	public function can_delete_files( Job $job ): bool {
+		if ( self::JOB_REMOVE !== $job->job_type || JobStatus::FAILED !== $job->status || empty( $job->metrics[ Remover::UNREACHABLE ] ) || ! $this->owns_job( $job ) ) {
+			return false;
+		}
+		$provision_id = (int) ( $job->scope['provision_job_id'] ?? 0 );
+		$last         = $provision_id > 0 ? $this->stopped_clean_up( $provision_id ) : $this->stopped_removal( $job->pair_id );
+		return null !== $last && $last->id === $job->id;
+	}
+
+	/**
+	 * The last removal of a staging site when it stopped, or null when there is none, it goes on or the site is gone.
+	 *
+	 * @param int $pair_id Live pair ID.
+	 */
+	public function stopped_removal( int $pair_id ): ?Job {
+		if ( $pair_id < 1 || null === $this->pairs->find( $pair_id ) ) {
+			return null;
+		}
+		foreach ( $this->jobs->latest( array( self::JOB_REMOVE ), array(), $pair_id, 1 ) as $job ) {
+			return JobStatus::FAILED === $job->status ? $job : null;
+		}
+		return null;
+	}
+
+	/**
+	 * The last clean up of an unfinished provision when it stopped, or null when there is none, it goes on or it is done.
+	 *
+	 * @param int $provision_id Provision job.
+	 */
+	public function stopped_clean_up( int $provision_id ): ?Job {
+		$provision = $this->job( $provision_id );
+		if ( null === $provision || self::JOB_PROVISION !== $provision->job_type || JobStatus::FAILED !== $provision->status ) {
+			return null;
+		}
+		foreach ( $this->jobs->latest( array( self::JOB_REMOVE ), array(), 0, 50 ) as $job ) {
+			if ( (int) ( $job->scope['provision_job_id'] ?? 0 ) === $provision_id ) {
+				return JobStatus::FAILED === $job->status ? $job : null;
+			}
+		}
+		return null;
+	}
+
+	/**
 	 * Create a removal job.
 	 *
 	 * @param string               $operation_id  Operation ID.
@@ -893,10 +1103,17 @@ final class StagingService {
 	 * @param int                  $provision_id  Provision job, 0 for none.
 	 * @param bool                 $skip_database Whether the provision never touched the database.
 	 * @param string|null          $name          The staging site's name on live, kept for after the removal.
-	 * @throws Refusal When an approved sync or rollback exists.
+	 * @param bool                 $forget        Whether to go on without the staging database, which is gone.
+	 * @throws Refusal When an approved sync or rollback exists, or a full restore is open.
 	 */
-	private function removal( string $operation_id, array $target, int $pair_id, int $provision_id, bool $skip_database, ?string $name = null ): Job {
-		if ( $pair_id > 0 && array() !== $this->jobs->latest( array( DeploymentService::JOB_TYPE, DeploymentService::PACKAGE_INSTALL, \StageBridge\Kernel\Recovery\Rollback::JOB_TYPE ), array( JobStatus::READY, JobStatus::RUNNING ), $pair_id, 1 ) ) {
+	private function removal( string $operation_id, array $target, int $pair_id, int $provision_id, bool $skip_database, ?string $name = null, bool $forget = false ): Job {
+		$this->require_no_full_restore();
+		$approved = array();
+		if ( $pair_id > 0 ) {
+			$approved = $this->jobs->latest( array( DeploymentService::JOB_TYPE, DeploymentService::PACKAGE_INSTALL, \StageBridge\Kernel\Recovery\Rollback::JOB_TYPE ), array( JobStatus::READY, JobStatus::RUNNING ), $pair_id, 1 );
+			Answer::sure( $this->wpdb );
+		}
+		if ( array() !== $approved ) {
 			throw new Refusal( __( 'This staging site has an approved push, pull or undo. Finish it before removing the site.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		$job           = new Job( $operation_id, $pair_id, '', (int) $this->clock->now() );
@@ -914,6 +1131,9 @@ final class StagingService {
 		if ( null !== $name ) {
 			$job->scope['name'] = $name;
 		}
+		if ( $forget ) {
+			$job->scope[ Remover::FORGET ] = true;
+		}
 		$job = $this->jobs->create( $job );
 		// Publish the removal before cancelling checks, so new planning and approvals stop.
 		$this->cancel_checks( $pair_id );
@@ -921,7 +1141,22 @@ final class StagingService {
 	}
 
 	/**
-	 * Cancel every check and review of a pair.
+	 * Stop while a full restore of live is open: it replaces files and tables on live, StageBridge's own work on them
+	 * waits. A stopped restore holds nothing up.
+	 *
+	 * @throws Refusal When one is.
+	 */
+	private function require_no_full_restore(): void {
+		$open = $this->jobs->exists( array( RestorePoints::JOB_RESTORE ), DeploymentService::OPEN );
+		// An unanswered question is no "none".
+		Answer::sure( $this->wpdb );
+		if ( $open ) {
+			throw new Refusal( __( 'A full restore is in progress. Wait until it has finished.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+	}
+
+	/**
+	 * Cancel every check and review of a pair. One that cannot be cancelled now never fails the removal.
 	 *
 	 * @param int $pair_id Pair ID, 0 for none.
 	 */
@@ -939,8 +1174,9 @@ final class StagingService {
 					} else {
 						\StageBridge\Recovery\RecoveryService::for_current_site( $deploy )->cancel_rollback( $check->id );
 					}
-				} catch ( Refusal $e ) {
-					// A lease owner or an approval may have won the race; execution checks the removal.
+				} catch ( \Exception $e ) {
+					// A lease owner or an approval may have won the race, or the database refused the write. The removal
+					// is there by now, so that is no answer to the person who asked for it: execution checks the removal.
 					continue;
 				}
 			}
@@ -1004,7 +1240,8 @@ final class StagingService {
 			throw new Refusal( self::not_own_message(), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		if ( $this->left_behind( $pair ) ) {
-			throw new Refusal( __( 'This site moved to another folder, and StageBridge still looks for the staging site in the old one. Use Reconnect staging in the StageBridge settings first.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			/* translators: %s: table prefix such as "stg_". */
+			throw new Refusal( sprintf( __( 'This site moved to another folder, and StageBridge still looks for the staging site in the old one. Use Reconnect staging in the StageBridge settings first. If you began to remove this staging site before, Reconnect no longer works. Removing it again deletes its database tables, whose names start with %s. If you use it as a real site, do not do that and leave everything as it is. If the tables may go, rename the staging folder in the old place and remove staging again.', 'stagebridge' ), (string) ( $pair->security_meta['target']['prefix'] ?? '' ) ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 	}
 
@@ -1266,18 +1503,19 @@ final class StagingService {
 
 	/**
 	 * An unfinished removal, including a failed one, keeps the pair unsafe.
-	 * A later completed removal settles earlier failures.
+	 * A later completed removal settles earlier failures. No answer counts as
+	 * one under way: this only ever holds work back.
 	 *
 	 * @param int $pair_id Pair ID.
 	 */
 	public function removal_blocks( int $pair_id ): bool {
-		if ( array() !== $this->jobs->latest( array( self::JOB_REMOVE ), DeploymentService::OPEN, $pair_id, 1 ) ) {
+		if ( array() !== $this->jobs->latest( array( self::JOB_REMOVE ), DeploymentService::OPEN, $pair_id, 1 ) || Answer::missing( $this->wpdb ) ) {
 			return true;
 		}
 		foreach ( $this->jobs->latest( array( self::JOB_REMOVE ), array( JobStatus::FAILED, JobStatus::COMPLETED ), $pair_id, 1 ) as $job ) {
 			return JobStatus::FAILED === $job->status;
 		}
-		return false;
+		return Answer::missing( $this->wpdb );
 	}
 
 	/**
@@ -1514,6 +1752,131 @@ final class StagingService {
 	}
 
 	/**
+	 * Why an Undo on live does without staging before it asks staging anything, or an empty string.
+	 *
+	 * "away": its database could not be reached within the last minute (problem_of(), unread_reason()).
+	 * "folder": folder_lost().
+	 *
+	 * @param int $pair_id Live pair ID.
+	 */
+	public function left_out( int $pair_id ): string {
+		$pair = $this->row( $pair_id );
+		if ( null === $pair ) {
+			return '';
+		}
+		// Tables in live's own database are never away on their own.
+		if ( Topology::DATABASE_SEPARATE === ( $pair->security_meta['target']['database'] ?? '' ) && 'database' === get_transient( self::problem_key( $pair ) ) ) {
+			return 'away';
+		}
+		return $this->folder_lost( $pair ) ? 'folder' : '';
+	}
+
+	/**
+	 * Why an Undo on live does without staging, or null when staging can be read or only refused a question that may
+	 * be answered later.
+	 *
+	 * "away": its database cannot be connected to. "damaged": the database answered that staging's settings are gone
+	 * or broken (DbError::damaged()). Asked only after a read of staging failed.
+	 *
+	 * @param int $pair_id Live pair ID.
+	 */
+	public function unread_reason( int $pair_id ): ?string {
+		$pair = $this->pairs->find( $pair_id );
+		if ( null === $pair ) {
+			return null;
+		}
+		$this->require_own( $pair );
+		$target = StagingTarget::from_array( (array) ( $pair->security_meta['target'] ?? array() ), $this->box );
+		try {
+			$db = $target->connect( self::PROBE_SECONDS );
+		} catch ( StagingFailure $e ) {
+			// As problem_of() keeps it, so that the next requests of the Undo do not wait for a dead server.
+			set_transient( self::problem_key( $pair ), 'database', self::PROBE_KEEP );
+			return 'away';
+		}
+		$db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s LIMIT 1', $target->prefix() . 'options', 'siteurl' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- One indexed read that tells a broken table from a refused question.
+		return Database\DbError::damaged( Database\DbError::code( $db ) ) ? 'damaged' : null;
+	}
+
+	/**
+	 * Whether the folder of a staging site is gone, or may be another site's by now: it holds files and not this
+	 * staging site's mark, or a wp-config.php that names another database or table prefix. Reads the folder only,
+	 * and changes nothing.
+	 *
+	 * @param Pair $pair Live pair.
+	 */
+	public function folder_lost( Pair $pair ): bool {
+		$target = (array) ( $pair->security_meta['target'] ?? array() );
+		$stored = (string) ( $target['root'] ?? '' );
+		$root   = '' === $stored ? false : realpath( $stored );
+		if ( false === $root || ! is_dir( $root . '/wp-content' ) ) {
+			return true;
+		}
+		try {
+			return null !== ( new StagingFolder( $root, $this->live, new NativeFilesystem() ) )->not_of( $pair->pair_uuid )
+				|| StagingConfigFile::OTHER === ( new StagingConfigFile( $root ) )->against( (string) ( $target['db_name'] ?? '' ), (string) ( $target['prefix'] ?? '' ) );
+		} catch ( \Exception $e ) {
+			// It is or touches a folder of live, or cannot be listed: never taken for staging's own.
+			return true;
+		}
+	}
+
+	/**
+	 * Whether there is any site folder where a staging site is, its own or another site's by now.
+	 *
+	 * @param int $pair_id Live pair ID.
+	 */
+	public function folder_there( int $pair_id ): bool {
+		$pair = $this->row( $pair_id );
+		$root = null === $pair ? '' : (string) ( $pair->security_meta['target']['root'] ?? '' );
+		return '' !== $root && is_dir( $root . '/wp-content' );
+	}
+
+	/**
+	 * What a person reads when the folder of a staging site is not known to be its own any more (folder_lost()), or
+	 * null when it is.
+	 *
+	 * @param int $pair_id Live pair ID.
+	 */
+	public function folder_problem( int $pair_id ): ?string {
+		$pair = $this->row( $pair_id );
+		if ( null === $pair || ! $this->folder_lost( $pair ) ) {
+			return null;
+		}
+		return __( 'StageBridge could not make sure that the folder of this staging site is still its own, so it stopped before writing there. The folder may be gone, another site may be in it, or its hidden file .stagebridge-staging.json is missing. If it is your staging site, use Reconnect staging in the StageBridge settings.', 'stagebridge' );
+	}
+
+	/**
+	 * Refuse to work with such a staging site.
+	 *
+	 * @param int $pair_id Live pair ID.
+	 * @throws Refusal When the folder is gone or may be another site's.
+	 */
+	public function require_folder( int $pair_id ): void {
+		$problem = $this->folder_problem( $pair_id );
+		if ( null !== $problem ) {
+			throw new Refusal( $problem, Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+		}
+	}
+
+	/**
+	 * Both sites for an Undo on live while staging cannot be read (PairSites::for_undo_on_live()).
+	 *
+	 * @param int      $pair_id  Live pair ID.
+	 * @param callable $settings Reads the settings of the pull by plugin or theme.
+	 * @throws \InvalidArgumentException When the pair is unknown.
+	 */
+	public function sites_for_undo_on_live( int $pair_id, callable $settings ): PairSites {
+		$pair = $this->pairs->find( $pair_id );
+		if ( null === $pair ) {
+			throw new \InvalidArgumentException( 'Unknown pair.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
+		}
+		$this->require_own( $pair );
+		$target = StagingTarget::from_array( (array) ( $pair->security_meta['target'] ?? array() ), $this->box );
+		return PairSites::for_undo_on_live( $pair, $target, $this->wpdb, $this->schema, $this->clock, $settings );
+	}
+
+	/**
 	 * Folders and table keys used by staging sites and unfinished staging jobs. Public for the provisioner only.
 	 *
 	 * A provision that failed after its database step started still holds its table prefix until it is
@@ -1522,10 +1885,14 @@ final class StagingService {
 	 *
 	 * @param int $exclude_job Job to leave out.
 	 * @return list<string>
+	 * @throws DatabaseFailure When the database did not answer.
 	 */
 	public function busy( int $exclude_job ): array {
-		$busy = array();
-		foreach ( $this->pairs->all() as $pair ) {
+		$busy  = array();
+		$pairs = $this->pairs->all();
+		// Without an answer another staging site's folder or tables would look free, or like a part of this one.
+		Answer::sure( $this->wpdb );
+		foreach ( $pairs as $pair ) {
 			if ( isset( $pair->security_meta['target'] ) ) {
 				$busy = array_merge( $busy, self::keys( (array) $pair->security_meta['target'] ) );
 			}
@@ -1546,6 +1913,7 @@ final class StagingService {
 			),
 			ARRAY_A
 		);
+		Answer::sure( $wpdb );
 		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
 			$scope = json_decode( (string) $row['scope'], true );
 			if ( ! is_array( $scope ) || ! isset( $scope['target'] ) || ! is_array( $scope['target'] ) ) {
@@ -1590,6 +1958,7 @@ final class StagingService {
 	 */
 	private function provision_record( int $provision_id ): ?array {
 		$provision = $this->job( $provision_id );
+		Answer::sure( $this->wpdb );
 		if ( null === $provision || self::JOB_PROVISION !== $provision->job_type || null === $provision->started_at || null === $provision->finished_at ) {
 			return null;
 		}
@@ -1597,17 +1966,17 @@ final class StagingService {
 		$tables = static function ( array $target ): string {
 			return strtolower( (string) ( $target['db_name'] ?? '' ) . '/' . (string) ( $target['prefix'] ?? '' ) );
 		};
-		foreach ( $this->pairs->all() as $pair ) {
+		$pairs  = $this->pairs->all();
+		Answer::sure( $this->wpdb );
+		foreach ( $pairs as $pair ) {
 			if ( ( $target['pair_uuid'] ?? '' ) !== $pair->pair_uuid && $tables( (array) ( $pair->security_meta['target'] ?? array() ) ) === $tables( $target ) ) {
 				return null;
 			}
 		}
 		$wpdb = $this->wpdb;
 		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT scope, metrics FROM %i WHERE job_type = %s AND id > %d', $this->schema->table( 'jobs' ), self::JOB_PROVISION, $provision->id ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state.
-		if ( ! is_array( $rows ) ) {
-			return null;
-		}
-		foreach ( $rows as $row ) {
+		Answer::sure( $wpdb );
+		foreach ( (array) $rows as $row ) {
 			$scope = json_decode( (string) $row['scope'], true );
 			if ( $tables( (array) ( $scope['target'] ?? array() ) ) === $tables( $target ) && self::reached_database( (string) $row['metrics'] ) ) {
 				return null;

@@ -48,6 +48,12 @@ interface ResumesPlanning {
 	public function discard_all( int $job_id ): void;
 
 	/**
+	 * How many of its reads and writes the database refused so far in this request. Planning goes on only when none
+	 * was: a row that was not saved would be shown, and run, as it was before.
+	 */
+	public function refused(): int;
+
+	/**
 	 * A page of a job's items of some types in the order stored (by ID),
 	 * with only what puts them in run order: ID, operation ID, UUID, type,
 	 * action, status and conflict type. Plan and conflict data stay empty.

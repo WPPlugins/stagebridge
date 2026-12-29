@@ -25,6 +25,17 @@ final class AttributeTaxonomies {
 	 * @var array<string,array<int,array{id:int,slug:string,label:string,type:string,order_by:string,public:int}>> */
 	private static $definitions = array();
 
+	/** Terms choice() found, for the state of this site's terms they were read in.
+	 *
+	 * @var array{stamp:string,ids:array<string,int|null>} */
+	private static $choices = array(
+		'stamp' => '',
+		'ids'   => array(),
+	);
+
+	/** Most choices kept. */
+	private const CHOICES = 2000;
+
 	/** Every definition of this site, by ID.
 	 *
 	 * @return array<int,array{id:int,slug:string,label:string,type:string,order_by:string,public:int}>
@@ -119,6 +130,21 @@ final class AttributeTaxonomies {
 		return array_map( 'intval', (array) $ids );
 	}
 
+	/** Which of these definitions, or of these terms of definitions, are there, read afresh.
+	 *
+	 * @param string[] $keys  Definition or term IDs.
+	 * @param bool     $terms Whether they are terms.
+	 * @return list<string>
+	 */
+	public static function present( array $keys, bool $terms ): array {
+		global $wpdb;
+		self::forget();
+		$ids = $terms ? self::term_ids() : array_keys( self::all() );
+		// No answer is not the same as none.
+		\StageBridge\Database\Answer::sure( $wpdb );
+		return array_values( array_intersect( array_map( 'strval', $keys ), array_map( 'strval', $ids ) ) );
+	}
+
 	/** Terms of one taxonomy assigned to a product, without needing a registered taxonomy.
 	 *
 	 * @param int    $object_id Product ID.
@@ -145,8 +171,36 @@ final class AttributeTaxonomies {
 		if ( ! is_object( $row ) || null === self::by_taxonomy( (string) $row->taxonomy ) ) {
 			return null;
 		}
+		foreach ( array( 'term_id', 'term_group', 'term_taxonomy_id', 'parent', 'count' ) as $number ) {
+			// The database answers in strings, WordPress's own terms hold numbers.
+			$row->$number = (int) $row->$number;
+		}
 		$row->filter = 'raw';
 		return new \WP_Term( $row );
+	}
+
+	/** An attribute value a menu link opens, null for anything else. Read the same while WooCommerce is off,
+	 * so a link never looks changed by that.
+	 *
+	 * @param int    $id       Term ID.
+	 * @param string $taxonomy Taxonomy the link names.
+	 * @throws CatalogFailure When the database does not answer.
+	 */
+	public static function linked( int $id, string $taxonomy ): ?\WP_Term {
+		global $wpdb;
+		if ( 0 !== strpos( $taxonomy, 'pa_' ) ) {
+			return null;
+		}
+		$term = self::term( $id );
+		if ( null === $term ) {
+			// The attribute itself may be newer than the definitions this request has read.
+			self::forget();
+			$term = self::term( $id );
+		}
+		if ( null === $term && '' !== $wpdb->last_error ) {
+			throw new CatalogFailure( esc_html__( 'Product attribute terms could not be read. Nothing was copied.', 'stagebridge' ) );
+		}
+		return null !== $term && $term->taxonomy === $taxonomy ? $term : null; // phpcs:ignore WordPress.PHP.YodaConditions.NotYoda -- Both sides are variables.
 	}
 
 	/** Term of a taxonomy by slug, as variation choices and defaults store it.
@@ -158,6 +212,27 @@ final class AttributeTaxonomies {
 		global $wpdb;
 		$id = $wpdb->get_var( $wpdb->prepare( 'SELECT t.term_id FROM %i t INNER JOIN %i tt ON tt.term_id = t.term_id WHERE tt.taxonomy = %s AND t.slug = %s LIMIT 1', $wpdb->terms, $wpdb->term_taxonomy, $taxonomy, sanitize_title( $slug ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- One stored choice of the scoped site.
 		return null === $id ? null : (int) $id;
+	}
+
+	/** The term of a stored choice (term_by_slug()), for reading many products: the same few choices repeat on every variation, so each is looked
+	 * up once until a term of this site changes in this request.
+	 *
+	 * @param string $taxonomy Taxonomy.
+	 * @param string $slug     Term slug.
+	 */
+	public static function choice( string $taxonomy, string $slug ): ?int {
+		$stamp = Catalog::site_key() . ':' . wp_cache_get_last_changed( 'terms' );
+		if ( self::$choices['stamp'] !== $stamp || count( self::$choices['ids'] ) >= self::CHOICES ) {
+			self::$choices = array(
+				'stamp' => $stamp,
+				'ids'   => array(),
+			);
+		}
+		$key = $taxonomy . ':' . $slug;
+		if ( ! array_key_exists( $key, self::$choices['ids'] ) ) {
+			self::$choices['ids'][ $key ] = self::term_by_slug( $taxonomy, $slug );
+		}
+		return self::$choices['ids'][ $key ];
 	}
 
 	/** Term of a taxonomy by name, compared as the database compares names. WordPress allows a second
@@ -217,7 +292,8 @@ final class AttributeTaxonomies {
 
 	/** Forget only this request's definitions, for example after another request wrote. */
 	public static function forget(): void {
-		self::$definitions = array();
+		self::$definitions      = array();
+		self::$choices['stamp'] = '';
 		AttributeIdentities::forget();
 	}
 }

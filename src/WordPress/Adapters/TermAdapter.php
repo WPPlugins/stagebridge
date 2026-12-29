@@ -9,8 +9,11 @@ namespace StageBridge\WordPress\Adapters;
 
 use StageBridge\Database\Answered;
 use StageBridge\Kernel\Contracts\LinksGroupMembers;
+use StageBridge\Kernel\Contracts\MatchesNewResources;
 use StageBridge\Kernel\Contracts\UserFacingFailure;
+use StageBridge\WordPress\AddressHolder;
 use StageBridge\WordPress\ContentLanguages;
+use StageBridge\WordPress\PendingReferences;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\RemovedPosts;
 use StageBridge\WordPress\Unresolved;
@@ -25,7 +28,7 @@ defined( 'ABSPATH' ) || exit;
  * multilingual module (ContentLanguages) the term's language and translations when it
  * has them. The term count is derived data and is left out.
  */
-final class TermAdapter extends TermRecords implements LinksGroupMembers, \StageBridge\Kernel\Contracts\HoldsLinks {
+final class TermAdapter extends TermRecords implements LinksGroupMembers, MatchesNewResources, \StageBridge\Kernel\Contracts\HoldsLinks, \StageBridge\Kernel\Contracts\ChecksAddress {
 
 	/**
 	 * Resource type.
@@ -59,6 +62,104 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, \Stage
 		$taxonomies = $this->site->policy()->taxonomies();
 		sort( $taxonomies, SORT_STRING );
 		return $this->ids_parents_first( $taxonomies );
+	}
+
+	/**
+	 * Taxonomy and slug of every term, parents first: WordPress keeps a slug once in a taxonomy.
+	 *
+	 * @return array<int|string, string>
+	 * @throws DiscoveryUnreadable When the database does not return the list.
+	 */
+	public function new_match_keys(): array {
+		global $wpdb;
+		$ids = $this->discovery_ids();
+		if ( array() === $ids ) {
+			return array();
+		}
+		$taxonomies = $this->site->policy()->taxonomies();
+		$rows       = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Planning reads current state, one query.
+			$wpdb->prepare(
+				'SELECT t.term_id, t.slug, tt.taxonomy FROM %i AS t INNER JOIN %i AS tt ON tt.term_id = t.term_id WHERE tt.taxonomy IN (' . implode( ', ', array_fill( 0, count( $taxonomies ), '%s' ) ) . ')', // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Only placeholders are generated.
+				array_merge( array( $wpdb->terms, $wpdb->term_taxonomy ), $taxonomies )
+			),
+			ARRAY_N
+		);
+		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+			throw new DiscoveryUnreadable( $this->get_type(), (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is a fixed translated sentence, escaped where shown; the detail is admin only technical text.
+		}
+		$slugs = array();
+		foreach ( $rows as $row ) {
+			if ( '' !== (string) $row[1] ) {
+				$slugs[ (int) $row[0] ] = $row[2] . '|' . $row[1];
+			}
+		}
+		$keys = array();
+		foreach ( $ids as $id ) {
+			if ( isset( $slugs[ $id ] ) ) {
+				$keys[ $id ] = $slugs[ $id ];
+			}
+		}
+		return $keys;
+	}
+
+	/**
+	 * Its parent and language: "Events" under Music and "Events" under Sports are two categories.
+	 *
+	 * @param string $local_key Term ID.
+	 */
+	public function new_match_context( string $local_key ): ?string {
+		$term = $this->load( $local_key );
+		if ( null === $term ) {
+			return null;
+		}
+		$languages = $this->site->languages();
+		$parent    = $term->parent > 0
+			? $this->site->references()->term_uuid( (int) $term->parent, false )
+			: (string) $this->site->term_ref( 0, $this->site->pending()->get( PendingReferences::KIND_TERM, $local_key ), 'parent' );
+		if ( null === $parent ) {
+			// Its parent has no identity yet, so it is not the other site's parent. None is given here: the
+			// parent may be the next one to match.
+			return null;
+		}
+		return $parent . '|' . ( null === $languages ? '' : (string) $languages->term_language( (int) $term->term_id ) );
+	}
+
+	/**
+	 * Null: a term has no date.
+	 *
+	 * @param string $local_key Term ID.
+	 */
+	public function new_match_state( string $local_key ): ?string {
+		unset( $local_key );
+		return null;
+	}
+
+	/**
+	 * Whether a post, term or option on this site waits for a term under a UUID.
+	 *
+	 * @param string $uuid Resource UUID.
+	 */
+	public function waits_for_identity( string $uuid ): bool {
+		return $this->site->pending()->waits_for( $uuid );
+	}
+
+	/**
+	 * Every UUID something on this site waits for.
+	 *
+	 * @return array<string, true>
+	 */
+	public function waited_identities(): array {
+		return $this->site->pending()->waited();
+	}
+
+	/**
+	 * Fill in what waits on this site for a term that is here.
+	 *
+	 * @param string $uuid      Resource UUID.
+	 * @param string $local_key Term ID.
+	 */
+	public function fill_waiting( string $uuid, string $local_key ): void {
+		$this->site->pending()->resolve( $uuid, null, PendingReferences::KIND_TERM, $local_key );
 	}
 
 	/**
@@ -109,6 +210,27 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, \Stage
 	public function lost_links( string $local_key ): array {
 		$term = $this->load( $local_key );
 		return null !== $term && $this->parent_unread( $term ) ? array( 'parent' ) : array();
+	}
+
+	/**
+	 * Terms have no trash, so nothing is kept beside a copy (HoldsLinks).
+	 *
+	 * @param string $local_key Term ID.
+	 * @return array<string, int>
+	 */
+	public function unread_links( string $local_key ): array {
+		unset( $local_key );
+		return array();
+	}
+
+	/**
+	 * Nothing to put back (unread_links()).
+	 *
+	 * @param string             $local_key Term ID.
+	 * @param array<string, int> $links     Links.
+	 */
+	public function restore_unread_links( string $local_key, array $links ): void {
+		unset( $local_key, $links );
 	}
 
 	/**
@@ -256,15 +378,16 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, \Stage
 	 * child terms to its parent and deletes menu items that link to it. Writes
 	 * run before deletions and a removed child or post goes before its term, so
 	 * whatever still uses the term here is this site's own or a change left
-	 * unticked: the term stays and the item fails for review, as for menus.
+	 * unticked: the term stays and the review of what happened says why, as for menus.
 	 * Posts StageBridge moved to the trash do not hold it back.
 	 *
 	 * @param \WP_Term $term Term.
-	 * @throws \RuntimeException When the term is still in use here or WordPress refuses, for example for the default category.
+	 * @throws TermInUse         When the term is still in use here, or is the default category.
+	 * @throws \RuntimeException When WordPress refuses.
 	 */
 	protected function delete( \WP_Term $term ): void {
 		if ( self::in_use( $term ) ) {
-			throw new \RuntimeException( 'The term is still used by posts, child terms or menu items on this site. It was not deleted.' );
+			throw TermInUse::of( $term ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped where it is shown.
 		}
 
 		// WordPress files each post under what it reads there without this term, so a read that was not answered
@@ -282,6 +405,10 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, \Stage
 			remove_filter( 'get_object_terms', $filed, PHP_INT_MIN );
 		}
 		self::check( $result );
+		if ( 0 === $result ) {
+			// WordPress's answer for the default category, and for the default term of any other taxonomy.
+			throw TermInUse::as_default(); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped where it is shown.
+		}
 		if ( true !== $result ) {
 			throw new \RuntimeException( 'WordPress did not delete the term.' );
 		}
@@ -445,5 +572,41 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, \Stage
 			return wp_specialchars_decode( $e->getMessage(), ENT_QUOTES );
 		}
 		return null;
+	}
+
+	/**
+	 * What already has the address a term of this payload needs in its taxonomy, or null.
+	 *
+	 * @param string               $uuid         Resource UUID.
+	 * @param string|null          $local_key    Term ID the write goes to, null for a new one.
+	 * @param array<string, mixed> $payload      Payload.
+	 * @param string               $operation_id Operation ID.
+	 * @return array{uuids: list<string|null>, fields: list<string>, label: string, slug: string, address: string, needs_parent: bool, meanwhile: array<string, mixed>, beside?: bool}|null
+	 */
+	public function taken_address( string $uuid, ?string $local_key, array $payload, string $operation_id ): ?array {
+		$slug   = (string) ( $payload['slug'] ?? '' );
+		$parent = is_string( $payload['parent'] ?? null ) ? (int) $this->site->references()->local_term( $payload['parent'] ) : 0;
+		$holder = AddressHolder::term( $slug, (string) ( $payload['taxonomy'] ?? '' ), $parent, (int) $local_key );
+		if ( null === $holder || ( '' !== $operation_id && $this->created_in_operation( (string) $holder->term_id, $operation_id ) ) ) {
+			return null;
+		}
+		$languages = $this->site->languages();
+		if ( null !== $languages && ( $payload[ ContentLanguages::LANGUAGE ] ?? null ) !== $languages->term_language( $holder->term_id ) ) {
+			// A multilingual plugin may let two languages share an address: written as before, and checked after it.
+			return null;
+		}
+		if ( null !== $this->write_refusal( $local_key, $payload ) ) {
+			// Its languages refuse it anyway, before anything is written, and say what to do about its translations.
+			return null;
+		}
+		return array(
+			'uuids'        => array( $this->site->references()->term_uuid( $holder->term_id, false ) ),
+			'fields'       => array( 'slug' ),
+			'label'        => $holder->name,
+			'slug'         => $slug,
+			'address'      => urldecode( $slug ),
+			'needs_parent' => false,
+			'meanwhile'    => array_merge( $payload, array( 'slug' => AddressHolder::free( $slug, $operation_id ) ) ),
+		);
 	}
 }

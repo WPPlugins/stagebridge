@@ -7,6 +7,7 @@
 
 namespace StageBridge\Deploy;
 
+use StageBridge\Database\Answer;
 use StageBridge\Database\Installer;
 use StageBridge\Kernel\Contracts\Clock;
 use StageBridge\Kernel\Jobs\Job;
@@ -16,6 +17,7 @@ use StageBridge\Kernel\Storage\WpdbLeaseStore;
 use StageBridge\Kernel\SyncKernel;
 use StageBridge\Kernel\SystemClock;
 use StageBridge\Kernel\Uuid;
+use StageBridge\Recovery\DatabaseFailure;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -831,7 +833,15 @@ final class BackgroundCheck {
 		}
 		// The cheap facts first: nothing is locked or read from staging for a site that is switched off or idle.
 		$last = (int) get_option( self::HOME_OPTION, 0 );
-		$age  = $last > 0 ? max( 0, (int) $this->clock->now() - $last ) : null;
+		if ( $last < 1 ) {
+			// WordPress reads a refused question as "never opened", which would end the check until Home is opened.
+			try {
+				$last = (int) Answer::option( self::HOME_OPTION );
+			} catch ( DatabaseFailure $e ) {
+				return 'read_failed';
+			}
+		}
+		$age = $last > 0 ? max( 0, (int) $this->clock->now() - $last ) : null;
 		if ( ! self::enabled() ) {
 			// Nobody wants it: no more cron boots until the switch is turned on (set_enabled()).
 			self::unschedule();
@@ -849,9 +859,13 @@ final class BackgroundCheck {
 		}
 		$this->worked  = true;
 		$this->started = microtime( true );
+		// The pairs table is read once for the reads before planning (idle cost review, 2026-12-23, finding 3).
+		// Planning turns this off first (one()), so every busy check and lease is still read as before.
+		$this->deployments->hold_pairs( true );
 		try {
 			$result = $this->locked( $now, $pair_id );
 		} finally {
+			$this->deployments->hold_pairs( false );
 			$this->leases->release( self::LEASE, $owner );
 		}
 		if ( 'continued' === $result ) {
@@ -957,8 +971,12 @@ final class BackgroundCheck {
 	 * @param int  $named Staging site that run names, or 0.
 	 */
 	private function locked( bool $now, int $named ): string {
+		global $wpdb;
 		$pairs = $this->deployments->pairs();
 		if ( array() === $pairs ) {
+			if ( Answer::missing( $wpdb ) ) {
+				return 'read_failed';
+			}
 			self::unschedule();
 			return 'no_pair';
 		}
@@ -1104,7 +1122,9 @@ final class BackgroundCheck {
 			);
 		}
 		try {
-			$signal = $this->deployments->staging_changed( $pair_id );
+			// A connection this read opens is closed again at once: up to five staging sites are read, and a
+			// run that plans one connects to it again (idle cost review, 2026-12-23, finding 2).
+			$signal = $this->deployments->staging_changed( $pair_id, false );
 		} catch ( Refusal $e ) {
 			$signal = 0;
 		}
@@ -1121,6 +1141,10 @@ final class BackgroundCheck {
 		}
 		if ( 'reviewed' === $decision && null !== $check ) {
 			$this->remember( $pair_id, (int) ( $check->scope['signal'] ?? 0 ) );
+		}
+		if ( 'continue' === $decision || 'start' === $decision ) {
+			// Planning reads every pair afresh: it may run for many seconds, and it writes.
+			$this->deployments->hold_pairs( false );
 		}
 		if ( 'continue' === $decision && null !== $check ) {
 			return array(

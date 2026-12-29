@@ -103,6 +103,20 @@ final class AdapterRuntimeClient {
 	private $last_timed_out = false;
 
 	/**
+	 * Whether the last call was a write the destination also checked.
+	 *
+	 * @var bool
+	 */
+	private $last_checked = false;
+
+	/**
+	 * Whether the last call was a write the destination also checked, at the end of the same request. False says nothing about the write.
+	 */
+	public function last_checked(): bool {
+		return $this->last_checked;
+	}
+
+	/**
 	 * HTTP status of the last call: 0 when no response came back, -1 when no ticket could be written.
 	 */
 	public function last_status(): int {
@@ -114,6 +128,15 @@ final class AdapterRuntimeClient {
 	 */
 	public function last_timed_out(): bool {
 		return $this->last_timed_out;
+	}
+
+	/**
+	 * The record both sites keep of one group of save events.
+	 *
+	 * @param string $run ID of the group.
+	 */
+	public function save_events_run( string $run ): SaveEventsRun {
+		return new SaveEventsRun( $this->db, $this->db->prefix . 'options', $run );
 	}
 
 	/**
@@ -143,6 +166,7 @@ final class AdapterRuntimeClient {
 		}
 		$this->last_status    = -1;
 		$this->last_timed_out = false;
+		$this->last_checked   = false;
 		$db                   = $this->db;
 		AdapterRuntimeController::sweep( $db );
 
@@ -203,6 +227,10 @@ final class AdapterRuntimeClient {
 		$data = json_decode( wp_remote_retrieve_body( $response ), true );
 		if ( ! is_array( $data ) || ! array_key_exists( 'result', $data ) ) {
 			throw new \RuntimeException( esc_html__( 'The staging site did not return a verifiable result for the plugin data request.', 'stagebridge' ) );
+		}
+		if ( true === ( $args['check'] ?? null ) ) {
+			// Taken away in the same step: staging's word counts once. No row, or no answer from the database, means not checked.
+			$this->last_checked = 1 === $db->query( $db->prepare( 'DELETE FROM %i WHERE option_name = %s', $table, AdapterRuntimeController::checked_name( $nonce ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Only this call's row.
 		}
 		return $data['result'];
 	}

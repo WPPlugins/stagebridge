@@ -53,6 +53,11 @@ final class LiveCache {
 	private const PAGE = 500;
 
 	/**
+	 * Posts whose rows are read together before their cached pages are cleared.
+	 */
+	private const TOGETHER = 50;
+
+	/**
 	 * Whether a finished job still has cached pages to clear: the job runner steps it until it has none.
 	 *
 	 * @param Job $job Job.
@@ -127,6 +132,7 @@ final class LiveCache {
 		$whole = array_values( array_map( 'strval', (array) ( $state['whole'] ?? array() ) ) );
 		$cache = new self();
 		$count = count( $ids );
+		$read  = $next;
 		for ( ; $next < $count; $next++ ) {
 			if ( self::spent( $budget, $started, $done ) ) {
 				$job->metrics[ self::CURSOR ] = array(
@@ -138,7 +144,14 @@ final class LiveCache {
 				);
 				return self::keep( $jobs, $job, $began );
 			}
-			foreach ( $cache->forget( array( $ids[ $next ] ), $whole ) as $name ) {
+			if ( $next >= $read ) {
+				// No more than this request can clear.
+				$left  = null === $budget || $budget->max_items() < 1 ? self::TOGETHER : max( 1, $budget->max_items() - $done );
+				$group = array_slice( $ids, $next, min( self::TOGETHER, $left ) );
+				$read  = $next + count( $group );
+				self::read( $group );
+			}
+			foreach ( $cache->purge( $ids[ $next ], $whole ) as $name ) {
 				$asked[ $name ] = true;
 			}
 			++$done;
@@ -243,35 +256,71 @@ final class LiveCache {
 	 */
 	public function forget( array $post_ids, array $done = array() ): array {
 		$asked = array();
-		foreach ( $post_ids as $post_id ) {
-			$post_id = (int) $post_id;
-			if ( $post_id < 1 ) {
-				continue;
-			}
-			// Each permalink reads its post into the object cache: a pull of thousands of posts would keep them all.
-			MemoryRelief::trim();
-			clean_post_cache( $post_id );
-			$url = (string) get_permalink( $post_id );
-			try {
-				foreach ( $this->layers( $post_id, $url, $done ) as $name ) {
+		foreach ( array_chunk( array_map( 'intval', $post_ids ), self::TOGETHER ) as $group ) {
+			self::read( $group );
+			foreach ( $group as $post_id ) {
+				foreach ( $this->purge( $post_id, $done ) as $name ) {
 					$asked[ $name ] = true;
 				}
-			} catch ( \Throwable $e ) {
-				// A cache plugin failing must never fail the pull: the content itself is written and verified.
-				continue;
 			}
-
-			/**
-			 * Fires after StageBridge wrote or removed a post on this site, for cache layers that can forget one page.
-			 *
-			 * Forget only this page, never the whole cache.
-			 *
-			 * @param int    $post_id Post ID.
-			 * @param string $url     Its address, or empty.
-			 */
-			do_action( 'stagebridge_purge_post', $post_id, $url );
 		}
 		return array_keys( $asked );
+	}
+
+	/**
+	 * Drop what WordPress's cache holds of these posts and read their rows from the database, all at once.
+	 *
+	 * @param int[] $post_ids Post IDs on this site.
+	 */
+	private static function read( array $post_ids ): void {
+		$post_ids = array_values(
+			array_filter(
+				$post_ids,
+				static function ( int $post_id ): bool {
+					return $post_id > 0;
+				}
+			)
+		);
+		MemoryRelief::trim();
+		// clean_post_cache() reads a post that is not cached, one by one.
+		_prime_post_caches( $post_ids, false, false );
+		foreach ( $post_ids as $post_id ) {
+			clean_post_cache( $post_id );
+		}
+		_prime_post_caches( $post_ids, false, false );
+	}
+
+	/**
+	 * Ask every cache layer found on this site to forget one post, just read by read().
+	 *
+	 * @param int      $post_id Post ID on this site.
+	 * @param string[] $done    Cache layers already cleared whole.
+	 * @return list<string> Cache layers that were asked.
+	 */
+	private function purge( int $post_id, array $done ): array {
+		if ( $post_id < 1 ) {
+			return array();
+		}
+		// What a cache plugin reads for each post stays in the object cache: a pull of thousands of posts would keep it all.
+		MemoryRelief::trim();
+		$url = (string) get_permalink( $post_id );
+		try {
+			$asked = $this->layers( $post_id, $url, $done );
+		} catch ( \Throwable $e ) {
+			// A cache plugin failing must never fail the pull: the content itself is written and verified.
+			return array();
+		}
+
+		/**
+		 * Fires after StageBridge wrote or removed a post on this site, for cache layers that can forget one page.
+		 *
+		 * Forget only this page, never the whole cache.
+		 *
+		 * @param int    $post_id Post ID.
+		 * @param string $url     Its address, or empty.
+		 */
+		do_action( 'stagebridge_purge_post', $post_id, $url );
+		return $asked;
 	}
 
 	/**

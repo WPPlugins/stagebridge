@@ -12,6 +12,7 @@ use StageBridge\Files\FileRights;
 use StageBridge\Files\FileStat;
 use StageBridge\Files\Filesystem;
 use StageBridge\Files\PathGuard;
+use StageBridge\Files\PortableName;
 use StageBridge\Files\UnsafePath;
 use StageBridge\Staging\StepBudget;
 
@@ -287,7 +288,7 @@ final class TreeCopier {
 		}
 		++$c['left_out_count'];
 		if ( count( $c['left_out'] ) < self::MAX_LEFT_OUT ) {
-			$c['left_out'][] = '' === $unit['target'] ? $entry['relative'] : $unit['target'] . '/' . $entry['relative'];
+			$c['left_out'][] = PortableName::shown( '' === $unit['target'] ? $entry['relative'] : $unit['target'] . '/' . $entry['relative'] );
 		}
 	}
 
@@ -413,9 +414,10 @@ final class TreeCopier {
 	private function names( array $c ): array {
 		$key = $c['unit'] . ':' . $c['dir'];
 		if ( null === $this->listing || $this->listing['key'] !== $key ) {
-			$dir   = $this->source_dir( $c );
-			$stat  = $this->reader->stat( $dir );
-			$names = null !== $stat && $stat->is_dir() ? $this->reader->list_dir( $dir ) : array();
+			$dir  = $this->source_dir( $c );
+			$stat = $this->reader->stat( $dir );
+			// The cursor is saved as JSON, so it holds portable names (see PortableName).
+			$names = null !== $stat && $stat->is_dir() ? array_map( array( PortableName::class, 'encode' ), $this->reader->list_dir( $dir ) ) : array();
 			sort( $names, SORT_STRING );
 			$this->listing = array(
 				'key'   => $key,
@@ -435,7 +437,7 @@ final class TreeCopier {
 	private function entry( array $c, string $name ): ?array {
 		$unit     = $this->plan->units()[ $c['unit'] ];
 		$relative = '' === $c['dir'] ? $name : $c['dir'] . '/' . $name;
-		$source   = $unit['source'] . '/' . $relative;
+		$source   = $unit['source'] . '/' . PortableName::decode( $relative );
 		$stat     = $this->reader->stat( $source );
 		if ( null === $stat ) {
 			return null;
@@ -480,8 +482,8 @@ final class TreeCopier {
 	private function copy_chunk( array &$c ): void {
 		$file   = $c['file'];
 		$unit   = $this->plan->units()[ $c['unit'] ];
-		$source = $unit['source'] . '/' . $file['source'];
-		$target = $this->plan->target_root() . '/' . $file['path'];
+		$source = $unit['source'] . '/' . PortableName::decode( $file['source'] );
+		$target = $this->plan->target_root() . '/' . PortableName::decode( $file['path'] );
 		$dir    = dirname( $target );
 		$this->ensure_dir( $dir, dirname( $source ), $unit['source'] );
 
@@ -549,7 +551,7 @@ final class TreeCopier {
 			$was   = $file['src'] ?? null;
 			if ( null !== $after && $after->is_file() && is_array( $was ) && $after->signature() === array_values( $was ) && $after->size() === $offset ) {
 				$taken['live'] = array(
-					'file' => $source,
+					'file' => $unit['source'] . '/' . $file['source'],
 					'sig'  => $after->signature(),
 					'at'   => time(),
 				);
@@ -704,13 +706,13 @@ final class TreeCopier {
 	private function check_dir( string $dir, ?string $live = null ): void {
 		$stat = $this->writer->stat( $dir );
 		if ( null === $stat ) {
-			$this->writer->mkdir_p( $dir );
-			$stat   = $this->writer->stat( $dir );
 			$rights = null === $live ? null : FileRights::with_group( $live );
-			$now    = FileRights::of( $dir );
-			if ( null !== $rights && null !== $now ) {
-				FileRights::place( $dir, '', ( $now & $rights[0] ) | 0700, $rights[1] );
+			if ( null === $live || null === $rights ) {
+				$this->writer->mkdir_p( $dir );
+			} else {
+				FileRights::make_folder( $this->writer, $dir, FileRights::for_folder( $rights ), $rights[1], FileRights::hands_on( $live ) );
 			}
+			$stat = $this->writer->stat( $dir );
 		}
 		if ( null === $stat || $stat->is_link() || ! $stat->is_dir() ) {
 			throw new UnsafePath( 'A folder in the staging site is not a plain folder.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
@@ -724,7 +726,7 @@ final class TreeCopier {
 	 */
 	private function source_dir( array $c ): string {
 		$unit = $this->plan->units()[ $c['unit'] ];
-		return '' === $c['dir'] ? $unit['source'] : $unit['source'] . '/' . $c['dir'];
+		return '' === $c['dir'] ? $unit['source'] : $unit['source'] . '/' . PortableName::decode( $c['dir'] );
 	}
 
 	/**
@@ -734,7 +736,7 @@ final class TreeCopier {
 	 */
 	private function target_dir( array $c ): string {
 		$base = $this->target_root_of( $this->plan->units()[ $c['unit'] ] );
-		return '' === $c['dir'] ? $base : $base . '/' . $c['dir'];
+		return '' === $c['dir'] ? $base : $base . '/' . PortableName::decode( $c['dir'] );
 	}
 
 	/**

@@ -364,6 +364,12 @@ final class ContentPolicy {
 	private const SITE_KEY_NAMES = array( 'elementor_connect_site_key' );
 
 	/**
+	 * Exact names, lowercase, of the times The Events Calendar and its add-ons note for their own caches
+	 * (Tribe__Cache::set_last_occurrence()): when a post, a setting or the permalinks last changed on this site.
+	 */
+	private const SITE_CACHE_TIMES = array( 'tribe_last_updated_option', 'tribe_last_save_post', 'tribe_last_generate_rewrite_rules' );
+
+	/**
 	 * A queue batch of a WP Background Processing job (the library Elementor and Elementor Pro copy as
 	 * core/base/background-process/wp-background-process.php, and many other plugins ship): the option
 	 * {identifier}_batch_{key}, where generate_key( 64 ) is substr( identifier . '_batch_' . md5( microtime() . wp_rand() ), 0, 64 ).
@@ -392,12 +398,12 @@ final class ContentPolicy {
 	 * what binds the site to an outside account (ServiceConnections::options(), in both staging modes, compared without regard to case), cached update data
 	 * (UPDATE_CACHE_NAME_PATTERN), the queue batches of a background process (is_background_batch()) and the
 	 * accounts, licences and API caches a shared licensing SDK writes for any plugin built on it (LicenceSdkOptions),
-	 * and the site keys of SITE_KEY_NAMES.
+	 * the site keys of SITE_KEY_NAMES and the cache times of SITE_CACHE_TIMES.
 	 *
 	 * @param string $name Option name.
 	 */
 	public static function is_kept_per_site( string $name ): bool {
-		return ServiceConnections::is_listed_option( $name ) || in_array( strtolower( $name ), self::SITE_KEY_NAMES, true ) || 1 === preg_match( self::UPDATE_CACHE_NAME_PATTERN, strtolower( $name ) ) || self::is_background_batch( $name ) || LicenceSdkOptions::is_listed( $name );
+		return ServiceConnections::is_listed_option( $name ) || in_array( strtolower( $name ), array_merge( self::SITE_KEY_NAMES, self::SITE_CACHE_TIMES ), true ) || 1 === preg_match( self::UPDATE_CACHE_NAME_PATTERN, strtolower( $name ) ) || self::is_background_batch( $name ) || LicenceSdkOptions::is_listed( $name );
 	}
 
 	/**

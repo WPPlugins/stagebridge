@@ -30,9 +30,10 @@ defined( 'ABSPATH' ) || exit;
  * Environment transformation and the staging safety profile.
  *
  * Files: a fresh wp-config.php, an .htaccess with the staging rewrite base,
- * on IIS a web.config with the staging rewrite rule,
- * the safety profile must use plugin, and live's wp-settings.php, which
- * replaces the staging guard's placeholder last (StagingGuard). Database: the staging URLs, no
+ * on IIS a web.config with the staging rewrite rule and
+ * the safety profile must use plugin. Live's wp-settings.php replaces the
+ * staging guard's placeholder later, once the first baseline is complete
+ * (open(), StagingGuard). Database: the staging URLs, no
  * indexing, the default uploads folder inside the staging site, the safety
  * profile settings, a new protected storage secret and StageBridge's own
  * tables. Everything here only writes the staging site and can run again.
@@ -129,15 +130,15 @@ final class StagingConfigurator {
 	}
 
 	/**
-	 * Write the safety profile, wp-config.php, .htaccess and on IIS web.config, then lift the staging guard.
+	 * Write the safety profile, wp-config.php, .htaccess and on IIS web.config.
 	 *
 	 * Runs after configure_database(), so staging's settings are in place too.
 	 * Each file replaces what is there in one rename, so the placeholder
 	 * wp-config.php is never missing before the real one is in place. The
-	 * real wp-settings.php goes last: until then the placeholder that holds
-	 * its name stops every request, and from then on staging runs.
+	 * placeholder that holds the name of wp-settings.php stays, and stops
+	 * every request until open().
 	 *
-	 * @throws StagingFailure When the safety profile template or live's wp-settings.php cannot be read.
+	 * @throws StagingFailure When the safety profile template cannot be read.
 	 */
 	public function write_files(): void {
 		$root = $this->target->root();
@@ -178,8 +179,6 @@ final class StagingConfigurator {
 		}
 		// Elsewhere the guard's web.config goes, as before. On IIS staging's own rules replaced it in one rename.
 		$guard->release_deny();
-
-		$this->place_settings();
 	}
 
 	/**
@@ -242,18 +241,28 @@ final class StagingConfigurator {
 	}
 
 	/**
-	 * Put live's wp-settings.php in place of the guard's placeholder. The copy held it back (CopyPlan).
+	 * Open staging: put live's wp-settings.php in place of the guard's placeholder, the last file that stops every
+	 * request. The copy held it back (CopyPlan).
 	 *
+	 * Does nothing when staging is open already, as after an earlier version, which opened it before the baseline.
+	 *
+	 * @param LiveEnvironment $live Live site.
+	 * @param string          $root Staging folder.
+	 * @param Filesystem      $fs   Filesystem for the staging folder.
 	 * @throws StagingFailure When live's wp-settings.php cannot be read.
 	 */
-	private function place_settings(): void {
-		$file   = $this->target->root() . '/' . CopyPlan::HELD_ROOT_FILE;
-		$source = $this->live->root() . '/' . CopyPlan::HELD_ROOT_FILE;
+	public static function open( LiveEnvironment $live, string $root, Filesystem $fs ): void {
+		if ( ! ( new StagingGuard( $root, $fs ) )->is_guard( CopyPlan::HELD_ROOT_FILE ) ) {
+			return;
+		}
+		$file   = $root . '/' . CopyPlan::HELD_ROOT_FILE;
+		$source = $live->root() . '/' . CopyPlan::HELD_ROOT_FILE;
 		$reader = new NativeFilesystem();
+		$writer = new StagingWriter( $root, $fs );
 		$stat   = $reader->stat( $source );
 		if ( null === $stat ) {
 			// Live has none, so staging has none either.
-			( new StagingWriter( $this->target->root(), $this->fs ) )->delete( $file, $this->target->root() );
+			$writer->delete( $file, $root );
 			return;
 		}
 		if ( $stat->is_link() || ! $stat->is_file() || $stat->size() > StagingWriter::MAX_READ ) {
@@ -263,7 +272,7 @@ final class StagingConfigurator {
 		if ( strlen( $contents ) !== $stat->size() ) {
 			throw new StagingFailure( __( 'StageBridge could not read the live wp-settings.php file.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
 		}
-		$this->write( $file, $contents );
+		$writer->write( $file, $contents );
 	}
 
 	/**
@@ -287,6 +296,7 @@ final class StagingConfigurator {
 		// It lives in live's jobs table, which the copy never takes, and staging's own tables below start empty. Rows
 		// under the names grants had before schema version 10, and the option that says one is open, are removed.
 		$this->delete_background_permissions();
+		$this->delete_sign_in_keys();
 		try {
 			$own  = StorageKey::stored( $this->db, $this->options_table() );
 			$live = StorageKey::stored( $this->live_db, $this->live->table_prefix() . 'options' );
@@ -534,6 +544,22 @@ final class StagingConfigurator {
 		);
 		if ( false === $done ) {
 			throw new StagingFailure( __( 'A staging setting could not be saved.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+		}
+	}
+
+	/**
+	 * Delete live's sign in keys, which WordPress keeps as options when wp-config.php has none.
+	 *
+	 * Staging's wp-config.php defines new ones, so nothing on staging reads these, and with them someone
+	 * who can read staging's database could open what live seals with its keys.
+	 *
+	 * @throws StagingFailure When one cannot be deleted.
+	 */
+	private function delete_sign_in_keys(): void {
+		foreach ( array_merge( array_map( 'strtolower', WpConfig::SALTS ), array( 'secret_key' ) ) as $name ) {
+			if ( false === $this->db->query( $this->db->prepare( 'DELETE FROM %i WHERE option_name = %s', $this->options_table(), $name ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Staging options table.
+				throw new StagingFailure( __( 'A staging setting could not be saved.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text kept in the job, escaped where it is shown.
+			}
 		}
 	}
 

@@ -120,7 +120,8 @@ final class ProductRelations {
 		foreach ( $products as $id ) {
 			foreach ( self::FIELDS as $field ) {
 				if ( isset( self::TAXONOMIES[ $field ] ) ) {
-					$terms = array_merge( $terms, $this->ids( $id, $field ) );
+					// Staging's products are read on live, where WooCommerce can be off. Each product then says so itself (ProductAdapter).
+					$terms = taxonomy_exists( self::TAXONOMIES[ $field ] ) ? array_merge( $terms, $this->ids( $id, $field ) ) : $terms;
 				} else {
 					$posts = array_merge( $posts, $this->ids( $id, $field ) );
 				}

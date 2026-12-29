@@ -36,7 +36,7 @@ defined( 'ABSPATH' ) || exit;
  * an overlay of its owner. Reads scoped storage, writes only in a
  * destination-owned Rank Math runtime.
  */
-final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, RestoresSelectedFields, OverlayAdapter, UnsupportedFields, InvalidatesCaches, CreatesScopedAdapter, ReviewLabels, CreationData, RepairsDerivedData, RewritesPending, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
+final class PostAdapter implements \StageBridge\Kernel\Contracts\KnowsUnregistered, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, RestoresSelectedFields, OverlayAdapter, UnsupportedFields, InvalidatesCaches, CreatesScopedAdapter, ReviewLabels, CreationData, RepairsDerivedData, RewritesPending, \StageBridge\Kernel\Contracts\KeepsPostsPerSite {
 
 	use \StageBridge\WordPress\KeepsManagedPosts;
 
@@ -1096,5 +1096,15 @@ final class PostAdapter implements \StageBridge\Kernel\Contracts\KeyedByRowId, \
 				clean_post_cache( (int) $key );
 			}
 		}
+	}
+
+	/**
+	 * Posts of a type nothing registers now, as while their plugin is off.
+	 *
+	 * @param string[] $local_keys Post IDs.
+	 * @return list<string>
+	 */
+	public function unregistered( array $local_keys ): array {
+		return \StageBridge\WordPress\UnregisteredTypes::posts( $local_keys );
 	}
 }

@@ -37,7 +37,7 @@ defined( 'ABSPATH' ) || exit;
  * with Polylang's settings, so StageBridge never reads or writes language
  * locations here.
  */
-final class MenuAdapter extends TermRecords implements \StageBridge\Kernel\Contracts\HasNaturalKey, \StageBridge\WordPress\ReadsStoredSettings {
+final class MenuAdapter extends TermRecords implements \StageBridge\Kernel\Contracts\HasNaturalKey, \StageBridge\Kernel\Contracts\HoldsPlaces, \StageBridge\WordPress\ReadsStoredSettings {
 
 	/**
 	 * Resource type.
@@ -175,22 +175,166 @@ final class MenuAdapter extends TermRecords implements \StageBridge\Kernel\Contr
 	}
 
 	/**
+	 * The field with the menu's locations.
+	 */
+	public function places_field(): string {
+		return 'locations';
+	}
+
+	/**
+	 * Locations a payload asks for, each as theme/location. A theme's folder name has no slash.
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 * @return list<string>
+	 */
+	public function places_in( array $payload ): array {
+		$places = array();
+		foreach ( self::wanted( $payload['locations'] ?? array() )[0] as $theme => $names ) {
+			foreach ( $names as $name ) {
+				$places[] = $theme . '/' . $name;
+			}
+		}
+		return $places;
+	}
+
+	/**
+	 * The menu each location shows now, '' for none. A theme can still name a menu that is gone.
+	 *
+	 * @param string[] $places       Locations.
+	 * @param string   $operation_id Operation about to write, '' for none: a menu it made itself counts as none.
+	 * @return array<string, string>
+	 */
+	public function place_holders( array $places, string $operation_id = '' ): array {
+		$holders = array();
+		foreach ( self::by_theme( $places ) as $theme => $names ) {
+			$locations = self::locations( self::theme_mods( (string) $theme ) );
+			foreach ( $names as $name ) {
+				$id   = $locations[ $name ] ?? 0;
+				$menu = is_numeric( $id ) && (int) $id > 0 ? $this->load( (string) (int) $id ) : null;
+
+				if ( null !== $menu && '' !== $operation_id && $this->created_in_operation( (string) $menu->term_id, $operation_id ) ) {
+					$menu = null;
+				}
+				$holders[ $theme . '/' . $name ] = null === $menu ? '' : (string) $menu->term_id;
+			}
+		}
+		return $holders;
+	}
+
+	/**
+	 * A payload with these locations as well.
+	 *
+	 * @param array<string, mixed> $payload Payload, as read() gives it.
+	 * @param string[]             $places  Locations.
+	 * @return array<string, mixed>
+	 */
+	public function with_places( array $payload, array $places ): array {
+		$locations = (array) ( $payload['locations'] ?? array() );
+		foreach ( self::by_theme( $places ) as $theme => $names ) {
+			$held = array_values( array_unique( array_merge( array_map( 'strval', (array) ( $locations[ $theme ] ?? array() ) ), $names ) ) );
+			sort( $held, SORT_STRING );
+			$locations[ $theme ] = $held;
+		}
+		ksort( $locations, SORT_STRING );
+		$payload['locations'] = $locations;
+		return $payload;
+	}
+
+	/**
+	 * A payload without these locations.
+	 *
+	 * @param array<string, mixed> $payload Payload, as read() gives it.
+	 * @param string[]             $places  Locations.
+	 * @return array<string, mixed>
+	 */
+	public function without_places( array $payload, array $places ): array {
+		$locations = (array) ( $payload['locations'] ?? array() );
+		foreach ( self::by_theme( $places ) as $theme => $names ) {
+			$held = array_values( array_diff( array_map( 'strval', (array) ( $locations[ $theme ] ?? array() ) ), $names ) );
+			if ( array() === $held ) {
+				unset( $locations[ $theme ] );
+			} else {
+				$locations[ $theme ] = $held;
+			}
+		}
+		$payload['locations'] = $locations;
+		return $payload;
+	}
+
+	/**
+	 * Show menus in locations that show none now.
+	 *
+	 * @param array<string, string> $places Locations to menu IDs.
+	 */
+	public function give_places( array $places ): void {
+		foreach ( self::by_theme( array_map( 'strval', array_keys( $places ) ) ) as $theme => $names ) {
+			// Written whole, so read again first.
+			StoredOption::read_again( 'theme_mods_' . $theme );
+			$mods      = self::theme_mods( (string) $theme );
+			$locations = self::locations( $mods );
+			$before    = $locations;
+			foreach ( $this->place_holders( self::places_of( (string) $theme, $names ) ) as $place => $holder ) {
+				if ( '' === $holder && null !== $this->load( $places[ $place ] ) ) {
+					$locations[ substr( $place, strlen( $theme . '/' ) ) ] = (int) $places[ $place ];
+				}
+			}
+			if ( $locations !== $before ) {
+				$mods['nav_menu_locations'] = $locations;
+				StoredOption::update( 'theme_mods_' . $theme, $mods );
+			}
+		}
+	}
+
+	/**
+	 * Location names by theme.
+	 *
+	 * @param string[] $places Locations as theme/location.
+	 * @return array<string, list<string>>
+	 */
+	private static function by_theme( array $places ): array {
+		$themes = array();
+		foreach ( $places as $place ) {
+			$parts = explode( '/', $place, 2 );
+			if ( isset( $parts[1] ) && self::is_theme( $parts[0] ) ) {
+				$themes[ $parts[0] ][] = $parts[1];
+			}
+		}
+		return $themes;
+	}
+
+	/**
+	 * Locations of one theme as theme/location.
+	 *
+	 * @param string   $theme Theme folder.
+	 * @param string[] $names Location names.
+	 * @return list<string>
+	 */
+	private static function places_of( string $theme, array $names ): array {
+		$places = array();
+		foreach ( $names as $name ) {
+			$places[] = $theme . '/' . $name;
+		}
+		return $places;
+	}
+
+	/**
 	 * Delete an empty menu.
 	 *
 	 * Deleting a menu also deletes its items. Items that came from the source
 	 * were removed first, so remaining items are destination only and must
-	 * be preserved: the menu stays and the item fails for review.
+	 * be preserved: the menu stays and the result says why.
 	 *
 	 * @param \WP_Term $term Menu.
-	 * @throws \RuntimeException When the menu still has items or WordPress refuses.
+	 * @throws MenuLinksLeft     When the menu still has items.
+	 * @throws \RuntimeException When WordPress refuses.
 	 */
 	protected function delete( \WP_Term $term ): void {
 		global $wpdb;
 		// Read directly: WordPress keeps "no links" of a read that was not answered, in a lasting object cache for the next pull too.
-		$item = $wpdb->get_var( $wpdb->prepare( 'SELECT object_id FROM %i WHERE term_taxonomy_id = %d LIMIT 1', $wpdb->term_relationships, $term->term_taxonomy_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Read right before the removal, never cached.
+		$items = $wpdb->get_col( $wpdb->prepare( 'SELECT object_id FROM %i WHERE term_taxonomy_id = %d ORDER BY object_id', $wpdb->term_relationships, $term->term_taxonomy_id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Read right before the removal, never cached.
 		Answered::check( $wpdb );
-		if ( null !== $item ) {
-			throw new \RuntimeException( 'The menu still has items that exist only on this site. It was not deleted.' );
+		if ( array() !== $items ) {
+			throw MenuLinksLeft::in_menu( array_map( 'intval', $items ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped where it is shown.
 		}
 
 		$result = wp_delete_nav_menu( $term->term_id );

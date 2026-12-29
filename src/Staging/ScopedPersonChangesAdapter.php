@@ -17,7 +17,7 @@ defined( 'ABSPATH' ) || exit;
  * Runs every call of a staging adapter that tells person changes apart,
  * that question included, inside the staging scope.
  */
-final class ScopedPersonChangesAdapter extends ScopedAdapter implements TellsPersonChanges, KeepsSettingsPerSite, ComparesEmptyAlike, \StageBridge\Kernel\Contracts\HeldWithPackage {
+final class ScopedPersonChangesAdapter extends ScopedAdapter implements TellsPersonChanges, KeepsSettingsPerSite, ComparesEmptyAlike, \StageBridge\Kernel\Contracts\HeldWithPackage, \StageBridge\Kernel\Contracts\LosesOwners {
 
 	/**
 	 * Staging adapter.
@@ -134,5 +134,23 @@ final class ScopedPersonChangesAdapter extends ScopedAdapter implements TellsPer
 		if ( $this->teller instanceof KeepsSettingsPerSite ) {
 			$this->teller->rollback_mode( $on );
 		}
+	}
+
+	/**
+	 * Whether the adapter no longer reads or writes the resource, when it says so.
+	 *
+	 * @param string $local_key Local key.
+	 * @param bool   $was_here  Whether it existed before the push or pull.
+	 */
+	public function lost_owner( string $local_key, bool $was_here ): bool {
+		$teller = $this->teller;
+		if ( ! $teller instanceof \StageBridge\Kernel\Contracts\LosesOwners ) {
+			return false;
+		}
+		return $this->scope->run(
+			static function () use ( $teller, $local_key, $was_here ): bool {
+				return $teller->lost_owner( $local_key, $was_here );
+			}
+		);
 	}
 }

@@ -8,6 +8,7 @@
 namespace StageBridge\Kernel;
 
 use StageBridge\Kernel\Contracts\AdoptsExistingResources;
+use StageBridge\Kernel\Contracts\MatchesNewResources;
 use StageBridge\Kernel\Contracts\SourceActivity;
 use StageBridge\Kernel\Contracts\SelectedFields;
 use StageBridge\Kernel\Compare\Action;
@@ -15,21 +16,26 @@ use StageBridge\Kernel\Compare\ConflictType;
 use StageBridge\Kernel\Compare\ThreeWayComparator;
 use StageBridge\Kernel\Contracts\BucketedAdapter;
 use StageBridge\Kernel\Contracts\ComparesEmptyAlike;
+use StageBridge\Kernel\Contracts\ConfirmsBuckets;
 use StageBridge\Kernel\Contracts\ExcludesResources;
 use StageBridge\Kernel\Contracts\GroupedAdapter;
 use StageBridge\Kernel\Contracts\HeldWithPackage;
 use StageBridge\Kernel\Contracts\IdentityMap;
 use StageBridge\Kernel\Contracts\LeavesOutUnsettled;
 use StageBridge\Kernel\Contracts\LinksGroupMembers;
+use StageBridge\Kernel\Contracts\MapsIdentitiesInBulk;
 use StageBridge\Kernel\Contracts\PlanningSnapshot;
+use StageBridge\Kernel\Contracts\PagesPlanningSnapshot;
 use StageBridge\Kernel\Contracts\PrimesIdentities;
 use StageBridge\Kernel\Contracts\RequiresIdentityCoverage;
+use StageBridge\Kernel\Contracts\MissesAfterUndo;
 use StageBridge\Kernel\Contracts\OverlayAdapter;
 use StageBridge\Kernel\Contracts\PagesBaseline;
 use StageBridge\Kernel\Contracts\PagesDiscovery;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Contracts\WeighsDiscoveryKeys;
 use StageBridge\WordPress\OlderForm;
+use StageBridge\WordPress\References;
 use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobItem;
@@ -104,6 +110,16 @@ final class Planner {
 	public const ADOPTED_AHEAD = 'adopted_ahead';
 
 	/**
+	 * Job metric: source UUIDs of new resources match_new() left for a check a person starts, as keys.
+	 */
+	public const MATCH_WAITS = 'match_waits';
+
+	/**
+	 * Seconds one request matches new resources for (match_pairs()), well inside the adoption lease.
+	 */
+	private const MATCH_SECONDS = 5;
+
+	/**
 	 * ADOPTED_AHEAD value of a type the pair holds a baseline of: nothing to adopt in this job.
 	 */
 	public const NOT_ADOPTED = 'recorded';
@@ -121,6 +137,16 @@ final class Planner {
 	/**
 	 * Resources discovered per page of a paged type.
 	 */
+	/**
+	 * Ranks below this fit in a packed run order rank (Planner::packed_rank()).
+	 */
+	private const RANK_LIMIT = 2147483648;
+
+	/**
+	 * Items below this fit in a packed sort key (Planner::sorted()): 3 * RANK_LIMIT * INDEX_LIMIT stays below 2^63.
+	 */
+	private const INDEX_LIMIT = 1073741824;
+
 	public const PAGE_SIZE = 250;
 
 	/**
@@ -363,7 +389,7 @@ final class Planner {
 	 */
 	public function begin( Job $job ): void {
 		$this->adopted_ahead = null;
-		unset( $job->metrics[ self::ADOPTED_AHEAD ] );
+		unset( $job->metrics[ self::ADOPTED_AHEAD ], $job->metrics[ self::MATCH_WAITS ] );
 		unset( $job->metrics['left_out'], $job->metrics['left_out_more'], $job->metrics['left_out_groups'], $job->metrics['left_out_held'], $job->metrics['plan_scan'], $job->metrics[ self::EXCLUDED_BASELINE ] );
 		$this->left_out_seen = array();
 	}
@@ -484,7 +510,7 @@ final class Planner {
 	public function pages( SyncContext $context, string $type ): bool {
 		$source      = $context->source()->adapter( $type );
 		$destination = $context->destination()->adapter( $type );
-		if ( $source instanceof PlanningSnapshot || $destination instanceof PlanningSnapshot ) {
+		if ( ( $source instanceof PlanningSnapshot || $destination instanceof PlanningSnapshot ) && ! self::pages_snapshots( $source, $destination ) ) {
 			return false;
 		}
 		if ( $source instanceof BucketedAdapter && $destination instanceof BucketedAdapter ) {
@@ -510,6 +536,93 @@ final class Planner {
 	 * @throws \LogicException When the type is not planned in pages.
 	 */
 	public function plan_page( SyncContext $context, Job $job, string $type, array $position, ?callable $times_loader = null ): array {
+		$snapshots = array();
+		foreach ( array( $context->source()->adapter( $type ), $context->destination()->adapter( $type ) ) as $adapter ) {
+			if ( $adapter instanceof PagesPlanningSnapshot ) {
+				$snapshots[] = $adapter;
+			}
+		}
+		if ( array() === $snapshots ) {
+			return $this->plan_one_page( $context, $job, $type, $position, $times_loader );
+		}
+		// A planning snapshot keeps the payloads of this page only, from its discovery until it is compared.
+		try {
+			foreach ( $snapshots as $adapter ) {
+				$adapter->begin_page( array() === $position );
+			}
+			return $this->plan_one_page( $context, $job, $type, $position, $times_loader );
+		} finally {
+			foreach ( $snapshots as $adapter ) {
+				$adapter->end_page();
+			}
+		}
+	}
+
+	/**
+	 * Whether both adapters of a type keeping a planning snapshot plan it in pages (PagesPlanningSnapshot).
+	 *
+	 * @param ResourceAdapter $source      Source adapter.
+	 * @param ResourceAdapter $destination Destination adapter.
+	 */
+	private static function pages_snapshots( ResourceAdapter $source, ResourceAdapter $destination ): bool {
+		return $source instanceof PagesPlanningSnapshot && $destination instanceof PagesPlanningSnapshot && $source->pages_planning() && $destination->pages_planning();
+	}
+
+	/**
+	 * Give every resource a site's discovery lists its identity before the type's first page is read, so no
+	 * payload of a page names a resource of the type that a later page would map. This is what settling a
+	 * snapshot does when the whole type is discovered at once (PlanningSnapshot::settle_discovery()).
+	 *
+	 * @param PagesDiscovery $adapter    Adapter of that site.
+	 * @param int            $side       0 for the source, 1 for the destination.
+	 * @param IdentityMap    $identities Identity map of that site.
+	 * @param string         $type       Resource type.
+	 */
+	private function identify_ahead( PagesDiscovery $adapter, int $side, IdentityMap $identities, string $type ): void {
+		$states = array();
+		// The keys read once per request for the pages (ranks()): such an adapter lists exactly what discover() yields.
+		foreach ( array_chunk( array_map( 'strval', array_keys( $this->ranks( $type, $side, $adapter ) ) ), self::IDENTITY_PAGE ) as $keys ) {
+			$page = array();
+			foreach ( $keys as $key ) {
+				$page[] = new DiscoveredResource( (string) $key, '' );
+			}
+			$this->identify( $page, $identities, $type, $states );
+			$states = array();
+		}
+	}
+
+	/**
+	 * The identities of a page of keys that all have one (identify_ahead()), in one read.
+	 *
+	 * @param string[]    $keys       Local keys, in page order.
+	 * @param IdentityMap $identities Identity map of that site.
+	 * @param string      $type       Resource type.
+	 * @return array<string, string> UUID to local key, in page order; a key without an identity is left out.
+	 */
+	private function known_uuids( array $keys, IdentityMap $identities, string $type ): array {
+		$known = $identities instanceof PrimesIdentities && array() !== $keys ? $identities->prime_identities( array( $type => $keys ) ) : array();
+		$uuids = array();
+		foreach ( $keys as $key ) {
+			$uuid = $known[ $type . ':' . $key ] ?? $identities->uuid_for( $type, $key );
+			if ( null !== $uuid ) {
+				$uuids[ $uuid ] = $key;
+			}
+		}
+		return $uuids;
+	}
+
+	/**
+	 * One page of a paged type (plan_page()).
+	 *
+	 * @param SyncContext         $context      Sites and baseline.
+	 * @param Job                 $job          Stored job.
+	 * @param string              $type         Resource type.
+	 * @param array<string,mixed> $position     Opaque page position, empty for the first.
+	 * @param callable|null       $times_loader Loads times only for compared baseline entries.
+	 * @return array{items: list<JobItem>, next: array<string,mixed>|null, late: list<string>}
+	 * @throws \LogicException When the type is not planned in pages.
+	 */
+	private function plan_one_page( SyncContext $context, Job $job, string $type, array $position, ?callable $times_loader = null ): array {
 		$this->times_loader = $times_loader;
 		if ( array() === $position ) {
 			$this->left_out_seen = array();
@@ -530,6 +643,14 @@ final class Planner {
 			);
 		}
 
+		if ( array() === $position ) {
+			$this->match_new( $context, $job, $type, $source_adapter, $destination_adapter );
+			if ( self::pages_snapshots( $source_adapter, $destination_adapter ) && $source_adapter instanceof PagesDiscovery && $destination_adapter instanceof PagesDiscovery ) {
+				$this->identify_ahead( $source_adapter, 0, $context->source()->identities(), $type );
+				$this->identify_ahead( $destination_adapter, 1, $context->destination()->identities(), $type );
+			}
+		}
+
 		if ( $source_adapter instanceof BucketedAdapter && $destination_adapter instanceof BucketedAdapter ) {
 			list( $items, $next ) = $this->bucket_page( $context, $job, $type, $source_adapter, $destination_adapter, $position );
 		} elseif ( $source_adapter instanceof PagesDiscovery && $destination_adapter instanceof PagesDiscovery ) {
@@ -547,6 +668,7 @@ final class Planner {
 			$groups = $this->hold_page( $items, $source_adapter, $groups );
 		}
 		$this->finish_items( $context, $source_adapter, $items );
+		self::hold_unmatched( $job, $items );
 		if ( ! $source_adapter instanceof BucketedAdapter ) {
 			// A bucketed type recorded each bucket's before settling it (bucket_page()).
 			$items = $this->record_converged( $context, $job, $type, $items )[0];
@@ -645,9 +767,10 @@ final class Planner {
 		}
 
 		foreach ( $deletes as $type => $of_type ) {
-			if ( count( $of_type ) > 1 && $context->destination()->adapter( (string) $type ) instanceof \StageBridge\WordPress\Adapters\TermRecords ) {
-				// Terms are discovered parents first. Deleted children first, so a parent removed with its
-				// children finds none left (TermAdapter::delete() keeps a term a child still uses).
+			// By type, not by class: staging's adapter is wrapped in its scope (ScopedAdapter).
+			if ( count( $of_type ) > 1 && in_array( $type, array( \StageBridge\WordPress\References::TYPE_TERM, \StageBridge\WordPress\References::TYPE_MENU, \StageBridge\WordPress\References::TYPE_MENU_ITEM ), true ) ) {
+				// Terms and menu links are discovered parents first. Deleted children first, so a parent removed with its
+				// children finds none left (TermAdapter::delete() keeps a term a child still uses, MenuItemAdapter a link).
 				$deletes[ $type ] = array_reverse( $of_type );
 			}
 		}
@@ -655,13 +778,20 @@ final class Planner {
 		$this->follow_parents( $context, $types, $items );
 		$this->check_new_names( $context, $types, $items );
 		$this->check_offers( $context, $items );
-		$ordered = $this->follow_owners( $context, array_merge( array(), ...array_values( $writes ), ...array_reverse( array_values( $deletes ) ) ) );
+		$removed = RowTogether::next_to_its_row( array_merge( array(), ...array_reverse( array_values( $deletes ) ) ) );
+		$ordered = $this->follow_owners( $context, array_merge( array_merge( array(), ...array_values( $writes ) ), $removed ) );
 		// A group member's relinking is one choice with the removal or bring back it depends on, and runs after it.
 		$ordered = GroupFollowers::tie( $context, $ordered );
 
-		$seq = 0;
+		$seq     = 0;
+		$removes = false;
 		foreach ( $ordered as $item ) {
-			$item->seq = ++$seq;
+			$removal = Action::DELETE === $item->action || Action::TOMBSTONE === $item->action;
+			// Room before the first removal, for links that wait for the last thing written (SettingTargets::wait()).
+			$seq    += $removal && ! $removes && $seq > 0 ? SettingTargets::ROOM : 1;
+			$removes = $removes || $removal;
+
+			$item->seq = $seq;
 		}
 
 		return $ordered;
@@ -702,6 +832,8 @@ final class Planner {
 			}
 			$source   = $context->source()->adapter( (string) $child_type );
 			$children = array();
+			$writing  = array();
+			$asked    = array();
 			foreach ( $items as $item ) {
 				if ( $child_type !== $item->type || ( ! empty( $item->plan['deferred'] ) && ! BringBack::offered( $item ) ) || isset( $item->plan['blocked'] ) || ! empty( $item->plan['internal'] ) ) {
 					continue;
@@ -712,7 +844,14 @@ final class Planner {
 				if ( ( ! ParentFollowers::writes( $original ) && ! $sibling ) || null === $key ) {
 					continue;
 				}
-				$parent = $item->plan_string( 'parent' ) ?? ParentFollowers::parent_of( $source, $declaration, $key );
+				$writing[] = $item;
+				if ( null === $item->plan_string( 'parent' ) ) {
+					$asked[] = $key;
+				}
+			}
+			$found = ParentFollowers::parents_of( $source, $declaration, $asked );
+			foreach ( $writing as $item ) {
+				$parent = $item->plan_string( 'parent' ) ?? $found[ (string) $item->plan_string( 'source_key' ) ] ?? null;
 				if ( null === $parent ) {
 					continue;
 				}
@@ -1070,18 +1209,83 @@ final class Planner {
 			return $items;
 		}
 		// Read once per request: in the request that planned the type's last page this costs no query.
+		// One number per UUID (side and rank, Planner::packed_rank()), not a nested array: 20,000 posts.
 		$ranks = array();
 		foreach ( array( array( $source, $context->source()->identities() ), array( $destination, $context->destination()->identities() ) ) as $side => $site ) {
 			$rank = $this->ranks( $type, $side, $site[0] );
 			foreach ( $this->type_ids( $type, $side, $site[1], array_map( 'strval', array_keys( $rank ) ) ) as $uuid => $key ) {
 				if ( ! isset( $ranks[ $uuid ] ) && isset( $rank[ $key ] ) ) {
-					$ranks[ $uuid ] = array( $side, (int) $rank[ $key ] );
+					$ranks[ $uuid ] = self::packed_rank( $side, (int) $rank[ $key ] );
 				}
 			}
 		}
+		return self::sorted( $items, $ranks );
+	}
+
+	/**
+	 * Items in run order: by side (0 source, 1 destination, 2 neither) and rank there, then in the
+	 * order they came. An item no site ranks takes side 2 and its own place as its rank.
+	 *
+	 * @param JobItem[]                      $items Items.
+	 * @param array<string, array<int, int>> $ranks Side and rank by UUID.
+	 * @return JobItem[]
+	 */
+	public static function by_rank( array $items, array $ranks ): array {
+		$packed = array();
+		foreach ( $ranks as $uuid => $rank ) {
+			$packed[ (string) $uuid ] = self::packed_rank( (int) $rank[0], (int) $rank[1] );
+		}
+		return self::sorted( $items, $packed );
+	}
+
+	/**
+	 * A side and rank as one number that sorts as the pair does, or the pair itself where the
+	 * number cannot hold it (a 32 bit PHP, a rank past 2^31).
+	 *
+	 * @param int $side Side, 0 to 2.
+	 * @param int $rank Rank, 0 or more.
+	 * @return int|array<int, int>
+	 */
+	private static function packed_rank( int $side, int $rank ) {
+		if ( PHP_INT_SIZE < 8 || $rank < 0 || $rank >= self::RANK_LIMIT || $side < 0 || $side > 2 ) {
+			return array( $side, $rank );
+		}
+		return $side * self::RANK_LIMIT + $rank;
+	}
+
+	/**
+	 * Sort items by packed rank, then by the order they came: one number per item, so a type with
+	 * 20,000 items keeps no second copy of itself in sort tuples. Gives what the tuple sort gives.
+	 *
+	 * @param JobItem[]                          $items Items.
+	 * @param array<string, int|array<int, int>> $ranks Packed ranks by UUID.
+	 * @return JobItem[]
+	 */
+	private static function sorted( array $items, array $ranks ): array {
+		$items = array_values( $items );
+		$count = count( $items );
+		$keys  = array();
+		foreach ( $items as $index => $item ) {
+			$rank = $ranks[ $item->uuid ] ?? self::packed_rank( 2, $index );
+			if ( ! is_int( $rank ) || $count >= self::INDEX_LIMIT ) {
+				$keys = null;
+				break;
+			}
+			$keys[] = $rank * self::INDEX_LIMIT + $index;
+		}
+		if ( null !== $keys ) {
+			sort( $keys );
+			$sorted = array();
+			foreach ( $keys as $key ) {
+				$sorted[] = $items[ $key % self::INDEX_LIMIT ];
+			}
+			return $sorted;
+		}
+		// Ranks too large for one number: the pair sort, as it always was.
 		$keyed = array();
-		foreach ( array_values( $items ) as $index => $item ) {
-			$keyed[] = array( $ranks[ $item->uuid ] ?? array( 2, $index ), $index, $item );
+		foreach ( $items as $index => $item ) {
+			$rank    = $ranks[ $item->uuid ] ?? array( 2, $index );
+			$keyed[] = array( is_int( $rank ) ? array( intdiv( $rank, self::RANK_LIMIT ), $rank % self::RANK_LIMIT ) : $rank, $index, $item );
 		}
 		usort(
 			$keyed,
@@ -1214,6 +1418,7 @@ final class Planner {
 		if ( $this->skips_type( $context, $job, $type, $source_adapter, $destination_adapter, true ) ) {
 			return array();
 		}
+		$this->match_new( $context, $job, $type, $source_adapter, $destination_adapter );
 
 		$source      = $this->discover( $source_adapter, $context->source()->identities(), $type );
 		$destination = $this->discover( $destination_adapter, $context->destination()->identities(), $type );
@@ -1229,8 +1434,192 @@ final class Planner {
 			$this->hold_groups( $items, $source_adapter );
 		}
 		$this->finish_items( $context, $source_adapter, $items );
+		self::hold_unmatched( $job, $items );
 
 		return $this->record_converged( $context, $job, $type, $items )[0];
+	}
+
+	/**
+	 * Give a resource made on both sites since the last sync one identity, before the type is compared
+	 * (MatchesNewResources): a category "Events" added on staging and on live is one category.
+	 *
+	 * Only resources without a baseline under either identity, whose match key is held once on each site
+	 * and whose context (parent, language) is equal. Parents come first, so a child sees its parent
+	 * matched. Only identities are written, under the adoption guard. Neither site's content changes.
+	 *
+	 * The background check never changes an identity a site already gives. Such a pair waits for a check a
+	 * person starts, and the source's is not offered meanwhile (hold_unmatched()): creating it would fail.
+	 *
+	 * @param SyncContext     $context             Sites and baseline.
+	 * @param Job             $job                 Job being planned.
+	 * @param string          $type                Resource type.
+	 * @param ResourceAdapter $source_adapter      Source adapter.
+	 * @param ResourceAdapter $destination_adapter Destination adapter.
+	 */
+	private function match_new( SyncContext $context, Job $job, string $type, ResourceAdapter $source_adapter, ResourceAdapter $destination_adapter ): void {
+		if ( ! $source_adapter instanceof MatchesNewResources || ! $destination_adapter instanceof MatchesNewResources
+			|| ! $context->advances_baseline() || $context->replaces_folders() ) {
+			return;
+		}
+		$source      = $source_adapter->new_match_keys();
+		$destination = null === $source ? null : $destination_adapter->new_match_keys();
+		if ( null === $source || null === $destination ) {
+			return;
+		}
+		$source      = self::by_match_key( $source );
+		$destination = self::by_match_key( $destination );
+		$matched     = array_intersect_key( $source, $destination );
+		if ( array() === self::new_on_both( $context, $type, $matched, $destination ) ) {
+			return;
+		}
+		$work = function () use ( $context, $job, $type, $source_adapter, $destination_adapter, $matched, $destination ): bool {
+			// Read again: another planning may have matched them before this one held the type.
+			$this->match_pairs( $context, $job, $type, $source_adapter, $destination_adapter, self::new_on_both( $context, $type, $matched, $destination ) );
+			return true;
+		};
+		if ( null === $this->adoption_guard ) {
+			$work();
+			return;
+		}
+		( $this->adoption_guard )( $job, $type, $work );
+	}
+
+	/**
+	 * The matched resources that have no common identity yet and no baseline under the ones they have
+	 * (a tombstone is none: an Undo of a pull that brought a category leaves one).
+	 *
+	 * @param SyncContext           $context     Sites and baseline.
+	 * @param string                $type        Resource type.
+	 * @param array<string, string> $matched     Source key by match key.
+	 * @param array<string, string> $destination Destination key by match key.
+	 * @return list<array{0: string, 1: string|null, 2: string, 3: string|null}> Source key, its identity, destination key, its identity.
+	 */
+	private static function new_on_both( SyncContext $context, string $type, array $matched, array $destination ): array {
+		$from_all = self::identities_of( $context->source()->identities(), $type, array_values( $matched ) );
+		$to_all   = self::identities_of( $context->destination()->identities(), $type, array_values( array_intersect_key( $destination, $matched ) ) );
+		$pairs    = array();
+		foreach ( $matched as $match => $source_key ) {
+			$from = $from_all[ $source_key ] ?? null;
+			$to   = $to_all[ $destination[ $match ] ] ?? null;
+			if ( null !== $from && $from === $to ) {
+				continue;
+			}
+			foreach ( array( $from, $to ) as $uuid ) {
+				$entry = null === $uuid ? null : $context->baseline()->get( $uuid );
+				if ( null !== $entry && ! $entry->is_tombstoned() ) {
+					continue 2;
+				}
+			}
+			$pairs[] = array( $source_key, $from, $destination[ $match ], $to );
+		}
+		return $pairs;
+	}
+
+	/**
+	 * Write one identity for each pair whose context is equal (match_new()).
+	 *
+	 * Live's identity is never replaced, in either direction: recovery copies name resources by it, and an
+	 * Undo of an older pull would put a post back without its category. So staging takes live's.
+	 *
+	 * Live without one takes staging's, unless something still waits for that: a pull that could not create
+	 * the category left the post on live waiting under it. Under a new identity that post shows as changed
+	 * on staging, so the review offers it and the pull files it. Kept, both sites would read alike and it
+	 * would stay without its category for good. One an Undo or a deletion left a tombstone for is not
+	 * given to live either: a resource made again is a new one.
+	 *
+	 * A site can hold thousands of new resources, so a request that worked MATCH_SECONDS here stops: the
+	 * identities written stay, and the next request goes on with the rest.
+	 *
+	 * @param SyncContext                                                       $context             Sites and baseline.
+	 * @param Job                                                               $job                 Job being planned.
+	 * @param string                                                            $type                Resource type.
+	 * @param MatchesNewResources                                               $source_adapter      Source adapter.
+	 * @param MatchesNewResources                                               $destination_adapter Destination adapter.
+	 * @param list<array{0: string, 1: string|null, 2: string, 3: string|null}> $pairs               From new_on_both().
+	 * @throws IncompleteWork When more is left than one request should do.
+	 */
+	private function match_pairs( SyncContext $context, Job $job, string $type, MatchesNewResources $source_adapter, MatchesNewResources $destination_adapter, array $pairs ): void {
+		$source_ids  = $context->source()->identities();
+		$target_ids  = $context->destination()->identities();
+		$from_live   = 'live' === $context->source()->name();
+		$started     = microtime( true );
+		$writes      = array();
+		$waiting     = array();
+		$interrupted = false;
+		foreach ( $pairs as list( $source_key, $from, $destination_key, $to ) ) {
+			if ( array() !== $writes && microtime( true ) - $started > self::MATCH_SECONDS ) {
+				$interrupted = true;
+				break;
+			}
+			$mine   = $source_adapter->new_match_context( $source_key );
+			$theirs = $destination_adapter->new_match_context( $destination_key );
+			// A parent that waits for a person's check is one parent already.
+			if ( null === $mine || null === $theirs || strtr( $theirs, $waiting ) !== $mine ) {
+				continue;
+			}
+			$uuid = $from_live ? $from : $to;
+			if ( null === $uuid ) {
+				$staging_s = $from_live ? $to : $from;
+				$usable    = null !== $staging_s && null === $context->baseline()->get( $staging_s )
+					&& ! $source_adapter->waits_for_identity( $staging_s ) && ! $destination_adapter->waits_for_identity( $staging_s );
+				$uuid      = $usable ? $staging_s : Uuid::v4();
+			}
+			if ( ! $context->remaps_identities() && ( ( null !== $from && $from !== $uuid ) || ( null !== $to && $to !== $uuid ) ) ) {
+				if ( null === $from ) {
+					$from = Uuid::v4();
+					$source_ids->map( $from, $type, $source_key );
+				}
+				$job->metrics[ self::MATCH_WAITS ][ $from ] = 1;
+				if ( null !== $to ) {
+					$waiting[ $to ] = $from;
+				}
+				continue;
+			}
+			$held_source      = $source_ids->local_key_for( $uuid );
+			$held_destination = $target_ids->local_key_for( $uuid );
+			if ( ( null !== $held_source && $held_source !== $source_key ) || ( null !== $held_destination && $held_destination !== $destination_key ) ) {
+				// The identity names another resource on one site: never two resources with one identity.
+				continue;
+			}
+			try {
+				foreach ( array( array( $source_ids, $source_key, $from ), array( $target_ids, $destination_key, $to ) ) as list( $identities, $key, $had ) ) {
+					if ( $had === $uuid ) {
+						continue;
+					}
+					if ( null !== $had ) {
+						$identities->unmap( $had );
+					}
+					$identities->map( $uuid, $type, $key );
+				}
+			} catch ( \RuntimeException $e ) {
+				// Another request gave the resource an identity meanwhile: the read back below fails this
+				// request, and the next try pairs it.
+				unset( $e );
+			}
+			$writes[] = array( $uuid, $source_key, $from, $destination_key, $to );
+		}
+		self::confirm_identities( $type, $source_ids, $target_ids, $writes );
+		if ( $interrupted ) {
+			throw new IncompleteWork( 'adopting', array( 'type' => $type ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Progress kept in the job, never rendered as HTML.
+		}
+	}
+
+	/**
+	 * Do not offer a new resource whose match waits for a check a person starts (match_new()).
+	 *
+	 * @param Job       $job   Job being planned.
+	 * @param JobItem[] $items Items of one type.
+	 */
+	private static function hold_unmatched( Job $job, array $items ): void {
+		$waits = (array) ( $job->metrics[ self::MATCH_WAITS ] ?? array() );
+		if ( array() === $waits ) {
+			return;
+		}
+		foreach ( $items as $item ) {
+			if ( Action::CREATE === $item->action && isset( $waits[ $item->uuid ] ) ) {
+				PluginRequirements::block( $item, PluginRequirements::match_waits() );
+			}
+		}
 	}
 
 	/**
@@ -1681,6 +2070,9 @@ final class Planner {
 					PluginRequirements::block( $item, $requirement );
 				}
 			}
+			if ( Action::SKIP !== $item->action || ItemStatus::CONFLICT === $item->status ) {
+				HeldPlaces::review( $context, $item );
+			}
 		}
 	}
 
@@ -1732,6 +2124,13 @@ final class Planner {
 					continue;
 				}
 
+				// Another request may have saved an older list of this bucket since the scan.
+				$confirmed = $this->confirm_scan( $job, $bucket, $source_adapter, $destination_adapter, $source_buckets, $destination_buckets, $left_out, $held );
+				if ( null !== $confirmed ) {
+					list( $source_buckets, $destination_buckets, $left_out, $held ) = $confirmed;
+					$summary = $source_buckets[ $bucket ] ?? null;
+				}
+
 				$source      = array();
 				$destination = array();
 				if ( isset( $source_buckets[ $bucket ] ) ) {
@@ -1753,9 +2152,7 @@ final class Planner {
 				$keep        = array_flip( $slice );
 
 				$compared = $this->compare( $context, $job, $type, $source_adapter, $destination_adapter, array_intersect_key( $source, $keep ), array_intersect_key( $destination, $keep ), $this->baseline_for( $context, $type, $slice ), $bucket );
-				foreach ( $compared as $item ) {
-					$this->map_portable( $context, $item );
-				}
+				$this->map_portable( $context, $compared );
 				// Resources both sites hold alike get their shared state as baseline now (Daniel, 2026-11-30),
 				// before the bucket can settle on them.
 				list( $kept, $recorded ) = $this->record_converged( $context, $job, $type, $this->without_held( $job, $compared, $source_adapter, $destination_adapter, $held ) );
@@ -1810,9 +2207,7 @@ final class Planner {
 			$baseline = array_diff_key( $page['entries'], $left_out, $this->bucketed_uuids( $source_adapter, $destination_adapter, $source_buckets, $destination_buckets ) );
 			$baseline = $this->without_excluded( $context, $job, $source_adapter, $destination_adapter, $baseline );
 			$compared = $this->compare( $context, $job, $type, $source_adapter, $destination_adapter, array(), array(), $baseline );
-			foreach ( $compared as $item ) {
-				$this->map_portable( $context, $item );
-			}
+			$this->map_portable( $context, $compared );
 			foreach ( $this->without_held( $job, $compared, $source_adapter, $destination_adapter, $held ) as $item ) {
 				$items[] = $item;
 			}
@@ -1876,6 +2271,21 @@ final class Planner {
 				$held = $adapter->held_groups();
 			}
 		}
+		self::keep_scan( $job, $type, $source, $destination, $left_out, $held );
+		return array( $source, $destination, $left_out, $held );
+	}
+
+	/**
+	 * Keep what the first page's scan found in the job, for the later pages of the type.
+	 *
+	 * @param Job                   $job         Job.
+	 * @param string                $type        Resource type.
+	 * @param array<string, string> $source      Source summaries.
+	 * @param array<string, string> $destination Destination summaries.
+	 * @param array<string, true>   $left_out    UUIDs left out.
+	 * @param array<string, string> $held        Held groups.
+	 */
+	private static function keep_scan( Job $job, string $type, array $source, array $destination, array $left_out, array $held ): void {
 		$compact = array();
 		foreach ( $destination as $bucket => $summary ) {
 			$compact[ $bucket ] = ( $source[ $bucket ] ?? null ) === $summary ? 1 : $summary;
@@ -1887,7 +2297,60 @@ final class Planner {
 			'out'  => array_map( 'strval', array_keys( $left_out ) ),
 			'held' => $held,
 		);
-		return array( $source, $destination, $left_out, $held );
+	}
+
+	/**
+	 * Make sure both sites' lists of a bucket are the ones the scan summarized.
+	 *
+	 * A site whose list was replaced by an older one of another request, or
+	 * whose bucket another request scanned again since, is scanned again for
+	 * this bucket only, and the new summary is kept for the later pages.
+	 *
+	 * @param Job                   $job                 Job.
+	 * @param string                $bucket              Bucket about to be compared.
+	 * @param BucketedAdapter       $source_adapter      Source adapter.
+	 * @param BucketedAdapter       $destination_adapter Destination adapter.
+	 * @param array<string, string> $source              Source summaries.
+	 * @param array<string, string> $destination         Destination summaries.
+	 * @param array<string, true>   $left_out            UUIDs left out.
+	 * @param array<string, string> $held                Held groups.
+	 * @return array{0: array<string, string>, 1: array<string, string>, 2: array<string, true>, 3: array<string, string>}|null What the scan found now, null when nothing differs.
+	 */
+	private function confirm_scan( Job $job, string $bucket, BucketedAdapter $source_adapter, BucketedAdapter $destination_adapter, array $source, array $destination, array $left_out, array $held ): ?array {
+		$sides   = array( $source, $destination );
+		$changed = false;
+		foreach ( array( $source_adapter, $destination_adapter ) as $side => $adapter ) {
+			if ( ! $adapter instanceof ConfirmsBuckets || ! isset( $sides[ $side ][ $bucket ] ) ) {
+				continue;
+			}
+			$now = $adapter->confirm_bucket( $bucket, $sides[ $side ][ $bucket ] );
+			if ( $now === $sides[ $side ][ $bucket ] ) {
+				continue;
+			}
+			$changed = true;
+			if ( null === $now ) {
+				unset( $sides[ $side ][ $bucket ] );
+			} else {
+				$sides[ $side ][ $bucket ] = $now;
+			}
+			if ( $adapter instanceof LeavesOutUnsettled ) {
+				foreach ( $adapter->left_out() as $key => $label ) {
+					$uuid = $adapter->identity( (string) $key );
+					if ( ! isset( $left_out[ $uuid ] ) ) {
+						$left_out[ $uuid ] = true;
+						$this->note_left_out( $job, (string) $label );
+					}
+				}
+				if ( 1 === $side ) {
+					$held = $adapter->held_groups() + $held;
+				}
+			}
+		}
+		if ( ! $changed ) {
+			return null;
+		}
+		self::keep_scan( $job, (string) ( $job->metrics['plan_scan']['type'] ?? $source_adapter->get_type() ), $sides[0], $sides[1], $left_out, $held );
+		return array( $sides[0], $sides[1], $left_out, $held );
 	}
 
 	/**
@@ -1904,12 +2367,20 @@ final class Planner {
 		if ( ! isset( $this->page_cache['bucketed'] ) ) {
 			$uuids = array();
 			foreach ( $source_buckets as $bucket => $summary ) {
+				if ( $source_adapter instanceof ConfirmsBuckets ) {
+					// A file missing from an older list would look deleted on both sites.
+					// Read again and found changed: what the destination holds is not the same any more.
+					$source_buckets[ $bucket ] = $source_adapter->confirm_bucket( (string) $bucket, $summary );
+				}
 				foreach ( $source_adapter->bucket_identities( (string) $bucket ) as $uuid ) {
 					$uuids[ $uuid ] = true;
 				}
 			}
 			foreach ( $destination_buckets as $bucket => $summary ) {
 				if ( ( $source_buckets[ $bucket ] ?? null ) !== $summary ) {
+					if ( $destination_adapter instanceof ConfirmsBuckets ) {
+						$destination_adapter->confirm_bucket( (string) $bucket, $summary );
+					}
 					foreach ( $destination_adapter->bucket_identities( (string) $bucket ) as $uuid ) {
 						$uuids[ $uuid ] = true;
 					}
@@ -2019,6 +2490,14 @@ final class Planner {
 					if ( array() !== $pairs ) {
 						$destination = array_intersect_key( $this->identify_all( $destination_paging->discover_keys( array_keys( $pairs ) ), $destination_ids, $type ), $source );
 					}
+				} elseif ( $source_paging instanceof ResourceAdapter && $destination_paging instanceof ResourceAdapter && self::pages_snapshots( $source_paging, $destination_paging ) ) {
+					// Every resource was identified ahead (identify_ahead()), so the ones phase s already read are left
+					// out before the page is read, not after: the same resources, without reading them twice.
+					$uuids       = $this->known_uuids( $page, $destination_ids, $type );
+					$held        = $this->held_by( $source_paging, array_keys( $uuids ), 0, $source_ids, $type, $source_keys );
+					$page        = array_values( array_diff( $page, array_intersect_key( $uuids, $held ) ) );
+					$destination = $this->remember_ids( $type, 1, $this->identify_all( $destination_paging->discover_keys( $page ), $destination_ids, $type ) );
+					$destination = array_diff_key( $destination, $held );
 				} else {
 					$destination = $this->remember_ids( $type, 1, $this->identify_all( $destination_paging->discover_keys( $page ), $destination_ids, $type ) );
 					$destination = array_diff_key( $destination, $this->held_by( $source_paging, array_keys( $destination ), 0, $source_ids, $type, $source_keys ) );
@@ -2452,7 +2931,7 @@ final class Planner {
 	}
 
 	/**
-	 * Record the portable local key of a planned resource on both sites.
+	 * Record the portable local keys of a page of planned resources on both sites.
 	 *
 	 * Bucketed adapters derive UUIDs from local keys, so discovery needs no
 	 * lookups. The executor finds resources through the identity maps, so
@@ -2460,17 +2939,50 @@ final class Planner {
 	 * absent there, so a resource that reappears before apply is noticed.
 	 *
 	 * @param SyncContext $context Sites.
-	 * @param JobItem     $item    Planned item.
+	 * @param JobItem[]   $items   Planned items.
 	 */
-	private function map_portable( SyncContext $context, JobItem $item ): void {
-		$source_key      = $item->plan_string( 'source_key' );
-		$destination_key = $item->plan_string( 'destination_key' );
+	private function map_portable( SyncContext $context, array $items ): void {
+		$source      = array();
+		$destination = array();
+		foreach ( $items as $item ) {
+			$source_key      = $item->plan_string( 'source_key' );
+			$destination_key = $item->plan_string( 'destination_key' );
+			$source[]        = array( $item->uuid, $item->type, (string) ( $source_key ?? $destination_key ) );
+			if ( null !== $destination_key ) {
+				$destination[] = array( $item->uuid, $item->type, $destination_key );
+			}
+		}
+		self::map_page( $context->source()->identities(), $source );
+		self::map_page( $context->destination()->identities(), $destination );
+	}
 
-		$context->source()->identities()->map( $item->uuid, $item->type, (string) ( $source_key ?? $destination_key ) );
-		if ( null !== $destination_key ) {
-			$context->destination()->identities()->map( $item->uuid, $item->type, $destination_key );
+	/**
+	 * Record a page of mappings, together where the identity map can.
+	 *
+	 * @param IdentityMap                                  $identities Identity map of that site.
+	 * @param list<array{0: string, 1: string, 2: string}> $mappings   UUID, type and local key.
+	 * @throws \StageBridge\WordPress\Adapters\DiscoveryUnreadable When they could not be stored: the step is tried again.
+	 */
+	private static function map_page( IdentityMap $identities, array $mappings ): void {
+		$together = array();
+		foreach ( $mappings as $mapping ) {
+			if ( '' === $mapping[2] || ! $identities instanceof MapsIdentitiesInBulk ) {
+				// Without a key there is no one resource it could be mistaken for: it is written alone, as before.
+				$identities->map( ...$mapping );
+				continue;
+			}
+			$together[] = $mapping;
+		}
+		if ( array() === $together || ! $identities instanceof MapsIdentitiesInBulk ) {
+			return;
+		}
+		try {
+			$identities->map_many( $together );
+		} catch ( \RuntimeException $e ) {
+			throw new \StageBridge\WordPress\Adapters\DiscoveryUnreadable( 'the identities of ' . $together[0][1], $e->getMessage() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is a fixed translated sentence, escaped where shown; the detail is admin only technical text.
 		}
 	}
+
 
 	/**
 	 * Hold every change of a group that has a conflict, so the group never mixes versions.
@@ -2649,9 +3161,15 @@ final class Planner {
 				unset( $baseline[ $uuid ] );
 			}
 		}
+		$waited   = $this->waited( $job, $type, $source_adapter, $destination_adapter );
+		$left     = self::unregistered( $context, $source_adapter, $destination_adapter, $source, $destination, $baseline + $aside );
 		$compared = array();
 		$needed   = array();
 		foreach ( $uuids as $uuid ) {
+			if ( isset( $left[ (string) $uuid ] ) ) {
+				// Its plugin is off: it only reads as absent, so there is nothing to compare and its baseline stays.
+				continue;
+			}
 			$entry             = $baseline[ $uuid ] ?? null;
 			$source_state      = $source[ $uuid ] ?? null;
 			$destination_state = $destination[ $uuid ] ?? null;
@@ -2676,6 +3194,12 @@ final class Planner {
 			$converged         = null !== $source_state && null !== $destination_state && $source_state->fingerprint() === $destination_state->fingerprint();
 			if ( self::empty_alike( $source_adapter, $destination_adapter, $source_state, $destination_state, $entry ) ) {
 				// Empty on both sites in any of its forms, and nothing else in the baseline: no change, no row.
+				continue;
+			}
+			$waits = isset( $waited[ $uuid ] ) && null !== $source_state && null !== $destination_state && ! isset( $aside[ $uuid ] );
+			$alike = ! $converged && ! isset( $aside[ $uuid ] ) && self::made_alike( $source_adapter, $destination_adapter, $source_state, $destination_state, $entry );
+			if ( $alike && ! $waits ) {
+				// Made on each site by itself and alike but for the date: each keeps its own, no row and no baseline.
 				continue;
 			}
 
@@ -2821,6 +3345,12 @@ final class Planner {
 				}
 			}
 
+			if ( $waits && ( $alike || in_array( $decision->action(), array( Action::NONE, Action::ADOPT, Action::SKIP ), true ) ) ) {
+				// The destination has it, and something there was written while it did not: only that is finished
+				// (Executor::fill_waiting()), so it is listed. Else no later job would ever name it.
+				$decision = \StageBridge\Kernel\Compare\Decision::act( Action::UPDATE, \StageBridge\Kernel\Compare\Reason::LINK_WAITS );
+			}
+
 			$learned = false;
 			if ( Action::NONE === $decision->action() ) {
 				if ( ! empty( $selection['blocked_fields'] ) ) {
@@ -2942,7 +3472,10 @@ final class Planner {
 				if ( $learned ) {
 					$item->plan['baseline_only'] = true;
 				}
-				$item->plan['baseline_field_times']    = $this->times[ $uuid ] ?? array();
+				$item->plan['baseline_field_times'] = array_diff_key( $this->times[ $uuid ] ?? array(), array( FieldSelection::HALF_MADE => 0 ) );
+				if ( isset( $this->times[ $uuid ][ FieldSelection::HALF_MADE ] ) ) {
+					$item->plan[ Executor::HALF_MADE ] = FieldSelection::WHOLE_ON_SOURCE === $this->times[ $uuid ][ FieldSelection::HALF_MADE ] ? $job->direction : ( SyncKernel::DIRECTION_PUSH === $job->direction ? SyncKernel::DIRECTION_PULL : SyncKernel::DIRECTION_PUSH );
+				}
 				$item->plan['source_fingerprint']      = $source[ $uuid ]->fingerprint();
 				$item->plan['destination_fingerprint'] = isset( $destination[ $uuid ] ) ? $destination[ $uuid ]->fingerprint() : null;
 				$item->plan['source_fields']           = $selection['source_fields'];
@@ -2960,6 +3493,51 @@ final class Planner {
 		}
 
 		return $items;
+	}
+
+	/**
+	 * Synced resources that read as absent on a site only because nothing registers their type now, as while their
+	 * plugin is off (KnowsUnregistered). Asked only for what is absent, a page at a time.
+	 *
+	 * @param SyncContext                  $context             Sites.
+	 * @param ResourceAdapter              $source_adapter      Source adapter.
+	 * @param ResourceAdapter              $destination_adapter Destination adapter.
+	 * @param array<string, SideState>     $source              Source states by UUID.
+	 * @param array<string, SideState>     $destination         Destination states by UUID.
+	 * @param array<string, BaselineEntry> $baseline            Baseline entries by UUID.
+	 * @return array<string, true> By UUID.
+	 */
+	private static function unregistered( SyncContext $context, ResourceAdapter $source_adapter, ResourceAdapter $destination_adapter, array $source, array $destination, array $baseline ): array {
+		$left = array();
+		foreach ( array( array( $context->source(), $source_adapter, $source ), array( $context->destination(), $destination_adapter, $destination ) ) as list( $site, $adapter, $states ) ) {
+			if ( ! $adapter instanceof Contracts\KnowsUnregistered ) {
+				continue;
+			}
+			$absent = array();
+			foreach ( array_diff_key( $baseline, $states, $left ) as $uuid => $entry ) {
+				if ( ! $entry->is_tombstoned() ) {
+					$absent[] = (string) $uuid;
+				}
+			}
+			if ( array() === $absent ) {
+				continue;
+			}
+			$identities = $site->identities();
+			if ( $identities instanceof PrimesIdentities ) {
+				$identities->prime_keys( $absent );
+			}
+			$keys = array();
+			foreach ( $absent as $uuid ) {
+				$key = $identities->local_key_for( $uuid );
+				if ( null !== $key && '' !== $key ) {
+					$keys[ $key ] = $uuid;
+				}
+			}
+			foreach ( array() === $keys ? array() : $adapter->unregistered( array_map( 'strval', array_keys( $keys ) ) ) as $key ) {
+				$left[ $keys[ $key ] ] = true;
+			}
+		}
+		return $left;
 	}
 
 	/**
@@ -3029,6 +3607,45 @@ final class Planner {
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * UUIDs something on the destination waits for, for a type whose resources can be matched (match_new()). Asked once
+	 * a request for each type.
+	 *
+	 * @param Job             $job                 Job.
+	 * @param string          $type                Resource type.
+	 * @param ResourceAdapter $source_adapter      Source adapter.
+	 * @param ResourceAdapter $destination_adapter Destination adapter.
+	 * @return array<string, true>
+	 */
+	private function waited( Job $job, string $type, ResourceAdapter $source_adapter, ResourceAdapter $destination_adapter ): array {
+		if ( ! $source_adapter instanceof MatchesNewResources || ! $destination_adapter instanceof MatchesNewResources ) {
+			return array();
+		}
+		if ( ( $this->page_cache['type'] ?? null ) !== $type || ( $this->page_cache['job'] ?? null ) !== $job->id ) {
+			return $destination_adapter->waited_identities();
+		}
+		$this->page_cache['waited'] = $this->page_cache['waited'] ?? $destination_adapter->waited_identities();
+		return $this->page_cache['waited'];
+	}
+
+	/**
+	 * Whether a resource made on both sites (match_new()) differs only in what always differs between two made apart.
+	 *
+	 * @param ResourceAdapter    $source_adapter      Source adapter.
+	 * @param ResourceAdapter    $destination_adapter Destination adapter.
+	 * @param SideState|null     $source              Source state.
+	 * @param SideState|null     $destination         Destination state.
+	 * @param BaselineEntry|null $entry               Baseline entry, null when none.
+	 */
+	private static function made_alike( ResourceAdapter $source_adapter, ResourceAdapter $destination_adapter, ?SideState $source, ?SideState $destination, ?BaselineEntry $entry ): bool {
+		if ( null === $source || null === $destination || ( null !== $entry && ! $entry->is_tombstoned() )
+			|| ! $source_adapter instanceof MatchesNewResources || ! $destination_adapter instanceof MatchesNewResources ) {
+			return false;
+		}
+		$state = $source_adapter->new_match_state( $source->local_key() );
+		return null !== $state && $state === $destination_adapter->new_match_state( $destination->local_key() );
 	}
 
 	/**
@@ -3189,13 +3806,15 @@ final class Planner {
 	 * Give a page of discovered resources their UUIDs, new ones a new UUID.
 	 *
 	 * The page's existing identities are read in one query after the adapter
-	 * read the page, so they include any identity its reads created. A
-	 * resource without one is asked for again before it is mapped, as before.
+	 * read the page, so they include any identity its reads created. The
+	 * page's new ones are written together and read back, so a resource
+	 * another request gave an identity meanwhile keeps that one.
 	 *
 	 * @param DiscoveredResource[]    $page       Discovered resources.
 	 * @param IdentityMap             $identities Identity map of that site.
 	 * @param string                  $type       Resource type.
 	 * @param array<string,SideState> $states     States by UUID, added to.
+	 * @throws \StageBridge\WordPress\Adapters\DiscoveryUnreadable When a resource has no identity: the step is tried again.
 	 */
 	private function identify( array $page, IdentityMap $identities, string $type, array &$states ): void {
 		if ( array() === $page ) {
@@ -3209,7 +3828,13 @@ final class Planner {
 					$keys[] = $resource->local_key();
 				}
 			}
-			$known = $identities->prime_identities( array( $type => $keys ) );
+			if ( $identities instanceof MapsIdentitiesInBulk ) {
+				foreach ( self::claimed( $identities, $type, $keys ) as $key => $uuid ) {
+					$known[ $type . ':' . $key ] = $uuid;
+				}
+			} else {
+				$known = $identities->prime_identities( array( $type => $keys ) );
+			}
 		}
 		foreach ( $page as $resource ) {
 			$uuid = $known[ $type . ':' . $resource->local_key() ] ?? $identities->uuid_for( $type, $resource->local_key() );
@@ -3217,7 +3842,28 @@ final class Planner {
 				$uuid = Uuid::v4();
 				$identities->map( $uuid, $type, $resource->local_key() );
 			}
+			if ( '' === $uuid ) {
+				// Two resources without an identity would be planned as one.
+				throw new \StageBridge\WordPress\Adapters\DiscoveryUnreadable( 'the identity of a ' . $type, 'empty' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is a fixed translated sentence, escaped where shown; the detail is admin only technical text.
+			}
 			$states[ $uuid ] = new SideState( $resource->local_key(), $resource->fingerprint() );
+		}
+	}
+
+	/**
+	 * Identities of a page of resources, giving a new one to each that has none.
+	 *
+	 * @param MapsIdentitiesInBulk $identities Identity map of that site.
+	 * @param string               $type       Resource type.
+	 * @param string[]             $keys       Local keys.
+	 * @return array<int|string, string> UUID by local key.
+	 * @throws \StageBridge\WordPress\Adapters\DiscoveryUnreadable When they could not be stored: the step is tried again.
+	 */
+	private static function claimed( MapsIdentitiesInBulk $identities, string $type, array $keys ): array {
+		try {
+			return $identities->claim_many( $type, $keys );
+		} catch ( \RuntimeException $e ) {
+			throw new \StageBridge\WordPress\Adapters\DiscoveryUnreadable( 'the new identities of ' . $type, $e->getMessage() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is a fixed translated sentence, escaped where shown; the detail is admin only technical text.
 		}
 	}
 
@@ -3266,6 +3912,10 @@ final class Planner {
 				return $entry;
 			}
 		}
+		$link = References::TYPE_MENU_ITEM === $entry->type();
+		if ( $link && self::link_unsure( $sides ) ) {
+			return $entry;
+		}
 		$recorded    = $entry->fields();
 		$fields      = $recorded;
 		$fingerprint = $entry->fingerprint();
@@ -3299,6 +3949,9 @@ final class Planner {
 		foreach ( $parts as $field => $hashes ) {
 			if ( 1 === count( $hashes ) ) {
 				$fields[ $field ] = (string) array_key_first( $hashes );
+			} elseif ( $link ) {
+				// The two open different values, and the baseline never knew which: a person is asked.
+				return $entry;
 			}
 		}
 		if ( 1 === count( $whole ) ) {
@@ -3306,6 +3959,21 @@ final class Planner {
 		}
 		return $fields === $recorded && $fingerprint === $entry->fingerprint() ? $entry
 			: BaselineEntry::active( $entry->uuid(), $entry->type(), $fingerprint, array_merge( $fields, array_diff_key( $entry->stored_fields(), $recorded ) ), $entry->job_id() );
+	}
+
+	/**
+	 * Whether a menu link of an earlier version's baseline may have changed unseen: that version could not name the
+	 * value of a product attribute a link opens. It is gone on one site, or opens nothing there, as that version left it.
+	 *
+	 * @param list<array{0: ResourceAdapter, 1: SideState|null}> $sides Adapter and state of each site.
+	 */
+	private static function link_unsure( array $sides ): bool {
+		foreach ( $sides as list( $adapter, $state ) ) {
+			if ( null === $state || ( $adapter instanceof MissesAfterUndo && null !== $adapter->missing_after_undo( $state->local_key() ) ) ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**

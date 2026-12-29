@@ -91,6 +91,13 @@ final class SpaceLease {
 	private $batching = 0;
 
 	/**
+	 * Whether keep() is on: allocations share a lease until let_go(), also outside batch().
+	 *
+	 * @var bool
+	 */
+	private $kept = false;
+
+	/**
 	 * Storage leases held for the current batch: storage => owner and expiry.
 	 *
 	 * @var array<string,array{owner:string,until:int}>
@@ -133,6 +140,28 @@ final class SpaceLease {
 		try {
 			return $work();
 		} finally {
+			--$this->batching;
+			if ( 0 === $this->batching ) {
+				$this->release_all();
+			}
+		}
+	}
+
+	/**
+	 * Share one short storage lease across writer calls until let_go(), under the same rules as in batch():
+	 * it is released as soon as an allocation leaves it near its expiry. Calling it again changes nothing.
+	 */
+	public function keep(): void {
+		if ( ! $this->kept ) {
+			$this->kept = true;
+			++$this->batching;
+		}
+	}
+
+	/** End keep() and release the lease it kept, unless a batch still uses it. */
+	public function let_go(): void {
+		if ( $this->kept ) {
+			$this->kept = false;
 			--$this->batching;
 			if ( 0 === $this->batching ) {
 				$this->release_all();

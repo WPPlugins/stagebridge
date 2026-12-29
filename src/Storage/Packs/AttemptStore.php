@@ -87,4 +87,8 @@ interface AttemptStore {
 	 * @return T
 	 */
 	public function batch( callable $work );
+	/** Let the allocations of the writer calls that follow share one short storage lease, until let_space_go(). */
+	public function keep_space(): void;
+	/** End keep_space() and release the storage lease it kept. */
+	public function let_space_go(): void;
 }

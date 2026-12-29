@@ -11,11 +11,12 @@ use StageBridge\Kernel\Contracts\SelectedFields;
 use StageBridge\Kernel\Contracts\SourceActivity;
 use StageBridge\Kernel\Contracts\DestinationRuntime;
 use StageBridge\Kernel\Contracts\PluginAdapter;
+use StageBridge\Kernel\Contracts\SaysWhyItStays;
 
 defined( 'ABSPATH' ) || exit;
 
 /** A scope can read catalog data, but is never a destination-owned plugin runtime. */
-class ScopedSelectedAdapter extends ScopedPluginAdapter implements SelectedFields, SourceActivity, DestinationRuntime, \StageBridge\Kernel\Contracts\ResourceGuard {
+class ScopedSelectedAdapter extends ScopedPluginAdapter implements SelectedFields, SourceActivity, DestinationRuntime, \StageBridge\Kernel\Contracts\ResourceGuard, \StageBridge\Kernel\Contracts\ReadsAtOnce, SaysWhyItStays {
 	/**
 	 * Selected semantic adapter.
 	 *
@@ -33,6 +34,17 @@ class ScopedSelectedAdapter extends ScopedPluginAdapter implements SelectedField
 	public function __construct( PluginAdapter $inner, StagingScope $scope ) {
 		parent::__construct( $inner, $scope );
 		$this->selected = $inner;
+	}
+
+	/**
+	 * One run of the scope for several reads: its cache is new for each outermost run, and gone after it.
+	 *
+	 * @template T
+	 * @param callable(): T $reads Reads.
+	 * @return T
+	 */
+	public function at_once( callable $reads ) {
+		return $this->scope->run( $reads );
 	}
 
 	/** Read activity from staging storage without loading plugin code. */
@@ -75,6 +87,13 @@ class ScopedSelectedAdapter extends ScopedPluginAdapter implements SelectedField
 				return $this->selected instanceof \StageBridge\Kernel\Contracts\ResourceGuard ? $this->selected->resource_requirement( $local_key, $deleting ) : null;
 			}
 		);
+	}
+
+	/**
+	 * Why it stays after an Undo, as the wrapped adapter says it.
+	 */
+	public function stays_note(): ?string {
+		return $this->selected instanceof SaysWhyItStays ? $this->selected->stays_note() : null;
 	}
 
 	/**

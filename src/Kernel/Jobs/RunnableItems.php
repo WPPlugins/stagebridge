@@ -60,6 +60,13 @@ final class RunnableItems {
 	private $after = array( 0, 0 );
 
 	/**
+	 * The item handed out last. Its run may have given it a later place in the run order.
+	 *
+	 * @var JobItem|null
+	 */
+	private $handed = null;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param JobStore $jobs   Job store.
@@ -79,6 +86,7 @@ final class RunnableItems {
 			$next = $jobs->items( $this->job_id, ItemStatus::RUNNABLE, 1 );
 			return $next[0] ?? null;
 		}
+		$this->take_moved();
 		$restarted = false;
 		while ( true ) {
 			if ( array() === $this->page ) {
@@ -97,7 +105,27 @@ final class RunnableItems {
 			$this->after = array( $read->seq, $read->id );
 			$item        = $jobs->reload_item( $read );
 			if ( null !== $item && in_array( $item->status, ItemStatus::RUNNABLE, true ) ) {
+				$this->handed = $item;
 				return $item;
+			}
+		}
+	}
+
+	/**
+	 * Put the item handed out last among the items read, when it now runs later than some of them (SettingTargets::wait(),
+	 * TakenAddress::park()). It would only be found after everything else, removals included. Its own place among later
+	 * items is found by the next page.
+	 */
+	private function take_moved(): void {
+		$moved        = $this->handed;
+		$this->handed = null;
+		if ( null === $moved || array() === $this->page || ! in_array( $moved->status, ItemStatus::RUNNABLE, true ) || array( $moved->seq, $moved->id ) <= $this->after ) {
+			return;
+		}
+		foreach ( $this->page as $index => $item ) {
+			if ( array( $moved->seq, $moved->id ) < array( $item->seq, $item->id ) ) {
+				array_splice( $this->page, $index, 0, array( $moved ) );
+				return;
 			}
 		}
 	}

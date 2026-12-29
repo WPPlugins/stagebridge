@@ -26,7 +26,9 @@ defined( 'ABSPATH' ) || exit;
  * always made outside the scope, each carrying the expected fingerprint of
  * what the coordinator just read. After a write the wrapper invalidates the
  * inner adapter's caches inside the scope, so the kernel's verification
- * reads fresh storage.
+ * reads fresh storage. Staging also checks each write itself, at the very end
+ * of the same request, so the kernel's question needs a second call only when
+ * that answer is missing.
  *
  * This class implements the method bodies of every runtime method. A
  * subclass declares the contracts its inner adapter supports, for example
@@ -48,6 +50,13 @@ class RuntimeSelectedAdapter extends ScopedSelectedAdapter {
 	 * @var PluginAdapter&SelectedFields
 	 */
 	protected $adapter;
+
+	/**
+	 * Key, values and fields of the last write, when staging checked it in the same request.
+	 *
+	 * @var array{string, array<string,mixed>, list<string>}|null
+	 */
+	private $checked = null;
 
 	/**
 	 * Constructor.
@@ -77,6 +86,18 @@ class RuntimeSelectedAdapter extends ScopedSelectedAdapter {
 		} catch ( \RuntimeException $error ) {
 			return \StageBridge\Kernel\Jobs\FailureDetails::message( $error, __( 'The staging site could not check the plugin requirements. Check that StageBridge and the plugin are active there, then try again.', 'stagebridge' ) );
 		}
+	}
+
+	/**
+	 * Staging makes these in a request of its own, which finds what an earlier one left. StageBridge never removes one
+	 * from staging, so Undo has nothing to offer for a half made one, and it is not claimed here.
+	 *
+	 * @param string $uuid         Resource UUID.
+	 * @param string $operation_id Operation ID of the create.
+	 */
+	public function created_by_operation( string $uuid, string $operation_id ): ?string {
+		unset( $uuid, $operation_id );
+		return null;
 	}
 
 	/**
@@ -110,20 +131,30 @@ class RuntimeSelectedAdapter extends ScopedSelectedAdapter {
 				'fields'    => $fields,
 				'operation' => $operation_id,
 				'expected'  => $this->selected_fingerprint( $local_key, $fields ),
+				'check'     => true,
 			)
 		);
 		$this->forget( $key );
+		$this->remember_checked( $key, $payload, $fields );
 		return $key;
 	}
 
 	/**
 	 * Fresh plugin verification on the destination.
 	 *
+	 * Answered without a call when the write just before it was for exactly these values and staging already
+	 * checked it at the end of that request. Good for one question only.
+	 *
 	 * @param string              $local_key Key.
 	 * @param array<string,mixed> $payload   Values.
 	 * @param string[]            $fields    Mask.
 	 */
 	public function verify_fields( string $local_key, array $payload, array $fields ): bool {
+		$checked       = $this->checked;
+		$this->checked = null;
+		if ( null !== $checked && array( $local_key, $payload, array_values( $fields ) ) === $checked ) {
+			return true;
+		}
 		return true === $this->runtime->call(
 			'verify',
 			array(
@@ -140,6 +171,7 @@ class RuntimeSelectedAdapter extends ScopedSelectedAdapter {
 	 * @param string[] $local_keys Written keys.
 	 */
 	public function regenerate( array $local_keys ): void {
+		$this->checked = null;
 		if ( $local_keys ) {
 			$this->runtime->call( 'regenerate', array( 'keys' => array_values( $local_keys ) ) );
 		}
@@ -281,9 +313,11 @@ class RuntimeSelectedAdapter extends ScopedSelectedAdapter {
 				'material_hash' => \StageBridge\Kernel\RecoveryMaterial::hash( $material ),
 				'operation'     => $operation_id,
 				'expected'      => $this->selected_fingerprint( $local_key, $fields ),
+				'check'         => true,
 			)
 		);
 		$this->forget( $key );
+		$this->remember_checked( $key, $payload, $fields );
 		return $key;
 	}
 
@@ -319,12 +353,24 @@ class RuntimeSelectedAdapter extends ScopedSelectedAdapter {
 	}
 
 	/**
+	 * Keep that staging checked the write it just answered.
+	 *
+	 * @param string              $local_key Key it returned.
+	 * @param array<string,mixed> $payload   Values.
+	 * @param string[]            $fields    Mask.
+	 */
+	private function remember_checked( string $local_key, array $payload, array $fields ): void {
+		$this->checked = $this->runtime->last_checked() ? array( $local_key, $payload, array_values( $fields ) ) : null;
+	}
+
+	/**
 	 * Drop the inner adapter's caches inside the scope after another request wrote.
 	 *
 	 * @param string $local_key Key.
 	 */
 	protected function forget( string $local_key ): void {
-		$inner = $this->adapter;
+		$this->checked = null;
+		$inner         = $this->adapter;
 		if ( '' === $local_key || ! $inner instanceof InvalidatesCaches ) {
 			return;
 		}

@@ -162,7 +162,7 @@ final class CacheTesting {
 		$root   = $target->root();
 		$fs     = new WpFilesystem( array( $root ) );
 		$marker = ( new StagingFolder( $root, $this->service->live_environment(), $fs ) )->marker();
-		if ( null === $marker || ! hash_equals( $pair->pair_uuid, $marker['pair_uuid'] ) ) {
+		if ( null === $marker || ! hash_equals( $pair->pair_uuid, $marker['pair_uuid'] ) || $this->service->folder_lost( $pair ) ) {
 			throw new StagingFailure( __( 'The staging folder does not carry this staging site\'s marker, so StageBridge left it alone.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Plain text, escaped where it is shown.
 		}
 		$writer  = new StagingWriter( $root, $fs );

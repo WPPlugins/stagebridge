@@ -9,6 +9,7 @@ namespace StageBridge\Recovery;
 
 use StageBridge\Database\CheckRules;
 use StageBridge\Database\ColumnKinds;
+use StageBridge\Database\LeftOutTables;
 use StageBridge\Database\SiteTables;
 use StageBridge\Deploy\BackgroundJobs;
 use StageBridge\Files\SwitchRecovery;
@@ -118,8 +119,11 @@ final class LocalDatabase {
 
 	/**
 	 * A foreign key in a SHOW CREATE TABLE statement: name, columns, referenced table in this database, then referenced columns and options.
+	 *
+	 * SHOW CREATE TABLE puts each on a line of its own, and writes a line break inside a comment or a default as "\n".
+	 * So text in one of those is never taken for a key.
 	 */
-	private const FOREIGN_KEY = '/CONSTRAINT `((?:[^`]|``)+)` FOREIGN KEY (\([^)]*\)) REFERENCES `((?:[^`]|``)+)` (\([^)]*\)[^,\n]*)/';
+	private const FOREIGN_KEY = '/^  \KCONSTRAINT `((?:[^`]|``)+)` FOREIGN KEY (\([^)]*\)) REFERENCES ((?:`(?:[^`]|``)+`\.)?)`((?:[^`]|``)+)` (\([^)]*\)[^,\n]*)/m';
 
 	/**
 	 * StageBridge secrets and environment options never exported. True means a name prefix.
@@ -224,7 +228,7 @@ final class LocalDatabase {
 	public function key_options( string $table = '' ): array {
 		$db    = $this->db;
 		$where = array();
-		$args  = array( '' === $table ? $this->prefix . 'options' : $table );
+		$args  = array( '' === $table ? $this->source( $this->prefix . 'options' ) : $table );
 		foreach ( self::KEY_NAME_PARTS as $part ) {
 			$where[] = 'LOWER(option_name) LIKE %s';
 			$args[]  = '%' . $db->esc_like( $part ) . '%';
@@ -343,6 +347,13 @@ final class LocalDatabase {
 	private $packet = null;
 
 	/**
+	 * Tables read in place of the site's, by the site's names, in the view replaced() gives. Null for the site itself.
+	 *
+	 * @var array<string, string>|null
+	 */
+	private $aside = null;
+
+	/**
 	 * Bytes kept free in a packet for the statement text around the values.
 	 */
 	private const INSERT_MARGIN = 65536;
@@ -378,6 +389,42 @@ final class LocalDatabase {
 	}
 
 	/**
+	 * The tables a full restore has just replaced, for reading only, under the names they had.
+	 *
+	 * Nothing writes to them any more, so they are the site as it was at the moment of the exchange.
+	 *
+	 * @param string[] $tables Tables the restore replaced.
+	 */
+	public function replaced( array $tables ): self {
+		$db    = $this->db;
+		$found = (array) $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $this->prefix . self::RETIRED ) . '%' ) );
+		$this->answered();
+		$there = array();
+		foreach ( $found as $old ) {
+			$there[ $this->name_key( (string) $old ) ] = true;
+		}
+		$view        = clone $this;
+		$view->aside = array();
+		foreach ( $tables as $table ) {
+			$old = $this->working_names( $table )[1];
+			if ( isset( $there[ $this->name_key( $old ) ] ) ) {
+				$view->aside[ $table ] = $old;
+			}
+		}
+		ksort( $view->aside, SORT_STRING );
+		return $view;
+	}
+
+	/**
+	 * The table a question about a site table is asked of.
+	 *
+	 * @param string $table Table name.
+	 */
+	private function source( string $table ): string {
+		return $this->aside[ $table ] ?? $table;
+	}
+
+	/**
 	 * Table prefix.
 	 */
 	public function prefix(): string {
@@ -391,6 +438,9 @@ final class LocalDatabase {
 	 * @throws \RuntimeException When the server did not say.
 	 */
 	public function tables(): array {
+		if ( null !== $this->aside ) {
+			return array_map( 'strval', array_keys( $this->aside ) );
+		}
 		$db  = $this->db;
 		$all = (array) $db->get_col( $db->prepare( 'SHOW FULL TABLES WHERE Table_type = %s', 'BASE TABLE' ) );
 		if ( '' !== $db->last_error ) {
@@ -399,6 +449,52 @@ final class LocalDatabase {
 		$tables = array_values( array_filter( SiteTables::of( $all, $this->prefix ), array( $this, 'owns' ) ) );
 		sort( $tables, SORT_STRING );
 		return $tables;
+	}
+
+	/**
+	 * What of this database a full backup does not hold (see LeftOutTables).
+	 *
+	 * @return array<string, mixed>
+	 */
+	public function left_out(): array {
+		return LeftOutTables::find( LeftOutTables::read( $this->db ), $this->prefix, array( $this, 'owns' ) );
+	}
+
+	/**
+	 * Tables of the site that are not in a list, with StageBridge's own left out.
+	 *
+	 * @param string[] $tables Table names.
+	 * @return list<string>
+	 */
+	public function others_than( array $tables ): array {
+		$known = array();
+		foreach ( $tables as $table ) {
+			$known[ $this->name_key( (string) $table ) ] = true;
+		}
+		$out = array();
+		foreach ( LeftOutTables::site_tables( LeftOutTables::read( $this->db ), $this->prefix ) as $table ) {
+			if ( ! isset( $known[ $this->name_key( $table ) ] ) ) {
+				$out[] = $table;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Tables of other databases a stored definition points at through foreign keys, as database.table.
+	 *
+	 * @param string $definition CREATE TABLE statement.
+	 * @return list<string>
+	 */
+	public static function other_databases( string $definition ): array {
+		$out = array();
+		preg_match_all( self::FOREIGN_KEY, $definition, $matches, PREG_SET_ORDER );
+		foreach ( $matches as $m ) {
+			if ( '' !== $m[3] ) {
+				$out[] = str_replace( '``', '`', substr( $m[3], 1, -2 ) . '.' . $m[4] );
+			}
+		}
+		return array_values( array_unique( $out ) );
 	}
 
 	/**
@@ -422,10 +518,14 @@ final class LocalDatabase {
 	/**
 	 * Whether a name is a table of the site StageBridge may restore: the prefix and not StageBridge's own.
 	 *
+	 * English letters, digits, _, $ and - only. WordPress checks every query that holds another letter against
+	 * the character set of the table it finds in the text, and refuses the query when it does not find it, so a
+	 * table with such a name cannot be read and written safely. A backup names it instead (see left_out()).
+	 *
 	 * @param string $table Table name.
 	 */
 	public function owns( string $table ): bool {
-		return 1 === preg_match( '/^[A-Za-z0-9_$]{1,64}$/', $table )
+		return 1 === preg_match( '/^[A-Za-z0-9_$-]{1,64}$/D', $table )
 			&& 0 === strpos( $table, $this->prefix )
 			&& 0 !== strpos( $table, $this->prefix . 'stagebridge_' );
 	}
@@ -461,11 +561,16 @@ final class LocalDatabase {
 	 */
 	public function create_statement( string $table ): string {
 		$db  = $this->db;
-		$row = $db->get_row( $db->prepare( 'SHOW CREATE TABLE %i', $table ), ARRAY_N );
+		$row = $db->get_row( $db->prepare( 'SHOW CREATE TABLE %i', $this->source( $table ) ), ARRAY_N );
 		if ( ! is_array( $row ) || ! isset( $row[1] ) ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The table definition cannot be read.', 'stagebridge' ) : 'The table definition cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
-		return (string) $row[1];
+		$create = (string) $row[1];
+		foreach ( (array) $this->aside as $name => $old ) {
+			// Its own name, and those of the tables its foreign keys point at: the server renamed them with the tables.
+			$create = str_replace( '`' . $old . '`', '`' . $name . '`', $create );
+		}
+		return $create;
 	}
 
 	/**
@@ -492,7 +597,7 @@ final class LocalDatabase {
 	 */
 	private function key_lengths( string $table ): array {
 		$db   = $this->db;
-		$rows = $db->get_results( $db->prepare( 'SHOW KEYS FROM %i WHERE Key_name = %s', $table, 'PRIMARY' ), ARRAY_A );
+		$rows = $db->get_results( $db->prepare( 'SHOW KEYS FROM %i WHERE Key_name = %s', $this->source( $table ), 'PRIMARY' ), ARRAY_A );
 		if ( ! is_array( $rows ) || '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The table definition cannot be read.', 'stagebridge' ) : 'The table definition cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 		}
@@ -519,7 +624,7 @@ final class LocalDatabase {
 			return '';
 		}
 		$db     = $this->db;
-		$column = $db->get_row( $db->prepare( 'SHOW COLUMNS FROM %i WHERE Field = %s', $table, $keys[0] ), ARRAY_A );
+		$column = $db->get_row( $db->prepare( 'SHOW COLUMNS FROM %i WHERE Field = %s', $this->source( $table ), $keys[0] ), ARRAY_A );
 		return is_array( $column ) && 1 === preg_match( '/^(tinyint|smallint|mediumint|int|bigint)(\\(| |$)/i', (string) $column['Type'] ) ? $keys[0] : '';
 	}
 
@@ -535,7 +640,7 @@ final class LocalDatabase {
 	public function next_range( string $table, string $key, ?string $after ): ?array {
 		$db    = $this->db;
 		$where = null === $after ? '' : ' WHERE %i > CAST(%s AS DECIMAL(21,0))';
-		$args  = null === $after ? array( $key, $table ) : array( $key, $table, $key, $after );
+		$args  = null === $after ? array( $key, $this->source( $table ) ) : array( $key, $this->source( $table ), $key, $after );
 		// DIV would truncate negative keys towards zero; FLOOR keeps their ranges stable too.
 		$sql = 'SELECT CAST(bounds.start AS CHAR) AS start, CAST(bounds.start + 199 AS CHAR) AS end FROM (SELECT FLOOR((CAST(MIN(%i) AS DECIMAL(21,0)) - 1) / 200) * 200 + 1 AS start FROM %i' . $where . ') AS bounds';
 		$row = $db->get_row( $db->prepare( $sql, ...$args ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Only a fixed predicate is added.
@@ -559,7 +664,7 @@ final class LocalDatabase {
 	 */
 	public function count( string $table ): int {
 		$db = $this->db;
-		return (int) $db->get_var( $db->prepare( 'SELECT COUNT(*) FROM %i', $table ) );
+		return (int) $db->get_var( $db->prepare( 'SELECT COUNT(*) FROM %i', $this->source( $table ) ) );
 	}
 
 	/**
@@ -642,7 +747,7 @@ final class LocalDatabase {
 	 */
 	public function definition( string $table ): array {
 		$db         = $this->db;
-		$rows       = $db->get_results( $db->prepare( 'SHOW FULL COLUMNS FROM %i', $table ), ARRAY_A );
+		$rows       = $db->get_results( $db->prepare( 'SHOW FULL COLUMNS FROM %i', $this->source( $table ) ), ARRAY_A );
 		$columns    = array();
 		$types      = array();
 		$collations = array();
@@ -809,11 +914,11 @@ final class LocalDatabase {
 		// concurrent writes needed.
 		$order = array();
 		foreach ( $keyless ? $columns : $keys as $name ) {
-			$column  = $db->prepare( '%i.%i', $table, $name );
+			$column  = $db->prepare( '%i.%i', $this->source( $table ), $name );
 			$order[] = $keyless ? 'COALESCE(HEX(' . $column . "), 'N')" : self::ordered( $definition, $name, self::counted( $definition, $name, $column ) );
 		}
 		$order = implode( ', ', $order );
-		$sql   = 'SELECT ' . implode( ', ', $select ) . $db->prepare( ' FROM %i', $table ) . ( array() === $where ? '' : ' WHERE ' . implode( ' AND ', $where ) )
+		$sql   = 'SELECT ' . implode( ', ', $select ) . $db->prepare( ' FROM %i', $this->source( $table ) ) . ( array() === $where ? '' : ' WHERE ' . implode( ' AND ', $where ) )
 			. ' ORDER BY ' . ( $keyless ? "SHA2(CONCAT_WS(',', " . $order . '), 256)' : $order );
 		$sql  .= $db->prepare( ' LIMIT %d', $limit );
 		if ( ! $keyset ) {
@@ -1181,7 +1286,7 @@ final class LocalDatabase {
 		foreach ( $definition['columns'] as $column ) {
 			$select[] = $db->prepare( 'OCTET_LENGTH(%i), CRC32(%i)', $column, $column );
 		}
-		$row = $db->get_row( 'SELECT ' . implode( ', ', $select ) . $db->prepare( ' FROM %i WHERE ', $table ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_N ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
+		$row = $db->get_row( 'SELECT ' . implode( ', ', $select ) . $db->prepare( ' FROM %i WHERE ', $this->source( $table ) ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_N ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
 		if ( '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The admitted table rows cannot be read.', 'stagebridge' ) : 'The admitted table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
 		}
@@ -1197,7 +1302,7 @@ final class LocalDatabase {
 		}
 		// A column of another unique key stays inline: restoring two big rows with the value empty would collide.
 		$unique = array();
-		$found  = $db->get_results( $db->prepare( 'SHOW KEYS FROM %i WHERE Non_unique = 0', $table ), ARRAY_A );
+		$found  = $db->get_results( $db->prepare( 'SHOW KEYS FROM %i WHERE Non_unique = 0', $this->source( $table ) ), ARRAY_A );
 		$this->answered();
 		if ( ! is_array( $found ) ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The table columns cannot be admitted.', 'stagebridge' ) : 'The table columns cannot be admitted.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
@@ -1301,7 +1406,7 @@ final class LocalDatabase {
 	public function large_slice( string $table, array $definition, array $key, string $column, int $offset, int $length ): ?array {
 		\StageBridge\Storage\Packs\Format::check( $offset >= 0 && $length > 0 && $length <= $this->slice_bytes() );
 		$db  = $this->db;
-		$row = $db->get_row( $db->prepare( 'SELECT SUBSTRING(CONVERT(%i USING binary), %d, %d) AS b, OCTET_LENGTH(%i) AS l FROM %i WHERE ', $column, $offset + 1, $length, $column, $table ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
+		$row = $db->get_row( $db->prepare( 'SELECT SUBSTRING(CONVERT(%i USING binary), %d, %d) AS b, OCTET_LENGTH(%i) AS l FROM %i WHERE ', $column, $offset + 1, $length, $column, $this->source( $table ) ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
 		if ( '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The admitted table rows cannot be read.', 'stagebridge' ) : 'The admitted table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
 		}
@@ -1329,7 +1434,7 @@ final class LocalDatabase {
 	 */
 	public function large_signature( string $table, array $definition, array $key, string $column ): ?array {
 		$db  = $this->db;
-		$row = $db->get_row( $db->prepare( 'SELECT OCTET_LENGTH(%i) AS l, CRC32(%i) AS c FROM %i WHERE ', $column, $column, $table ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
+		$row = $db->get_row( $db->prepare( 'SELECT OCTET_LENGTH(%i) AS l, CRC32(%i) AS c FROM %i WHERE ', $column, $column, $this->source( $table ) ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
 		if ( '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The admitted table rows cannot be read.', 'stagebridge' ) : 'The admitted table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
 		}
@@ -1364,6 +1469,26 @@ final class LocalDatabase {
 	}
 
 	/**
+	 * SQL of the content identity of a value, as BlockDigest works it out over the same bytes.
+	 *
+	 * @param array<string,mixed> $definition Table definition.
+	 * @param string              $column     Column.
+	 * @param int                 $length     Length, which sets the number of blocks.
+	 */
+	private function digest_sql( array $definition, string $column, int $length ): string {
+		$db    = $this->db;
+		$value = 'binary' === ( $definition['types'][ $column ] ?? '' ) ? $db->prepare( '%i', $column ) : $db->prepare( 'CONVERT(%i USING binary)', $column );
+		if ( \StageBridge\Storage\Packs\Format::HASH_SCHEME_BLOCKS !== \StageBridge\Storage\Packs\Format::hash_scheme( $length ) ) {
+			return 'SHA2(' . $value . ', 256)';
+		}
+		$blocks = array();
+		for ( $offset = 0; $offset < $length; $offset += \StageBridge\Storage\Packs\Format::PACK_CONTENT_BLOCK_BYTES ) {
+			$blocks[] = 'UNHEX(SHA2(SUBSTRING(' . $value . $db->prepare( ', %d, %d', $offset + 1, \StageBridge\Storage\Packs\Format::PACK_CONTENT_BLOCK_BYTES ) . '), 256))';
+		}
+		return 'SHA2(CONCAT(' . implode( ', ', $blocks ) . '), 256)';
+	}
+
+	/**
 	 * The block fold of captured bytes, from the hex MD5 of each content block in order.
 	 *
 	 * @param string $md5s Concatenated lowercase hex MD5 digests of the blocks.
@@ -1385,7 +1510,7 @@ final class LocalDatabase {
 	 */
 	public function large_fold( string $table, array $definition, array $key, string $column, int $length ): ?array {
 		$db  = $this->db;
-		$row = $db->get_row( 'SELECT ' . $this->fold_sql( $definition, $column, $length ) . $db->prepare( ' AS f, OCTET_LENGTH(%i) AS l FROM %i WHERE ', $column, $table ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
+		$row = $db->get_row( 'SELECT ' . $this->fold_sql( $definition, $column, $length ) . $db->prepare( ' AS f, OCTET_LENGTH(%i) AS l FROM %i WHERE ', $column, $this->source( $table ) ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
 		if ( '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The admitted table rows cannot be read.', 'stagebridge' ) : 'The admitted table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
 		}
@@ -1427,7 +1552,7 @@ final class LocalDatabase {
 		foreach ( $large as $index => $column ) {
 			$select[] = $db->prepare( 'OCTET_LENGTH(%i) AS %i, ', $column, '__stagebridge_l' . $index ) . $this->fold_sql( $definition, $column, $lengths[ $column ] ) . $db->prepare( ' AS %i, MD5(%i) AS %i', '__stagebridge_c' . $index, $column, '__stagebridge_m' . $index );
 		}
-		$row = $db->get_row( 'SELECT ' . implode( ', ', $select ) . $db->prepare( ' FROM %i WHERE ', $table ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
+		$row = $db->get_row( 'SELECT ' . implode( ', ', $select ) . $db->prepare( ' FROM %i WHERE ', $this->source( $table ) ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
 		if ( '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The admitted table rows cannot be read.', 'stagebridge' ) : 'The admitted table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
 		}
@@ -1449,6 +1574,35 @@ final class LocalDatabase {
 			'row'    => $fits ? self::encode_row( $definition, $row ) : null,
 			'values' => $values,
 		);
+	}
+
+	/**
+	 * Content identity (BlockDigest) of big values of the row with this key, as the server works it out.
+	 *
+	 * @param string              $table      Exact source table.
+	 * @param array<string,mixed> $definition Table definition.
+	 * @param array<int,mixed>    $key        Row key in its position form.
+	 * @param array<string,int>   $large      Length of each column asked for.
+	 * @return array<string,string>
+	 * @throws \RuntimeException When the server gave no checksum for one of them, or its length is another one.
+	 */
+	public function large_hashes( string $table, array $definition, array $key, array $large ): array {
+		$db      = $this->db;
+		$select  = array();
+		$columns = array_map( 'strval', array_keys( $large ) );
+		foreach ( $columns as $column ) {
+			$select[] = $db->prepare( 'OCTET_LENGTH(%i), ', $column ) . $this->digest_sql( $definition, $column, (int) $large[ $column ] );
+		}
+		$row = array() === $select ? array() : $db->get_row( 'SELECT ' . implode( ', ', $select ) . $db->prepare( ' FROM %i WHERE ', $this->source( $table ) ) . $this->match( $definition, $key ) . ' LIMIT 1', ARRAY_N ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
+		$out = array();
+		foreach ( $columns as $index => $column ) {
+			$hash = is_array( $row ) && '' === $db->last_error && (string) $large[ $column ] === (string) $row[ 2 * $index ] ? strtolower( (string) $row[ 2 * $index + 1 ] ) : '';
+			if ( 1 !== preg_match( '/^[0-9a-f]{64}$/D', $hash ) ) {
+				throw new \RuntimeException( function_exists( '__' ) ? __( 'The admitted table rows cannot be read.', 'stagebridge' ) : 'The admitted table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
+			}
+			$out[ $column ] = $hash;
+		}
+		return $out;
 	}
 
 	/**
@@ -1583,7 +1737,12 @@ final class LocalDatabase {
 		$body = (string) preg_replace_callback(
 			self::FOREIGN_KEY,
 			function ( array $m ) use ( $original, $restored, $operation ): string {
-				$referenced = str_replace( '``', '`', $m[3] );
+				$head = 'CONSTRAINT ' . self::quote( self::working_constraint( $original, str_replace( '``', '`', $m[1] ), $operation ) ) . ' FOREIGN KEY ' . $m[2] . ' REFERENCES ';
+				if ( '' !== $m[3] ) {
+					// A table of another database is never restored: the key points at it as before.
+					return $head . $m[3] . '`' . $m[4] . '` ' . $m[5];
+				}
+				$referenced = str_replace( '``', '`', $m[4] );
 				// The restored entry's own spelling names its working table, as it was made from it.
 				foreach ( $restored as $entry ) {
 					if ( $this->name_key( (string) $entry ) === $this->name_key( $referenced ) && $this->owns( (string) $entry ) ) {
@@ -1591,7 +1750,7 @@ final class LocalDatabase {
 						break;
 					}
 				}
-				return 'CONSTRAINT ' . self::quote( self::working_constraint( $original, str_replace( '``', '`', $m[1] ), $operation ) ) . ' FOREIGN KEY ' . $m[2] . ' REFERENCES ' . self::quote( $referenced ) . ' ' . $m[4];
+				return $head . self::quote( $referenced ) . ' ' . $m[5];
 			},
 			substr( $definition, strlen( $head ) )
 		);
@@ -1648,7 +1807,7 @@ final class LocalDatabase {
 			if ( ! $this->has_name( $current, $working ) ) {
 				throw new DatabaseFailure( function_exists( '__' ) ? __( 'A foreign key of a restored table is missing.', 'stagebridge' ) : 'A foreign key of a restored table is missing.', $table . ': ' . $name ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
 			}
-			$sql = $db->prepare( 'ALTER TABLE %i DROP FOREIGN KEY %i, ADD CONSTRAINT %i FOREIGN KEY ', $table, $working, $name ) . $m[2] . $db->prepare( ' REFERENCES %i ', str_replace( '``', '`', $m[3] ) ) . $m[4];
+			$sql = $db->prepare( 'ALTER TABLE %i DROP FOREIGN KEY %i, ADD CONSTRAINT %i FOREIGN KEY ', $table, $working, $name ) . $m[2] . ' REFERENCES ' . $m[3] . $db->prepare( '%i ', str_replace( '``', '`', $m[4] ) ) . $m[5];
 			$this->without_foreign_key_checks(
 				static function () use ( $db, $sql ): void {
 					if ( false === $db->query( $sql ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Names are placeholders; column lists and options come from the stored SHOW CREATE TABLE statement checked above.
@@ -2418,7 +2577,7 @@ final class LocalDatabase {
 	 */
 	public function option( string $name ): ?string {
 		$db    = $this->db;
-		$value = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $this->prefix . 'options', $name ) );
+		$value = $db->get_var( $db->prepare( 'SELECT option_value FROM %i WHERE option_name = %s', $this->source( $this->prefix . 'options' ), $name ) );
 		$this->answered();
 		return null === $value ? null : (string) $value;
 	}

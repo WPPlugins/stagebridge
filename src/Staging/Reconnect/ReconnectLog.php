@@ -7,6 +7,9 @@
 
 namespace StageBridge\Staging\Reconnect;
 
+use StageBridge\Database\Answer;
+use StageBridge\Recovery\DatabaseFailure;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -32,7 +35,12 @@ final class ReconnectLog {
 	 * @param string[] $changed Which stored details changed, such as db_host or root.
 	 */
 	public static function record( int $pair_id, array $changed ): void {
-		$all   = self::all();
+		try {
+			$all = self::entries( Answer::option( self::OPTION ) );
+		} catch ( DatabaseFailure $e ) {
+			// The staging site is reconnected. The older entries matter more than this one.
+			return;
+		}
 		$all[] = array(
 			'at'      => time(),
 			'pair'    => $pair_id,
@@ -47,8 +55,17 @@ final class ReconnectLog {
 	 * @return array<int, array{at: int, pair: int, changed: array<int, string>}>
 	 */
 	public static function all(): array {
-		$stored = get_option( self::OPTION, array() );
-		$list   = array();
+		return self::entries( get_option( self::OPTION, array() ) );
+	}
+
+	/**
+	 * The valid entries of a stored value.
+	 *
+	 * @param mixed $stored Stored value.
+	 * @return array<int, array{at: int, pair: int, changed: array<int, string>}>
+	 */
+	private static function entries( $stored ): array {
+		$list = array();
 		foreach ( is_array( $stored ) ? $stored : array() as $entry ) {
 			if ( ! is_array( $entry ) || ! isset( $entry['at'], $entry['pair'] ) ) {
 				continue;

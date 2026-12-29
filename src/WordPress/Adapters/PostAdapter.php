@@ -9,6 +9,8 @@ namespace StageBridge\WordPress\Adapters;
 
 use StageBridge\Kernel\Contracts\ItemGuard;
 use StageBridge\Kernel\Contracts\LinksGroupMembers;
+use StageBridge\Kernel\Contracts\MatchesNewResources;
+use StageBridge\Kernel\Fingerprint;
 use StageBridge\WordPress\CarriesPostFields;
 use StageBridge\WordPress\ContentLanguages;
 use StageBridge\WordPress\EditorText;
@@ -16,6 +18,7 @@ use StageBridge\WordPress\OlderForm;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\Unfiltered;
 use StageBridge\WordPress\Unresolved;
+use StageBridge\WordPress\UsesOnSite;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -34,7 +37,7 @@ defined( 'ABSPATH' ) || exit;
  * parts and templates, each with parents before children, so most references
  * already resolve when they are written.
  */
-final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGuard {
+final class PostAdapter extends PostRecords implements LinksGroupMembers, \StageBridge\Kernel\Contracts\NamesUses, \StageBridge\Kernel\Contracts\NamesBelow, ItemGuard, MatchesNewResources {
 
 	use LinksTranslations;
 
@@ -49,10 +52,35 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 	);
 
 	/**
+	 * Post type of a block menu.
+	 */
+	private const BLOCK_MENU = 'wp_navigation';
+
+	/**
 	 * Resource type.
 	 */
 	public function get_type(): string {
 		return References::TYPE_POST;
+	}
+
+	/**
+	 * What uses these posts and pages on this site (NamesUses).
+	 *
+	 * @param string[] $local_keys IDs.
+	 * @return array<int, list<array{as: string, of: string, keys: list<string>, name: string}>>
+	 */
+	public function uses_of( array $local_keys ): array {
+		return UsesOnSite::of_pages( array_map( 'intval', $local_keys ) );
+	}
+
+	/**
+	 * Pages, or posts of another kind that has parents, right below these (NamesBelow).
+	 *
+	 * @param string[] $local_keys IDs.
+	 * @return array<int, array<int, string>>
+	 */
+	public function names_below( array $local_keys ): array {
+		return UsesOnSite::below( array_map( 'intval', $local_keys ) );
 	}
 
 	/**
@@ -106,6 +134,88 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 	}
 
 	/**
+	 * Address of every published block menu, the only posts matched.
+	 *
+	 * WordPress itself makes one from the classic menu at the first visit of a block theme, on each site apart and
+	 * under the same address, so the copy of the other site's never fits.
+	 *
+	 * @return array<int|string, string>
+	 * @throws DiscoveryUnreadable When the database does not return the list.
+	 */
+	public function new_match_keys(): array {
+		global $wpdb;
+		if ( ! $this->handles_post_type( self::BLOCK_MENU ) || ! in_array( 'publish', $this->writable_statuses(), true ) ) {
+			return array();
+		}
+		$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT ID, post_name FROM %i WHERE post_type = %s AND post_status = %s ORDER BY ID', $wpdb->posts, self::BLOCK_MENU, 'publish' ), ARRAY_N ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Planning reads current state, one query.
+		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+			throw new DiscoveryUnreadable( $this->get_type(), (string) $wpdb->last_error ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The message is a fixed translated sentence, escaped where shown; the detail is admin only technical text.
+		}
+		$keys = array();
+		foreach ( $rows as $row ) {
+			if ( '' !== (string) $row[1] ) {
+				$keys[ (int) $row[0] ] = self::BLOCK_MENU . '|' . $row[1];
+			}
+		}
+		return $keys;
+	}
+
+	/**
+	 * Its language: block menus of two languages are two menus.
+	 *
+	 * @param string $local_key Post ID.
+	 */
+	public function new_match_context( string $local_key ): ?string {
+		$post = $this->load( $local_key );
+		if ( null === $post ) {
+			return null;
+		}
+		$languages = $this->site->languages();
+		return null === $languages ? '' : (string) $languages->post_language( $post->ID );
+	}
+
+	/**
+	 * A block menu without its date.
+	 *
+	 * @param string $local_key Post ID.
+	 */
+	public function new_match_state( string $local_key ): ?string {
+		$post = $this->load( $local_key );
+		if ( null === $post || self::BLOCK_MENU !== $post->post_type ) {
+			return null;
+		}
+		return Fingerprint::of( array_diff_key( $this->export( $local_key ), array_flip( array( 'date', 'date_gmt' ) ) ) );
+	}
+
+	/**
+	 * Whether a post, term or option on this site waits for a post under a UUID.
+	 *
+	 * @param string $uuid Resource UUID.
+	 */
+	public function waits_for_identity( string $uuid ): bool {
+		return $this->site->pending()->waits_for( $uuid );
+	}
+
+	/**
+	 * Every UUID something on this site waits for.
+	 *
+	 * @return array<string, true>
+	 */
+	public function waited_identities(): array {
+		return $this->site->pending()->waited();
+	}
+
+	/**
+	 * Fill in what waits on this site for a post that is here.
+	 *
+	 * @param string $uuid      Resource UUID.
+	 * @param string $local_key Post ID.
+	 */
+	public function fill_waiting( string $uuid, string $local_key ): void {
+		$this->site->pending()->resolve( $uuid, null, \StageBridge\WordPress\PendingReferences::KIND_POST, $local_key );
+	}
+
+	/**
 	 * Meta keys read() reads.
 	 *
 	 * @param string $post_type Post type.
@@ -140,6 +250,15 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 	}
 
 	/**
+	 * Fields write() saves with the row, in one query.
+	 *
+	 * @return list<string>
+	 */
+	protected function row_fields(): array {
+		return array( 'post_type', 'status', 'title', 'content', 'excerpt', 'slug', 'parent', 'menu_order', 'comment_status', 'ping_status', 'password', 'date', 'date_gmt' );
+	}
+
+	/**
 	 * A post's parent and its featured picture are links (HoldsLinks).
 	 *
 	 * @return array<string, string>
@@ -149,6 +268,52 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 			'parent'         => '',
 			'featured_media' => '_thumbnail_id',
 		);
+	}
+
+	/**
+	 * Also the posts a module's fields name, such as an event's venue (HoldsLinks).
+	 *
+	 * @param array<string, mixed> $payload Portable payload.
+	 * @return list<string>
+	 */
+	public function lacking_links( array $payload ): array {
+		$lacking = parent::lacking_links( $payload );
+		$fields  = OlderForm::is_on() ? null : $this->site->post_fields( (string) ( $payload['post_type'] ?? '' ) );
+		foreach ( null === $fields ? array() : array_keys( $fields->reference_fields() ) as $field ) {
+			foreach ( is_array( $payload[ $field ] ?? null ) ? $payload[ $field ] : array() as $uuid ) {
+				if ( is_string( $uuid ) && null === $this->named_post( $uuid ) ) {
+					$lacking[] = $uuid;
+				}
+			}
+		}
+		return array_values( array_unique( $lacking ) );
+	}
+
+	/**
+	 * Also the posts a module's fields name (HoldsLinks).
+	 *
+	 * @param string               $local_key Post ID.
+	 * @param array<string, mixed> $payload   Payload to write.
+	 * @param string[]             $absent    UUIDs that are not here and do not come.
+	 * @param string[]             $lost      Fields the source lost without a person clearing them.
+	 * @return array<string, mixed>
+	 */
+	public function keep_links( string $local_key, array $payload, array $absent, array $lost ): array {
+		$payload = parent::keep_links( $local_key, $payload, $absent, $lost );
+		$post    = array() === $absent ? null : $this->post( $local_key );
+		$fields  = null === $post || OlderForm::is_on() ? null : $this->site->post_fields( $post->post_type );
+		if ( null === $post || null === $fields ) {
+			return $payload;
+		}
+		$here = $this->read_added( $post->ID, $fields, array() );
+		foreach ( array_keys( $fields->reference_fields() ) as $field ) {
+			$uuids = $payload[ $field ] ?? null;
+			// Only when none of the new ones is there, as for categories.
+			if ( is_array( $uuids ) && array() !== $uuids && array() === array_diff( $uuids, $absent ) && array() !== $here[ $field ] ) {
+				$payload[ $field ] = $here[ $field ];
+			}
+		}
+		return $payload;
 	}
 
 	/**
@@ -163,7 +328,7 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 			'post_type'      => $post->post_type,
 			'status'         => $post->post_status,
 			'title'          => $post->post_title,
-			'content'        => EditorText::read( $post, $this->site->blocks() ),
+			'content'        => EditorText::read( $post, $this->site->blocks(), $pending ),
 			'excerpt'        => $post->post_excerpt,
 			'slug'           => $post->post_name,
 			'parent'         => $this->site->post_ref( (int) $post->post_parent, $pending, 'parent' ),
@@ -336,7 +501,8 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 		}
 
 		$content = EditorText::columns( $payload['content'] ?? '', $this->site->blocks(), $unresolved, $existing );
-		$id      = $this->save_post(
+		$this->note_held_tags( $existing, $unresolved, EditorText::parts( $content ) );
+		$id = $this->save_post(
 			array(
 				'post_type'             => $post_type,
 				'post_status'           => (string) ( $payload['status'] ?? 'draft' ),
@@ -389,5 +555,23 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, ItemGu
 		}
 
 		return $id;
+	}
+
+	/**
+	 * Post type whose addresses these share.
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 */
+	protected function address_type( array $payload ): ?string {
+		return is_string( $payload['post_type'] ?? null ) ? $payload['post_type'] : null;
+	}
+
+	/**
+	 * The featured picture is in the payload.
+	 *
+	 * @return string[]
+	 */
+	protected function written_fields(): array {
+		return array( '_thumbnail_id' );
 	}
 }

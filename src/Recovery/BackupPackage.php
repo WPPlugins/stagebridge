@@ -349,7 +349,8 @@ final class BackupPackage {
 			}
 			foreach ( $this->points->entries( $manifest, 'files' ) as $entry ) {
 				\StageBridge\Files\PathGuard::normalize( $entry['path'] );
-				$this->stream( $write, 'files/' . $entry['path'], $entry, $pin );
+				// The download holds the name as it is on the site. The checksums and the manifest keep the portable one.
+				$this->stream( $write, 'files/' . \StageBridge\Files\PortableName::decode( $entry['path'] ), $entry, $pin );
 			}
 			$length = 0;
 			foreach ( $this->checksums( $manifest ) as $line ) {

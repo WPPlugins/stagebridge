@@ -72,7 +72,8 @@ interface StagingSites {
 
 	/**
 	 * Community's Remove button for this staging site, escaped, for a page that loads admin.js
-	 * (the stagebridge_admin_screens filter). Reads no staging site.
+	 * (the stagebridge_admin_screens filter). Reads no staging site. After a removal that stopped because
+	 * the staging database cannot be reached, "Delete the files of this staging site" follows it.
 	 *
 	 * @param int    $pair_id    Pair ID.
 	 * @param string $return_url Where the person lands after the removal, an address of this site's admin.

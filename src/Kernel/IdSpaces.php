@@ -125,4 +125,45 @@ final class IdSpaces {
 		}
 		return $siblings;
 	}
+
+	/**
+	 * UUIDs that a local key has under the other types that own rows of the same table, by type.
+	 *
+	 * One query when the identity map can read several types at once, else one per type.
+	 *
+	 * @param \StageBridge\Kernel\Contracts\IdentityMap $identities Identity map of the site.
+	 * @param string                                    $type       Resource type.
+	 * @param string                                    $local_key  Local key.
+	 * @return array<string, string>
+	 */
+	public static function sibling_uuids( \StageBridge\Kernel\Contracts\IdentityMap $identities, string $type, string $local_key ): array {
+		return self::uuids_under( $identities, self::siblings( $type ), $local_key );
+	}
+
+	/**
+	 * UUIDs that a local key has under several types, by type. A type the key has no identity under is left out.
+	 *
+	 * One query when the identity map can read several types at once, else one per type.
+	 *
+	 * @param \StageBridge\Kernel\Contracts\IdentityMap $identities Identity map of the site.
+	 * @param string[]                                  $types      Resource types.
+	 * @param string                                    $local_key  Local key.
+	 * @return array<string, string>
+	 */
+	public static function uuids_under( \StageBridge\Kernel\Contracts\IdentityMap $identities, array $types, string $local_key ): array {
+		if ( array() === $types ) {
+			return array();
+		}
+		if ( $identities instanceof \StageBridge\Kernel\Contracts\ReadsSiblingIdentities ) {
+			return $identities->uuids_for_key( $types, $local_key );
+		}
+		$found = array();
+		foreach ( $types as $type ) {
+			$uuid = $identities->uuid_for( $type, $local_key );
+			if ( null !== $uuid ) {
+				$found[ $type ] = $uuid;
+			}
+		}
+		return $found;
+	}
 }

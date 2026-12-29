@@ -88,7 +88,7 @@ final class Reconnect {
 		$this->require_idle( $pair );
 		$result = $this->prove( $pair, $input );
 		// What the person sees: never the password, in any form.
-		unset( $result['new_password'], $result['new'] );
+		unset( $result['new_password'], $result['new'], $result['mark'] );
 		return $result;
 	}
 
@@ -150,6 +150,10 @@ final class Reconnect {
 			$this->staging->forget_problem( $pair );
 			$this->staging->save_pair( $fresh );
 			$this->staging->reuse_sites( false );
+			if ( $proof['mark'] ) {
+				// Its hidden mark got lost, for example in a move without hidden files. Without it nothing writes there.
+				( new StagingFolder( $proof['folder'], $this->staging->live_environment(), new NativeFilesystem() ) )->write_marker( $fresh->pair_uuid, false );
+			}
 
 			// The target is saved. What follows must not undo that, whatever it meets.
 			try {
@@ -208,7 +212,7 @@ final class Reconnect {
 	 */
 	private function require_idle( Pair $pair ): void {
 		if ( $this->staging->removal_blocks( $pair->id ) ) {
-			throw new Refusal( __( 'This staging site is being removed. Reconnect it once that has finished.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
+			throw new Refusal( __( 'This staging site is being removed, so it cannot be reconnected any more. StageBridge Home shows how far the removal is, or why it stopped.', 'stagebridge' ), Refusal::CONFLICT ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 		}
 		$state = $this->deployments->reconnect_state( $pair->id );
 		if ( null !== $state['blocking'] ) {
@@ -322,6 +326,8 @@ final class Reconnect {
 			'password'     => null !== $old_pass && hash_equals( $old_pass, $values['db_password'] ) ? 'unchanged' : 'changed',
 			'database'     => $proof['database'],
 			'ask'          => $proof['ask'],
+			// Only when wp-config.php itself names the database and prefix that were proven, not a person who typed them.
+			'mark'         => array() === array_intersect( array( 'db_name', 'table_prefix' ), $config['manual'] ) && null === ( new StagingFolder( $folder, $this->staging->live_environment(), new NativeFilesystem() ) )->marker(),
 			'will_drop'    => count( $state['droppable'] ),
 			'new'          => $values,
 			'new_password' => $values['db_password'],

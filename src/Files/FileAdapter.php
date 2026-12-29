@@ -7,7 +7,7 @@
 
 namespace StageBridge\Files;
 
-use StageBridge\Kernel\Contracts\BucketedAdapter;
+use StageBridge\Kernel\Contracts\ConfirmsBuckets;
 use StageBridge\Kernel\Contracts\ExcludesResources;
 use StageBridge\Kernel\Contracts\GroupedAdapter;
 use StageBridge\Kernel\Contracts\LeavesOutUnsettled;
@@ -39,7 +39,7 @@ defined( 'ABSPATH' ) || exit;
  * recovery vault, and rollback copies it back from there. WordPress core, wp-config.php, excluded paths, symlinks
  * and unknown executable uploads are never read, written or removed.
  */
-final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAdapter, LeavesOutUnsettled, RestoresRecoveryMaterial, ReadsPackages {
+final class FileAdapter implements ConfirmsBuckets, ExcludesResources, GroupedAdapter, LeavesOutUnsettled, RestoresRecoveryMaterial, ReadsPackages {
 
 	public const TYPE = 'file';
 
@@ -168,15 +168,30 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 	/**
 	 * Rights and group a planned file has on the other site.
 	 *
-	 * Null means WordPress's usual ones: for a file from a recovery copy, which records none, and for a file every
-	 * visitor of a page needs, so a picture or style sheet that is new here is never closed to the web server.
+	 * Rights a file has on this site, for a recovery copy. Null means WordPress's usual ones: for a recovery copy made
+	 * before they were recorded, and for a file of the other site that every visitor of a page needs, so a picture or
+	 * style sheet that is new here is never closed to the web server.
 	 *
 	 * @param array<string,mixed> $payload Planned payload.
 	 * @return array{int, int|null}|null
 	 */
 	public function original_rights( array $payload ): ?array {
 		$path = self::described( $payload )[0];
-		return isset( $payload[ Executor::RECOVERY_MATERIAL ] ) || FileRights::served( $path ) ? null : $this->peer->rights( $path );
+		if ( isset( $payload[ Executor::RECOVERY_MATERIAL ] ) ) {
+			return self::kept_rights( $payload )['file'];
+		}
+		return FileRights::served( $path ) ? null : $this->peer->rights( $path );
+	}
+
+	/**
+	 * Rights a file of a recovery copy and the folders it is in had on this site.
+	 *
+	 * @param array<string,mixed> $payload Payload.
+	 * @return array{file: array{int, int}|null, folders: list<array{int, int}>}
+	 */
+	public static function kept_rights( array $payload ): array {
+		$material = $payload[ Executor::RECOVERY_MATERIAL ] ?? null;
+		return FileRights::recorded( is_array( $material ) ? ( $material['rights'] ?? null ) : null );
 	}
 
 	/**
@@ -283,6 +298,18 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 			}
 		}
 		return $groups;
+	}
+
+	/**
+	 * Make sure the list of a bucket is the one its summary was made from, or scan it again.
+	 *
+	 * @param string $bucket  Bucket.
+	 * @param string $summary Its summary from buckets().
+	 * @return string|null The summary of the list as it is now, null when the bucket is empty.
+	 * @throws IncompleteWork When hashing needs another request.
+	 */
+	public function confirm_bucket( string $bucket, string $summary ): ?string {
+		return $this->files->confirm( $bucket, $summary );
 	}
 
 	/**
@@ -404,6 +431,17 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 	}
 
 	/**
+	 * Size of a file as it is now, or null when it is not there. Hashes nothing.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function size_of( string $local_key ): ?int {
+		$path = $this->path_of( $local_key );
+		$stat = null === $path ? null : $this->files->stat( $path );
+		return null === $stat ? null : $stat->signature()[0];
+	}
+
+	/**
 	 * Copy the file from the other site and move it into place atomically.
 	 *
 	 * @param string               $uuid         Resource UUID.
@@ -458,7 +496,9 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 					'restore:' . $operation_id . "\n" . $path,
 					static function ( int $offset, int $length ) use ( $vault, $material ): string {
 						return $vault->read( $material, $offset, $length );
-					}
+					},
+					$this->original_rights( $payload ),
+					self::kept_rights( $payload )['folders']
 				);
 			} catch ( SourceChanged $e ) {
 				throw new CorruptRecoveryCopy( 'The kept file does not match its checksum.' );
@@ -548,7 +588,7 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 			);
 		}
 		// A plugin or theme folder is its own bucket. A single file plugin is in the bucket of its location.
-		$entries = $this->files->entries( $package );
+		$entries = $this->files->finished_entries( $package );
 		if ( array() === $entries && false !== strpos( $package, '/' ) ) {
 			$entries = $this->files->entries( Buckets::of( $package ) );
 		}
@@ -645,7 +685,7 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 				sort( $names, SORT_STRING );
 				foreach ( $names as $name ) {
 					if ( 1 === preg_match( '/\.php$/i', $name ) ) {
-						$files[ $package . '/' . $name ] = '';
+						$files[ $package . '/' . PortableName::encode( $name ) ] = '';
 					}
 				}
 			}
@@ -745,13 +785,15 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 	 * @param string      $purpose   Stable purpose, so a retry resumes the same partial file.
 	 * @param callable    $read      Reads (offset, length) of the source.
 	 * @param array|null  $rights    Rights and group of the original, or null when unknown.
+	 * @param array       $folders   Rights and group of its folders, from its own upwards, used for those that are gone.
 	 * @phpstan-param callable(int, int): string $read
 	 * @phpstan-param array{int, int|null}|null $rights
+	 * @phpstan-param list<array{int, int}> $folders
 	 * @throws UnsafePath When the path is not allowed here.
 	 * @throws SourceChanged When the copied bytes do not match the hash.
 	 * @throws \RuntimeException When the copy fails. IncompleteWork when a large file needs another request.
 	 */
-	private function transfer( string $path, int $size, string $hash, ?string $local_key, string $purpose, callable $read, ?array $rights = null ): string {
+	private function transfer( string $path, int $size, string $hash, ?string $local_key, string $purpose, callable $read, ?array $rights = null, array $folders = array() ): string {
 		$target = $this->writable( $path );
 		$key    = self::key_for( $path );
 		if ( null !== $local_key && $local_key !== $key ) {
@@ -766,7 +808,7 @@ final class FileAdapter implements BucketedAdapter, ExcludesResources, GroupedAd
 
 		$fs  = $this->site->fs();
 		$dir = dirname( $target );
-		$fs->mkdir_p( $dir );
+		FileRights::make_folders( $fs, $dir, $folders );
 		$free = $fs->free_space( $dir );
 		if ( null !== $free && $free < $size + ProtectedStorage::DISK_MARGIN ) {
 			throw new \RuntimeException( 'Not enough free disk space to copy the file.' );

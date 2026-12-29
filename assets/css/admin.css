@@ -912,6 +912,7 @@ body.stagebridge-scheme-dark,
 
 /* Elsewhere it stands on its own. */
 .stagebridge .sb-page > .sb-progress-card:not([hidden]),
+.stagebridge .sb-restoring > .sb-progress-card:not([hidden]),
 .stagebridge .sb-on-staging > .sb-progress-card:not([hidden]) {
 	padding: 24px 28px;
 	background: var(--sb-card);
@@ -920,6 +921,17 @@ body.stagebridge-scheme-dark,
 	gap: 14px;
 	margin-bottom: 24px;
 	box-sizing: border-box;
+}
+
+/* A full restore that is not finished, alone on Home. */
+.stagebridge .sb-restoring {
+	max-width: 640px;
+}
+
+/* A job that failed on this page is no longer offered here. */
+.stagebridge [data-stagebridge-open-job][hidden],
+.stagebridge [data-stagebridge-resume][hidden] {
+	display: none;
 }
 
 /* A check button that is looking for changes: a small spinner beside the text, not a faded dead button. */
@@ -2266,4 +2278,9 @@ body.stagebridge-scheme-dark #wpfooter {
 	flex-basis: 100%;
 	padding-left: 28px;
 	font-size: 12px;
+}
+
+/* The list of what a full backup does not hold, above the form that makes one. */
+.stagebridge .sb-not-in-backup {
+	margin-bottom: 16px;
 }
