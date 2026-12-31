@@ -11,9 +11,11 @@ defined( 'ABSPATH' ) || exit;
 
 use StageBridge\Admin\HistoryScreen;
 use StageBridge\Database\Answer;
+use StageBridge\Database\Answered;
 use StageBridge\Database\Installer;
 use StageBridge\Database\LeftOutTables;
 use StageBridge\Database\Schema;
+use StageBridge\Database\Unanswered;
 use StageBridge\Deploy\DeploymentService;
 use StageBridge\Deploy\LiveCache;
 use StageBridge\Deploy\Refusal;
@@ -515,7 +517,9 @@ final class RecoveryService {
 		$removers = $this->jobs->jobs_with_removals( array_slice( $newest, 0, self::DELETED_CHECKPOINTS ) );
 		// Each row looks for an item with an undo: where the items of these ended jobs lie is read once for all rows.
 		$this->jobs->read_spans( array_intersect( $newest, $ended ) );
-		$index = -1;
+		// What each row changed is read for all rows together too. A row missing here is read on its own below.
+		$changes = $this->deployments->real_changes_many( array_intersect_key( $found, array_flip( array_intersect( $newest, $ended ) ) ) );
+		$index   = -1;
 		foreach ( $listed as $row ) {
 			$deployment = $found[ (int) $row['job_id'] ] ?? null;
 			if ( $pair_id > 0 && ( null === $deployment || $deployment->pair_id !== $pair_id ) ) {
@@ -527,7 +531,7 @@ final class RecoveryService {
 				continue;
 			}
 			try {
-				$listed_row = $this->listed_row( $deployment, $row, $unapplieds[ $deployment->id ] ?? array(), $rollbacks, $partials );
+				$listed_row = $this->listed_row( $deployment, $row, $unapplieds[ $deployment->id ] ?? array(), $rollbacks, $partials, $changes[ $deployment->id ] ?? null );
 			} catch ( \Throwable $e ) {
 				// One row that cannot be built never breaks the page.
 				$listed_row = $this->unreadable_row( $deployment, $row, $e );
@@ -648,15 +652,17 @@ final class RecoveryService {
 	/**
 	 * The History row of one pull or push, or null when it changed nothing and has no choices to list.
 	 *
-	 * @param Job                    $deployment Finished deployment.
-	 * @param array<string, mixed>   $row        Its checkpoint row.
-	 * @param array<string, int>     $unapplied  Its unapplied counts.
-	 * @param array<int, array<Job>> $rollbacks  Finished undos by pair, read once for each pair and added to here.
-	 * @param array<int, array<Job>> $partials   Partly finished undos by pair, read once for each pair and added to here.
+	 * @param Job                                                    $deployment Finished deployment.
+	 * @param array<string, mixed>                                   $row        Its checkpoint row.
+	 * @param array<string, int>                                     $unapplied  Its unapplied counts.
+	 * @param array<int, array<Job>>                                 $rollbacks  Finished undos by pair, read once for each pair and added to here.
+	 * @param array<int, array<Job>>                                 $partials   Partly finished undos by pair, read once for each pair and added to here.
+	 * @param array{count: int, names: list<string>, more: int}|null $changes What it changed, when the page read that for all rows.
 	 * @return array<string, mixed>|null
+	 * @throws Unanswered When the database did not answer what the row says.
 	 */
-	private function listed_row( Job $deployment, array $row, array $unapplied, array &$rollbacks, array &$partials ): ?array {
-		$changes = $this->deployments->real_changes( $deployment );
+	private function listed_row( Job $deployment, array $row, array $unapplied, array &$rollbacks, array &$partials, ?array $changes = null ): ?array {
+		$changes = $changes ?? $this->changes_of( $deployment );
 		// A pull or push of only Keep choices changed nothing, but the person made those choices: it is listed with them.
 		$choices = isset( $deployment->metrics['shown'] ) && is_array( $deployment->metrics['shown'] ) ? (int) ( $deployment->metrics['shown']['choices'] ?? 0 ) : 0;
 		if ( 0 === $changes['count'] && array() === $unapplied && $choices < 1 ) {
@@ -674,7 +680,7 @@ final class RecoveryService {
 			$partials[ $deployment->pair_id ] = $this->deployments->partial_rollbacks( $deployment->pair_id );
 		}
 		$partial = $undone && ! $this->deployments->undone_incomplete( $deployment->id, $rollbacks[ $deployment->pair_id ], $partials[ $deployment->pair_id ] ) ? null : $this->deployments->partial_undo( $deployment->id, $deployment->pair_id, array_merge( $partials[ $deployment->pair_id ], $rollbacks[ $deployment->pair_id ] ) );
-		$gone    = $deployment->pair_id > 0 && ! $this->deployments->pair_exists( $deployment->pair_id );
+		$gone    = $this->site_gone( $deployment->pair_id );
 		return self::checkpoint_row( $deployment, $row ) + ( null === $partial ? array() : array( 'partial_undo' => $partial ) ) + ( $gone ? array( 'gone' => true ) : array() ) + array(
 			'undo_available' => ! $gone && $this->undo_available( $deployment ),
 			'undone'         => $undone,
@@ -683,6 +689,42 @@ final class RecoveryService {
 			'changes'        => $changes,
 			'unapplied'      => $unapplied,
 			'failures'       => array() === $unapplied ? array() : $this->failures( $deployment ),
+		);
+	}
+
+	/**
+	 * What one pull or push changed. A question the database refuses is never taken for "it changed nothing",
+	 * which would leave the row and its Undo out of History without a word.
+	 *
+	 * @param Job $deployment Finished deployment.
+	 * @return array{count: int, names: list<string>, more: int}
+	 * @throws Unanswered When the database did not answer.
+	 */
+	private function changes_of( Job $deployment ): array {
+		$changes = Answered::by(
+			function () use ( $deployment ): ?array {
+				$read = $this->deployments->real_changes( $deployment );
+				return $read['count'] > 0 ? $read : null;
+			}
+		);
+		return $changes ?? array(
+			'count' => 0,
+			'names' => array(),
+			'more'  => 0,
+		);
+	}
+
+	/**
+	 * Whether the staging site of a row was removed. A question the database refuses is never taken for a removal.
+	 *
+	 * @param int $pair_id Pair ID, or 0 for a row without one.
+	 * @throws Unanswered When the database did not answer.
+	 */
+	private function site_gone( int $pair_id ): bool {
+		return $pair_id > 0 && ! Answered::by(
+			function () use ( $pair_id ): bool {
+				return $this->deployments->pair_exists( $pair_id );
+			}
 		);
 	}
 
@@ -708,13 +750,22 @@ final class RecoveryService {
 			$rollbacks  = array();
 			$listed     = null;
 			if ( null !== $deployment && DeploymentService::STAGING_UPDATE === $deployment->job_type && in_array( $deployment->status, array( JobStatus::COMPLETED, JobStatus::FAILED ), true ) ) {
-				$listed = $this->folder_row_of( $deployment, $rollbacks );
+				try {
+					$listed = $this->folder_row_of( $deployment, $rollbacks );
+				} catch ( Unanswered $e ) {
+					$listed = $this->unreadable_row( $deployment, self::folder_row( $deployment, 0 ), $e );
+				}
 			} elseif ( null !== $deployment && self::undoable( $deployment ) ) {
 				$row = $this->checkpoints->get( $deployment_id );
 				if ( null !== $row ) {
 					$unapplied = $this->jobs->unapplied_counts_many( array( $deployment_id ) );
 					$partials  = array();
-					$listed    = $this->listed_row( $deployment, $row, $unapplied[ $deployment_id ] ?? array(), $rollbacks, $partials );
+					try {
+						$listed = $this->listed_row( $deployment, $row, $unapplied[ $deployment_id ] ?? array(), $rollbacks, $partials );
+					} catch ( Unanswered $e ) {
+						// Never "expired" for a row the database did not answer about.
+						$listed = $this->unreadable_row( $deployment, $row, $e );
+					}
 				}
 			}
 			if ( null === $listed ) {
@@ -865,6 +916,8 @@ final class RecoveryService {
 		if ( ! isset( $rollbacks[ $update->pair_id ] ) ) {
 			$rollbacks[ $update->pair_id ] = $this->deployments->finished_rollbacks( $update->pair_id );
 		}
+		// Asked first: it stops when the database does not answer, which the state below would take for a removed staging site.
+		$this->site_gone( $update->pair_id );
 		$state = $this->deployments->staging_undo_state( $update );
 		return self::checkpoint_row( $update, self::folder_row( $update, $this->folder_expiry( $update ) ) ) + ( 'gone' === $state ? array( 'gone' => true ) : array() ) + array(
 			'undo_available' => 'ok' === $state,
@@ -1312,13 +1365,101 @@ final class RecoveryService {
 			}
 			$described         = self::describe_item( $item );
 			$described['path'] = FileAdapter::TYPE === $item->type ? $paths( $described['key'] ) : '';
-			$items[]           = $described;
-			$last              = $item;
+			if ( $described['stays_private'] && '' !== $described['new_key'] && null !== $context ) {
+				$waits                      = self::waits_as( $context, $item->type, $described['new_key'] );
+				$described['stays_private'] = '' !== $waits;
+				$described['waits_as']      = $waits;
+			}
+			$items[] = $described;
+			$last    = $item;
 		}
 		return array(
-			'items' => $items,
+			'items' => self::private_places( $this->private_uses( $job, $items ), $items ),
 			'next'  => $next,
 		);
+	}
+
+	/**
+	 * How what an Undo made again still waits for a person: "private", or "draft" for one with a password. An empty text
+	 * when it was published since, or deleted, so that nobody has to look at it.
+	 *
+	 * @param SyncContext $context Context of the deployment.
+	 * @param string      $type    Resource type.
+	 * @param string      $key     Its new local key.
+	 */
+	private static function waits_as( SyncContext $context, string $type, string $key ): string {
+		try {
+			$adapter = $context->destination()->adapter( $type );
+			if ( ! $adapter instanceof \StageBridge\Kernel\Contracts\ClosesToVisitors || null === $adapter->fingerprint( $key ) ) {
+				return '';
+			}
+			$payload = $adapter->export( $key );
+			if ( null !== $adapter->closed_form( $payload ) ) {
+				return '';
+			}
+			return 'draft' === ( $payload['status'] ?? '' ) ? 'draft' : 'private';
+		} catch ( \Exception $e ) {
+			// Not known now, so what the Undo did is said.
+			return 'private';
+		}
+	}
+
+	/**
+	 * Where visitors come upon what an Undo keeps private. Read only when a listed item is.
+	 *
+	 * @param Job                        $job   Undo.
+	 * @param list<array<string, mixed>> $items Described items.
+	 * @return array<string, list<array{as: string, name: string, key: string}>>
+	 */
+	private function private_uses( Job $job, array $items ): array {
+		if ( array() === array_filter( array_column( $items, 'stays_private' ) ) ) {
+			return array();
+		}
+		try {
+			return $this->rollback->uses_of_private( $job );
+		} catch ( \Exception $e ) {
+			// Only a help: without it the review still says that visitors do not find it.
+			return array();
+		}
+	}
+
+	/**
+	 * Say on each item that stays private where visitors come upon it.
+	 *
+	 * @param array<string, list<array{as: string, name: string, key: string}>> $uses  Uses by UUID.
+	 * @param list<array<string, mixed>>                                        $items Described items.
+	 * @return list<array<string, mixed>>
+	 */
+	private static function private_places( array $uses, array $items ): array {
+		foreach ( $items as $index => $item ) {
+			$own                            = $item['stays_private'] ? $uses[ (string) $item['uuid'] ] ?? array() : array();
+			$items[ $index ]['private_use'] = \StageBridge\Kernel\Recovery\UsedByNow::in_words( $own, count( $own ) );
+		}
+		return $items;
+	}
+
+	/**
+	 * Address of the screen where a person looks at a post an Undo made again, or an empty text.
+	 *
+	 * @param Job                  $rollback Undo.
+	 * @param array<string, mixed> $item     Described item.
+	 */
+	public function edit_address( Job $rollback, array $item ): string {
+		$source = $this->undone_job( $rollback );
+		$id     = (int) ( $item['new_key'] ?? 0 );
+		if ( null === $source || $id <= 0 ) {
+			return '';
+		}
+		$screen = 'post.php?post=' . $id . '&action=edit';
+		if ( SyncKernel::DIRECTION_PUSH === $source->direction ) {
+			return admin_url( $screen );
+		}
+		foreach ( $this->staging_sites() as $pair ) {
+			if ( $pair->id === $source->pair_id ) {
+				return trailingslashit( $pair->peer_url ) . 'wp-admin/' . $screen;
+			}
+		}
+		return '';
 	}
 
 	/**
@@ -1341,7 +1482,7 @@ final class RecoveryService {
 	}
 
 	/**
-	 * Resolve a rollback conflict: restore anyway, or skip.
+	 * Resolve a rollback conflict: restore anyway, or skip. Or publish what is made again at once, or keep it private.
 	 *
 	 * @param int    $job_id     Rollback job ID.
 	 * @param string $uuid       Resource UUID.
@@ -1636,9 +1777,10 @@ final class RecoveryService {
 	 * @param int      $id           Restore point row ID.
 	 * @param string[] $parts        Parts to restore.
 	 * @param string   $operation_id Operation ID chosen by the browser.
+	 * @param bool     $accept_missing_rows Whether the person was told that the backup may lack rows and wants it anyway.
 	 * @throws Refusal When it cannot start.
 	 */
-	public function start_full_restore( int $id, array $parts, string $operation_id ): Job {
+	public function start_full_restore( int $id, array $parts, string $operation_id, bool $accept_missing_rows = false ): Job {
 		$this->deployments->require_not_reconnecting();
 		$parts = self::valid_parts( $parts );
 		if ( ! Uuid::is_valid( $operation_id ) || array() === $parts ) {
@@ -1697,8 +1839,11 @@ final class RecoveryService {
 			'user'           => get_current_user_id(),
 			'storage_format' => StorageReset::FORMAT,
 		);
-		$job->cursor   = array( self::WORKED_KEY => (int) $this->clock->now() );
-		$created       = $this->jobs->create( $job );
+		if ( $accept_missing_rows ) {
+			$job->scope['accept_missing_rows'] = true;
+		}
+		$job->cursor = array( self::WORKED_KEY => (int) $this->clock->now() );
+		$created     = $this->jobs->create( $job );
 		OpenRestore::mark( $created );
 		return $created;
 	}
@@ -3389,6 +3534,11 @@ final class RecoveryService {
 			$this->fail_restore( $job, __( 'WordPress needs FTP or SSH credentials to write these files, so StageBridge stopped.', 'stagebridge' ), $e );
 			return;
 		} catch ( \RuntimeException $e ) {
+			if ( ! $changed && isset( $job->metrics['missing_rows'] ) ) {
+				// No failure but a question, which says itself that nothing was changed.
+				$this->fail_restore( $job, $e->getMessage(), $e );
+				return;
+			}
 			$this->fail_restore( $job, $changed ? __( 'The restore stopped part way.', 'stagebridge' ) : __( 'The restore could not be completed. Nothing was changed.', 'stagebridge' ), $e );
 			return;
 		}
@@ -4049,6 +4199,10 @@ final class RecoveryService {
 					if ( FileAdapter::TYPE === $entry->type() ) {
 						// A long path is kept under a hash key: the panel groups files by their real path.
 						$row['path'] = $paths( $row['key'] );
+					}
+					if ( null !== $context && 'restorable' === $row['state'] && Rollback::makes_again( $context, $entry ) ) {
+						// Its Undo opens its review first (auto_runnable()), which asks. No question comes before that.
+						$row['makes_again'] = true;
 					}
 					$entries[] = $row;
 					// What WordPress cached to compare this entry is not kept for the rest of the request.
@@ -5019,6 +5173,10 @@ final class RecoveryService {
 			'fields_unknown'   => (string) $item->plan_string( CheckpointEntry::FIELDS_UNKNOWN ),
 			// Whether Undo makes it again, so that what other plugins keep about it elsewhere does not come back.
 			'makes_again'      => ! empty( $item->plan[ CheckpointEntry::MAKES_AGAIN ] ),
+			// Whether visitors could open it once it is made again, so that the review asks, and whether it stays private.
+			'can_open'         => ! empty( $item->plan[ Rollback::CLOSES ] ),
+			'stays_private'    => Rollback::stays_private( $item ),
+			'new_key'          => (string) ( $item->result['local_key'] ?? ( ItemStatus::SKIPPED === $item->status ? $item->plan_string( 'destination_key' ) : '' ) ),
 			// What on live uses a page or picture Undo would remove, in words, and whether that alone is why it asks.
 			'used_by'          => \StageBridge\Kernel\Recovery\UsedByNow::text( $item ),
 			'use_only'         => ! empty( $item->plan['use_conflict'] ),

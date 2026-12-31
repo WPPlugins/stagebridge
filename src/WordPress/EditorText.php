@@ -281,6 +281,13 @@ final class EditorText {
 			if ( ! $revision instanceof \WP_Post || '' !== $revision->post_content_filtered ) {
 				return;
 			}
+			global $wpdb;
+			// Most revisions have no mark, and taking off what is not there costs several questions. The database is asked, not the
+			// cache. When it does not answer, the marks are taken off as if they were there.
+			$marked = $wpdb->get_var( $wpdb->prepare( 'SELECT meta_id FROM %i WHERE post_id = %d AND meta_key IN (' . implode( ', ', array_fill( 0, count( self::MARKS ), '%s' ) ) . ') LIMIT 1', array_merge( array( $wpdb->postmeta, $revision->ID ), self::MARKS ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders -- Only generated placeholders are concatenated.
+			if ( null === $marked && '' === (string) $wpdb->last_error ) {
+				return;
+			}
 			foreach ( self::MARKS as $key ) {
 				// Not delete_post_meta(), which takes it off the post instead of the revision.
 				delete_metadata( 'post', $revision->ID, $key );

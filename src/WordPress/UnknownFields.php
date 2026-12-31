@@ -35,6 +35,11 @@ final class UnknownFields {
 	);
 
 	/**
+	 * WordPress's own notes on a post. None of them says who may see it.
+	 */
+	private const NOTES = array( '_edit_last', '_wp_old_slug', '_wp_old_date', '_encloseme', '_pingme' );
+
+	/**
 	 * Start of StageBridge's own fields.
 	 */
 	private const OWN_PREFIX = '_stagebridge';
@@ -72,6 +77,80 @@ final class UnknownFields {
 			$rows[] = array( base64_encode( $row['key'] ), null === $row['value'] ? null : base64_encode( $row['value'] ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Bytes that need not be UTF-8, in a JSON copy.
 		}
 		return $rows;
+	}
+
+	/**
+	 * Fields that say nothing on their own: Nav Menu Roles puts "show" on every menu link it saves. Whom that link is
+	 * for is in "_nav_menu_role", and that field alone makes one count.
+	 */
+	private const NO_LIMIT = array( '_nav_menu_role_display_mode' );
+
+	/**
+	 * Which of some posts have a field with a value that StageBridge does not know. The values are not read.
+	 *
+	 * @param int[]    $ids     Post IDs.
+	 * @param string[] $written Fields the adapter always sets itself, as for read().
+	 * @return list<string> Their IDs.
+	 */
+	public static function holders( array $ids, array $written ): array {
+		global $wpdb;
+		$known = array_merge( $written, self::PASSING, self::NOTES, self::NO_LIMIT );
+		$found = array();
+		foreach ( array_chunk( $ids, 500 ) as $chunk ) {
+			$rows = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- One question for a whole review.
+				$wpdb->prepare(
+					'SELECT DISTINCT post_id FROM %i WHERE post_id IN (' . implode( ', ', array_fill( 0, count( $chunk ), '%d' ) ) . ') AND meta_key NOT IN (' . implode( ', ', array_fill( 0, count( $known ), '%s' ) ) . ") AND meta_key NOT LIKE %s AND meta_value NOT IN ('', 'a:0:{}')", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders -- Only placeholders are generated.
+					array_merge( array( $wpdb->postmeta ), $chunk, $known, array( $wpdb->esc_like( self::OWN_PREFIX ) . '%' ) )
+				)
+			);
+			Answered::check( $wpdb );
+			array_push( $found, ...array_map( 'strval', $rows ) );
+		}
+		return $found;
+	}
+
+	/**
+	 * Fields of a copy that can say who may see a post, and that no other item of an Undo reads as its own. Yoast SEO, Rank Math, Astra, Elementor and
+	 * Advanced Custom Fields have items of their own for a post, which would take their fields for a person's change
+	 * when they are there before the item ran. Those wait for the end.
+	 *
+	 * @param list<array{0: string, 1: string|null}> $rows Fields of the copy.
+	 * @return list<array{0: string, 1: string|null}>
+	 */
+	public static function to_open_with( array $rows ): array {
+		$values = self::by_key( $rows );
+		$first  = array();
+		foreach ( $rows as $row ) {
+			$key = (string) base64_decode( $row[0], true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- See read().
+			foreach ( array( \StageBridge\Yoast\Manifest::PREFIX, \StageBridge\RankMath\Manifest::PREFIX, '_elementor_' ) as $prefix ) {
+				if ( 0 === strpos( $key, $prefix ) ) {
+					continue 2;
+				}
+			}
+			if ( in_array( $key, self::NOTES, true ) || \StageBridge\Astra\Manifest::owns( $key ) || in_array( $key, array( \StageBridge\Astra\Manifest::LEGACY_LAYOUT, \StageBridge\Astra\Manifest::MIGRATED_FLAG ), true ) ) {
+				continue;
+			}
+			// Advanced Custom Fields keeps the key of the field beside each value, under the same name with "_" before it.
+			if ( self::names_acf_field( $values[ '_' . $key ] ?? array() ) || ( '_' === ( $key[0] ?? '' ) && self::names_acf_field( $values[ $key ] ) ) ) {
+				continue;
+			}
+			$first[] = $row;
+		}
+		return $first;
+	}
+
+	/**
+	 * Whether values are the key of a field of Advanced Custom Fields.
+	 *
+	 * @param array<int, string|null> $values Values.
+	 */
+	private static function names_acf_field( array $values ): bool {
+		foreach ( $values as $value ) {
+			if ( 0 === strpos( (string) $value, 'field_' ) ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**

@@ -142,6 +142,7 @@ final class ReplacedRows {
 		$table = $at['table'];
 		$key   = $this->definition( $table )['integer_key'];
 		$chunk = new Chunk( $table );
+		$of    = 0;
 		while ( true ) {
 			if ( '' !== $key && ! isset( $at['range'] ) ) {
 				$range = $this->tables->next_range( $table, $key, $at['range_end'] ?? null );
@@ -150,7 +151,8 @@ final class ReplacedRows {
 					break;
 				}
 				$at['range'] = $range;
-				$at['place'] = $this->start( $table );
+				// Read on after the last range, also after one that an older version read in smaller ranges.
+				$at['place'] = isset( $at['range_end'] ) ? array( 'after' => array( (string) $at['range_end'] ) ) : $this->start( $table );
 				$at['skip']  = 0;
 			}
 			$batch = $this->batch( $at );
@@ -158,7 +160,9 @@ final class ReplacedRows {
 			// These tables do not change any more. Fewer rows than were read here before would mean that they did.
 			Format::check( $at['skip'] <= $count );
 			while ( $at['skip'] < $count ) {
-				if ( $chunk->count() >= Builder::CHUNK_ROWS || ! $chunk->admit( $batch['rows'][ $at['skip'] ] ) ) {
+				$stretch = isset( $at['range'] ) ? Builder::stretch( (string) $batch['rows'][ $at['skip'] ][ $key ] ) : 0;
+				$of      = 0 === $chunk->count() ? $stretch : $of;
+				if ( $chunk->count() >= Builder::CHUNK_ROWS || $of !== $stretch || ! $chunk->admit( $batch['rows'][ $at['skip'] ] ) ) {
 					return self::entry( $table, $chunk );
 				}
 				++$at['skip'];

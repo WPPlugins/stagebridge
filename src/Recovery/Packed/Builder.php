@@ -13,6 +13,7 @@ use StageBridge\Files\WorkBudget;
 use StageBridge\Kernel\Jobs\Job;
 use StageBridge\Kernel\Jobs\JobStatus;
 use StageBridge\Database\LeftOutTables;
+use StageBridge\Kernel\SystemClock;
 use StageBridge\Recovery\LocalDatabase;
 use StageBridge\Recovery\RestorePoints;
 use StageBridge\Recovery\SiteState;
@@ -30,9 +31,21 @@ final class Builder {
 	/** Seconds between cursor saves of replayable work. */
 	private const SAVE_SECONDS = 2.0;
 	/** Smallest per-row admission guard for keyed batches. */
-	private const MIN_GUARD = 16384;
+	private const MIN_GUARD = 2048;
 	/** Most staged rows in one batch. */
-	private const BATCH_ROWS = 250;
+	private const BATCH_ROWS = 2000;
+	/**
+	 * Most staged rows in one batch of a table read by offset. A row added before the offset makes the next batch begin
+	 * with a row that was read already, and that shows only inside a chunk. So a batch must not end where a chunk ends.
+	 */
+	private const OFFSET_BATCH_ROWS = 250;
+	/**
+	 * Most values in one batch of more than WIDE_BATCH_ROWS rows. In PHP each value takes far more memory than its bytes,
+	 * so many rows of a table with many columns would not fit in a request of 128 MB.
+	 */
+	private const BATCH_VALUES = 40000;
+	/** Rows of a batch however many columns there are, as long as their bytes allow. */
+	private const WIDE_BATCH_ROWS = 250;
 	/** Secondary row ceiling of one database chunk. */
 	public const CHUNK_ROWS = 200;
 
@@ -40,6 +53,11 @@ final class Builder {
 	 * Most encoded bytes of small rows staged together in one work row (pieces()), well below WorkRows::STATEMENT_BYTES.
 	 */
 	private const PIECE_BYTES = 196608;
+	/** Most rows, and most stored bytes, of earlier chunks compared with one statement. */
+	private const COMPARE_ROWS  = 4000;
+	private const COMPARE_BYTES = 8388608;
+	/** Most earlier chunks compared with one statement. */
+	private const COMPARE_CHUNKS = 64;
 	/** Fresh captures of one big row after its values changed while they were read, before the build stops. */
 	private const LARGE_RESTARTS = 3;
 	/** Points.
@@ -102,11 +120,41 @@ final class Builder {
 	 * @var array<string,array<string,mixed>|null>
 	 */
 	private $before = array();
+	/** Entries of the previous list already chosen for files that come next, by path. Null when the file needs its own copy.
+	 *
+	 * @var array<string,array<string,mixed>|null>
+	 */
+	private $chosen = array();
+	/** New files read before their turn, by path: signature, SHA-256, and whether a change since would show. Null for one that waits for its turn.
+	 *
+	 * @var array<string,array{0:array<int,int>,1:string,2:bool}|null>|null
+	 */
+	private $ahead;
+	/** Contents of those files that no backup holds, by content ID, and the pack that was being written when that was asked.
+	 *
+	 * @var array{0:string,1:array<string,true>}
+	 */
+	private $absent = array( '', array() );
+	/** How the server proves the rows of the current table, false when it cannot, by table.
+	 *
+	 * @var array<string,array{sql:string,context:string}|false>
+	 */
+	private $proofs = array();
+	/** The last page of the previous backup's table list read in this request: its locator and entries.
+	 *
+	 * @var array{0:string,1:list<array<string,mixed>>,2:array<string,mixed>|null}|null
+	 */
+	private $prior_page;
 	/** Request-local staged rows of held batches, by batch row.
 	 *
 	 * @var array<int,list<array<string,mixed>>>
 	 */
 	private $staged = array();
+	/** Request-local receipts of held batches, by batch row. A complete one never changes.
+	 *
+	 * @var array<int,array<string,mixed>>
+	 */
+	private $receipts = array();
 	/** The folder of the last listed file, and the rights of the closed folders on the way to it.
 	 *
 	 * @var array{0: string, 1: list<array{int, int}>}
@@ -139,6 +187,10 @@ final class Builder {
 	private $point;
 	/** Seconds of skew a file's change times must precede a listing by before stat reuse (shared with FullRestore's skip). */
 	public const LISTED_MARGIN = 5;
+	/** Largest file read before its turn, and most bytes and seconds of one group of them: a request that ends there loses little. */
+	private const AHEAD_FILE    = 262144;
+	private const AHEAD_BYTES   = 2097152;
+	private const AHEAD_SECONDS = 0.5;
 	/** Entries read at most from the top of a folder to estimate a first backup's progress. */
 	private const TOP_ENTRIES = 20000;
 	/** Whether a pack file was on disk with its full size when this request looked, by UUID.
@@ -231,6 +283,7 @@ final class Builder {
 					'catalogue_pages'   => 0,
 					'file_entries'      => 0,
 					'catalogue_entries' => 0,
+					'tables_by'         => \StageBridge\Plugin::VERSION,
 				);
 				$job->phase = RestorePoints::DATABASE;
 			}
@@ -279,6 +332,7 @@ final class Builder {
 							'files'               => $cursor['manifest']['file_count'],
 							'files_hashed'        => (int) ( $cursor['files_hashed'] ?? 0 ),
 							'files_reused'        => (int) ( $cursor['files_reused'] ?? 0 ),
+							'chunks_reused'       => (int) ( $cursor['chunks_reused'] ?? 0 ),
 							'previous_page_reads' => (int) ( $cursor['previous']['reads'] ?? 0 ),
 							'build_ms'            => (array) ( $cursor['build_ms'] ?? array() ),
 							'build_units'         => (array) ( $cursor['build_units'] ?? array() ),
@@ -377,8 +431,15 @@ final class Builder {
 			$job->phase = 'files';
 			return;
 		}
+		if ( \StageBridge\Plugin::VERSION !== ( $cursor['tables_by'] ?? '' ) ) {
+			$this->tables_again( $cursor );
+			return;
+		}
 		if ( ! empty( $cursor['release'] ) ) {
 			$this->release( $cursor );
+			return;
+		}
+		if ( 0 === $cursor['table'] && ! $this->prior_tables( $cursor ) ) {
 			return;
 		}
 		if ( ! isset( $cursor['table_total'] ) ) {
@@ -388,23 +449,29 @@ final class Builder {
 		if ( 0 === $cursor['table'] ) {
 			$table = $this->database->next_table( $cursor['after_table'] );
 			if ( null === $table ) {
-				$job->phase = 'files';
+				$this->prior_page = null;
+				$job->phase       = 'files';
 				return;
 			}
 			$cursor['after_table'] = $table;
 			if ( ! $this->database->owns( $table ) ) {
 				return;
 			}
-			$data = array(
+			$data       = array(
 				'type'    => 'table',
 				'table'   => $table,
 				'create'  => $this->database->create_statement( $table ),
 				'ordinal' => 0,
 			);
-			Format::check( strlen( Catalogue::encode( $data ) ) < Format::PACK_METADATA_PAGE_BYTES - 1024 );
-			$row        = $this->rows->put( 'catalogue_entry', 'table:' . $table, $data );
 			$definition = $this->definition( $table );
-			unset( $cursor['range'], $cursor['range_end'], $cursor['batch'], $cursor['flush_chunk'], $cursor['table_done'], $cursor['digest'] );
+			$proof      = $this->proof( $table, $definition );
+			if ( null !== $proof ) {
+				// Within which context the proofs of its chunks count (LocalDatabase::row_proof()).
+				$data['proof'] = $proof['context'];
+			}
+			Format::check( strlen( Catalogue::encode( $data ) ) < Format::PACK_METADATA_PAGE_BYTES - 1024 );
+			$row = $this->list_entry( 'table:' . $table, $data );
+			unset( $cursor['range'], $cursor['range_end'], $cursor['batch'], $cursor['flush_chunk'], $cursor['table_done'], $cursor['digest'], $cursor['prior'], $cursor['until'] );
 			$cursor['table']       = $row['id'];
 			$cursor['table_name']  = $table;
 			$cursor['integer_key'] = $definition['integer_key'];
@@ -415,6 +482,14 @@ final class Builder {
 			$cursor['chunk_rows']  = 0;
 			$cursor['chunk_bytes'] = self::envelope( $table );
 			++$cursor['manifest']['table_count'];
+			$prior = null === $proof || empty( $cursor['prior_tables']['usable'] ) ? array() : $this->rows->find_many( 'previous_table', array( $table ) );
+			if ( isset( $prior[ $table ] ) && $prior[ $table ]['data']['proof'] === $proof['context'] ) {
+				$cursor['prior'] = array(
+					'ref'    => $prior[ $table ]['data']['ref'],
+					'at'     => $prior[ $table ]['data']['at'],
+					'window' => 1,
+				);
+			}
 			return;
 		}
 		$table      = $cursor['table_name'];
@@ -427,26 +502,36 @@ final class Builder {
 			$this->large( $table, $definition, $cursor );
 			return;
 		}
-		if ( '' !== $cursor['integer_key'] && ! isset( $cursor['range'] ) ) {
+		if ( isset( $cursor['prior'] ) && ! isset( $cursor['until'] ) ) {
+			$this->unchanged( $table, $definition, $cursor );
+			return;
+		}
+		if ( '' !== $cursor['integer_key'] && ! isset( $cursor['range'] ) && ! isset( $cursor['until'] ) ) {
 			$cursor['range'] = $this->database->next_range( $table, $cursor['integer_key'], $cursor['range_end'] ?? null );
 			if ( null === $cursor['range'] ) {
 				unset( $cursor['range'], $cursor['range_end'] );
 				$this->end_table( $cursor );
 				return;
 			}
-			$cursor['position'] = self::start( $definition );
+			// A range may begin before the place read up to: the first after the chunks of the last backup, and one of a
+			// backup that an older version began in smaller ranges.
+			$cursor['position'] = isset( $cursor['range_end'] ) ? array( 'after' => array( (string) $cursor['range_end'] ) ) : self::start( $definition );
 		}
 		if ( ! isset( $cursor['batch'] ) ) {
 			$this->stage( $table, $definition, $cursor );
 			return;
 		}
-		$batch = $this->rows->get( $cursor['batch'] );
+		$batch = $this->receipt( $cursor['batch'] );
 		$rows  = $this->staged_rows( $batch );
 		$count = count( $rows );
 		// Drain the batch in memory until the pending chunk is full or the batch ends.
 		while ( $cursor['batch_pos'] < $count ) {
+			$stretch = isset( $cursor['range'] ) ? self::stretch( (string) $rows[ $cursor['batch_pos'] ][ $cursor['integer_key'] ] ) : 0;
+			if ( 0 === $cursor['chunk_rows'] ) {
+				$cursor['stretch'] = $stretch;
+			}
 			$bytes = strlen( Catalogue::encode( $rows[ $cursor['batch_pos'] ] ) ) + ( 0 === $cursor['chunk_rows'] ? 0 : 1 );
-			if ( $cursor['chunk_bytes'] + $bytes > Format::PACK_DATABASE_CHUNK_BYTES || $cursor['chunk_rows'] >= self::CHUNK_ROWS ) {
+			if ( $cursor['chunk_bytes'] + $bytes > Format::PACK_DATABASE_CHUNK_BYTES || $cursor['chunk_rows'] >= self::CHUNK_ROWS || ( $cursor['stretch'] ?? $stretch ) !== $stretch ) {
 				Format::check( $cursor['chunk_rows'] > 0 );
 				$cursor['flush_chunk'] = true;
 				return;
@@ -469,6 +554,15 @@ final class Builder {
 			$this->force       = true;
 		}
 		if ( ! $batch['data']['last'] ) {
+			return;
+		}
+		if ( isset( $cursor['until'] ) ) {
+			// The changed stretch is read. What follows is compared with the last backup again.
+			$cursor['position'] = array( 'after' => $cursor['until'] );
+			unset( $cursor['until'] );
+			if ( 0 !== $cursor['chunk_rows'] ) {
+				$cursor['flush_chunk'] = true;
+			}
 			return;
 		}
 		if ( isset( $cursor['range'] ) ) {
@@ -501,8 +595,27 @@ final class Builder {
 	 */
 	private function finish_table( array &$cursor ): void {
 		$cursor['table'] = 0;
-		unset( $cursor['table_name'], $cursor['position'], $cursor['guard'], $cursor['segments'], $cursor['chunk_rows'], $cursor['chunk_bytes'], $cursor['table_done'], $cursor['range_end'], $cursor['digest'] );
+		unset( $cursor['table_name'], $cursor['position'], $cursor['guard'], $cursor['segments'], $cursor['chunk_rows'], $cursor['chunk_bytes'], $cursor['stretch'], $cursor['table_done'], $cursor['range_end'], $cursor['digest'], $cursor['prior'], $cursor['until'] );
 		$this->definitions = array();
+		$this->proofs      = array();
+	}
+	/**
+	 * Which stretch of CHUNK_ROWS numbers a key belongs to, counted from 1 as LocalDatabase::next_range() counts.
+	 *
+	 * Many stretches are read at once, but a chunk never holds rows of two. So a row that is added, removed or changed
+	 * changes one small chunk and moves no other, and the chunks are the ones that backups had when each stretch was
+	 * read alone.
+	 *
+	 * @param string $key Whole number as text, up to the 20 digits of an unsigned bigint, which PHP cannot count with.
+	 */
+	public static function stretch( string $key ): int {
+		if ( '-' === $key[0] ) {
+			// Towards the lower number, below zero too: the number itself is one more than what is divided.
+			return intdiv( (int) $key, self::CHUNK_ROWS ) - 1;
+		}
+		// A thousand holds whole stretches, so the last three digits and what stands before them can be counted apart.
+		$last = (int) substr( $key, -3 );
+		return intdiv( 1000, self::CHUNK_ROWS ) * (int) substr( $key, 0, -3 ) + ( 0 === $last ? -1 : intdiv( $last - 1, self::CHUNK_ROWS ) );
 	}
 	/**
 	 * Start position of a table or integer range.
@@ -537,7 +650,8 @@ final class Builder {
 			return array( Format::PACK_DATABASE_CHUNK_BYTES, Format::PACK_DATABASE_BATCH_ROWS );
 		}
 		$guard = min( Format::PACK_DATABASE_CHUNK_BYTES, max( self::MIN_GUARD, $guard ) );
-		return array( $guard, max( 1, min( self::BATCH_ROWS, intdiv( Format::PACK_DATABASE_KEYED_BATCH_BYTES, $guard ) ) ) );
+		$rows  = empty( $definition['keyset'] ) ? self::OFFSET_BATCH_ROWS : min( self::BATCH_ROWS, max( self::WIDE_BATCH_ROWS, intdiv( self::BATCH_VALUES, max( 1, count( $definition['columns'] ) ) ) ) );
+		return array( $guard, max( 1, min( $rows, intdiv( Format::PACK_DATABASE_KEYED_BATCH_BYTES, $guard ) ) ) );
 	}
 	/**
 	 * Refuse a batch the request has no memory for.
@@ -582,7 +696,8 @@ final class Builder {
 		$keyless               = array() === $definition['keys'];
 		list( $guard, $limit ) = self::batch_size( $definition, (int) $cursor['guard'] );
 		self::admit_memory( $limit * $guard, $this->memory );
-		$key   = $table . ':' . ( $cursor['range']['start'] ?? '' ) . ':' . Catalogue::encode( $cursor['position'] );
+		// Named by both ends of the range: what an older version staged for 200 numbers is not the 2,000 that begin there.
+		$key   = $table . ':' . ( isset( $cursor['range'] ) ? $cursor['range']['start'] . '-' . $cursor['range']['end'] : '' ) . ':' . Catalogue::encode( $cursor['position'] ) . ( isset( $cursor['until'] ) ? ':' . Catalogue::encode( $cursor['until'] ) : '' );
 		$batch = $this->rows->put( 'database_batch', hash( 'sha256', $key ), array( 'complete' => false ), $cursor['table'] );
 		// A batch an older version staged, whose request died before it saved the position, is read again too.
 		if ( empty( $batch['data']['complete'] ) || ( $digest && empty( $batch['data']['digest'] ) ) ) {
@@ -591,7 +706,8 @@ final class Builder {
 			}
 			// The options the backup records as left out, whatever the filter says in a later request.
 			$this->database->leave_out( LocalDatabase::option_names( $cursor['manifest']['kept_options'] ?? array() ) );
-			$found = $this->database->admitted_batch( $table, $definition, $cursor['position'], $limit, $guard, Format::PACK_DATABASE_CHUNK_BYTES, $cursor['range'] ?? null );
+			$proof = $this->proof( $table, $definition );
+			$found = $this->database->admitted_batch( $table, $definition, $cursor['position'], $limit, $guard, Format::PACK_DATABASE_CHUNK_BYTES, $cursor['range'] ?? null, $cursor['until'] ?? null, null === $proof ? '' : $proof['sql'] );
 			if ( null !== $found['large'] ) {
 				// The first row is too big to read inline: save its big values in parts first.
 				// Nothing is staged until its row record is complete.
@@ -625,7 +741,10 @@ final class Builder {
 					'count'    => $count,
 					'last'     => $found['last'],
 					'next'     => $next,
-				) + ( $digest ? array( 'digest' => true ) : array() )
+				) + ( $digest ? array( 'digest' => true ) : array() ) + ( null === $proof || in_array( null, $found['proofs'], true ) ? array() : array(
+					'proofs'  => implode( '', $found['proofs'] ),
+					'context' => $proof['context'],
+				) )
 			);
 			$batch = $this->rows->get( $batch['id'] );
 			if ( ! $keyless ) {
@@ -688,6 +807,23 @@ final class Builder {
 	}
 
 	/**
+	 * Receipt of one batch, read once per request: it holds a proof of every row, and several chunks are cut from a batch.
+	 *
+	 * @param int $id Batch row.
+	 * @return array<string,mixed>
+	 */
+	private function receipt( int $id ): array {
+		if ( isset( $this->receipts[ $id ] ) ) {
+			return $this->receipts[ $id ];
+		}
+		$batch = $this->rows->get( $id );
+		if ( ! empty( $batch['data']['complete'] ) ) {
+			$this->receipts[ $id ] = $batch;
+		}
+		return $batch;
+	}
+
+	/**
 	 * Staged rows of one complete batch, read once per request and verified by ordinal.
 	 *
 	 * @param array<string,mixed> $batch Batch receipt.
@@ -728,7 +864,7 @@ final class Builder {
 				continue;
 			}
 			$this->rows->delete( $id );
-			unset( $this->staged[ $id ] );
+			unset( $this->staged[ $id ], $this->receipts[ $id ] );
 		}
 		unset( $cursor['release'] );
 	}
@@ -748,9 +884,16 @@ final class Builder {
 		$chunk = new Chunk( $table, Format::PACK_DATABASE_CHUNK_BYTES, $keyed && $definition['keyset'] ? $definition['keys'] : array() );
 		$held  = array();
 		$read  = array();
+		// The proofs of its rows, when every one of them came with one and in one context.
+		$proofs  = '';
+		$context = null;
 		foreach ( $cursor['segments'] as $segment ) {
 			list( $id, $from, $to ) = $segment;
-			$rows                   = $this->staged_rows( $this->rows->get( $id ) );
+			$batch                  = $this->receipt( $id );
+			$rows                   = $this->staged_rows( $batch );
+			$context                = $context ?? ( $batch['data']['context'] ?? '' );
+			$context                = ( $batch['data']['context'] ?? '' ) === $context ? $context : '';
+			$proofs                .= '' === $context ? '' : substr( $batch['data']['proofs'], 64 * $from, 64 * ( $to - $from ) );
 			for ( $i = $from; $i < $to; ++$i ) {
 				$read[] = $rows[ $i ];
 			}
@@ -781,6 +924,13 @@ final class Builder {
 			'ordinal' => $cursor['chunk'],
 			'rows'    => $chunk->count(),
 		);
+		if ( $keyed && $definition['keyset'] && array() === $definition['lengths'] ) {
+			// Where it ends, so the next backup can compare this stretch of the table alone.
+			$data['to'] = LocalDatabase::row_key( $definition, $read[ count( $read ) - 1 ] );
+			if ( '' !== (string) $context && 0 === $chunk->large() && strlen( $proofs ) === 64 * count( $read ) ) {
+				$data['proof'] = self::chunk_proof( (string) $context, $proofs );
+			}
+		}
 		if ( $chunk->large() > 0 ) {
 			// Restore and download read only the chunks that hold value references for their parts.
 			$data['large'] = $chunk->large();
@@ -788,7 +938,7 @@ final class Builder {
 		if ( $dropped > 0 ) {
 			$cursor['duplicates'][ $table ] = (int) ( $cursor['duplicates'][ $table ] ?? 0 ) + $dropped;
 		}
-		$this->rows->put( 'catalogue_entry', 'chunk:' . $table . ':' . $cursor['chunk'], $data );
+		$this->list_entry( 'chunk:' . $table . ':' . $cursor['chunk'], $data );
 		$cursor['manifest']['database_size'] += $ref['size'];
 		$cursor['manifest']['size']          += $ref['size'];
 		++$cursor['chunk'];
@@ -802,6 +952,313 @@ final class Builder {
 		if ( ! empty( $cursor['table_done'] ) ) {
 			$this->finish_table( $cursor );
 		}
+	}
+	/**
+	 * Put a table or a chunk in the list of the backup, in place of what stands there under the same name.
+	 *
+	 * A request can die after it listed a chunk and before it saved its place. The next one makes that chunk again, and
+	 * from other rows when those of the first group were deleted meanwhile. The older entry would hide them.
+	 *
+	 * @param string              $key  Name of the entry.
+	 * @param array<string,mixed> $data Entry.
+	 * @return array<string,mixed> Its work row.
+	 */
+	private function list_entry( string $key, array $data ): array {
+		$row = $this->rows->put( 'catalogue_entry', $key, $data );
+		if ( Catalogue::encode( $row['data'] ) !== Catalogue::encode( $data ) ) {
+			$this->rows->save( $row['id'], $data );
+		}
+		return $row;
+	}
+	/**
+	 * Begin the tables anew, because another version of StageBridge began them.
+	 *
+	 * What it staged and listed can mean something else to this version, and a wrong guess leaves rows out. So all of it
+	 * goes. Its bytes stay in the pack, where the same bytes are found again. The files come after the tables, so no work
+	 * of theirs is here yet, and a backup that is past its tables is not touched.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 */
+	private function tables_again( array &$cursor ): void {
+		$pack = $cursor[ PackWriter::CURSOR_KEY ] ?? null;
+		if ( isset( $pack['entry'] ) ) {
+			$this->writer->abandon( (string) $pack['entry']['source'] );
+		}
+		$this->force = true;
+		if ( ! $this->rows->cleanup() ) {
+			return;
+		}
+		unset( $cursor['release'], $cursor['large'], $cursor['prior_tables'], $cursor['table_total'], $cursor['duplicates'], $cursor['chunks_reused'] );
+		$cursor['table']                     = 0;
+		$cursor['after_table']               = '';
+		$cursor['manifest']['table_count']   = 0;
+		$cursor['manifest']['database_size'] = 0;
+		$cursor['manifest']['size']          = 0;
+		$cursor['tables_by']                 = \StageBridge\Plugin::VERSION;
+	}
+	/**
+	 * How the server proves the rows of the current table, asked once per request.
+	 *
+	 * @param string              $table      Table.
+	 * @param array<string,mixed> $definition Definition.
+	 * @return array{sql:string,context:string}|null
+	 */
+	private function proof( string $table, array $definition ): ?array {
+		if ( ! isset( $this->proofs[ $table ] ) ) {
+			$this->proofs = array( $table => $this->database->row_proof( $table, $definition ) ?? false );
+		}
+		return $this->proofs[ $table ] ? $this->proofs[ $table ] : null;
+	}
+	/**
+	 * The proof of a chunk from the proofs of its rows, in their order.
+	 *
+	 * @param string $context Context they were made in.
+	 * @param string $proofs  Hexadecimal proofs, one after the other.
+	 */
+	private static function chunk_proof( string $context, string $proofs ): string {
+		return hash( 'sha256', $context . ':' . $proofs );
+	}
+	/**
+	 * Find where each table begins in the table list of the newest backup that holds a database, one page per unit.
+	 *
+	 * Without one, or when a page of it cannot be read, every table is read whole.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 * @return bool Whether this is done.
+	 * @throws DatabaseUnavailable When the index cannot be read; the build retries.
+	 */
+	private function prior_tables( array &$cursor ): bool {
+		if ( ! isset( $cursor['prior_tables'] ) ) {
+			$cursor['prior_tables'] = array( 'usable' => false );
+			foreach ( $this->points->all() as $point ) {
+				if ( $point['id'] === $this->point['id'] || 2 !== ( $point['summary']['format'] ?? null ) || ! empty( $point['summary']['damage'] ) || ! empty( $point['moved'] ) || ! in_array( RestorePoints::DATABASE, (array) ( $point['summary']['parts'] ?? array() ), true ) ) {
+					continue;
+				}
+				try {
+					$root = $this->points->manifest( $point['id'] );
+				} catch ( DatabaseUnavailable $e ) {
+					throw $e;
+				} catch ( \RuntimeException $e ) {
+					continue;
+				}
+				$cursor['prior_tables'] = array(
+					'usable' => true,
+					'point'  => $point['id'],
+					'ref'    => $root['catalogue']['first'],
+				);
+				break;
+			}
+			$this->force = true;
+		}
+		$prior = &$cursor['prior_tables'];
+		if ( ! $prior['usable'] || null === $prior['ref'] ) {
+			return true;
+		}
+		try {
+			list( , $entries, $next ) = $this->prior_page( $prior['point'], $prior['ref'] );
+			$tables                   = array();
+			foreach ( $entries as $at => $entry ) {
+				if ( 'table' === ( $entry['type'] ?? '' ) && is_string( $entry['proof'] ?? null ) ) {
+					$tables[ (string) $entry['table'] ] = array(
+						'proof' => $entry['proof'],
+						'ref'   => $prior['ref'],
+						'at'    => $at + 1,
+					);
+				}
+			}
+			$this->rows->put_many( 'previous_table', 0, $tables );
+			$prior['ref'] = $next;
+		} catch ( DatabaseUnavailable $e ) {
+			throw $e;
+		} catch ( \RuntimeException $e ) {
+			$prior['usable'] = false;
+		}
+		unset( $prior );
+		$this->force = true;
+		return false;
+	}
+	/**
+	 * One page of an earlier backup's table list, kept for the request.
+	 *
+	 * @param int                 $point Backup it belongs to.
+	 * @param array<string,mixed> $ref   Locator of the page.
+	 * @return array{0:string,1:list<array<string,mixed>>,2:array<string,mixed>|null} Locator, entries and the locator of the next page.
+	 */
+	private function prior_page( int $point, array $ref ): array {
+		$key = Catalogue::encode( $ref );
+		if ( null === $this->prior_page || $this->prior_page[0] !== $key ) {
+			$this->points->packed()->bind_point( $point );
+			$page = $this->points->packed()->json( $ref, 7 );
+			Format::check( is_array( $page['entries'] ?? null ) && ( ! isset( $page['next'] ) || is_array( $page['next'] ) ) );
+			$this->prior_page = array( $key, array_values( $page['entries'] ), $page['next'] ?? null );
+		}
+		return $this->prior_page;
+	}
+	/**
+	 * Take over the chunks of the last backup whose rows the server proves to be the same, and find the next that differs.
+	 *
+	 * The chunks of a table follow each other: each holds every row after the end of the one before it, up to its own
+	 * last row. So the next rows of the table, in the order of the key, must have the proofs of the next chunk, no row
+	 * more or less. A chunk whose rows differ in any way is not judged further: its whole stretch is read again, and the
+	 * comparison goes on after it. Rows after the last chunk are read like those of a new table.
+	 *
+	 * What is taken over is decided first and saved with the cursor, and only then written to the list of this backup.
+	 * A request that dies in between writes the same again, never another decision under the same number.
+	 *
+	 * @param string              $table      Table.
+	 * @param array<string,mixed> $definition Definition.
+	 * @param array<string,mixed> $cursor     Cursor.
+	 * @throws DatabaseUnavailable When the index cannot be read; the build retries.
+	 */
+	private function unchanged( string $table, array $definition, array &$cursor ): void {
+		$prior = $cursor['prior'];
+		if ( isset( $prior['take'] ) ) {
+			// Decided and saved. The last backup may be deleted by now, its bytes are held for this one.
+			$list  = array();
+			$taken = $this->rows->get( (int) $prior['take'] )['data']['entries'];
+			foreach ( $taken as $entry ) {
+				$entry['ordinal']                                   = $cursor['chunk'];
+				$list[ 'chunk:' . $table . ':' . $cursor['chunk'] ] = $entry;
+				++$cursor['chunk'];
+				$cursor['manifest']['database_size'] += $entry['size'];
+				$cursor['manifest']['size']          += $entry['size'];
+				$cursor['position']                   = array( 'after' => $entry['to'] );
+			}
+			$this->rows->put_many( 'catalogue_entry', 0, $list );
+			$cursor['chunks_reused'] = (int) ( $cursor['chunks_reused'] ?? 0 ) + count( $list );
+			$cursor['prior']['at']  += count( $list );
+			unset( $cursor['prior']['take'] );
+			return;
+		}
+		try {
+			list( , $entries, $next ) = $this->prior_page( $cursor['prior_tables']['point'], $prior['ref'] );
+		} catch ( DatabaseUnavailable $e ) {
+			throw $e;
+		} catch ( \RuntimeException $e ) {
+			// The list cannot be read any more: read the rest of the table.
+			$this->rest( $cursor );
+			return;
+		}
+		$group = array();
+		$rows  = 0;
+		$bytes = 0;
+		$count = count( $entries );
+		for ( $at = $prior['at']; $at < $count; ++$at ) {
+			$entry = $entries[ $at ];
+			if ( 'chunk' !== ( $entry['type'] ?? '' ) || $entry['table'] !== $table ) {
+				break;
+			}
+			if ( array() !== $group && ( ! is_string( $entry['proof'] ?? null ) || count( $group ) >= $prior['window'] || $rows + $entry['rows'] > self::COMPARE_ROWS || $bytes + $entry['size'] > self::COMPARE_BYTES ) ) {
+				break;
+			}
+			$group[] = $entry;
+			$rows   += $entry['rows'];
+			$bytes  += $entry['size'];
+		}
+		if ( array() === $group ) {
+			if ( $at === $count && null !== $next ) {
+				$cursor['prior']['ref'] = $next;
+				$cursor['prior']['at']  = 0;
+				return;
+			}
+			$this->rest( $cursor );
+			return;
+		}
+		// The table's last chunk, as far as this page tells.
+		$last  = $at < $count ? ( 'chunk' !== ( $entries[ $at ]['type'] ?? '' ) || $entries[ $at ]['table'] !== $table ) : null === $next;
+		$proof = $this->proof( $table, $definition );
+		$same  = array();
+		$more  = false;
+		$began = microtime( true );
+		if ( null !== $proof && empty( $prior['differs'] ) && is_string( $group[0]['proof'] ?? null ) ) {
+			// The options this backup leaves out are left out here too.
+			$this->database->leave_out( LocalDatabase::option_names( $cursor['manifest']['kept_options'] ?? array() ) );
+			$found = $this->database->row_proofs( $table, $definition, $proof['sql'], $cursor['position'], $rows + 1 );
+			$more  = count( $found ) > $rows;
+			$from  = 0;
+			foreach ( $group as $entry ) {
+				$these = array_slice( $found, $from, $entry['rows'] );
+				if ( count( $these ) !== $entry['rows'] || in_array( null, $these, true ) || ! is_array( $entry['to'] ?? null ) || ! hash_equals( $entry['proof'], self::chunk_proof( $proof['context'], implode( '', $these ) ) ) ) {
+					break;
+				}
+				$same[] = $entry;
+				$from  += $entry['rows'];
+			}
+		}
+		$differs = count( $same ) < count( $group );
+		if ( ! $differs && $last && $more && $same[ count( $same ) - 1 ]['rows'] < intdiv( self::CHUNK_ROWS, 2 ) ) {
+			// New rows follow a small last chunk: read them together, or every backup would add a small chunk to the last.
+			array_pop( $same );
+			$differs = true;
+		}
+		// Twice as many at once while the server answers quickly, fewer when it does not.
+		$window = microtime( true ) - $began > 1.0 ? max( 1, intdiv( $prior['window'], 2 ) ) : min( self::COMPARE_CHUNKS, 2 * $prior['window'] );
+		$usable = $this->stored( $same, $stopped );
+		if ( $usable > 0 ) {
+			$taken = array( 'entries' => array_slice( $same, 0, $usable ) );
+			// Kept under its own content, so another decision after a request that died never finds this one.
+			$cursor['prior']['take']   = $this->rows->put( 'taken', hash( 'sha256', $table . ':' . $cursor['chunk'] . ':' . Catalogue::encode( $taken ) ), $taken, $cursor['table'] )['id'];
+			$cursor['prior']['window'] = $differs ? 1 : $window;
+			if ( ! $stopped && ( $differs || $usable < count( $same ) ) ) {
+				$cursor['prior']['differs'] = true;
+			}
+			$this->force = true;
+			return;
+		}
+		unset( $cursor['prior']['differs'] );
+		$cursor['prior']['window'] = 1;
+		if ( ! is_array( $group[0]['to'] ?? null ) || ( $last && 1 === count( $group ) ) ) {
+			$this->rest( $cursor );
+			return;
+		}
+		$cursor['until'] = $group[0]['to'];
+		++$cursor['prior']['at'];
+		$this->force = true;
+	}
+	/**
+	 * Read what is left of the table, after the chunks taken over from the last backup.
+	 *
+	 * @param array<string,mixed> $cursor Cursor.
+	 */
+	private function rest( array &$cursor ): void {
+		unset( $cursor['prior'] );
+		$after = $cursor['position']['after'] ?? null;
+		if ( '' !== $cursor['integer_key'] && null !== $after ) {
+			$cursor['range_end'] = (string) $after[0];
+		}
+		$this->force = true;
+	}
+	/**
+	 * How many of these chunks, from the first, can be used from where they are stored.
+	 *
+	 * Their stored bytes are read and compared with their digest, as for every chunk that is found again, so a copy the
+	 * disk damaged is written anew while the site still has the rows.
+	 *
+	 * @param list<array<string,mixed>> $chunks  Chunk entries of the last backup.
+	 * @param bool|null                 $stopped Set when the request has no time left for the next one. The first is always read.
+	 * @param-out bool $stopped
+	 */
+	private function stored( array $chunks, ?bool &$stopped ): int {
+		$stopped = false;
+		$wanted  = array();
+		foreach ( $chunks as $index => $entry ) {
+			$wanted[ 'c' . $index ] = array(
+				'id'     => (string) $entry['id'],
+				'kind'   => 2,
+				'length' => (int) $entry['size'],
+				'pack'   => (string) $entry['pack'],
+			);
+		}
+		$chosen = $this->shared_many( $wanted, true );
+		$count  = 0;
+		foreach ( array_keys( $wanted ) as $key ) {
+			if ( ! isset( $chosen[ $key ] ) ) {
+				$stopped = array_key_exists( $key, $chosen );
+				break;
+			}
+			++$count;
+		}
+		return $count;
 	}
 	/**
 	 * Save the big values of a row too big to read inline, then stage its row record.
@@ -1048,7 +1505,7 @@ final class Builder {
 				'next'     => array( 'after' => $key ),
 			) + ( empty( $cursor['digest'] ) ? array() : array( 'digest' => true ) )
 		);
-		unset( $cursor['large'], $this->staged[ $id ] );
+		unset( $cursor['large'], $this->staged[ $id ], $this->receipts[ $id ] );
 		$cursor['batch']     = $id;
 		$cursor['batch_pos'] = 0;
 		$this->force         = true;
@@ -1166,6 +1623,10 @@ final class Builder {
 				'id'   => $row['id'],
 				'hash' => ( new BlockDigest( $stat->size() ) )->state(),
 			);
+			$sha            = $this->read_before( $path, $stat );
+			if ( null !== $sha ) {
+				$cursor['file']['sha256'] = $sha;
+			}
 		}
 		Format::check( $cursor['file']['id'] === $row['id'] );
 		$read = static function ( int $offset, int $length ) use ( $fs, $source, $path ): string {
@@ -1196,7 +1657,7 @@ final class Builder {
 			}
 			$sha    = $cursor['file']['sha256'];
 			$verify = $cursor['file']['verify'] ?? array();
-			$shared = $this->shared( 1, Format::restore_id( 1, $sha ), $stat->size(), null, $verify );
+			$shared = $this->is_absent( Format::restore_id( 1, $sha ) ) ? null : $this->shared( 1, Format::restore_id( 1, $sha ), $stat->size(), null, $verify );
 			if ( false === $shared ) {
 				$cursor['file']['verify'] = $verify;
 				return;
@@ -1565,43 +2026,210 @@ final class Builder {
 		if ( empty( $previous['usable'] ) || $listed_at <= 0 ) {
 			return null;
 		}
-		list( $size, $mtime, $ctime, $inode ) = $stat->signature();
+		$old  = $this->listed_before( $path, $listed_at );
+		$want = self::same_file( $old, $stat->signature(), $listed_at );
+		if ( null === $want ) {
+			return null;
+		}
+		if ( ! array_key_exists( $path, $this->chosen ) ) {
+			// Seen differently when its folder was listed: chosen on its own.
+			$this->chosen = $this->shared_many( array( $path => $want ) ) + array( $path => null );
+		}
+		return null === $this->chosen[ $path ] ? null : Store::locator( $this->chosen[ $path ] );
+	}
+	/**
+	 * The entry an earlier list names for a file that is still the same, or null.
+	 *
+	 * @param array<string,mixed>|null $old       What the list says of the file.
+	 * @param array<int,int>|null      $signature Size, mtime, ctime and inode now.
+	 * @param int                      $listed_at When that listing began.
+	 * @return array{id:string,kind:int,length:int,pack:string}|null
+	 */
+	private static function same_file( ?array $old, ?array $signature, int $listed_at ): ?array {
+		if ( null === $old || null === $signature ) {
+			return null;
+		}
+		list( $size, $mtime, $ctime, $inode ) = $signature;
 		if ( 0 === $mtime || 0 === $ctime || 0 === $inode || $mtime >= $listed_at - self::LISTED_MARGIN || $ctime >= $listed_at - self::LISTED_MARGIN ) {
 			return null;
 		}
-		$old = $this->listed_before( $path );
-		if ( null === $old ) {
+		if ( array( $old['size'] ?? null, $old['mtime'] ?? null, $old['ctime'] ?? null, $old['inode'] ?? null ) !== $signature || ! is_string( $old['sha256'] ?? null ) || 1 !== preg_match( '/^[a-f0-9]{64}$/D', $old['sha256'] ) || ! is_string( $old['pack'] ?? null ) ) {
 			return null;
 		}
-		if ( array( $old['size'] ?? null, $old['mtime'] ?? null, $old['ctime'] ?? null, $old['inode'] ?? null ) !== $stat->signature() || ! is_string( $old['sha256'] ?? null ) || 1 !== preg_match( '/^[a-f0-9]{64}$/D', $old['sha256'] ) || ! is_string( $old['pack'] ?? null ) ) {
-			return null;
+		return array(
+			'id'     => Format::restore_id( 1, $old['sha256'] ),
+			'kind'   => 1,
+			'length' => $size,
+			'pack'   => $old['pack'],
+		);
+	}
+	/**
+	 * Choose the entries earlier lists name for several contents at once, by the rules of shared(), without reading their bytes.
+	 *
+	 * @param array<string,array{id:string,kind:int,length:int,pack:string}> $wanted What is wanted, by any key.
+	 * @param bool                                                           $verify Read their stored bytes too, up to the first that cannot be used.
+	 * @return array<string,array<string,mixed>|null> Chosen entries by the same keys. One that is missing needs a new copy. Null when there was no time to read it.
+	 */
+	private function shared_many( array $wanted, bool $verify = false ): array {
+		if ( array() === $wanted ) {
+			return array();
 		}
-		$none = null;
-		$hit  = $this->shared( 1, Format::restore_id( 1, $old['sha256'] ), $size, $old['pack'], $none );
-		return is_array( $hit ) ? Store::locator( $hit ) : null;
+		$references = $this->points->references();
+		$found      = $references->candidates( $wanted );
+		foreach ( $found as $key => $one ) {
+			if ( $one['creator'] !== $this->point['id'] && ! $references->dense( $one ) ) {
+				unset( $found[ $key ] );
+				continue;
+			}
+			$uuid                   = (string) $one['pack']['uuid'];
+			$this->present[ $uuid ] = $this->present[ $uuid ] ?? $references->present( $one['pack'] );
+			if ( ! $this->present[ $uuid ] ) {
+				unset( $found[ $key ] );
+			}
+		}
+		if ( array() === $found ) {
+			return array();
+		}
+		$this->guard->hold();
+		$chosen = array();
+		foreach ( $references->register_many( $this->point['id'], $this->point['uuid'], $found ) as $key => $used ) {
+			if ( ! $used ) {
+				continue;
+			}
+			if ( $verify ) {
+				$state = array();
+				// A chunk is one bounded read. The first is made in any case, so every request gets further.
+				$whole = $references->verify( $found[ $key ], $state, array() === $chosen ? new WorkBudget( new SystemClock() ) : $this->budget );
+				if ( true !== $whole ) {
+					if ( null === $whole ) {
+						$chosen[ $key ] = null;
+					}
+					break;
+				}
+			}
+			$chosen[ $key ] = $found[ $key ]['entry'];
+		}
+		return $chosen;
 	}
 	/**
 	 * What the previous list says of a file, read together with what it says of the files that come next.
 	 *
 	 * The rows of the previous list were all staged before the walk began and never change, so reading some
-	 * of them earlier gives the same answer.
+	 * of them earlier gives the same answer. The entries of those that were the same when their folder was listed are
+	 * chosen here too. Each file is still looked at itself before its entry is used.
 	 *
-	 * @param string $path Portable path.
+	 * @param string $path      Portable path.
+	 * @param int    $listed_at When the previous listing of its folder began.
 	 * @return array<string,mixed>|null
 	 */
-	private function listed_before( string $path ): ?array {
+	private function listed_before( string $path, int $listed_at ): ?array {
 		if ( ! array_key_exists( $path, $this->before ) ) {
-			$paths = $this->rows->paths_ahead();
-			if ( ! in_array( $path, $paths, true ) ) {
-				$paths = array( $path );
+			$files  = $this->rows->files_ahead();
+			$files  = array_key_exists( $path, $files ) ? $files : array( $path => null );
+			$found  = $this->rows->find_many( 'previous_file', array_map( 'strval', array_keys( $files ) ) );
+			$before = array();
+			$wanted = array();
+			foreach ( $files as $one => $signature ) {
+				$before[ $one ] = $found[ $one ]['data'] ?? null;
+				$want           = self::same_file( $before[ $one ], $signature, $listed_at );
+				if ( null !== $want ) {
+					$wanted[ $one ] = $want;
+				}
 			}
-			$found        = $this->rows->find_many( 'previous_file', $paths );
-			$this->before = array();
-			foreach ( $paths as $one ) {
-				$this->before[ $one ] = $found[ $one ]['data'] ?? null;
-			}
+			$this->chosen = $this->shared_many( $wanted ) + array_fill_keys( array_keys( $wanted ), null );
+			// Last, so files whose entries could not be looked up are asked for again.
+			$this->before = $before;
 		}
 		return $this->before[ $path ];
+	}
+	/**
+	 * The SHA-256 of a new file that was read together with the files next to it, or null when it must be read now.
+	 *
+	 * Reading some small files first lets one question ask for all of them whether a backup holds their content. The first
+	 * file of a request is read and stored alone, so that every request gets further.
+	 *
+	 * @param string                      $path Portable path.
+	 * @param \StageBridge\Files\FileStat $stat Current metadata.
+	 */
+	private function read_before( string $path, \StageBridge\Files\FileStat $stat ): ?string {
+		if ( null === $this->ahead ) {
+			$this->ahead = array();
+			return null;
+		}
+		if ( ! array_key_exists( $path, $this->ahead ) ) {
+			$this->read_ahead( $path );
+		}
+		$read = $this->ahead[ $path ] ?? null;
+		return null !== $read && $read[2] && $read[0] === $stat->signature() ? $read[1] : null;
+	}
+	/**
+	 * Read and hash the small new files from this one on, and ask which of their contents no backup holds.
+	 *
+	 * Nothing is decided for a file here: at its turn it is looked at again, and one that changed is read again. A change
+	 * within the second of the change before it would not show, so a file changed just now is read again in any case.
+	 *
+	 * @param string $path Portable path of the file whose turn it is.
+	 */
+	private function read_ahead( string $path ): void {
+		$fs    = $this->files->fs();
+		$began = $this->budget->now();
+		$total = 0;
+		$files = $this->rows->files_ahead();
+		$ahead = array( $path => null );
+		foreach ( array_keys( array_key_exists( $path, $files ) ? $files : array( $path => null ) ) as $one ) {
+			$one = (string) $one;
+			if ( $path !== $one && ( $total >= self::AHEAD_BYTES || $this->budget->exhausted() || $this->budget->now() - $began >= self::AHEAD_SECONDS ) ) {
+				break;
+			}
+			$ahead[ $one ] = null;
+			if ( isset( $this->chosen[ $one ] ) ) {
+				continue;
+			}
+			try {
+				$source = $this->files->locations()->absolute( $one, $fs );
+				$stat   = $fs->stat( $source );
+				if ( null === $stat || ! $stat->is_file() || $stat->size() > self::AHEAD_FILE ) {
+					continue;
+				}
+				$bytes = 0 === $stat->size() ? '' : $fs->read( $source, 0, $stat->size() );
+			} catch ( \RuntimeException $error ) {
+				// Whatever is wrong with it is said at its turn.
+				continue;
+			}
+			$this->budget->charge( $stat->size() );
+			$total += $stat->size();
+			if ( strlen( $bytes ) !== $stat->size() ) {
+				continue;
+			}
+			list( , $mtime, $ctime ) = $stat->signature();
+			$ahead[ $one ]           = array( $stat->signature(), BlockDigest::of( $bytes ), max( $mtime, $ctime ) < time() - self::LISTED_MARGIN );
+		}
+		$this->ahead = $ahead;
+		$this->ask_absent();
+	}
+	/** Ask which contents of the files read ahead no backup holds. */
+	private function ask_absent(): void {
+		$ids = array();
+		foreach ( array_filter( (array) $this->ahead ) as $read ) {
+			$ids[ Format::restore_id( 1, $read[1] ) ] = true;
+		}
+		$this->absent = array( $this->active_pack(), array_diff_key( $ids, $this->points->references()->known( array_map( 'strval', array_keys( $ids ) ) ) ) );
+	}
+	/**
+	 * Whether it is known that no backup holds this content. The pack being written looks for itself.
+	 *
+	 * @param string $id Full content ID.
+	 */
+	private function is_absent( string $id ): bool {
+		if ( isset( $this->absent[1][ $id ] ) && $this->absent[0] !== $this->active_pack() ) {
+			// A pack was finished since. What it holds counts too.
+			$this->ask_absent();
+		}
+		return isset( $this->absent[1][ $id ] );
+	}
+	/** UUID of the pack being written, or empty. */
+	private function active_pack(): string {
+		return (string) ( $this->guard->cursor()[ PackWriter::CURSOR_KEY ]['uuid'] ?? '' );
 	}
 	/**
 	 * The one vanished rule: the path is gone or is no longer a regular file.

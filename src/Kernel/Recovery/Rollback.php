@@ -111,6 +111,22 @@ final class Rollback {
 
 	public const RESOLUTIONS = array( self::RESTORE_ANYWAY, self::SKIP );
 
+	/**
+	 * Choices for a public page Undo makes again under a new number (ClosesToVisitors): publish it at once, or keep it
+	 * private until a person looked at it, which is what happens when nobody chose.
+	 */
+	public const PUBLISH      = 'publish';
+	public const KEEP_PRIVATE = 'keep_private';
+
+	/** Plan key: Undo makes it again, or did so before, and would open it to visitors, so the review asks. */
+	public const CLOSES = 'closes';
+
+	/** Plan key: the person chose to publish it at once. */
+	private const OPENS = 'opens';
+
+	/** Item result key: it was made again as private. The fingerprint it then has. */
+	private const CLOSED = 'closed';
+
 	public const ERROR_CORRUPT = 'corrupt_checkpoint';
 
 	/**
@@ -951,11 +967,11 @@ final class Rollback {
 	}
 
 	/**
-	 * Resolve a rollback conflict before approval.
+	 * Resolve a rollback conflict before approval, or choose whether what is made again is published at once.
 	 *
 	 * @param int    $job_id     Rollback job ID.
 	 * @param string $uuid       Resource UUID.
-	 * @param string $resolution Restore anyway or skip.
+	 * @param string $resolution Restore anyway or skip, publish or keep private.
 	 * @throws \LogicException When the job is no longer in review.
 	 * @throws \InvalidArgumentException When the item is not a conflict or the resolution is unknown.
 	 */
@@ -963,6 +979,15 @@ final class Rollback {
 		$job = $this->job( $job_id );
 		if ( JobStatus::REVIEW !== $job->status ) {
 			throw new \LogicException( 'Conflicts can only be resolved while the rollback is in review.' );
+		}
+		if ( in_array( $resolution, array( self::PUBLISH, self::KEEP_PRIVATE ), true ) ) {
+			$item = $this->jobs->find_item( $job->id, $uuid );
+			if ( null === $item || empty( $item->plan[ self::CLOSES ] ) ) {
+				throw new \InvalidArgumentException( 'Only what is made again can be published or kept private.' );
+			}
+			$item->plan[ self::OPENS ] = self::PUBLISH === $resolution;
+			$this->jobs->save_item( $item );
+			return $item;
 		}
 		if ( ! in_array( $resolution, self::RESOLUTIONS, true ) ) {
 			throw new \InvalidArgumentException( 'Unknown resolution.' );
@@ -1475,9 +1500,15 @@ final class Rollback {
 			$deployed = $current;
 		}
 
+		// Made again under a new number by an Undo before this one, private and untouched since: it is back already, and
+		// what is kept on it, such as its SEO texts, may follow. A person publishes it.
+		$private  = ! $ours && null !== $checkpoint && null !== $key && null !== $current && ! $trashed && null === $fields && $current !== $checkpoint
+			&& $key !== $entry->destination_key() && $current === $this->closed_fingerprint( $entry, $adapter );
 		$status   = ItemStatus::PENDING;
 		$conflict = '';
-		if ( $current === $checkpoint ) {
+		if ( $private ) {
+			$status = ItemStatus::SKIPPED;
+		} elseif ( $current === $checkpoint ) {
 			// Already back to the checkpoint. Restoring the baseline is all that is left, if it is still ours.
 			if ( ! $ours ) {
 				$status = ItemStatus::SKIPPED;
@@ -1553,11 +1584,19 @@ final class Rollback {
 		}
 		if ( null !== $checkpoint && null === $current && null === $fields && self::made_anew( $adapter, $key ) ) {
 			$item->plan[ CheckpointEntry::MAKES_AGAIN ] = true;
+			if ( $this->would_open( $entry, $adapter ) ) {
+				$item->plan[ self::CLOSES ] = true;
+			}
 			if ( null === $entry->kept_fields() ) {
 				// Said before the person starts: this copy cannot bring them back. One of an update never holds them, and
 				// then it was a person who deleted the resource with them since.
 				$item->plan[ CheckpointEntry::FIELDS_UNKNOWN ] = self::RECREATE === $entry->action() ? CheckpointEntry::FIELDS_OLDER_COPY : CheckpointEntry::FIELDS_DELETED;
 			}
+		}
+		if ( null !== $checkpoint && null !== $key && null !== $current && ! $trashed && null === $fields && $key !== $entry->destination_key()
+			&& $adapter instanceof \StageBridge\Kernel\Contracts\ClosesToVisitors && null === $adapter->closed_form( $adapter->export( $key ) ) && $this->would_open( $entry, $adapter ) ) {
+			// Made again under a new number before, and closed as it is: an Undo anyway does not open it without a word.
+			$item->plan[ self::CLOSES ] = true;
 		}
 		if ( $entry->made_folders() > 0 ) {
 			$item->plan[ CheckpointEntry::MADE_FOLDERS ] = $entry->made_folders();
@@ -1767,6 +1806,8 @@ final class Rollback {
 				}
 			} catch ( CorruptRecoveryCopy $e ) {
 				$this->fail( $item, self::ERROR_CORRUPT, $e->getMessage() );
+			} catch ( \StageBridge\WordPress\FieldsNotTaken $e ) {
+				$this->fail( $item, self::ERROR_INCOMPLETE, $e->getMessage(), true );
 			} catch ( \Exception $e ) {
 				$this->fail( $item, Executor::ERROR_UNEXPECTED, $e->getMessage() );
 			}
@@ -1960,6 +2001,13 @@ final class Rollback {
 			// An earlier attempt put back a copy an earlier version made.
 			$current = $target;
 		}
+		$checkpoint = $target;
+		if ( is_string( $item->result[ self::CLOSED ] ?? null ) && $current !== $target ) {
+			// An earlier attempt made it again as private. One a person published meanwhile stays published.
+			$target = $item->result[ self::CLOSED ];
+		} else {
+			unset( $item->result[ self::CLOSED ] );
+		}
 		// An earlier attempt that died inside the write can leave a resource that reads as finished while what waits
 		// for it was never linked, such as the featured picture of a post: it is written again, whole.
 		$again = null !== $key && null !== $target && $current === $target && null === $fields && ! $removed && ItemStatus::APPLYING === $item->status
@@ -2007,6 +2055,10 @@ final class Rollback {
 		// leaves it: it goes on (O20-1). A person's change since is still caught below.
 		$resuming = $again || $half_back || ( $removed && null !== $key && null !== $target && ItemStatus::APPLYING === $item->status && isset( $item->result['recovery_ref'] )
 			&& $this->resumes_restore( $item, $adapter, $key, $target ) );
+		if ( null === $target && isset( $item->result['removed_key'] ) && Executor::half_removed( $item, $adapter, $key, $this->recovery ) ) {
+			// It died inside its own removal of what the pull or push made: that goes on.
+			$resuming = true;
+		}
 		// Put back under a free address until the one it needs was given up (TakenAddress): this item's own write.
 		$parked = TakenAddress::parked( $item, $current );
 		// An earlier attempt stopped in the middle of its write because a read failed, and nobody changed it since.
@@ -2130,7 +2182,7 @@ final class Rollback {
 			if ( null !== $fields ) {
 				$plain = FieldSelection::values( $plain, $fields );
 			}
-			if ( $copy['uuid'] !== $item->uuid || Fingerprint::of( $plain ) !== ( $item->plan_string( 'original_checkpoint' ) ?? $target ) ) {
+			if ( $copy['uuid'] !== $item->uuid || Fingerprint::of( $plain ) !== ( $item->plan_string( 'original_checkpoint' ) ?? $checkpoint ) ) {
 				throw new CorruptRecoveryCopy( 'The checkpoint copy does not match its fingerprint.' );
 			}
 			if ( null !== $fields && $adapter instanceof \StageBridge\Kernel\Contracts\LegacySelectedFields ) {
@@ -2158,6 +2210,17 @@ final class Rollback {
 		if ( $fresh ) {
 			$rows                         = $payload[ Executor::RECOVERY_MATERIAL ][ Executor::UNKNOWN_FIELDS ] ?? null;
 			$item->result[ self::FIELDS ] = is_array( $rows ) ? count( $rows ) : ( self::RECREATE === $item->plan_string( 'rollback' ) ? -1 : 0 );
+		}
+		if ( null !== $payload && ( isset( $item->result[ self::CLOSED ] ) || ( ( $fresh || ! empty( $item->plan[ self::CLOSES ] ) ) && empty( $item->plan[ self::OPENS ] ) && $current !== $checkpoint ) ) ) {
+			// Its old number went with it, and with that number every rule another plugin keeps elsewhere about who may
+			// see it. Saved with the item before the write, so the next request knows it too.
+			$closed = self::closed_form( $adapter, $payload );
+			if ( null !== $closed ) {
+				$payload = $closed;
+				unset( $closed[ Executor::RECOVERY_MATERIAL ] );
+				$target                       = Fingerprint::of( $closed );
+				$item->result[ self::CLOSED ] = $target;
+			}
 		}
 		if ( $fresh || ( null !== $payload && $looked && $adapter instanceof \StageBridge\Kernel\Contracts\MissesAfterUndo
 			&& ( null === $key || ! $adapter instanceof KeepsRemoved || ! $adapter->kept_removed( $key ) ) ) ) {
@@ -2263,6 +2326,12 @@ final class Rollback {
 				}
 			);
 		} else {
+			$rows         = ( $item->result[ self::FIELDS ] ?? 0 ) > 0 ? array_values( (array) ( $payload[ Executor::RECOVERY_MATERIAL ][ Executor::UNKNOWN_FIELDS ] ?? array() ) ) : array();
+			$fields_first = static function () use ( $adapter, $rows, $began ): void {
+				if ( array() !== $rows && $adapter instanceof \StageBridge\Kernel\Contracts\OpensWithFields ) {
+					$adapter->opens_with( $rows, ! $began );
+				}
+			};
 			unset( $payload[ Executor::RECOVERY_MATERIAL ] );
 			if ( ! empty( $item->plan['link_moved'] ) && null !== $key && null !== $current ) {
 				// The copy's link only said which member the group went through as it was taken: its own fields go back (LinkOnlyChange).
@@ -2311,6 +2380,7 @@ final class Rollback {
 					TakenAddress::expect( $item, $meanwhile, $holder );
 					$this->jobs->save_item( $item );
 					$marked();
+					$fields_first();
 					$key                       = $adapter->apply( $item->uuid, $key, $meanwhile, $item->operation_id );
 					$item->result['local_key'] = $key;
 					$context->destination()->identities()->map( $item->uuid, $item->type, $key );
@@ -2320,6 +2390,7 @@ final class Rollback {
 			}
 			// Written again whole ($again), one that waited for its address goes on with the write that gave it that address.
 			$marked();
+			$fields_first();
 			$key = $noted->run(
 				static function () use ( $adapter, $item, $key, $payload, $parked, $again ): string {
 					return $adapter->apply( $item->uuid, $key, $payload, TakenAddress::operation( $item, $parked || ( $again && TakenAddress::waited( $item ) ) ) );
@@ -2609,6 +2680,104 @@ final class Rollback {
 	}
 
 	/**
+	 * The payload of a resource with which no visitor can open it, null when none can open this one anyway.
+	 *
+	 * @param ResourceAdapter      $adapter Adapter.
+	 * @param array<string, mixed> $payload Payload, with the recovery material of a copy or without.
+	 * @return array<string, mixed>|null
+	 */
+	private static function closed_form( ResourceAdapter $adapter, array $payload ): ?array {
+		return $adapter instanceof \StageBridge\Kernel\Contracts\ClosesToVisitors ? $adapter->closed_form( $payload ) : null;
+	}
+
+	/**
+	 * Whether visitors could open what an entry's copy makes again.
+	 *
+	 * @param CheckpointEntry $entry   Entry.
+	 * @param ResourceAdapter $adapter Adapter.
+	 */
+	private function would_open( CheckpointEntry $entry, ResourceAdapter $adapter ): bool {
+		return null !== $this->closed_fingerprint( $entry, $adapter );
+	}
+
+	/**
+	 * Fingerprint of what an entry's copy makes again while no visitor can open it, null when none could anyway.
+	 *
+	 * @param CheckpointEntry $entry   Entry.
+	 * @param ResourceAdapter $adapter Adapter.
+	 */
+	private function closed_fingerprint( CheckpointEntry $entry, ResourceAdapter $adapter ): ?string {
+		if ( null === $entry->recovery_ref() || ! $adapter instanceof \StageBridge\Kernel\Contracts\ClosesToVisitors ) {
+			return null;
+		}
+		try {
+			$closed = self::closed_form( $adapter, $this->recovery->load( (string) $entry->recovery_ref() )['payload'] );
+		} catch ( CorruptRecoveryCopy $e ) {
+			// The Undo of it fails, and says so.
+			return null;
+		}
+		unset( $closed[ Executor::RECOVERY_MATERIAL ] );
+		return null === $closed ? null : Fingerprint::of( $closed );
+	}
+
+	/**
+	 * Where visitors come upon each thing an Undo keeps private, from what the same Undo puts back: the homepage, a
+	 * setting or a menu link that names it.
+	 *
+	 * @param Job $job Undo.
+	 * @return array<string, list<array{as: string, name: string, key: string}>> Uses by resource UUID.
+	 */
+	public function uses_of_private( Job $job ): array {
+		$private = array();
+		$names   = array();
+		foreach ( $this->jobs instanceof IteratesItems ? $this->jobs->each_item( $job->id ) : $this->jobs->items( $job->id ) as $item ) {
+			if ( self::stays_private( $item ) ) {
+				$private[ $item->uuid ] = array();
+			} elseif ( in_array( $item->type, array( 'option', \StageBridge\WordPress\References::TYPE_MENU_ITEM ), true )
+				&& in_array( $item->status, array( ItemStatus::PENDING, ItemStatus::APPLYING, ItemStatus::COMMITTED ), true ) && null !== $item->plan_string( 'checkpoint_ref' ) ) {
+				$names[] = array( $item->type, (string) $item->plan_string( 'checkpoint_ref' ) );
+			}
+		}
+		foreach ( array() === $private ? array() : $names as list( $type, $reference ) ) {
+			try {
+				$payload = $this->recovery->load( $reference )['payload'];
+			} catch ( CorruptRecoveryCopy $e ) {
+				continue;
+			}
+			$option = 'option' === $type ? (string) ( $payload['name'] ?? '' ) : '';
+			foreach ( (array) ( $payload[ 'option' === $type ? 'value' : 'object_ref' ] ?? array() ) as $uuid ) {
+				if ( is_string( $uuid ) && isset( $private[ $uuid ] ) ) {
+					$private[ $uuid ][] = array(
+						'as'   => '' === $option ? 'menu' : UsedByNow::ROLES[ $option ] ?? 'setting',
+						'name' => '',
+						'key'  => $option,
+					);
+				}
+			}
+		}
+		return array_filter( $private );
+	}
+
+	/**
+	 * Fingerprint of the private form in which an Undo made an item again, or an empty text when it did not. While the
+	 * item reads the same, nobody published or changed it since.
+	 *
+	 * @param JobItem $item Item of an Undo.
+	 */
+	public static function made_private( JobItem $item ): string {
+		return is_string( $item->result[ self::CLOSED ] ?? null ) ? $item->result[ self::CLOSED ] : '';
+	}
+
+	/**
+	 * Whether an item is made again as private: so far as the review knows, or as it was done.
+	 *
+	 * @param JobItem $item Item.
+	 */
+	public static function stays_private( JobItem $item ): bool {
+		return in_array( $item->status, array( ItemStatus::COMMITTED, ItemStatus::FAILED ), true ) || self::ERROR_INCOMPLETE === $item->error ? isset( $item->result[ self::CLOSED ] ) : ! empty( $item->plan[ self::CLOSES ] ) && empty( $item->plan[ self::OPENS ] );
+	}
+
+	/**
 	 * Whether writing a resource that is not there makes a new row, and fields StageBridge does not know went with the old one.
 	 *
 	 * @param ResourceAdapter $adapter Adapter.
@@ -2617,6 +2786,17 @@ final class Rollback {
 	private static function made_anew( ResourceAdapter $adapter, ?string $key ): bool {
 		return $adapter instanceof \StageBridge\Kernel\Contracts\KeepsUnknownFields && $adapter->keeps_unknown_fields()
 			&& ( null === $key || ! $adapter->keeps_row( $key ) );
+	}
+
+	/**
+	 * Whether undoing a removal makes a new row now, because nothing of the old one is left in the trash.
+	 *
+	 * @param SyncContext     $context Context.
+	 * @param CheckpointEntry $entry   Entry of a removal whose resource is still gone.
+	 */
+	public static function makes_again( SyncContext $context, CheckpointEntry $entry ): bool {
+		$adapter = self::RECREATE === $entry->action() ? $context->destination()->adapters()->get( $entry->type() ) : null;
+		return null !== $adapter && self::made_anew( $adapter, self::current_key( $context, $entry ) );
 	}
 
 	/**
@@ -3111,8 +3291,10 @@ final class Rollback {
 			// This Undo does not put the page itself back. As the deployment found or left it, nobody changed it since.
 			$item  = $this->jobs->find_item( $deployment, $row[0] );
 			$entry = null === $item ? null : CheckpointEntry::of( $item );
-			$text  = null === $entry || self::REOPEN === $entry->action() ? null : $context->destination()->adapter( $row[1] )->fingerprint( $key );
-			if ( null !== $entry && null !== $text && ! in_array( $text, array( $entry->checkpoint_fingerprint(), $entry->deployed_fingerprint() ), true ) ) {
+			$posts = $context->destination()->adapter( $row[1] );
+			$text  = null === $entry || self::REOPEN === $entry->action() ? null : $posts->fingerprint( $key );
+			if ( null !== $entry && null !== $text && ! in_array( $text, array( $entry->checkpoint_fingerprint(), $entry->deployed_fingerprint() ), true )
+				&& $text !== $this->closed_fingerprint( $entry, $posts ) ) {
 				$covered[] = $text;
 			}
 		}

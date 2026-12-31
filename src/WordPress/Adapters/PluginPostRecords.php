@@ -47,7 +47,7 @@ defined( 'ABSPATH' ) || exit;
  * A record whose rules name an item StageBridge does not copy stays as it is on each site
  * (ResourceGuard), and the review says so.
  */
-abstract class PluginPostRecords extends PostRecords implements PluginAdapter, SourceActivity, CreationData, ReviewLabels, CreatesScopedAdapter, AdoptsExistingResources, HasNaturalKey, ResourceGuard, LooksForSecrets, PairsWhileOff {
+abstract class PluginPostRecords extends PostRecords implements PluginAdapter, \StageBridge\Kernel\Contracts\ClosesToVisitors, SourceActivity, CreationData, ReviewLabels, CreatesScopedAdapter, AdoptsExistingResources, HasNaturalKey, ResourceGuard, LooksForSecrets, PairsWhileOff {
 
 	/**
 	 * IDs inside the plugin's rules.
@@ -131,6 +131,16 @@ abstract class PluginPostRecords extends PostRecords implements PluginAdapter, S
 	 */
 	protected function writable_statuses(): array {
 		return $this->site->policy()->post_statuses();
+	}
+
+	/**
+	 * As a private record (ClosesToVisitors).
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 * @return array<string, mixed>|null
+	 */
+	public function closed_form( array $payload ): ?array {
+		return $this->as_private( $payload, $this->post_type() );
 	}
 
 	/**

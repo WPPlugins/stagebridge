@@ -40,6 +40,7 @@ use StageBridge\Kernel\Contracts\OverlayAdapter;
 use StageBridge\Kernel\Contracts\KeyedByRowId;
 use StageBridge\Kernel\Contracts\PluginAdapter;
 use StageBridge\Kernel\Contracts\TellsPersonChanges;
+use StageBridge\Kernel\Contracts\ReadsKeysTogether;
 use StageBridge\Kernel\Contracts\RecoveryStore;
 use StageBridge\Kernel\Contracts\ResourceAdapter;
 use StageBridge\Kernel\Contracts\ReviewLabels;
@@ -90,6 +91,7 @@ use StageBridge\WordPress\ManagedPosts;
 use StageBridge\WordPress\PersonChanges;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\UrlTokens;
+use StageBridge\WordPress\VisitorLimits;
 
 /**
  * Plans, reviews and runs push and pull jobs for same host pairs.
@@ -231,6 +233,11 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 	 * of each row and the choices carried from the check before. A check that still has it is never approved.
 	 */
 	private const UNSETTLED = 'unsettled';
+
+	/**
+	 * Limited pages that are read, noted and left out together (mark_limited()).
+	 */
+	private const LIMITED_TOGETHER = 200;
 
 	/**
 	 * Links whose resources summarize() reads together.
@@ -1650,26 +1657,39 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 	/**
 	 * Record that the backup of an update failed, and stop it holding anything.
 	 *
+	 * An update another request was allowed to join in the meantime stays open with its copy: that request may be
+	 * replacing the folder, and says how it ended itself, or the time limit settles it.
+	 *
 	 * @param Job    $job     Staging update job.
 	 * @param string $message Why, in words for a person.
 	 */
 	private function fail_staging_update( Job $job, string $message ): void {
-		$job = $this->jobs->find( $job->id ) ?? $job;
-		if ( in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::FAILED, JobStatus::PARTIAL ), true ) ) {
+		$lease = 'job:' . $job->id;
+		$owner = Uuid::v4();
+		if ( ! $this->leases->acquire( $lease, $owner, SyncKernel::JOB_LEASE_TTL, $job->id ) ) {
+			// Another request joins it or settles it right now, so it may rely on the copy.
 			return;
 		}
-		if ( ! empty( $job->scope['snapshot'] ) ) {
-			$this->folder_snapshot( $job->pair_id )->delete( (array) $job->scope['snapshot'] );
+		try {
+			$job = $this->jobs->find( $job->id ) ?? $job;
+			if ( in_array( $job->status, array( JobStatus::COMPLETED, JobStatus::FAILED, JobStatus::PARTIAL ), true ) || ! empty( $job->metrics['staging_update']['shared'] ) ) {
+				return;
+			}
+			$job->status                    = JobStatus::FAILED;
+			$job->phase                     = 'failed';
+			$job->error                     = $message;
+			$job->finished_at               = (int) $this->clock->now();
+			$job->metrics['staging_update'] = array(
+				'state'   => 'backup_failed',
+				'message' => $message,
+			);
+			$this->jobs->save( $job );
+			if ( ! empty( $job->scope['snapshot'] ) ) {
+				$this->folder_snapshot( $job->pair_id )->delete( (array) $job->scope['snapshot'] );
+			}
+		} finally {
+			$this->leases->release( $lease, $owner );
 		}
-		$job->status                    = JobStatus::FAILED;
-		$job->phase                     = 'failed';
-		$job->error                     = $message;
-		$job->finished_at               = (int) $this->clock->now();
-		$job->metrics['staging_update'] = array(
-			'state'   => 'backup_failed',
-			'message' => $message,
-		);
-		$this->jobs->save( $job );
 	}
 
 	/**
@@ -2234,10 +2254,10 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 				// Handled above, as a group.
 				continue;
 			}
-			if ( ! empty( $item->plan['secret'] ) && ! empty( $item->plan['deferred'] ) ) {
-				// A setting that looks secret starts unticked. One a person ticked in the replaced check stays ticked.
+			if ( ( ! empty( $item->plan['secret'] ) || ! empty( $item->plan['limited'] ) ) && ! empty( $item->plan['deferred'] ) ) {
+				// A setting that looks secret, or a page that would be open to everyone, starts unticked. One a person ticked in the replaced check stays ticked.
 				// A row without the mark, or held with its plugin, was never asked about, so it is not carried.
-				if ( null !== $old && ! empty( $old->plan['secret'] ) && empty( $old->plan['deferred'] ) && '' === $old->conflict_type && ItemStatus::PENDING === $old->status && self::same_sides( $old, $item ) ) {
+				if ( null !== $old && ( ! empty( $old->plan['secret'] ) || ! empty( $old->plan['limited'] ) ) && empty( $old->plan['deferred'] ) && '' === $old->conflict_type && ItemStatus::PENDING === $old->status && self::same_sides( $old, $item ) ) {
 					$ticked[] = $item->uuid;
 				}
 				continue;
@@ -2334,7 +2354,13 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 		}
 		foreach ( array_unique( $later ) as $uuid ) {
 			try {
-				$this->kernel->defer( $job->id, $uuid, true );
+				foreach ( (array) ( $this->kernel->defer( $job->id, $uuid, true )->plan['limited_parts'] ?? array() ) as $part ) {
+					// Staging may have a page below it by now that the person never saw (closed_through()).
+					$part = $this->jobs->find_item( $job->id, (string) $part );
+					if ( null !== $part && '' === $part->conflict_type && empty( $part->plan['deferred'] ) ) {
+						$this->leave_out( $job, $part );
+					}
+				}
 			} catch ( \LogicException $e ) {
 				continue;
 			}
@@ -3219,6 +3245,83 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 				'more'  => 0,
 			);
 		}
+		return $this->summary_of( $job, $this->jobs->real_changes( $job->id, self::CHANGES_READ ), $limit );
+	}
+
+	/**
+	 * What many finished pushes and pulls copied: real_changes() of each, read together.
+	 *
+	 * Holds the items of a few jobs at a time. A job whose changes could not be read or named here has no entry:
+	 * the caller asks real_changes() for it, so that what is wrong with one shows at that one alone.
+	 *
+	 * @param Job[] $jobs  Finished sync jobs.
+	 * @param int   $limit Names to return for each.
+	 * @return array<int, array{count: int, names: list<string>, more: int}> By job ID.
+	 */
+	public function real_changes_many( array $jobs, int $limit = 2 ): array {
+		$found = array();
+		$ask   = array();
+		foreach ( $jobs as $job ) {
+			if ( self::STAGING_UPDATE === $job->job_type ) {
+				$found[ $job->id ] = $this->real_changes( $job, $limit );
+			} else {
+				$ask[ $job->id ] = $job;
+			}
+		}
+		$counts = array() === $ask ? array() : $this->jobs->real_change_counts( array_keys( $ask ) );
+		$groups = array( array() );
+		$held   = 0;
+		foreach ( $counts as $id => $count ) {
+			if ( $count < 1 ) {
+				$found[ $id ] = array(
+					'count' => 0,
+					'names' => array(),
+					'more'  => 0,
+				);
+				continue;
+			}
+			$held += min( $count, self::CHANGES_READ );
+			if ( $held > 2 * self::CHANGES_READ ) {
+				$groups[] = array();
+				$held     = min( $count, self::CHANGES_READ );
+			}
+			$groups[ count( $groups ) - 1 ][] = $id;
+		}
+		foreach ( $groups as $group ) {
+			$samples = array() === $group ? array() : $this->jobs->real_change_samples( $group, self::CHANGES_READ );
+			foreach ( $samples as $id => $items ) {
+				try {
+					$found[ $id ] = $this->summary_of(
+						$ask[ $id ],
+						array(
+							'count' => $counts[ $id ],
+							'items' => $items,
+						),
+						$limit
+					);
+				} catch ( \Throwable $e ) {
+					continue;
+				}
+			}
+			unset( $samples );
+		}
+		return $found;
+	}
+
+	/**
+	 * The most items of one job read to name what it changed.
+	 */
+	private const CHANGES_READ = 200;
+
+	/**
+	 * The names and numbers of real_changes() from what was read.
+	 *
+	 * @param Job                                     $job     Finished sync job.
+	 * @param array{count: int, items: list<JobItem>} $summary Its count and first items.
+	 * @param int                                     $limit   Names to return.
+	 * @return array{count: int, names: list<string>, more: int}
+	 */
+	private function summary_of( Job $job, array $summary, int $limit ): array {
 		$manifests = array();
 		foreach ( (array) ( $job->metrics['packages'] ?? array() ) as $manifest ) {
 			if ( is_array( $manifest ) && isset( $manifest['package'] ) && '' !== (string) ( $manifest['name'] ?? '' ) ) {
@@ -3226,8 +3329,6 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			}
 		}
 
-		$read    = 200;
-		$summary = $this->jobs->real_changes( $job->id, $read );
 		$items   = $summary['items'];
 		$first   = array();
 		$later   = array();
@@ -3628,6 +3729,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			'open' => 0,
 			'uuid' => '',
 		);
+		$one_side  = array();
 		$unlisted  = array_fill_keys( array( 'ready', 'removals', 'switches', 'left', 'choices' ), 0 );
 		$this->forget_kept_posts();
 		foreach ( $this->jobs->each_item( $job->id ) as $item ) {
@@ -3691,6 +3793,9 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 					$generated[ $folder ]['closed'][] = $shut;
 				}
 				++$generated[ $folder ]['files'];
+				if ( 'deletions' === $group ) {
+					$generated[ $folder ]['dropped'] = ( $generated[ $folder ]['dropped'] ?? 0 ) + 1;
+				}
 				$generated[ $folder ]['actions'][ $group ] = true;
 				$generated[ $folder ]['deferred']          = $generated[ $folder ]['deferred'] && ! empty( $item->plan['deferred'] );
 				continue;
@@ -3719,6 +3824,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 						'actions'  => array(),
 						'items'    => 0,
 						'files'    => 0,
+						'dropped'  => 0,
 						'settings' => 0,
 						'options'  => array(),
 						'removing' => array(),
@@ -3736,6 +3842,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 				}
 				if ( FileAdapter::TYPE === $item->type ) {
 					++$bundles[ $key ]['files'];
+					// In a choice, what Use staging would remove, a file live changed itself too.
+					$bundles[ $key ]['dropped']          += 'deletions' === $group || ( 'conflicts' === $group && null === $item->plan_string( 'source_fingerprint' ) && null !== $item->plan_string( 'destination_fingerprint' ) ) ? 1 : 0;
 					$bundles[ $key ]['actions'][ $group ] = true;
 				} elseif ( PluginSettingAdapter::TYPE === $item->type ) {
 					++$bundles[ $key ]['settings'];
@@ -3786,6 +3894,13 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 				$row['target_waits'] = SettingTargets::waits( $this->jobs, $item );
 			}
 			$groups[ $group ][] = $row;
+			$there              = array(
+				ConflictType::DELETE_VS_MODIFY => 'destination_fingerprint',
+				ConflictType::MODIFY_VS_DELETE => 'source_fingerprint',
+			)[ $item->conflict_type ] ?? '';
+			if ( 'conflicts' === $group && '' !== $there && null !== $item->plan_string( $there ) ) {
+				$one_side[ $item->uuid ] = array( count( $groups[ $group ] ) - 1, (string) $item->plan_string( $there ) );
+			}
 			foreach ( (array) ( $item->plan[ GroupFollowers::KEEPS ] ?? array() ) as $kept_uuid ) {
 				// Named by title: translations of an offer a person linked elsewhere stay with their current translation.
 				$kept = $this->jobs->find_item( $job->id, (string) $kept_uuid );
@@ -3807,6 +3922,9 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			}
 		}
 		$this->name_rows( $job, $groups, $to_name, $changed, $context, $label_until, $tiers );
+		foreach ( $this->made_by_undo( $job->pair_id, $one_side ) as $place ) {
+			$groups['conflicts'][ $place ]['made_by_undo'] = true;
+		}
 
 		foreach ( $generated as $entry ) {
 			$group = self::bundle_group( $entry['actions'], array( 'to' => '' ) );
@@ -3841,6 +3959,10 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			if ( 'conflicts' !== $group ) {
 				// The row's action follows its group, as the screen does, not the first file in it (standing list item 28).
 				$entry['action'] = 'additions' === $group ? Action::CREATE : ( 'deletions' === $group ? Action::DELETE : Action::UPDATE );
+			}
+			if ( $bundle['dropped'] > 0 ) {
+				// Files the new version no longer has: the button counts the row as a removal (tally()), so the row says why.
+				$entry['dropped'] = $bundle['dropped'];
 			}
 			++$totals[ $group ];
 			$groups[ $group ][] = $entry;
@@ -3881,6 +4003,30 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			$this->remember_count( $job, \StageBridge\Admin\HomeScreen::change_count( $review ) );
 		}
 		return $review;
+	}
+
+	/**
+	 * Which conflicts are about something an Undo made again as private and nobody published or changed since. The sites
+	 * differ because of that Undo, not because a person edited it.
+	 *
+	 * @param int                               $pair_id  Pair.
+	 * @param array<string, array{int, string}> $one_side Place in the list and fingerprint now, by UUID.
+	 * @return list<int> Places in the list.
+	 */
+	private function made_by_undo( int $pair_id, array $one_side ): array {
+		$places = array();
+		foreach ( array() === $one_side ? array() : $this->jobs->latest( array( Rollback::JOB_TYPE ), array( JobStatus::COMPLETED, JobStatus::PARTIAL ), $pair_id ) as $undo ) {
+			foreach ( $this->jobs->items_by_uuids( $undo->id, array_map( 'strval', array_keys( $one_side ) ) ) as $uuid => $item ) {
+				if ( Rollback::made_private( $item ) === $one_side[ $uuid ][1] ) {
+					$places[] = $one_side[ $uuid ][0];
+					unset( $one_side[ $uuid ] );
+				}
+			}
+			if ( array() === $one_side ) {
+				break;
+			}
+		}
+		return $places;
 	}
 
 	/**
@@ -4278,7 +4424,22 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 					}
 				}
 			}
-			return self::describe( $this->kernel->defer( $job->id, $uuid, $defer ) );
+			$changed = self::describe( $this->kernel->defer( $job->id, $uuid, $defer ) );
+			foreach ( (array) ( $item->plan['limited_parts'] ?? array() ) as $part ) {
+				// The design and texts of a page that a members plugin limits go with the page (mark_limited()), and the
+				// pages below a new one that live closes only through it (closed_through()).
+				$part = $this->jobs->find_item( $job->id, (string) $part );
+				if ( null !== $part && '' === $part->conflict_type && ! empty( $part->plan['deferred'] ) !== $defer ) {
+					$this->leave_out( $job, $part, $defer );
+				}
+			}
+			foreach ( $defer ? array() : (array) ( $item->plan[ SettingTargets::ABOVE ] ?? array() ) as $above ) {
+				$above = $this->jobs->find_item( $job->id, (string) $above );
+				if ( null !== $above && ! empty( $above->plan['deferred'] ) ) {
+					$this->leave_out( $job, $above, false );
+				}
+			}
+			return $changed;
 		} catch ( \InvalidArgumentException $e ) {
 			// The kernel refuses before it changes anything; only an image's size files may have moved first.
 			if ( isset( $item->plan[ BringBack::WITH ] ) ) {
@@ -6181,6 +6342,9 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 
 		$ownership = null;
 		$secrets   = array();
+		$pages     = array();
+		$terms     = array();
+		$removes   = false;
 		$numbered  = 0;
 		$going     = array();
 		$held      = $this->held_packages( $job, $context );
@@ -6251,6 +6415,12 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 					$item->plan['package'] = $ownership->owner_of_option( $name );
 				}
 				$this->jobs->save_item( $item );
+			}
+			$removes = $removes || ( Action::DELETE === $item->action && in_array( \StageBridge\Kernel\IdSpaces::space( $item->type ), array( \StageBridge\Kernel\IdSpaces::POSTS, \StageBridge\Kernel\IdSpaces::TERMS ), true ) );
+			if ( self::may_open( $item ) ) {
+				$pages[ $item->uuid ] = array( (int) $item->plan_string( 'source_key' ), (int) $item->plan_string( 'destination_key' ), \StageBridge\Kernel\IdSpaces::owns_rows( $item->type ), self::writes_field( $item, array( 'terms', 'categories', 'tags' ) ), self::writes_field( $item, array( 'parent' ) ) );
+			} elseif ( self::may_move( $item ) ) {
+				$terms[ $item->uuid ] = array( (int) $item->plan_string( 'source_key' ), (int) $item->plan_string( 'destination_key' ) );
 			}
 			if ( $this->looks_secret( $item, $context ) ) {
 				$item->plan['warnings'] = array_merge( (array) ( $item->plan['warnings'] ?? array() ), array( __( 'Looks like or holds a key, password or licence, so it is left out unless you tick it.', 'stagebridge' ) ) );
@@ -6369,6 +6539,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 				continue;
 			}
 		}
+		$this->mark_limited( $job, $pages, $terms, $removes, $context );
 		$job->metrics['self_changed'] = $this->defer_self_changed( $job, $manifests, $context );
 		foreach ( $manifests as $index => $manifest ) {
 			if ( in_array( $manifest['package'], $job->metrics['self_changed'], true ) ) {
@@ -6393,6 +6564,7 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 		$job->metrics['excluded']      = $excluded;
 		$job->metrics['plugins']       = $this->plugins( $job, $context );
 		$job->metrics['plugin_tables'] = $this->plugin_tables( $job, $manifests );
+		$job->metrics['limits']        = $this->limits_by_number( $job );
 		$rules                         = $this->htaccess_rules( $job );
 		if ( null !== $rules ) {
 			$job->metrics['htaccess'] = $rules;
@@ -7287,15 +7459,16 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 	}
 
 	/**
-	 * Leave one item out of the job, for as long as nothing else holds it.
+	 * Leave one item out of the job, for as long as nothing else holds it, or put it back.
 	 *
-	 * @param Job     $job  Job in review.
-	 * @param JobItem $item Planned item.
-	 * @return bool Whether it is left out now; false when the job cannot leave it out any more (it stays as planned).
+	 * @param Job     $job   Job in review.
+	 * @param JobItem $item  Planned item.
+	 * @param bool    $defer False to put it back.
+	 * @return bool Whether it is so now; false when the job cannot change it any more (it stays as planned).
 	 */
-	private function leave_out( Job $job, JobItem $item ): bool {
+	private function leave_out( Job $job, JobItem $item, bool $defer = true ): bool {
 		try {
-			$this->kernel->defer( $job->id, $item->uuid, true );
+			$this->kernel->defer( $job->id, $item->uuid, $defer );
 			return true;
 		} catch ( \LogicException $e ) {
 			return false;
@@ -7655,6 +7828,401 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 	}
 
 	/**
+	 * Whether an item writes a page, post or product that visitors may open where it arrives, or something kept on one
+	 * under its number, such as its Elementor design, its ACF values or its SEO texts. "Bring back" writes it too.
+	 *
+	 * @param JobItem $item Item.
+	 */
+	private static function may_open( JobItem $item ): bool {
+		return \StageBridge\Kernel\IdSpaces::POSTS === \StageBridge\Kernel\IdSpaces::space( $item->type ) && ! in_array( $item->type, array( References::TYPE_ATTACHMENT, References::TYPE_MENU_ITEM ), true )
+			&& empty( $item->plan['baseline_only'] ) && null !== $item->plan_string( 'source_key' )
+			&& ( in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::MERGE ), true ) || '' !== $item->conflict_type || BringBack::is( $item ) );
+	}
+
+	/**
+	 * Whether an item may put a category or other term of the destination below another one.
+	 *
+	 * @param JobItem $item Item.
+	 */
+	private static function may_move( JobItem $item ): bool {
+		return \StageBridge\Kernel\IdSpaces::TERMS === \StageBridge\Kernel\IdSpaces::space( $item->type ) && \StageBridge\Kernel\IdSpaces::owns_rows( $item->type )
+			&& empty( $item->plan['baseline_only'] ) && null !== $item->plan_string( 'source_key' ) && null !== $item->plan_string( 'destination_key' )
+			&& ( in_array( $item->action, array( Action::UPDATE, Action::MERGE ), true ) || '' !== $item->conflict_type ) && self::writes_field( $item, array( 'parent' ) );
+	}
+
+	/**
+	 * Whether an item writes one of some fields, or may after a person's choice. A merge writes only what changed.
+	 *
+	 * @param JobItem  $item  Item.
+	 * @param string[] $names Fields.
+	 */
+	private static function writes_field( JobItem $item, array $names ): bool {
+		if ( '' !== $item->conflict_type && ! isset( $item->plan['selected_fields'] ) ) {
+			// Keeping the source writes all of it, also what only the destination changed.
+			return true;
+		}
+		$fields = array_merge( (array) ( $item->plan['merge_fields'] ?? array() ), (array) ( $item->conflict_data['fields'] ?? array() ) );
+		return array() === $fields || array() !== array_intersect( $names, $fields );
+	}
+
+	/**
+	 * Say at each page that a members plugin limits on the source only that everyone could read it on the destination.
+	 *
+	 * The same for a page that the destination closes only through its category or the page above, when it arrives
+	 * somewhere else (moved_out()), and for pages below a new one, which the destination closes only when that one comes
+	 * along (closed_through()).
+	 *
+	 * What is kept on the page is an item of its own and holds the members' text too, so it is left out with the page. The
+	 * same goes for the variations of a product. In a pull they are left unticked, but for a conflict, which a person
+	 * decides anyway.
+	 *
+	 * This runs in the last request of a check, which cannot pause: numbers are looked up and items saved many at a time.
+	 * Note and tick of an item are one save, so a request that ends halfway never leaves one without the other.
+	 *
+	 * @param Job                                                             $job     Job that just finished planning.
+	 * @param array<string, array{0: int, 1: int, 2: bool, 3: bool, 4: bool}> $pages   Post ID on the source and on the destination, 0 for a new one, whether it is the page itself, and whether its terms and its parent are written, by item.
+	 * @param array<string, array{0: int, 1: int}>                            $terms   Categories and other terms that may move: ID on the source and on the destination, by item.
+	 * @param bool                                                            $removes Whether the job may remove a post, category or other term.
+	 * @param SyncContext                                                     $context Its context.
+	 */
+	private function mark_limited( Job $job, array $pages, array $terms, bool $removes, SyncContext $context ): void {
+		$job->metrics['limited']        = array();
+		$job->metrics['limited_unread'] = array();
+		$job->metrics['limits_through'] = array();
+		if ( ( array() === $pages && array() === $terms && ! $removes ) || null === $this->staging ) {
+			return;
+		}
+		$pull  = SyncKernel::DIRECTION_PUSH === $job->direction;
+		$scope = $this->staging->sites( $job->pair_id )->scope();
+		$at    = static fn( callable $ask, bool $staging ): array => $staging ? $scope->run( $ask ) : $ask();
+		if ( array() === $at( array( VisitorLimits::class, 'active' ), true ) && array() === $at( array( VisitorLimits::class, 'active' ), false ) ) {
+			return;
+		}
+		$ids   = array_values( array_unique( array_column( $pages, 0 ) ) );
+		$shown = $at( static fn(): array => VisitorLimits::products( $ids ), $pull );
+		foreach ( $pages as $uuid => $page ) {
+			if ( isset( $shown[ $page[0] ] ) ) {
+				$pages[ $uuid ] = array( $shown[ $page[0] ], 0, false, false, false );
+			}
+		}
+		$ids     = array_values( array_unique( array_column( $pages, 0 ) ) );
+		$places  = $at( static fn(): array => VisitorLimits::places( $ids ), $pull );
+		$limited = $at( static fn(): array => VisitorLimits::of( $ids ) + VisitorLimits::within( $places ), $pull );
+
+		$job->metrics['limited_unread'] = $at( static fn(): array => VisitorLimits::unread(), $pull );
+		$job->metrics['limits_through'] = $pull ? $at( static fn(): array => VisitorLimits::through(), false ) : array();
+		$places                         = $at( static fn(): array => VisitorLimits::arriving( $places ), $pull );
+		$marks                          = $this->moved_out( $pages, $places, $context, $at, $pull ) + $this->moved_terms( $terms, $context, $at, $pull );
+		if ( $pull ) {
+			foreach ( $this->closed_through( $pages, $places, $context, $at ) as $uuid => $mark ) {
+				$marks[ $uuid ] = $mark + ( $marks[ $uuid ] ?? array() );
+			}
+		}
+		$pages = array_filter( $pages, static fn( array $page ): bool => isset( $limited[ $page[0] ] ) );
+		// The first design or texts of a page that is on the destination already, or a variation of a product.
+		$new = array_column( array_filter( $pages, static fn( array $page ): bool => 0 === $page[1] ), 0 );
+		$new = self::same_rows( \StageBridge\Kernel\IdSpaces::POSTS, $new, $context );
+		foreach ( $pages as $uuid => $page ) {
+			$pages[ $uuid ][1] = 0 === $page[1] ? $new[ $page[0] ] ?? 0 : $page[1];
+		}
+		$ids    = array_values( array_unique( array_filter( array_column( $pages, 1 ) ) ) );
+		$closed = $at( static fn(): array => VisitorLimits::of( $ids ), ! $pull );
+		// The destination may limit the same category or page above. It counts for a new page too, which arrives in it.
+		$there  = self::places_there( array_intersect_key( $places, $limited ), $context );
+		$within = $at( static fn(): array => VisitorLimits::within( $there ), ! $pull );
+		$pages  = array_filter( $pages, static fn( array $page ): bool => ! isset( $closed[ $page[1] ] ) && ! isset( $within[ $page[0] ] ) );
+		$parts  = array();
+		$note   = $pull
+			/* translators: %s: name of a plugin. */
+			? __( '%s limits who can see this on staging, but not on live. After this pull everyone could read it there, so it is left out unless you tick it.', 'stagebridge' )
+			/* translators: %s: name of a plugin. */
+			: __( '%s limits who can see this on live, but not on staging. After this push anyone who has the address of staging can read it there.', 'stagebridge' );
+		foreach ( $pages as $uuid => $page ) {
+			$job->metrics['limited'][ $limited[ $page[0] ] ] = $limited[ $page[0] ];
+			if ( $pull && ! $page[2] ) {
+				$parts[ $page[0] ][] = (string) $uuid;
+			}
+		}
+		foreach ( $pages as $uuid => $page ) {
+			$marks[ $uuid ] = array(
+				'note'    => sprintf( $note, $limited[ $page[0] ] ),
+				'limited' => true,
+				'with'    => array_merge( $marks[ $uuid ]['with'] ?? array(), $page[2] ? $parts[ $page[0] ] ?? array() : array() ),
+			) + ( $marks[ $uuid ] ?? array() );
+		}
+		$job->metrics['limited'] = array_values( $job->metrics['limited'] );
+
+		foreach ( array_chunk( $marks, self::LIMITED_TOGETHER, true ) as $chunk ) {
+			$uuids = array_map( 'strval', array_keys( $chunk ) );
+			$work  = function () use ( $job, $chunk, $pull ): void {
+				$left = array();
+				foreach ( $chunk as $uuid => $mark ) {
+					$item = $this->jobs->find_item( $job->id, (string) $uuid );
+					if ( null === $item ) {
+						continue;
+					}
+					if ( isset( $mark['note'] ) ) {
+						$item->plan['warnings'] = array_values( array_unique( array_merge( (array) ( $item->plan['warnings'] ?? array() ), array( $mark['note'] ) ) ) );
+					}
+					if ( ! empty( $mark['limited'] ) ) {
+						$item->plan['limited'] = true;
+						$left[]                = (string) $uuid;
+					}
+					if ( ! empty( $mark['with'] ) ) {
+						$item->plan['limited_parts'] = $mark['with'];
+					}
+					if ( ! empty( $mark['above'] ) ) {
+						$item->plan[ SettingTargets::ABOVE ] = $mark['above'];
+					}
+					$this->jobs->save_item( $item );
+				}
+				if ( $pull ) {
+					$this->kernel->defer_all( $job->id, $left );
+				}
+			};
+			$this->jobs->together( $job->id, $uuids, $work );
+		}
+	}
+
+	/**
+	 * Pages the destination closes only through their category or the page above, and that arrive in another place where
+	 * nothing closes them.
+	 *
+	 * @param array<string, array{0: int, 1: int, 2: bool, 3: bool, 4: bool}>                                                    $pages   Pages of mark_limited().
+	 * @param array<int, array{id: int, type: string, terms: list<int>, parents: list<int>, above: list<int>, pages: list<int>}> $places  Places on the source of those visitors can open there.
+	 * @param SyncContext                                                                                                        $context Context.
+	 * @param callable                                                                                                           $at      Asks on staging or live.
+	 * @param bool                                                                                                               $pull    Whether this is a pull.
+	 * @phpstan-param callable(callable, bool): array<mixed> $at
+	 * @return array<string, array{note: string, limited: bool}> By item.
+	 */
+	private function moved_out( array $pages, array $places, SyncContext $context, callable $at, bool $pull ): array {
+		$pages = array_filter( $pages, static fn( array $page ): bool => $page[2] && $page[1] > 0 && ( $page[3] || $page[4] ) && isset( $places[ $page[0] ] ) );
+		$ids   = array_values( array_unique( array_column( $pages, 1 ) ) );
+		$now   = $at( static fn(): array => VisitorLimits::places( $ids ), ! $pull );
+		$held  = $at( static fn(): array => VisitorLimits::within( $now ), ! $pull );
+		$pages = array_filter( $pages, static fn( array $page ): bool => isset( $held[ $page[1] ] ) );
+		if ( array() === $pages ) {
+			return array();
+		}
+		$there = self::places_there( array_intersect_key( $places, array_fill_keys( array_column( $pages, 0 ), true ) ), $context );
+		foreach ( $pages as $page ) {
+			// What a merge leaves alone stays as it is on the destination.
+			$stays             = array_intersect_key( $now[ $page[1] ], ( $page[3] ? array() : array_flip( array( 'terms', 'parents', 'above' ) ) ) + ( $page[4] ? array() : array( 'pages' => 0 ) ) );
+			$there[ $page[0] ] = $stays + $there[ $page[0] ];
+		}
+		$ids    = array_column( $pages, 1 );
+		$own    = $at( static fn(): array => VisitorLimits::of( $ids ), ! $pull );
+		$within = $at( static fn(): array => VisitorLimits::within( $there ), ! $pull );
+		$note   = $pull
+			/* translators: %s: name of a plugin. */
+			? __( '%s limits who can see this on live through the category or page it is in there. On staging it is somewhere else, so after this pull everyone could read it on live. It is left out unless you tick it.', 'stagebridge' )
+			/* translators: %s: name of a plugin. */
+			: __( '%s limits who can see this on staging through the category or page it is in there. On live it is somewhere else, so after this push anyone who has the address of staging can read it there.', 'stagebridge' );
+		$marks = array();
+		foreach ( $pages as $uuid => $page ) {
+			if ( ! isset( $own[ $page[1] ] ) && ! isset( $within[ $page[0] ] ) ) {
+				$marks[ $uuid ] = array(
+					'note'    => sprintf( $note, $held[ $page[1] ] ),
+					'limited' => true,
+				);
+			}
+		}
+		return $marks;
+	}
+
+	/**
+	 * Categories and other terms the destination closes only through the one above, and that arrive in another place where
+	 * nothing closes them. Everything in them would open with them, also posts that are the same on both sites.
+	 *
+	 * @param array<string, array{0: int, 1: int}> $terms   Terms of mark_limited().
+	 * @param SyncContext                          $context Context.
+	 * @param callable                             $at      Asks on staging or live.
+	 * @param bool                                 $pull    Whether this is a pull.
+	 * @phpstan-param callable(callable, bool): array<mixed> $at
+	 * @return array<string, array{note: string, limited: bool}> By item.
+	 */
+	private function moved_terms( array $terms, SyncContext $context, callable $at, bool $pull ): array {
+		$now   = $at( static fn(): array => VisitorLimits::term_places( array_column( $terms, 1 ) ), ! $pull );
+		$held  = $at( static fn(): array => VisitorLimits::within( $now ), ! $pull );
+		$terms = array_filter( $terms, static fn( array $term ): bool => isset( $held[ $term[1] ] ) );
+		if ( array() === $terms ) {
+			return array();
+		}
+		$there = self::places_there( $at( static fn(): array => VisitorLimits::term_places( array_column( $terms, 0 ) ), $pull ), $context );
+		foreach ( $there as $id => $place ) {
+			// The number is that of a term, not of a post.
+			$there[ $id ]['id'] = 0;
+		}
+		$within = $at( static fn(): array => VisitorLimits::within( $there ), ! $pull );
+		$note   = $pull
+			/* translators: %s: name of a plugin. */
+			? __( '%s limits who can see what is in this on live, through the category above it. On staging it is somewhere else, so after this pull everyone could read what is in it on live. It is left out unless you tick it.', 'stagebridge' )
+			/* translators: %s: name of a plugin. */
+			: __( '%s limits who can see what is in this on staging, through the category above it. On live it is somewhere else, so after this push anyone who has the address of staging can read what is in it.', 'stagebridge' );
+		$marks = array();
+		foreach ( $terms as $uuid => $term ) {
+			if ( ! isset( $within[ $term[0] ] ) ) {
+				$marks[ $uuid ] = array(
+					'note'    => sprintf( $note, $held[ $term[1] ] ),
+					'limited' => true,
+				);
+			}
+		}
+		return $marks;
+	}
+
+	/**
+	 * New pages of a pull that stand between a page live limits and pages below it. Those are closed on live only when the
+	 * new page comes along, so they are left out with it, and it is ticked with them.
+	 *
+	 * @param array<string, array{0: int, 1: int, 2: bool, 3: bool, 4: bool}>                                                    $pages   Pages of mark_limited().
+	 * @param array<int, array{id: int, type: string, terms: list<int>, parents: list<int>, above: list<int>, pages: list<int>}> $places  Places on the source of those visitors can open there.
+	 * @param SyncContext                                                                                                        $context Context.
+	 * @param callable                                                                                                           $at      Asks on staging or live.
+	 * @phpstan-param callable(callable, bool): array<mixed> $at
+	 * @return array<string, array{note?: string, with?: list<string>, above?: list<string>}> By item.
+	 */
+	private function closed_through( array $pages, array $places, SyncContext $context, callable $at ): array {
+		$new   = array();
+		$below = array();
+		foreach ( $pages as $uuid => $page ) {
+			if ( $page[2] && 0 === $page[1] ) {
+				$new[ $page[0] ] = (string) $uuid;
+			}
+		}
+		foreach ( $pages as $uuid => $page ) {
+			if ( $page[2] && $page[4] && isset( $places[ $page[0] ]['pages'][0], $new[ $places[ $page[0] ]['pages'][0] ] ) ) {
+				$below[ $page[0] ] = (string) $uuid;
+			}
+		}
+		if ( array() === $below ) {
+			return array();
+		}
+		$there = self::places_there( array_intersect_key( $places, $below ), $context );
+		$held  = $at( static fn(): array => VisitorLimits::within( $there ), false );
+		$there = array_intersect_key( $there, $held );
+		foreach ( $there as $id => $place ) {
+			$there[ $id ]['pages'] = array();
+		}
+		// What its own category closes is closed without the page above too.
+		$held  = array_diff_key( $held, $at( static fn(): array => VisitorLimits::within( $there ), false ) );
+		$marks = array();
+		foreach ( $held as $id => $plugin ) {
+			foreach ( $places[ $id ]['pages'] as $above ) {
+				if ( ! isset( $new[ $above ] ) ) {
+					break;
+				}
+				$marks[ $new[ $above ] ]['with'][] = $below[ $id ];
+				$marks[ $below[ $id ] ]['above'][] = $new[ $above ];
+				/* translators: %s: name of a plugin. */
+				$marks[ $new[ $above ] ]['note'] = sprintf( __( '%s limits this page and those below it on live through a page further up. If you leave this page out, those below it are left out too, because everyone could read them there without it.', 'stagebridge' ), $plugin );
+			}
+		}
+		return $marks;
+	}
+
+	/**
+	 * Where pages of the source stand on the destination, with its numbers. What is not there yet limits nothing there.
+	 *
+	 * @param array<int, array{id: int, type: string, terms: list<int>, parents: list<int>, above: list<int>, pages: list<int>}> $places  Places on the source.
+	 * @param SyncContext                                                                                                        $context Context.
+	 * @return array<int, array{id: int, type: string, terms: list<int>, parents: list<int>, above: list<int>, pages: list<int>}>
+	 */
+	private static function places_there( array $places, SyncContext $context ): array {
+		$parts = array( 'terms', 'parents', 'above' );
+		$terms = array();
+		$posts = array();
+		// Each number once: thousands of pages under the same ones would make long lists of them.
+		foreach ( $places as $id => $place ) {
+			$posts[ $id ] = $id;
+			foreach ( $place['pages'] as $page ) {
+				$posts[ $page ] = $page;
+			}
+			foreach ( $parts as $part ) {
+				foreach ( $place[ $part ] as $term ) {
+					$terms[ $term ] = $term;
+				}
+			}
+		}
+		$terms = self::same_rows( \StageBridge\Kernel\IdSpaces::TERMS, $terms, $context );
+		$posts = self::same_rows( \StageBridge\Kernel\IdSpaces::POSTS, $posts, $context );
+		// By key, once for each number of the place: a site can have thousands of places.
+		$there = static function ( array $ids, array $numbers ): array {
+			$found = array();
+			foreach ( $ids as $id ) {
+				if ( isset( $numbers[ $id ] ) ) {
+					$found[] = $numbers[ $id ];
+				}
+			}
+			return $found;
+		};
+		foreach ( $places as $id => $place ) {
+			$places[ $id ]['id']    = $posts[ $id ] ?? 0;
+			$places[ $id ]['pages'] = $there( $place['pages'], $posts );
+			foreach ( $parts as $part ) {
+				$places[ $id ][ $part ] = $there( $place[ $part ], $terms );
+			}
+		}
+		return $places;
+	}
+
+	/**
+	 * Numbers that posts or terms of the source have on the destination.
+	 *
+	 * @param string      $space   IdSpaces::POSTS or TERMS.
+	 * @param int[]       $ids     IDs on the source.
+	 * @param SyncContext $context Context.
+	 * @return array<int, int> By ID on the source. One that is not there is left out.
+	 */
+	private static function same_rows( string $space, array $ids, SyncContext $context ): array {
+		$types = array_values( array_filter( \StageBridge\Kernel\IdSpaces::types()[ $space ] ?? array(), array( \StageBridge\Kernel\IdSpaces::class, 'owns_rows' ) ) );
+		$from  = $context->source()->identities();
+		$to    = $context->destination()->identities();
+		$same  = array();
+		if ( $from instanceof ReadsKeysTogether && $to instanceof ReadsKeysTogether ) {
+			$uuids = $from->uuids_for_keys( $types, array_map( 'strval', array_unique( $ids ) ) );
+			$keys  = $to->local_keys_for( array_merge( array(), ...array_map( 'array_values', array_values( $uuids ) ) ) );
+		} else {
+			$uuids = array();
+			$keys  = array();
+			foreach ( array_unique( $ids ) as $id ) {
+				$uuids[ $id ] = \StageBridge\Kernel\IdSpaces::uuids_under( $from, $types, (string) $id );
+				foreach ( $uuids[ $id ] as $uuid ) {
+					$keys[ $uuid ] = $to->local_key_for( $uuid );
+				}
+			}
+		}
+		foreach ( $uuids as $id => $under ) {
+			foreach ( $under as $uuid ) {
+				if ( isset( $keys[ $uuid ] ) ) {
+					$same[ (int) $id ] = (int) $keys[ $uuid ];
+					break;
+				}
+			}
+		}
+		return $same;
+	}
+
+	/**
+	 * Members plugins that a pull brings to live together with limits by staging's page numbers.
+	 *
+	 * @param Job $job Job with its plugin tables.
+	 * @return list<string> Their names.
+	 */
+	private function limits_by_number( Job $job ): array {
+		$packages = array_map( 'strval', array_keys( (array) ( $job->metrics['plugin_tables'] ?? array() ) ) );
+		if ( SyncKernel::DIRECTION_PUSH !== $job->direction || array() === $packages || null === $this->staging ) {
+			return array();
+		}
+		return $this->staging->sites( $job->pair_id )->scope()->run(
+			static function () use ( $packages ): array {
+				return VisitorLimits::numbered( $packages );
+			}
+		);
+	}
+
+	/**
 	 * Whether this job may copy a resource that holds what looks like a key or password (LooksForSecrets).
 	 *
 	 * @param JobItem     $item    Item.
@@ -7781,7 +8349,11 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 		$requirements = array_values( (array) ( $job->metrics['blocked_types'] ?? array() ) );
 		$warned       = 0;
 		$labels       = array();
+		$links        = array();
 		foreach ( $this->kernel->each_item( $job->id ) as $item ) {
+			if ( References::TYPE_MENU_ITEM === $item->type && null !== $item->plan_string( 'source_key' ) && ( '' !== $item->conflict_type || in_array( $item->action, array( Action::CREATE, Action::UPDATE, Action::MERGE ), true ) ) ) {
+				$links[ (string) $item->plan_string( 'source_key' ) ] = (string) $item->plan_string( 'destination_key' );
+			}
 			// Review names are declarations of the source adapter (ReviewLabels), asked once per type and
 			// kept on the item like its label, so showing the review later needs neither site.
 			if ( ! array_key_exists( $item->type, $labels ) ) {
@@ -7802,6 +8374,10 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 					$this->jobs->save_item( $item );
 				}
 			}
+			if ( SyncKernel::DIRECTION_PUSH === $job->direction && ( BringBack::is( $item ) || ConflictType::MODIFY_VS_DELETE === $item->conflict_type ) && self::gets_new_number( $item, $context ) ) {
+				$item->plan['new_number'] = true;
+				$this->jobs->save_item( $item );
+			}
 			if ( ! empty( $item->plan['blocked_only'] ) ) {
 				// A change that cannot be copied is a quiet note on Home, not a requirement to fix.
 				continue;
@@ -7815,13 +8391,19 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			}
 			$warnings = $this->warnings( $item, $context );
 			if ( array() !== $warnings ) {
-				$item->plan['warnings'] = empty( $item->plan['secret'] ) ? $warnings : array_values( array_unique( array_merge( (array) ( $item->plan['warnings'] ?? array() ), $warnings ) ) );
+				$item->plan['warnings'] = empty( $item->plan['secret'] ) && empty( $item->plan['limited'] ) ? $warnings : array_values( array_unique( array_merge( (array) ( $item->plan['warnings'] ?? array() ), $warnings ) ) );
 				$this->jobs->save_item( $item );
 				// Only Community's Elementor items warn about numeric IDs: other adapters' notes are their own (contract 1.3).
 				if ( in_array( $item->type, array( \StageBridge\Elementor\Adapters\DocumentAdapter::TYPE, \StageBridge\Elementor\Adapters\TemplateAdapter::TYPE, \StageBridge\Elementor\Adapters\KitAdapter::TYPE ), true ) ) {
 					++$warned;
 				}
 			}
+		}
+
+		$fields = $this->uncopied_link_fields( $links, $context );
+		if ( $fields > 0 ) {
+			/* translators: %s: number of menu links. */
+			$unsupported[] = sprintf( _n( '%s menu link has settings of other plugins, such as an icon or who may see it. StageBridge does not copy those, so a link that is hidden from some visitors can be open to everyone where it arrives. Check your menus right after.', '%s menu links have settings of other plugins, such as an icon or who may see them. StageBridge does not copy those, so a link that is hidden from some visitors can be open to everyone where it arrives. Check your menus right after.', $fields, 'stagebridge' ), number_format_i18n( $fields ) );
 		}
 
 		return array(
@@ -7832,6 +8414,42 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			'warned'       => $warned,
 			'exposes'      => \StageBridge\ContentControl\SwitchOffWarning::notes( $this->jobs->items( $job->id, array(), 0, array( PluginStateAdapter::TYPE, \StageBridge\ContentControl\RestrictionAdapter::TYPE ) ), (array) ( $job->metrics['blocked_types'] ?? array() ), $context, (array) ( $job->metrics['packages'] ?? array() ) ),
 		);
+	}
+
+	/**
+	 * Whether what was deleted on live would come back there open to visitors and under a new number, because nothing of
+	 * it is left in the trash. A plugin that keeps who may see a page in a table of its own knows it by the old number.
+	 *
+	 * @param JobItem     $item    Item deleted on live that staging still has.
+	 * @param SyncContext $context Context of the job.
+	 */
+	private static function gets_new_number( JobItem $item, SyncContext $context ): bool {
+		$source      = $context->source()->adapters()->get( $item->type );
+		$destination = $context->destination()->adapters()->get( $item->type );
+		$from        = $item->plan_string( 'source_key' );
+		if ( null === $from || ! $source instanceof \StageBridge\Kernel\Contracts\ClosesToVisitors || ! $destination instanceof \StageBridge\Kernel\Contracts\KeepsUnknownFields ) {
+			return false;
+		}
+		$old = $item->plan_string( 'destination_key' ) ?? $context->destination()->identities()->local_key_for( $item->uuid );
+		return ( null === $old || ! $destination->keeps_row( $old ) ) && $source->opens( $from );
+	}
+
+	/**
+	 * How many menu links of a review hold fields of other plugins that stay behind. One that is there already and has
+	 * such fields of its own keeps them, so it is not counted.
+	 *
+	 * @param array<int|string, string> $links   Local key on the destination, '' for a new link, by local key on the source.
+	 * @param SyncContext               $context Context of the job.
+	 */
+	private function uncopied_link_fields( array $links, SyncContext $context ): int {
+		$source      = $context->source()->adapters()->get( References::TYPE_MENU_ITEM );
+		$destination = $context->destination()->adapters()->get( References::TYPE_MENU_ITEM );
+		if ( array() === $links || ! $source instanceof \StageBridge\Kernel\Contracts\NamesUncopiedFields || ! $destination instanceof \StageBridge\Kernel\Contracts\NamesUncopiedFields ) {
+			return 0;
+		}
+		$arriving = array_intersect_key( $links, array_flip( $source->with_uncopied_fields( array_map( 'strval', array_keys( $links ) ) ) ) );
+		$there    = array_values( array_filter( $arriving ) );
+		return count( $arriving ) - count( array() === $there ? array() : $destination->with_uncopied_fields( $there ) );
 	}
 
 	/**
@@ -8021,6 +8639,44 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 				'level'   => 'warning',
 				/* translators: %d: number of Elementor pages or templates. */
 				'message' => sprintf( _n( '%d Elementor page or template has widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The item is marked in the list below.', '%d Elementor pages or templates have widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The items are marked in the list below.', $warned, 'stagebridge' ), $warned ),
+			);
+		}
+
+		$limited = array_filter( array_map( 'strval', (array) ( $job->metrics['limited'] ?? array() ) ) );
+		if ( array() !== $limited ) {
+			$notes[] = array(
+				'level'   => 'warning',
+				'message' => sprintf(
+					SyncKernel::DIRECTION_PUSH === $job->direction
+						/* translators: %s: names of plugins. */
+						? __( 'Some items in this list are limited to members on staging only. StageBridge does not copy the limits of %s. To keep such an item closed, make it private on staging before you pull it, then set the limit on live and publish it there.', 'stagebridge' )
+						/* translators: %s: names of plugins. */
+						: __( 'Some items in this list are limited to members on live only. StageBridge does not copy the limits of %s. After the push, set them on staging too if nobody else may read those items there.', 'stagebridge' ),
+					implode( ', ', $limited )
+				),
+			);
+		}
+		$through = array_filter( array_map( 'strval', (array) ( $job->metrics['limits_through'] ?? array() ) ) );
+		if ( array() !== $through ) {
+			$notes[] = array(
+				'level'   => 'warning',
+				/* translators: %s: names of plugins. */
+				'message' => sprintf( __( 'On live, %s limits what is in a category or below a page. What you tick or leave out here can open pages there, also ones not listed here. After the pull, open your members pages on live without signing in and check that they are still closed.', 'stagebridge' ), implode( ', ', $through ) ),
+			);
+		}
+		$unread = array_filter( array_map( 'strval', (array) ( $job->metrics['limited_unread'] ?? array() ) ) );
+		if ( array() !== $unread ) {
+			$notes[] = array(
+				'level'   => 'warning',
+				/* translators: %s: names of plugins. */
+				'message' => sprintf( __( 'StageBridge cannot tell which items %s limits to members, because this version of it stores that in another way. StageBridge does not copy those limits, so check who can see your items right after the pull or push.', 'stagebridge' ), implode( ', ', $unread ) ),
+			);
+		}
+		foreach ( array_map( 'strval', (array) ( $job->metrics['limits'] ?? array() ) ) as $name ) {
+			$notes[] = array(
+				'level'   => 'warning',
+				/* translators: %s: name of a plugin. */
+				'message' => sprintf( __( '%s is new on live and brings its limits with the page numbers of staging. A new page has another number on live, so its limit can fall on another page there or on none. After the pull, check in that plugin which pages it limits.', 'stagebridge' ), $name ),
 			);
 		}
 
@@ -8610,6 +9266,8 @@ final class DeploymentService implements \StageBridge\Contracts\StagingUpdates, 
 			'deferred'           => ! empty( $item->plan['deferred'] ),
 			// Deleted on the destination: offered to bring back (BringBack), or why it cannot be.
 			'bring_back'         => BringBack::is( $item ),
+			// It comes back on live under a new number, open to visitors (gets_new_number()).
+			'new_number'         => ! empty( $item->plan['new_number'] ),
 			'bring_back_blocked' => (string) ( $item->plan_string( BringBack::BLOCKED ) ?? '' ),
 			// Why the destination would refuse to bring it back (BringBack::REFUSED), in words for the row.
 			'refusal'            => (string) ( $item->plan_string( 'refusal' ) ?? '' ),

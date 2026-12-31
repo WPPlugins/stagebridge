@@ -34,7 +34,7 @@ defined( 'ABSPATH' ) || exit;
  * Subclasses decide which posts they manage, how a post reads as a portable
  * payload and how a payload is written. The local key is the post ID.
  */
-abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregistered, ResourceAdapter, \StageBridge\Kernel\Contracts\HoldsVisitorComments, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\KnowsFirstAttempt, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\HoldsLinks, \StageBridge\Kernel\Contracts\ChecksAddress, \StageBridge\Kernel\Contracts\FinishesOwnWrite, \StageBridge\Kernel\Contracts\MendsStoppedWrite, \StageBridge\Kernel\Contracts\ReadsTogether, \StageBridge\Kernel\Contracts\RefreshesUndoneTogether, \StageBridge\Kernel\Contracts\KeepsUnknownFields {
+abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregistered, ResourceAdapter, \StageBridge\Kernel\Contracts\HoldsVisitorComments, \StageBridge\Kernel\Contracts\KeyedByRowId, \StageBridge\Kernel\Contracts\KeepsPostsPerSite, RewritesPending, ExportsWithFingerprint, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\KnowsFirstAttempt, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\PagesDiscovery, \StageBridge\Kernel\Contracts\WeighsDiscoveryKeys, \StageBridge\Kernel\Contracts\KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\HoldsLinks, \StageBridge\Kernel\Contracts\ChecksAddress, \StageBridge\Kernel\Contracts\FinishesOwnWrite, \StageBridge\Kernel\Contracts\MendsStoppedWrite, \StageBridge\Kernel\Contracts\ReadsTogether, \StageBridge\Kernel\Contracts\RefreshesUndoneTogether, \StageBridge\Kernel\Contracts\KeepsUnknownFields, \StageBridge\Kernel\Contracts\OpensWithFields {
 
 	use OwnPostWrites;
 	use WarmsPages;
@@ -70,6 +70,20 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 	 * @var string
 	 */
 	private $first_attempt = '';
+
+	/**
+	 * Fields of other plugins for the post the next apply() makes again (OpensWithFields).
+	 *
+	 * @var list<array{0: string, 1: string|null}>
+	 */
+	private $opens_with = array();
+
+	/**
+	 * Whether no earlier attempt of that apply() wrote anything.
+	 *
+	 * @var bool
+	 */
+	private $opens_first_try = false;
 
 	/**
 	 * Last operation that finished writing the post.
@@ -664,7 +678,8 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 	/**
 	 * Record again what a post StageBridge trashed to undo its own creation holds, once the same Undo removed
 	 * what it created besides (a category taken off the post, featured media). Only while the post is still
-	 * in the trash StageBridge put it in: a person who restored it and trashed it again keeps it deleted here.
+	 * in the trash StageBridge put it in, and nobody saved it there since: a person who restored it and trashed
+	 * it again, or pressed Save in an editor that was still open, keeps it deleted here.
 	 *
 	 * @param string $local_key Post ID.
 	 * @throws DiscoveryUnreadable When the database does not give its fields or terms.
@@ -696,7 +711,13 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 			return;
 		}
 		$parts = explode( ' ', $mark );
-		if ( 2 !== count( $parts ) || explode( ' ', $now )[1] !== $parts[1] ) {
+		$held  = explode( ' ', $now );
+		if ( count( $parts ) < 2 || $held[1] !== $parts[1] ) {
+			return;
+		}
+		if ( isset( $parts[2] ) && $held[2] !== $parts[2] ) {
+			// Saved by a person since the Undo trashed it, in an editor that was still open: theirs. Removing a
+			// category or a picture never writes the post's own row.
 			return;
 		}
 		// Only over the mark that was read, which may be a group ago: a person who restored the post since took it away.
@@ -755,8 +776,12 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 			return false;
 		}
 		$now = $this->undone_mark( $local_key );
-		// A mark of rc.21 holds the whole fingerprint only.
-		return null !== $now && ( $now === $mark || explode( ' ', $now )[0] === $mark );
+		if ( null === $now ) {
+			return false;
+		}
+		// The fingerprint of its own row is for refresh_undone() only. A mark of rc.21 holds the first one only.
+		$parts = array_slice( explode( ' ', $mark ), 0, 2 );
+		return array_slice( explode( ' ', $now ), 0, count( $parts ) ) === $parts;
 	}
 
 	/**
@@ -788,7 +813,7 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 	public static function undone_mark_holds( int $id ): bool {
 		$mark  = get_post_meta( $id, self::UNDONE_META, true );
 		$parts = is_string( $mark ) ? explode( ' ', $mark ) : array();
-		return 2 === count( $parts ) && 'trash' === get_post_status( $id ) && self::state_of( self::trash_details( $id )[0] ) === $parts[1];
+		return count( $parts ) >= 2 && 'trash' === get_post_status( $id ) && self::state_of( self::trash_details( $id )[0] ) === $parts[1];
 	}
 
 	/**
@@ -804,8 +829,8 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 	/**
 	 * The Undo mark of a trashed post: the fingerprint of the post as export_removed() reads it, without the
 	 * mark itself and the post's translation link, which moves with the other members of its group, then that
-	 * of its trash details alone (removed_state()), which only a trash by StageBridge or a person changes
-	 * (refresh_undone()).
+	 * of its trash details alone (removed_state()), which only a trash by StageBridge or a person changes,
+	 * then that of what a save writes to the post's own row (refresh_undone()).
 	 *
 	 * @param string $local_key Post ID.
 	 */
@@ -821,7 +846,8 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 			// Its link follows the other members of its group, which the same Undo may trash after it.
 			unset( $payload[ $this->group_field() ] );
 		}
-		return Fingerprint::of( $payload ) . ' ' . self::state_of( $details[0] );
+		$row = array( $post->post_title, $post->post_content, $post->post_excerpt, $post->post_password, $post->post_modified_gmt );
+		return Fingerprint::of( $payload ) . ' ' . self::state_of( $details[0] ) . ' ' . Fingerprint::of( $row );
 	}
 
 	/**
@@ -1381,6 +1407,8 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 			throw new \InvalidArgumentException( sprintf( 'Status "%s" cannot be written.', $status ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 
+		$opens_with          = $this->opens_with;
+		$this->opens_with    = array();
 		$first               = '' !== $operation_id && $this->first_attempt === $operation_id;
 		$this->first_attempt = '';
 		$existing            = null === $local_key ? null : $this->post( $local_key );
@@ -1412,12 +1440,17 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 		$unresolved = new Unresolved();
 		$payload    = (array) $this->site->tokens()->detokenize( $payload );
 		$id         = $this->without_kses(
-			function () use ( $existing, $mark, $payload, $unresolved, $operation_id ): int {
+			function () use ( $existing, $mark, $payload, $unresolved, $operation_id, $opens_with ): int {
 				return $this->as_marked(
 					$existing,
 					$mark,
-					function () use ( $existing, $payload, $unresolved, $operation_id ): int {
-						return $this->write( $existing, $payload, $unresolved, $operation_id );
+					function () use ( $existing, $payload, $unresolved, $operation_id, $opens_with ): int {
+						$this->opens_with = $opens_with;
+						try {
+							return $this->write( $existing, $payload, $unresolved, $operation_id );
+						} finally {
+							$this->opens_with = array();
+						}
 					}
 				);
 			}
@@ -1835,6 +1868,12 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 			}
 		}
 
+		$opens_with       = $this->opens_with;
+		$this->opens_with = array();
+		if ( array() !== $opens_with ) {
+			return $this->save_closed( $postarr, $existing, $operation_id, $editor_meta, $opens_with );
+		}
+
 		$slug    = (string) ( $postarr['post_name'] ?? '' );
 		$desired = null;
 		if ( null !== $existing && 'trash' === $existing->post_status && '' !== $slug && '__trashed' !== substr( $slug, -9 ) ) {
@@ -1874,6 +1913,133 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 			throw new \RuntimeException( $id->get_error_message() ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
 		return (int) $id;
+	}
+
+	/**
+	 * Save a post an Undo makes again so that no visitor sees it before the fields of other plugins are on it: one of
+	 * them can say who may read it. A new one is saved as private first and takes its own status with a second save. A
+	 * plugin that acts when a post is published then runs once, and finds those fields too. A menu link needs only the
+	 * first save, because visitors see it once it is in its menu.
+	 *
+	 * @param array<string, mixed>                   $postarr      As save_post() gives it to WordPress.
+	 * @param \WP_Post|null                          $existing     Post an earlier attempt made, null for a new one.
+	 * @param string                                 $operation_id Operation ID.
+	 * @param array<string, mixed>|null              $editor_meta  Meta of the post's editor.
+	 * @param list<array{0: string, 1: string|null}> $rows         Fields of the copy.
+	 * @throws \StageBridge\WordPress\FieldsNotTaken When the database refuses them. Nothing new is left then.
+	 */
+	private function save_closed( array $postarr, ?\WP_Post $existing, string $operation_id, ?array $editor_meta, array $rows ): int {
+		$link = 'nav_menu_item' === ( $postarr['post_type'] ?? '' );
+		if ( null !== $existing ) {
+			try {
+				$this->put_first( (int) $existing->ID, $rows );
+			} catch ( \StageBridge\WordPress\FieldsNotTaken $e ) {
+				if ( $link || ! self::is_open( $existing->post_status ) ) {
+					throw $e;
+				}
+				// An earlier version opened it before it had them. The end tries again, and says when they stay away.
+				unset( $e );
+			}
+			return $this->save_post( $postarr, $existing, $operation_id, $editor_meta );
+		}
+		$opens = ! $link && self::is_open( (string) ( $postarr['post_status'] ?? '' ) );
+		$half  = isset( $postarr['ID'] );
+		$id    = $this->save_post( ( $opens ? array( 'post_status' => 'private' ) : array() ) + $postarr, null, $operation_id, $editor_meta );
+		$this->clear_unknown_fields( (string) $id, $rows, $this->opens_first_try );
+		try {
+			$this->put_first( $id, $rows );
+		} catch ( \StageBridge\WordPress\FieldsNotTaken $e ) {
+			// This very call made it. Left here, it would be in the way of the next Undo. Its fields go first, without a
+			// word to anyone: some may be there already, and a plugin can delete the pictures they name with the post.
+			global $wpdb;
+			if ( ! $half && false !== $wpdb->delete( $wpdb->postmeta, array( 'post_id' => $id ), array( '%d' ) ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- See above.
+				wp_cache_delete( (string) $id, 'post_meta' );
+				wp_delete_post( $id, true );
+			}
+			throw $e;
+		}
+		$made = $opens ? get_post( $id ) : null;
+		if ( ! $made instanceof \WP_Post ) {
+			return $id;
+		}
+		// As a post saved once: its modified time is its date, by which the next request knows it (still_ours()), and it has no revision.
+		$this->row_change = static function ( array $data ) use ( $made ): array {
+			$data['post_modified']     = $made->post_modified;
+			$data['post_modified_gmt'] = $made->post_modified_gmt;
+			return $data;
+		};
+		add_filter( 'wp_revisions_to_keep', '__return_zero', PHP_INT_MAX );
+		try {
+			$this->save_post( $postarr, $made, $operation_id, $editor_meta );
+		} finally {
+			remove_filter( 'wp_revisions_to_keep', '__return_zero', PHP_INT_MAX );
+		}
+		try {
+			// A plugin may have changed one or taken it off as it was published.
+			$this->clear_unknown_fields( (string) $id, $rows, $this->opens_first_try );
+			$this->put_first( $id, $rows );
+		} catch ( \RuntimeException $e ) {
+			// It is open now, and the fields are tried again at the end, which also says when they stay away.
+			return $id;
+		}
+		return $id;
+	}
+
+	/**
+	 * Whether visitors see a post of this status, now or once its date is there.
+	 *
+	 * @param string $status Status.
+	 */
+	protected static function is_open( string $status ): bool {
+		$known = get_post_status_object( $status );
+		return 'future' === $status || ( null !== $known && $known->public );
+	}
+
+	/**
+	 * Whether visitors can open a post by an address of its own.
+	 *
+	 * @param string $local_key Post ID.
+	 */
+	public function opens( string $local_key ): bool {
+		$post = $this->post( $local_key );
+		return null !== $post && null !== $this->as_private( array( 'status' => $post->post_status ), $post->post_type );
+	}
+
+	/**
+	 * A payload as a private post, null when visitors cannot open such a post by an address of its own.
+	 *
+	 * @param array<string, mixed> $payload   Payload.
+	 * @param string               $post_type Its post type.
+	 * @return array<string, mixed>|null
+	 */
+	protected function as_private( array $payload, string $post_type ): ?array {
+		$type = get_post_type_object( $post_type );
+		if ( ! self::is_open( (string) ( $payload['status'] ?? '' ) ) || ( null !== $type && ! is_post_type_viewable( $type ) ) ) {
+			return null;
+		}
+		// A site can keep private posts out of StageBridge. A draft is closed too. WordPress also takes the password off a
+		// private post, so one with a password waits as a draft: published without it, everyone could read it.
+		$private = '' === (string) ( $payload['password'] ?? '' ) && in_array( 'private', $this->writable_statuses(), true );
+		return array( 'status' => $private ? 'private' : 'draft' ) + $payload;
+	}
+
+	/**
+	 * Put the fields on a post that is not open yet. When the database does not take them it stays closed.
+	 *
+	 * @param int                                    $id   Post ID.
+	 * @param list<array{0: string, 1: string|null}> $rows Fields of the copy.
+	 * @throws \StageBridge\WordPress\FieldsNotTaken When the database refuses them twice.
+	 */
+	private function put_first( int $id, array $rows ): void {
+		try {
+			\StageBridge\WordPress\UnknownFields::write( 'post', $id, $rows );
+		} catch ( \RuntimeException $e ) {
+			try {
+				\StageBridge\WordPress\UnknownFields::write( 'post', $id, $rows );
+			} catch ( \RuntimeException $e ) {
+				throw new \StageBridge\WordPress\FieldsNotTaken( __( 'The database did not take the fields other plugins kept on it. One of them can say who may see it, so it is not shown to visitors. Run Undo again.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped where it is shown.
+			}
+		}
 	}
 
 	/**
@@ -2216,6 +2382,17 @@ abstract class PostRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 	 */
 	public function unknown_fields( string $local_key ): array {
 		return \StageBridge\WordPress\UnknownFields::read( 'post', (int) $local_key, $this->written_fields() );
+	}
+
+	/**
+	 * Fields the post the next apply() writes gets before visitors can see it.
+	 *
+	 * @param list<array{0: string, 1: string|null}> $rows      Fields of the copy.
+	 * @param bool                                   $first_try Whether no earlier attempt wrote anything.
+	 */
+	public function opens_with( array $rows, bool $first_try ): void {
+		$this->opens_with      = \StageBridge\WordPress\UnknownFields::to_open_with( $rows );
+		$this->opens_first_try = $first_try;
 	}
 
 	/**

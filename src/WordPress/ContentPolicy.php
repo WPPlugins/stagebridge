@@ -525,6 +525,16 @@ final class ContentPolicy {
 	private $pair_has_events_manager;
 
 	/**
+	 * Whether a setting of WordPress holds only a number, such as a size or a count, and never the number of an item.
+	 *
+	 * @param string $name  Option name.
+	 * @param string $value Stored value.
+	 */
+	public static function only_a_number( string $name, string $value ): bool {
+		return self::REF_NONE === ( self::OPTIONS[ $name ] ?? null ) && is_numeric( $value );
+	}
+
+	/**
 	 * Constructor.
 	 *
 	 * @param (callable(): bool)|null $pair_has_events_manager Says whether Events Manager is active on the other site of the pair. Asked once, when the post types are first read.

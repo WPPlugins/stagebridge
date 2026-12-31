@@ -56,6 +56,16 @@ final class PluginTables {
 	private const CHUNK = 200;
 
 	/**
+	 * Most rows one INSERT writes.
+	 */
+	private const GROUP_ROWS = 100;
+
+	/**
+	 * Most bytes of an INSERT that writes several rows, less where the server takes less (group_bytes()). A larger row goes alone.
+	 */
+	private const GROUP_BYTES = 262144;
+
+	/**
 	 * Allowed table name, with or without the site prefix. Written into SQL as an identifier only (%i, or
 	 * quoted in a definition), where none of these characters can end it.
 	 */
@@ -280,6 +290,8 @@ final class PluginTables {
 				$setting    = self::settings_columns( $from, $source );
 				$charsets   = $metadata['results'];
 				$collations = $metadata['collations'];
+				// A row of a table that points at itself can be the parent of the next one, so those are written one by one.
+				$most = $itself ? 0 : self::group_bytes( $to );
 				$metadata['kinds']->page_by( $key );
 				while ( self::COPYING === $queue[ $index ]['state'] && microtime( true ) < $deadline ) {
 					// Older cursors may already contain JSON-damaged bytes: safely replay them.
@@ -307,7 +319,7 @@ final class PluginTables {
 					if ( ! $later && count( $kept ) < count( $tried ) ) {
 						$queue[ $index ]['secrets'] = (int) ( $queue[ $index ]['secrets'] ?? 0 ) + count( $tried ) - count( $kept );
 					}
-					$queue[ $index ]['refused'] = (int) ( $queue[ $index ]['refused'] ?? 0 ) + self::insert_all( $to, $temporary, $kept, $charsets, $metadata['kinds'] );
+					$queue[ $index ]['refused'] = (int) ( $queue[ $index ]['refused'] ?? 0 ) + self::insert_all( $to, $temporary, $kept, $charsets, $metadata['kinds'], $most );
 					$rows                      += $later ? 0 : count( $batch );
 					if ( array() !== $batch ) {
 						$end = $batch[ count( $batch ) - 1 ];
@@ -898,40 +910,91 @@ final class PluginTables {
 	/**
 	 * Insert rows with foreign key checks on, ignoring a row whose key is already there.
 	 *
+	 * Rows go in groups. A group the server refuses, or of which it leaves out a row, is written again row by row:
+	 * the rows that are there stay as they are, and each other row is counted or refused on its own.
+	 *
 	 * @param \wpdb                      $to       Destination database.
 	 * @param string                     $table    Full table name.
 	 * @param list<array<string, mixed>> $rows     Rows.
 	 * @param array<string, string>      $charsets Text results charsets by column, empty for binary.
 	 * @param ColumnKinds                $kinds    Columns that need care.
+	 * @param int                        $most     Most bytes of a group, 0 to write row by row.
 	 * @return int Rows refused because they point at a row the destination does not have.
 	 * @throws \RuntimeException When a row cannot be written.
 	 */
-	private static function insert_all( \wpdb $to, string $table, array $rows, array $charsets, ColumnKinds $kinds ): int {
+	private static function insert_all( \wpdb $to, string $table, array $rows, array $charsets, ColumnKinds $kinds, int $most ): int {
 		$refused = 0;
 		$runs    = array();
 		$apart   = null;
 		foreach ( $rows as $row ) {
 			$exact = $kinds->is_exact( $row );
-			if ( $apart !== $exact ) {
+			if ( array() === $runs || ( null !== $exact && null !== $apart && $apart !== $exact ) ) {
 				$runs[] = array();
-				$apart  = $exact;
 			}
+			$apart                        = $exact ?? $apart;
 			$runs[ count( $runs ) - 1 ][] = $row;
 		}
 		foreach ( $runs as $run ) {
 			$kinds->write(
 				$to,
 				$run,
-				static function () use ( $to, $table, $run, $charsets, $kinds, &$refused ): void {
-					foreach ( $run as $row ) {
-						if ( 0 === self::insert( $to, $table, $row, $charsets, $kinds ) && self::refused_by_key( $to ) ) {
-							++$refused;
+				static function () use ( $to, $table, $run, $charsets, $kinds, $most, &$refused ): void {
+					foreach ( self::groups( $run, $most ) as $group ) {
+						if ( 1 < count( $group ) && count( $group ) === self::insert_rows( $to, $table, $group, $charsets, $kinds ) ) {
+							continue;
+						}
+						foreach ( $group as $row ) {
+							if ( 0 === self::insert( $to, $table, $row, $charsets, $kinds ) && self::refused_by_key( $to ) ) {
+								++$refused;
+							}
 						}
 					}
 				}
 			);
 		}
 		return $refused;
+	}
+
+	/**
+	 * Rows in groups that one statement can write.
+	 *
+	 * @param list<array<string, mixed>> $rows Rows of one table.
+	 * @param int                        $most Most bytes of a group, 0 for one row in each.
+	 * @return \Generator<int, non-empty-list<array<string, mixed>>>
+	 */
+	private static function groups( array $rows, int $most ): \Generator {
+		$group = array();
+		// The table and column names.
+		$start = 1024;
+		$bytes = $start;
+		foreach ( $rows as $row ) {
+			$size = 0;
+			foreach ( $row as $column => $value ) {
+				// Two bytes for each byte, as in hexadecimal or with every quote escaped, and room for the longest expression around it.
+				// A percent sign is 66 bytes long until wpdb sends the statement, which counts for memory.
+				$size += strlen( (string) $column ) + 160 + 2 * strlen( (string) $value ) + 64 * substr_count( (string) $value, '%' );
+			}
+			if ( array() !== $group && ( count( $group ) >= self::GROUP_ROWS || $bytes + $size > $most ) ) {
+				yield $group;
+				$group = array();
+				$bytes = $start;
+			}
+			$group[] = $row;
+			$bytes  += $size;
+		}
+		if ( array() !== $group ) {
+			yield $group;
+		}
+	}
+
+	/**
+	 * Most bytes of an INSERT that writes several rows: half of what the server takes in one statement, and never more than GROUP_BYTES.
+	 *
+	 * @param \wpdb $to Destination database.
+	 * @return int 0 when the server did not say, so rows are written one by one.
+	 */
+	private static function group_bytes( \wpdb $to ): int {
+		return min( self::GROUP_BYTES, intdiv( (int) $to->get_var( 'SELECT @@max_allowed_packet' ), 2 ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Server setting.
 	}
 
 	/**
@@ -1108,37 +1171,58 @@ final class PluginTables {
 	 * @throws \RuntimeException When a column name is unusable or the insert fails.
 	 */
 	private static function insert( \wpdb $db, string $table, array $row, array $charsets, ColumnKinds $kinds ): int {
-		$columns = array();
-		$values  = array();
-		foreach ( array_keys( $row ) as $column ) {
-			if ( $kinds->is_computed( (string) $column ) ) {
-				unset( $row[ $column ] );
-			}
+		$written = self::insert_rows( $db, $table, array( $row ), $charsets, $kinds );
+		if ( null === $written ) {
+			throw new \RuntimeException( sprintf( 'A row could not be copied into %s.', $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 		}
-		$args = array_merge( array( $table ), array_keys( $row ) );
-		foreach ( $row as $column => $value ) {
+		return $written;
+	}
+
+	/**
+	 * Insert rows with one statement, ignoring those whose key is already there.
+	 *
+	 * @param \wpdb                                $db       Destination database.
+	 * @param string                               $table    Full table name.
+	 * @param non-empty-list<array<string, mixed>> $rows     Rows with the same columns.
+	 * @param array<string, string>                $charsets Text results charsets by column, empty for binary.
+	 * @param ColumnKinds                          $kinds    Columns that need care.
+	 * @return int|null Rows written, null when the server refused the statement.
+	 * @throws \RuntimeException When a column name is unusable.
+	 */
+	private static function insert_rows( \wpdb $db, string $table, array $rows, array $charsets, ColumnKinds $kinds ): ?int {
+		$columns = array();
+		foreach ( array_keys( $rows[0] ) as $column ) {
+			if ( $kinds->is_computed( (string) $column ) ) {
+				continue;
+			}
 			if ( 1 !== preg_match( self::NAME, (string) $column ) ) {
 				throw new \RuntimeException( sprintf( 'Table %s has a column StageBridge cannot copy.', $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
 			}
-			$columns[] = '%i';
-			$cell      = null === $value ? null : $kinds->cell( (string) $column, (string) $value, $args );
-			$values[]  = $cell ?? self::value_placeholder( null === $value ? null : (string) $value, $charsets[ $column ] ?? '', $args );
+			$columns[] = (string) $column;
 		}
 		if ( array() === $columns ) {
 			return 0;
 		}
-		$sql = 'INSERT IGNORE INTO %i (' . implode( ', ', $columns ) . ') VALUES (' . implode( ', ', $values ) . ')';
-		// WordPress writes a failed statement to the server's error log, and this one holds the row's values.
+		$args   = array_merge( array( $table ), $columns );
+		$tuples = array();
+		foreach ( $rows as $row ) {
+			$values = array();
+			foreach ( $columns as $column ) {
+				$value    = $row[ $column ];
+				$cell     = null === $value ? null : $kinds->cell( $column, (string) $value, $args );
+				$values[] = $cell ?? self::value_placeholder( null === $value ? null : (string) $value, $charsets[ $column ] ?? '', $args );
+			}
+			$tuples[] = '(' . implode( ', ', $values ) . ')';
+		}
+		$sql = 'INSERT IGNORE INTO %i (' . implode( ', ', array_fill( 0, count( $columns ), '%i' ) ) . ') VALUES ' . implode( ', ', $tuples );
+		// WordPress writes a failed statement to the server's error log, and this one holds the values of the rows.
 		$previous = $db->suppress_errors( true );
 		try {
 			$written = $db->query( $db->prepare( $sql, $args ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Column names and values prepared together.
 		} finally {
 			$db->suppress_errors( $previous );
 		}
-		if ( false === $written ) {
-			throw new \RuntimeException( sprintf( 'A row could not be copied into %s.', $table ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Developer facing, never rendered as HTML.
-		}
-		return (int) $written;
+		return false === $written ? null : (int) $written;
 	}
 
 	/**

@@ -63,6 +63,13 @@ final class UsedByNow {
 	 */
 	public const SEARCH = 'uses_search';
 
+	/** How a setting uses the page it names. */
+	public const ROLES = array(
+		'page_on_front'              => 'homepage',
+		'page_for_posts'             => 'posts_page',
+		'wp_page_for_privacy_policy' => 'privacy_page',
+	);
+
 	/** Uses the review names. */
 	private const SHOWN = 3;
 
@@ -311,15 +318,25 @@ final class UsedByNow {
 	 */
 	public static function text( JobItem $item ): string {
 		$noted = $item->plan[ self::PLAN ] ?? null;
-		if ( ! is_array( $noted ) || empty( $noted['uses'] ) ) {
+		return is_array( $noted ) ? self::in_words( (array) ( $noted['uses'] ?? array() ), (int) ( $noted['count'] ?? 0 ) ) : '';
+	}
+
+	/**
+	 * Uses in words, or an empty text.
+	 *
+	 * @param array<int, mixed> $uses  The first of them.
+	 * @param int               $count How many there are.
+	 */
+	public static function in_words( array $uses, int $count ): string {
+		if ( array() === $uses ) {
 			return '';
 		}
 		$texts = array();
-		foreach ( (array) $noted['uses'] as $use ) {
+		foreach ( $uses as $use ) {
 			$texts[] = self::use_text( (string) ( $use['as'] ?? '' ), (string) ( $use['name'] ?? '' ), (string) ( $use['key'] ?? '' ) );
 		}
 		$texts = array_values( array_unique( $texts ) );
-		$more  = (int) ( $noted['count'] ?? 0 ) - count( (array) $noted['uses'] );
+		$more  = $count - count( $uses );
 		if ( $more > 0 ) {
 			/* translators: %d: number of other things that use a page or picture. */
 			$texts[] = sprintf( _n( '%d more', '%d more', $more, 'stagebridge' ), $more );

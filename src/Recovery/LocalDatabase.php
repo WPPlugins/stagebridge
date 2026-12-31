@@ -53,6 +53,11 @@ final class LocalDatabase {
 	private const SETTLE_ROWS = 5000;
 
 	/**
+	 * Numbers of a key read as one range, a whole number of times Packed\Builder::CHUNK_ROWS.
+	 */
+	private const RANGE = 2000;
+
+	/**
 	 * Name of a replacement working table after the site prefix, followed by 12 hex digits.
 	 */
 	public const REPLACEMENT = 'stagebridge_rs_';
@@ -629,7 +634,7 @@ final class LocalDatabase {
 	}
 
 	/**
-	 * Next occupied 200 value range. Decimal SQL arithmetic also handles unsigned bigint keys.
+	 * Next occupied range of RANGE values. Decimal SQL arithmetic also handles unsigned bigint keys.
 	 *
 	 * @param string      $table Table name.
 	 * @param string      $key   Integer primary key.
@@ -642,7 +647,7 @@ final class LocalDatabase {
 		$where = null === $after ? '' : ' WHERE %i > CAST(%s AS DECIMAL(21,0))';
 		$args  = null === $after ? array( $key, $this->source( $table ) ) : array( $key, $this->source( $table ), $key, $after );
 		// DIV would truncate negative keys towards zero; FLOOR keeps their ranges stable too.
-		$sql = 'SELECT CAST(bounds.start AS CHAR) AS start, CAST(bounds.start + 199 AS CHAR) AS end FROM (SELECT FLOOR((CAST(MIN(%i) AS DECIMAL(21,0)) - 1) / 200) * 200 + 1 AS start FROM %i' . $where . ') AS bounds';
+		$sql = 'SELECT CAST(bounds.start AS CHAR) AS start, CAST(bounds.start + ' . ( self::RANGE - 1 ) . ' AS CHAR) AS end FROM (SELECT FLOOR((CAST(MIN(%i) AS DECIMAL(21,0)) - 1) / ' . self::RANGE . ') * ' . self::RANGE . ' + 1 AS start FROM %i' . $where . ') AS bounds';
 		$row = $db->get_row( $db->prepare( $sql, ...$args ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Only a fixed predicate is added.
 		if ( ! is_array( $row ) || '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The table rows cannot be read.', 'stagebridge' ) : 'The table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
@@ -742,7 +747,7 @@ final class LocalDatabase {
 	 * comes back as bytes that are not UTF-8 can still be compared exactly.
 	 *
 	 * @param string $table Exact source table.
-	 * @return array{columns:list<string>,keys:list<string>,types:array<string,string>,collations:array<string,string>,integer_key:string,keyset:bool,lengths:array<string,int>,kinds:ColumnKinds}
+	 * @return array{columns:list<string>,keys:list<string>,types:array<string,string>,collations:array<string,string>,integer_key:string,keyset:bool,lengths:array<string,int>,kinds:ColumnKinds,short:array<string,int>,years:array<string,true>}
 	 * @throws \RuntimeException When the table cannot be described.
 	 */
 	public function definition( string $table ): array {
@@ -751,11 +756,20 @@ final class LocalDatabase {
 		$columns    = array();
 		$types      = array();
 		$collations = array();
+		$short      = array();
+		$years      = array();
 		$kinds      = new ColumnKinds();
 		foreach ( (array) $rows as $row ) {
 			$kinds->add( (string) $row['Field'], (string) $row['Type'], (string) ( $row['Extra'] ?? '' ) );
 			$columns[]                       = (string) $row['Field'];
 			$types[ (string) $row['Field'] ] = self::key_type( (string) $row['Type'] );
+			$most                            = self::most_bytes( (string) $row['Type'] );
+			if ( null !== $most ) {
+				$short[ (string) $row['Field'] ] = $most;
+			}
+			if ( 0 === stripos( (string) $row['Type'], 'year' ) ) {
+				$years[ (string) $row['Field'] ] = true;
+			}
 			if ( 'string' === $types[ (string) $row['Field'] ] ) {
 				$collations[ (string) $row['Field'] ] = (string) ( $row['Collation'] ?? '' );
 			}
@@ -778,7 +792,33 @@ final class LocalDatabase {
 			'keyset'      => $keyset,
 			'lengths'     => array_filter( $lengths ),
 			'kinds'       => $kinds,
+			'short'       => $short,
+			'years'       => $years,
 		);
+	}
+
+	/**
+	 * Most bytes a value of a column type can be read as, or null when that can be many or is not known.
+	 *
+	 * @param string $type SHOW COLUMNS type.
+	 */
+	private static function most_bytes( string $type ): ?int {
+		if ( 1 === preg_match( '/^(?:tinyint|smallint|mediumint|int|integer|bigint)(?:\([0-9]+\))?(?: unsigned)?$/i', $type ) ) {
+			// With zerofill it is as long as its width says.
+			return 20;
+		}
+		if ( 1 === preg_match( '/^(?:decimal|numeric)\([0-9]+(?:,[0-9]+)?\)(?: unsigned)?$/i', $type ) ) {
+			// 65 digits, a sign, a point and a zero before it.
+			return 68;
+		}
+		if ( 1 === preg_match( '/^(?:date|datetime|timestamp|time|year)(?:\([0-9]+\))?$/i', $type ) ) {
+			// A TIMESTAMP comes with its seconds (value_sql()).
+			return 50;
+		}
+		if ( 1 === preg_match( '/^(?:var)?(char|binary)\(([0-9]+)\)$/i', $type, $match ) && (int) $match[2] <= 255 ) {
+			return ( 'char' === strtolower( $match[1] ) ? 4 : 1 ) * (int) $match[2];
+		}
+		return null;
 	}
 
 	/**
@@ -836,8 +876,9 @@ final class LocalDatabase {
 	 *
 	 * Keyed tables page by key (keyset) when their key types allow it, keyless
 	 * tables by offset in the order of the digest of the whole row. Each row's
-	 * values are returned only when its conservative encoded bound is within the
-	 * per-row guard, so limit times guard bounds the bytes PHP receives. A row
+	 * long values are returned only when its conservative encoded bound is within
+	 * the per-row guard, and its short ones are never more than the guard
+	 * together, so limit times guard bounds the bytes PHP receives. A row
 	 * over the guard ends the batch before it; a first row over the guard is
 	 * reported so the caller can retry with a larger guard and fewer rows.
 	 *
@@ -856,10 +897,12 @@ final class LocalDatabase {
 	 * @param int                                 $guard Per-row encoded bound for returned values.
 	 * @param int                                 $bytes Chunk ceiling, including its envelope.
 	 * @param array{start:string,end:string}|null $range Stable integer bounds.
-	 * @return array{rows:list<array<string,mixed>>,last:bool,over:int,max:int,after:list<mixed>|null,large:list<mixed>|null}
+	 * @param array<int,mixed>|null               $until Keyset values of the last row to read, or null for no end.
+	 * @param string                              $proof SQL of row_proof() to read with each row, or empty.
+	 * @return array{rows:list<array<string,mixed>>,last:bool,over:int,max:int,after:list<mixed>|null,large:list<mixed>|null,proofs:list<string|null>}
 	 * @throws \RuntimeException When the bounded operation cannot continue safely.
 	 */
-	public function admitted_batch( string $table, array $definition, array $position, int $limit, int $guard, int $bytes, ?array $range ): array {
+	public function admitted_batch( string $table, array $definition, array $position, int $limit, int $guard, int $bytes, ?array $range, ?array $until = null, string $proof = '' ): array {
 		$db      = $this->db;
 		$columns = $definition['columns'];
 		if ( array() === $columns || in_array( '__stagebridge_encoded_bound', $columns, true ) ) {
@@ -873,8 +916,28 @@ final class LocalDatabase {
 		$ceiling  = self::inline_ceiling( $table, $bytes );
 		$admitted = min( $guard, $ceiling );
 		$select   = array( $bound . ' AS __stagebridge_encoded_bound' );
+		// Short columns are read as they are, as long as all of them of a row together stay under what a row may take. Working
+		// out the size of the whole row again for each of them costs the server more than reading them.
+		$short = array();
+		$most  = 0;
+		foreach ( $definition['short'] ?? array() as $column => $length ) {
+			$most += $length;
+			if ( $most > $admitted ) {
+				break;
+			}
+			$short[ $column ] = true;
+		}
 		foreach ( $columns as $column ) {
+			if ( isset( $short[ $column ] ) ) {
+				$select[] = $this->value_sql( $definition, $column ) . $db->prepare( ' AS %i', $column );
+				continue;
+			}
 			$select[] = $db->prepare( 'CASE WHEN ' . $bound . ' <= %d THEN ', $admitted ) . $this->value_sql( $definition, $column ) . $db->prepare( ' ELSE NULL END AS %i', $column ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Bound consists only of prepared expressions.
+		}
+		if ( '' !== $proof ) {
+			// From the same statement as the values, so it is the proof of this very version of the row.
+			\StageBridge\Storage\Packs\Format::check( ! in_array( '__stagebridge_proof', $columns, true ) );
+			$select[] = $db->prepare( 'CASE WHEN ' . $bound . ' <= %d THEN ', $admitted ) . $proof . ' ELSE NULL END AS __stagebridge_proof'; // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Bound consists only of prepared expressions.
 		}
 		// The exact stored bytes of each key, independent of the connection character set and
 		// of the row bound, so the next keyset position is exact even when the connection cannot
@@ -898,14 +961,10 @@ final class LocalDatabase {
 		if ( $keyset && null !== $position['after'] ) {
 			$where[] = $this->after( $definition, (array) $position['after'] );
 		}
-		if ( $table === $this->prefix . 'options' ) {
-			foreach ( self::EXCLUDED_OPTIONS as $name => $partial ) {
-				$where[] = $partial ? $db->prepare( 'option_name NOT LIKE %s', $db->esc_like( $name ) . '%' ) : $db->prepare( 'option_name <> %s', $name );
-			}
-			foreach ( $this->left_out ?? self::kept_options() as $name ) {
-				$where[] = $db->prepare( 'option_name <> %s', $name );
-			}
+		if ( $keyset && null !== $until ) {
+			$where[] = $this->up_to( $definition, $until );
 		}
+		$where = array_merge( $where, $this->held_options( $table ) );
 		// Every ORDER BY column is qualified with the table. The select list returns character
 		// columns as CONVERT(col USING binary) under the column's own name, and an unqualified
 		// name in ORDER BY resolves to that alias first. The order was then by raw bytes while
@@ -933,11 +992,12 @@ final class LocalDatabase {
 		if ( '' !== $db->last_error ) {
 			throw new \RuntimeException( function_exists( '__' ) ? __( 'The admitted table rows cannot be read.', 'stagebridge' ) : 'The admitted table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the report consumer.
 		}
-		$out   = array();
-		$over  = 0;
-		$max   = 0;
-		$after = null;
-		$large = null;
+		$out    = array();
+		$proofs = array();
+		$over   = 0;
+		$max    = 0;
+		$after  = null;
+		$large  = null;
 		foreach ( $rows as $row ) {
 			$size   = isset( $row['__stagebridge_encoded_bound'] ) ? (float) $row['__stagebridge_encoded_bound'] : INF;
 			$stored = array();
@@ -960,6 +1020,10 @@ final class LocalDatabase {
 				break;
 			}
 			$max = max( $max, (int) $size );
+			if ( '' !== $proof ) {
+				$proofs[] = isset( $row['__stagebridge_proof'] ) ? (string) $row['__stagebridge_proof'] : null;
+				unset( $row['__stagebridge_proof'] );
+			}
 			unset( $row['__stagebridge_encoded_bound'] );
 			$out[] = self::encode_row( $definition, $row );
 			if ( $keyset ) {
@@ -969,12 +1033,123 @@ final class LocalDatabase {
 			}
 		}
 		return array(
-			'rows'  => $out,
-			'last'  => null === $large && count( $rows ) < $limit && count( $out ) === count( $rows ),
-			'over'  => $over,
-			'max'   => $max,
-			'after' => $after,
-			'large' => $large,
+			'rows'   => $out,
+			'last'   => null === $large && count( $rows ) < $limit && count( $out ) === count( $rows ),
+			'over'   => $over,
+			'max'    => $max,
+			'after'  => $after,
+			'large'  => $large,
+			'proofs' => $proofs,
+		);
+	}
+
+	/**
+	 * Conditions that keep the options a backup never holds out of what is read.
+	 *
+	 * @param string $table Exact source table.
+	 * @return list<string> Prepared conditions, none for any other table.
+	 */
+	private function held_options( string $table ): array {
+		$db    = $this->db;
+		$where = array();
+		if ( $table === $this->prefix . 'options' ) {
+			foreach ( self::EXCLUDED_OPTIONS as $name => $partial ) {
+				$where[] = $partial ? $db->prepare( 'option_name NOT LIKE %s', $db->esc_like( $name ) . '%' ) : $db->prepare( 'option_name <> %s', $name );
+			}
+			foreach ( $this->left_out ?? self::kept_options() as $name ) {
+				$where[] = $db->prepare( 'option_name <> %s', $name );
+			}
+		}
+		return $where;
+	}
+
+	/**
+	 * How the server proves that a row is byte for byte what an earlier backup read, or null when it cannot for this table.
+	 *
+	 * The proof is a SHA-256 over every value of the row, each exactly as admitted_batch() reads it, and each told apart
+	 * from its neighbours and from no value. It says nothing about time: a change made in any way, by anyone, in any
+	 * storage engine, before or after a restart, gives another proof, and a value that is put back gives the old one.
+	 * Only column types whose text is known to hold the whole value are taken.
+	 *
+	 * The context names everything else that decides what is read or in which order: this version of StageBridge, the
+	 * server, the settings of the connection and the columns. A proof counts only within the same context.
+	 *
+	 * @param string              $table      Exact source table.
+	 * @param array<string,mixed> $definition Table definition.
+	 * @return array{sql:string,context:string}|null
+	 * @throws \RuntimeException When the server did not say.
+	 */
+	public function row_proof( string $table, array $definition ): ?array {
+		if ( array() === $definition['keys'] || ! $definition['keyset'] || array() !== $definition['lengths'] ) {
+			// Read in an order that has no exact place to go on from, or not in the order of an index.
+			return null;
+		}
+		$db   = $this->db;
+		$rows = $db->get_results( $db->prepare( 'SHOW FULL COLUMNS FROM %i', $this->source( $table ) ), ARRAY_A );
+		$held = $db->get_row( 'SELECT VERSION() AS v, @@SESSION.character_set_results AS r, @@SESSION.character_set_connection AS c, @@SESSION.collation_connection AS o, @@SESSION.time_zone AS z, @@GLOBAL.system_time_zone AS s, @@SESSION.sql_mode AS m', ARRAY_A );
+		if ( ! is_array( $rows ) || ! is_array( $held ) || '' !== $db->last_error ) {
+			throw new \RuntimeException( function_exists( '__' ) ? __( 'The table definition cannot be read.', 'stagebridge' ) : 'The table definition cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+		}
+		if ( array_map( 'strval', array_column( $rows, 'Field' ) ) !== $definition['columns'] ) {
+			return null;
+		}
+		$parts   = array();
+		$columns = array();
+		foreach ( $rows as $row ) {
+			$column    = (string) $row['Field'];
+			$type      = (string) $row['Type'];
+			$value     = $this->value_sql( $definition, $column );
+			$columns[] = array( $column, $type, (string) ( $row['Collation'] ?? '' ), (string) ( $row['Extra'] ?? '' ) );
+			if ( 1 === preg_match( '/^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|bit|date|datetime|timestamp|time|year)\b/i', $type ) ) {
+				// Digits and signs only, so the comma between two values is never part of one.
+				$known = $value;
+			} elseif ( 1 === preg_match( '/^(char|varchar|binary|varbinary|enum|set)\b/i', $type ) ) {
+				$known = 'HEX(' . $value . ')';
+			} elseif ( 1 === preg_match( '/^(tinytext|text|mediumtext|longtext|tinyblob|blob|mediumblob|longblob|json)\b/i', $type ) ) {
+				$known = 'SHA2(' . $value . ', 256)';
+			} else {
+				return null;
+			}
+			$parts[] = $db->prepare( 'CASE WHEN %i IS NULL THEN ', $column ) . "'N' ELSE " . $known . ' END'; // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared expressions only.
+		}
+		// CONCAT, not CONCAT_WS: a part the server could not work out makes the whole proof NULL instead of being passed over.
+		$sql = 'SHA2(CONCAT(' . implode( ", ',', ", $parts ) . ", ','), 256)";
+		return array(
+			'sql'     => $sql,
+			'context' => hash( 'sha256', Packed\Catalogue::encode( array( 1, \StageBridge\Plugin::VERSION, $held, $columns, $definition['keys'], $definition['collations'], $sql ) ) ),
+		);
+	}
+
+	/**
+	 * The proofs of the rows that follow a position, in the order admitted_batch() reads them. No value leaves the server.
+	 *
+	 * @param string              $table      Exact source table.
+	 * @param array<string,mixed> $definition Table definition.
+	 * @param string              $proof      SQL of row_proof().
+	 * @param array<string,mixed> $position   Keyset position.
+	 * @param int                 $limit      Most rows.
+	 * @return list<string|null>
+	 * @throws \RuntimeException When the rows cannot be read.
+	 */
+	public function row_proofs( string $table, array $definition, string $proof, array $position, int $limit ): array {
+		$db    = $this->db;
+		$where = $this->held_options( $table );
+		if ( null !== $position['after'] ) {
+			$where[] = $this->after( $definition, (array) $position['after'] );
+		}
+		$order = array();
+		foreach ( $definition['keys'] as $name ) {
+			$order[] = $db->prepare( '%i.%i', $this->source( $table ), $name );
+		}
+		$rows = $db->get_results( 'SELECT ' . $proof . $db->prepare( ' AS proof FROM %i', $this->source( $table ) ) . ( array() === $where ? '' : ' WHERE ' . implode( ' AND ', $where ) ) . ' ORDER BY ' . implode( ', ', $order ) . $db->prepare( ' LIMIT %d', $limit ), ARRAY_N ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Only prepared expressions.
+		if ( '' !== $db->last_error ) {
+			throw new \RuntimeException( function_exists( '__' ) ? __( 'The table rows cannot be read.', 'stagebridge' ) : 'The table rows cannot be read.' ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as data and escaped where shown.
+		}
+		return array_map(
+			static function ( array $row ): ?string {
+				return isset( $row[0] ) ? (string) $row[0] : null;
+			},
+			(array) $rows
 		);
 	}
 
@@ -1017,12 +1192,30 @@ final class LocalDatabase {
 		$db    = $this->db;
 		$terms = array();
 		foreach ( $columns as $column ) {
-			$terms[] = $db->prepare( '(CASE WHEN %i IS NULL THEN 4 ELSE 12 + 7 * CAST(OCTET_LENGTH(%i) AS DECIMAL(30,0)) END) + %d', $column, $column, self::name_bytes( $column ) );
+			// No value takes four, and a length is at most 4 GB, far from the end of a BIGINT.
+			$terms[] = $db->prepare( 'COALESCE(12 + 7 * OCTET_LENGTH(%i), 4) + %d', $column, self::name_bytes( $column ) );
 		}
 		foreach ( $references as $column ) {
 			$terms[] = $db->prepare( '%d', self::reference_bytes( $column ) );
 		}
-		return '(2 + ' . ( array() === $terms ? '0' : implode( ' + ', $terms ) ) . ')';
+		return '(2 + ' . ( array() === $terms ? '0' : self::sum( $terms ) ) . ')';
+	}
+
+	/**
+	 * A sum of many values as the sum of two halves, each in brackets, and so on.
+	 *
+	 * The server nests a plain a + b + c one level deeper for each value and works through it with one call inside the other.
+	 * From about 220 columns on, MariaDB 10.11 with its normal thread_stack ran out of stack in this question and the whole
+	 * server crashed. Halves of 1,000 values nest ten levels deep.
+	 *
+	 * @param string[] $terms Values, prepared or with their placeholders in this order, at least one.
+	 */
+	public static function sum( array $terms ): string {
+		if ( count( $terms ) <= 8 ) {
+			return implode( ' + ', $terms );
+		}
+		$half = intdiv( count( $terms ), 2 );
+		return '(' . self::sum( array_slice( $terms, 0, $half ) ) . ') + (' . self::sum( array_slice( $terms, $half ) ) . ')';
 	}
 
 	/**
@@ -1091,8 +1284,12 @@ final class LocalDatabase {
 			return $this->db->prepare( '(%i + 0e0)', $column );
 		}
 		if ( ColumnKinds::TIME === $kind ) {
-			// The exact time comes before the text only in a row that would be written back as another moment.
-			return 'CASE WHEN ' . $definition['kinds']->moved_sql( $this->db ) . $this->db->prepare( " THEN CONCAT('@', UNIX_TIMESTAMP(%i), ' ', %i) ELSE %i END", $column, $column, $column );
+			// The exact time comes before the text, for a restore where the server has another time zone. The zero date has none.
+			return $this->db->prepare( "CASE WHEN UNIX_TIMESTAMP(%i) <> 0 THEN CONCAT('@', UNIX_TIMESTAMP(%i), ' ', %i) ELSE %i END", $column, $column, $column, $column );
+		}
+		if ( isset( $definition['years'][ $column ] ) ) {
+			// The year 0000 inside CASE reads as 0, and written as that text it becomes 2000.
+			return $this->db->prepare( 'CAST(%i AS CHAR)', $column );
 		}
 		return 'string' === ( $definition['types'][ $column ] ?? '' ) ? $this->db->prepare( 'CONVERT(%i USING binary)', $column ) : $this->db->prepare( '%i', $column );
 	}
@@ -1113,10 +1310,11 @@ final class LocalDatabase {
 	 * Text that is valid UTF-8 stays a string. Anything else becomes
 	 * {"x": hex}, so any byte survives a JSON round trip. A BIT value is always
 	 * held as its bytes, which every version restores right. In backups made
-	 * before 2.3.1 it is a string (see OldBits). A date in the hour that the
-	 * clock repeats in autumn has the seconds since 1970 beside its bytes, as
-	 * "t". Older versions pass over that. A backup without it was made by one
-	 * of them, and its dates are written as the server's own time.
+	 * before 2.3.1 it is a string (see OldBits). A TIMESTAMP has the seconds
+	 * since 1970 beside its bytes, as "t", so it comes back as the same moment
+	 * in any time zone. Versions since 2.3.1 write it from there too, though
+	 * they only kept it for the hour that the clock repeats in autumn. Dates
+	 * without it, from their backups, are written as the server's own time.
 	 *
 	 * @param array<string,mixed> $definition Table definition.
 	 * @param array<string,mixed> $row        Fetched values.
@@ -1203,6 +1401,30 @@ final class LocalDatabase {
 				$parts[] = self::ordered( $definition, $keys[ $i ], self::counted( $definition, $keys[ $i ], $db->prepare( '%i', $keys[ $i ] ) ) ) . ' = ' . self::ordered( $definition, $keys[ $i ], $values[ $i ] );
 			}
 			$parts[] = self::ordered( $definition, $key, self::counted( $definition, $key, $db->prepare( '%i', $key ) ) ) . ' > ' . self::ordered( $definition, $key, $values[ $index ] );
+			$terms[] = '(' . implode( ' AND ', $parts ) . ')';
+		}
+		return '(' . implode( ' OR ', $terms ) . ')';
+	}
+
+	/**
+	 * At or before a key, in the order of after().
+	 *
+	 * @param array<string,mixed> $definition Table definition.
+	 * @param array<int,mixed>    $until      Key values in their position form.
+	 * @throws \RuntimeException When a key value cannot be compared exactly.
+	 */
+	private function up_to( array $definition, array $until ): string {
+		$db     = $this->db;
+		$keys   = $definition['keys'];
+		$values = $this->key_values( $definition, $until );
+		$last   = count( $keys ) - 1;
+		$terms  = array();
+		foreach ( $keys as $index => $key ) {
+			$parts = array();
+			for ( $i = 0; $i < $index; ++$i ) {
+				$parts[] = $db->prepare( '%i', $keys[ $i ] ) . ' = ' . $values[ $i ];
+			}
+			$parts[] = $db->prepare( '%i', $key ) . ( $index === $last ? ' <= ' : ' < ' ) . $values[ $index ];
 			$terms[] = '(' . implode( ' AND ', $parts ) . ')';
 		}
 		return '(' . implode( ' OR ', $terms ) . ')';
@@ -2297,17 +2519,19 @@ final class LocalDatabase {
 		$batch   = array();
 		$size    = 0;
 		$written = 0;
-		$exact   = false;
+		$exact   = null;
 		foreach ( $rows as $row ) {
 			$cost  = self::row_cost( $row ) + $kinds->extra_bytes();
-			$apart = $exact;
-			$exact = $kinds->is_exact( $row );
-			if ( array() !== $batch && ( $apart !== $exact || count( $batch ) >= $max_rows || $size + $cost > $budget ) ) {
+			$time  = $kinds->is_exact( $row );
+			$apart = null !== $exact && null !== $time && $exact !== $time;
+			if ( array() !== $batch && ( $apart || count( $batch ) >= $max_rows || $size + $cost > $budget ) ) {
 				$resolved += $this->insert_halving( $table, $batch, $loaded + $written - $resolved, $between, $kinds );
 				$written  += count( $batch );
 				$batch     = array();
 				$size      = 0;
+				$exact     = null;
 			}
+			$exact   = $time ?? $exact;
 			$batch[] = $row;
 			$size   += $cost;
 		}

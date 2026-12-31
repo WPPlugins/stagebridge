@@ -13,6 +13,7 @@ use StageBridge\Kernel\Contracts\MatchesNewResources;
 use StageBridge\Kernel\Contracts\UserFacingFailure;
 use StageBridge\WordPress\AddressHolder;
 use StageBridge\WordPress\ContentLanguages;
+use StageBridge\WordPress\OlderForm;
 use StageBridge\WordPress\PendingReferences;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\RemovedPosts;
@@ -24,11 +25,20 @@ defined( 'ABSPATH' ) || exit;
  * Categories, tags, post formats, block theme terms and terms of public
  * custom taxonomies. Menus are handled by the menu adapter.
  *
- * Payload fields: taxonomy, name, slug, description, parent and meta, and with a
- * multilingual module (ContentLanguages) the term's language and translations when it
- * has them. The term count is derived data and is left out.
+ * Payload fields: taxonomy, name, slug, description, parent and meta, for a product
+ * category or brand its picture, and with a multilingual module (ContentLanguages) the
+ * term's language and translations when it has them. The term count is derived data and
+ * is left out.
  */
 final class TermAdapter extends TermRecords implements LinksGroupMembers, MatchesNewResources, \StageBridge\Kernel\Contracts\HoldsLinks, \StageBridge\Kernel\Contracts\ChecksAddress {
+
+	/**
+	 * Where WooCommerce keeps the number of a term's picture, by taxonomy. Earlier versions left it out (OlderForm).
+	 */
+	private const PICTURES = array(
+		'product_cat'   => 'thumbnail_id',
+		'product_brand' => 'thumbnail_id',
+	);
 
 	/**
 	 * Resource type.
@@ -186,55 +196,77 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, Matche
 			'parent'      => $this->site->term_ref( (int) $term->parent, $pending, 'parent' ),
 			'meta'        => $meta,
 		);
+		if ( isset( self::PICTURES[ $term->taxonomy ] ) && ! OlderForm::is_on() ) {
+			$payload['picture'] = $this->site->post_ref( self::picture_of( $term ), $pending, 'picture' );
+		}
 		$languages = $this->site->languages();
 		return null === $languages ? $payload : array_merge( $payload, $languages->read_term( $term, $pending ) );
 	}
 
 	/**
-	 * Parent a payload names that is not here (HoldsLinks).
+	 * Media ID of a term's picture as stored, 0 for none.
+	 *
+	 * @param \WP_Term $term Term.
+	 */
+	private static function picture_of( \WP_Term $term ): int {
+		return isset( self::PICTURES[ $term->taxonomy ] ) ? max( 0, (int) get_term_meta( $term->term_id, self::PICTURES[ $term->taxonomy ], true ) ) : 0;
+	}
+
+	/**
+	 * Parent and picture a payload names that are not here (HoldsLinks).
 	 *
 	 * @param array<string, mixed> $payload Portable payload.
 	 * @return list<string>
 	 */
 	public function lacking_links( array $payload ): array {
-		$uuid = $payload['parent'] ?? null;
-		return is_string( $uuid ) && '' !== $uuid && null === $this->site->references()->local_term( $uuid ) ? array( $uuid ) : array();
+		$uuid    = $payload['parent'] ?? null;
+		$picture = $payload['picture'] ?? null;
+		$lacking = is_string( $uuid ) && '' !== $uuid && null === $this->site->references()->local_term( $uuid ) ? array( $uuid ) : array();
+		if ( is_string( $picture ) && '' !== $picture && null === $this->site->references()->local_post( $picture ) ) {
+			$lacking[] = $picture;
+		}
+		return $lacking;
 	}
 
 	/**
-	 * Whether the term's parent is there but reads as no link (HoldsLinks).
+	 * Whether the term's parent or picture is there but reads as no link (HoldsLinks).
 	 *
 	 * @param string $local_key Term ID.
 	 * @return list<string>
 	 */
 	public function lost_links( string $local_key ): array {
 		$term = $this->load( $local_key );
-		return null !== $term && $this->parent_unread( $term ) ? array( 'parent' ) : array();
+		return array_merge( null !== $term && $this->parent_unread( $term ) ? array( 'parent' ) : array(), array_keys( $this->unread_links( $local_key ) ) );
 	}
 
 	/**
-	 * Terms have no trash, so nothing is kept beside a copy (HoldsLinks).
+	 * A picture in the trash, kept beside the copy (HoldsLinks). Terms have no trash, so a parent is never in it.
 	 *
 	 * @param string $local_key Term ID.
 	 * @return array<string, int>
 	 */
 	public function unread_links( string $local_key ): array {
-		unset( $local_key );
-		return array();
+		$term    = OlderForm::is_on() ? null : $this->load( $local_key );
+		$picture = null === $term ? 0 : self::picture_of( $term );
+		return $this->site->post_unread( $picture ) ? array( 'picture' => $picture ) : array();
 	}
 
 	/**
-	 * Nothing to put back (unread_links()).
+	 * Put that picture back (unread_links()).
 	 *
 	 * @param string             $local_key Term ID.
 	 * @param array<string, int> $links     Links.
 	 */
 	public function restore_unread_links( string $local_key, array $links ): void {
-		unset( $local_key, $links );
+		$term    = $this->load( $local_key );
+		$picture = (int) ( $links['picture'] ?? 0 );
+		if ( null !== $term && isset( self::PICTURES[ $term->taxonomy ] ) && 0 === self::picture_of( $term ) && $this->site->post_unread( $picture ) ) {
+			update_term_meta( $term->term_id, self::PICTURES[ $term->taxonomy ], $picture );
+		}
 	}
 
 	/**
-	 * A payload with the term's own parent where the new one is not here (HoldsLinks).
+	 * A payload with the term's own parent and picture where the new one is not here (HoldsLinks).
 	 *
 	 * @param string               $local_key Term ID.
 	 * @param array<string, mixed> $payload   Payload to write.
@@ -247,6 +279,11 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, Matche
 		$uuid = $payload['parent'] ?? null;
 		if ( null !== $term && $term->parent > 0 && ( null === $uuid ? in_array( 'parent', $lost, true ) : in_array( $uuid, $absent, true ) ) ) {
 			$payload['parent'] = $this->site->references()->term_uuid( (int) $term->parent );
+		}
+		$own  = null === $term || ! array_key_exists( 'picture', $payload ) ? 0 : self::picture_of( $term );
+		$uuid = $payload['picture'] ?? null;
+		if ( $own > 0 && ( null === $uuid ? in_array( 'picture', $lost, true ) : in_array( $uuid, $absent, true ) ) ) {
+			$payload['picture'] = $this->site->references()->post_uuid( $own );
 		}
 		return $payload;
 	}
@@ -275,11 +312,22 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, Matche
 	}
 
 	/**
-	 * With a multilingual module, the language and group of a page of terms load in one query.
+	 * The pictures of a page of terms load together, and with a multilingual module their language and group.
 	 *
 	 * @param int[] $ids Term IDs of the page.
 	 */
 	protected function prime_page( array $ids ): void {
+		$pictures = array();
+		foreach ( OlderForm::is_on() ? array() : $ids as $id ) {
+			$term = get_term( $id );
+			if ( $term instanceof \WP_Term && self::picture_of( $term ) > 0 ) {
+				$pictures[] = self::picture_of( $term );
+			}
+		}
+		if ( array() !== $pictures ) {
+			_prime_post_caches( $pictures, false, false );
+			$this->site->references()->warm( array_values( array_unique( $pictures ) ), array() );
+		}
 		$languages = $this->site->languages();
 		if ( null !== $languages ) {
 			$languages->prime_terms( $ids );
@@ -333,6 +381,11 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, Matche
 	 * @param ContentLanguages|null                                 $languages  Languages, null without a multilingual module.
 	 */
 	private function write_term( ?\WP_Term $existing, array $payload, Unresolved $unresolved, string $taxonomy, array $args, string $name, ?ContentLanguages $languages ): int {
+		// A payload of an earlier version says nothing about a picture: the term keeps its own. Looked up before anything
+		// is written, so a database that does not answer stops the item first.
+		$picture = isset( self::PICTURES[ $taxonomy ] ) && array_key_exists( 'picture', $payload )
+			? $this->site->import_post_over( null === $existing ? 0 : self::picture_of( $existing ), $payload['picture'], 'picture', $unresolved )
+			: null;
 		if ( null !== $existing && null !== $languages ) {
 			$languages->write_term_language( $existing->term_id, $payload );
 		}
@@ -363,12 +416,54 @@ final class TermAdapter extends TermRecords implements LinksGroupMembers, Matche
 				add_term_meta( $id, $key, wp_slash( $value ) );
 			}
 		}
+		if ( null !== $picture ) {
+			self::write_picture( $id, self::PICTURES[ $taxonomy ], $picture );
+		}
 		if ( null !== $languages ) {
 			$languages->write_term_language( $id, $payload );
 			$languages->write_term_translations( $id, $payload, $unresolved );
 		}
 
 		return $id;
+	}
+
+	/**
+	 * Store a term's picture. WooCommerce's own "0" for none stays as it is.
+	 *
+	 * @param int    $id      Term ID.
+	 * @param string $key     Meta key.
+	 * @param int    $picture Media ID, 0 for none.
+	 */
+	private static function write_picture( int $id, string $key, int $picture ): void {
+		if ( $picture > 0 ) {
+			update_term_meta( $id, $key, $picture );
+		} elseif ( (int) get_term_meta( $id, $key, true ) > 0 ) {
+			delete_term_meta( $id, $key );
+		}
+	}
+
+	/**
+	 * The stored fields the payload does not carry. A picture it names comes back with it, under the number it then has.
+	 *
+	 * @param string $local_key Term ID.
+	 * @return list<array{0: string, 1: string|null}>
+	 */
+	public function unknown_fields( string $local_key ): array {
+		$term  = $this->load( $local_key );
+		$named = null !== $term && ! OlderForm::is_on() && null !== $this->site->references()->post_uuid( self::picture_of( $term ) );
+		return \StageBridge\WordPress\UnknownFields::read( 'term', (int) $local_key, $named ? array( self::PICTURES[ $term->taxonomy ] ) : array() );
+	}
+
+	/**
+	 * Also the picture.
+	 *
+	 * @param int $id Term ID.
+	 * @return string[]|null
+	 */
+	protected function own_fields( int $id ): ?array {
+		$own  = parent::own_fields( $id );
+		$term = null === $own ? null : $this->load( (string) $id );
+		return null !== $term && isset( self::PICTURES[ $term->taxonomy ] ) ? array_merge( $own, array( self::PICTURES[ $term->taxonomy ] ) ) : $own;
 	}
 
 	/**

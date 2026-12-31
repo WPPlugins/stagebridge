@@ -4,7 +4,7 @@ Tags: staging, clone, backup, rollback, deployment
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.4.1
+Stable tag: 2.6.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -205,6 +205,8 @@ Sites with Polylang work. Posts, pages, categories, tags, menus and the front pa
 * StageBridge's own screens make one staging site. An add-on can make more, and a live site can have at most 5 of them on the same server. Each one is paired with live on its own: staging sites never sync with each other, and only one pull, push or Undo runs on live at a time, whichever staging site it belongs to.
 * Reconnect staging needs a Unix-style folder path. Windows drive paths are not supported.
 * Contact Form 7 and WPForms forms, ACF field groups, the ACF values of posts, pages and products, and events of The Events Calendar with their venues and organizers are copied. Form entries stay on each site. Not copied yet are ACF values of categories, users, comments, media and options pages, repeating events, events of Events Manager and Modern Events Calendar, and content that other plugins keep in their own fields.
+* Limits that members plugins set on a page, post or product, or on a category or a page above it, are not copied. The pull review names the item and leaves it unticked when Members, Ultimate Member, Restrict Content, User Access Manager, Simple Membership or Paid Memberships Pro limits it on staging and not on live. Its Elementor design, ACF values and SEO texts stay behind with it. Of other members plugins it says nothing, so check those on live yourself. To keep a new page closed, make it private on staging before the pull, then set the limit on live and publish it there. After a push, a page limited on live only can be read on staging by anyone who has its address. The review names it. Content Control rules are copied.
+* When a pull brings a members plugin that is new on live, its limits come with the page numbers of staging. A new page has another number on live, so check in that plugin which pages it limits.
 * Remove staging deletes every table that starts with the staging prefix, apart from another staging site's tables and another WordPress install's (one with its own options and posts tables). A single table that another program made in the same database under a longer prefix, for example stg_app_users next to staging stg_, cannot be told apart from staging's own and is deleted too. Give other programs a prefix that does not start with the staging prefix.
 
 = Can I go back to a full backup? =
@@ -242,8 +244,39 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 
 == Changelog ==
 
-= 2.4.1 =
+= 2.6.0 =
 * Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand. Download any 1.x backups you want to keep before updating.
+* New: a full backup when little or nothing changed since the last one takes a small part of the time.
+* New: the first full backup is faster, about a third less time on a site with 20,000 posts.
+* New: before a full restore, StageBridge says so when some rows may be missing from the backup, names the tables when it can, and lets you stop before anything is changed.
+* Change: tables of a plugin that is new on live are copied much faster.
+* Change: the pull review names a page, post or product that staging moved out of a category, or from below a page, that a members plugin limits on live, and leaves it unticked. It also names a category that leaves a limited one, and a page whose limited parent page is in the trash on staging.
+* Change: when you leave out a new page, the pages below it are left out too if a limit on live reaches them through it.
+* Change: a page that is closed on live only through a new page above it is left as it was when that new page could not be made.
+* Change: the pull review says so when a members plugin on live limits whole categories or the pages below a page, because your choice there can open pages that are not in the list.
+* Change: after an Undo, a page with a password is said to be back as a draft, and Home says that the Undo made a page again and not that somebody edited it.
+* Fix: dates of the TIMESTAMP kind, which some plugins use, no longer shift when the two sites or the server use different time zones. This covers new backups, new staging sites and tables a pull or push brings.
+* Fix: Undo no longer says that a setting such as the thumbnail size uses a picture.
+* Fix: making a staging site no longer stops at a table with very many columns.
+
+= 2.5.0 =
+* New: a pull or push brings along the picture of a product category or brand, and Undo puts the old one back. After this update the first check asks once about each product category or brand whose picture is not the same on both sites.
+* New: the review says when menu links have settings of other plugins, such as an icon or who may see the link. StageBridge does not copy those settings, so check your menus right after the pull or push.
+* New: the pull review says when a page that was deleted for good on live would come back there under a new number, so you can check who may see it.
+* New: the pull review names pages, posts and products that a members plugin limits on staging only, and leaves them unticked. Limits on their category or on a page above count too, and variations follow their product. StageBridge does not copy that limit, so everyone could read them on live. A push review names them the other way round.
+* Change: a page or post that was deleted for good comes back under a new number, so a plugin that keeps who may see it in its own table no longer hides it. Undo now leaves such a page private until you publish it, and its result links to it. One with a password waits as a draft and keeps its password. In the review you can choose to publish it at once.
+* Change: Undo asks you once, in its review, and no longer a second time.
+* Change: the review says when an updated plugin or theme no longer has some of its old files. The button already counted such an update as a removal, but the list did not say why.
+* Change: History opens faster when it lists many pulls and pushes. When the database does not answer about an entry, History says that it could not be read. Before, the entry could be missing, or say that its staging site was removed.
+* Fix: when a pull removes the last variation in stock, the product no longer says that it is in stock.
+* Fix: a page or category gets its picture also when the server stopped the pull or push right after the picture was copied.
+* Fix: when two requests update the same plugin or theme on staging at the same moment and one of them stops, the other update keeps its Undo.
+* Fix: a check that goes on after a stopped request no longer ends with an error because of an older file list.
+* Fix: when somebody saves a post while Undo moves it to the trash, the next pull no longer writes over that text without asking.
+* Fix: a full backup no longer misses rows when the server stops it and rows are deleted before it goes on.
+* Fix: a full backup can read tables with several hundred columns.
+
+= 2.4.1 =
 * Security: closes a weakness on sites where an add-on lets staging update its plugins and themes through the live site. Please update soon. This free plugin on its own is not affected.
 * Change: Reconnect staging now also gives both sites a new secret key, and ends plugin and theme updates of staging that are still open. Use it when such an update keeps pull and push waiting. A finished backup stays, so you can still undo the update.
 * If somebody should no longer have access to staging, remove that access first, then use Reconnect staging.
@@ -307,40 +340,40 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 
 = 2.3.1 =
 * After updating, make a new full backup. Backups made by older versions can hold rounded numbers, and a restore cannot always bring back the exact ones.
-* Fix: a full restore, a new staging site and the copied tables of a new plugin keep every value. Before, some yes or no settings and numbers in plugin tables could change (BIT and FLOAT columns), and a restore could fail on some tables. On MySQL 8, dates in a new staging site no longer become the time of the copy. When a restore of an older backup finds a number it is not sure of, the result names the table.
-* Fix: a full backup no longer leaves out a table when an error, for example from another plugin, stops it part way. Before, it could still say completed.
-* Fix: a full restore keeps the triggers that you or a plugin added to the database. Before, it removed them without a word. When the server refuses to make one again, the result names it.
-* Fix: when a full restore stops part way, the backups made before each try stay until seven days after a restore has finished. Before, trying again could remove the only backup of your site as it was.
-* Fix: a full restore that was paused for more than 15 minutes, for example because its tab was closed, no longer goes on by itself. StageBridge stops it and says so, unless the database was already replaced. Before, work saved on your site during the pause could be lost.
+* Fix: a full restore, a new staging site and the copied tables of a new plugin keep every value. Before, some numbers and yes or no settings in plugin tables could change. When a restore of an older backup finds a number it is not sure of, the result names the table.
+* Fix: a full backup no longer leaves out a table when an error stops it part way.
+* Fix: a full restore keeps the triggers that you or a plugin added to the database. When the server refuses to make one again, the result names it.
+* Fix: when a full restore stops part way, the backups made before each try stay until seven days after a restore has finished.
+* Fix: a full restore that was paused for more than 15 minutes no longer goes on by itself, unless the database was already replaced.
 * Fix: a full backup that was stopped for more than an hour is ended instead of mixing old and new data. Make the backup again.
 * Fix: Remove staging or Clean up that was stopped before anything was deleted no longer goes on by itself days later and deletes newer work on staging. After an hour StageBridge stops it, and you can choose it again.
-* Fix: a new full backup no longer counts on an older backup file that is gone or cut short. It stores that content again.
+* Fix: a new full backup no longer counts on an older backup file that is gone or cut short.
 * Fix: a full restore keeps the rights of your files as they are, keeps files that a backup missed and names them.
 * Fix: a full backup works on a site without a must use plugins folder.
 * Fix: on MySQL 8, a restore, a new staging site and the copied tables of a new plugin work with tables that have CHECK rules.
-* Fix: a full backup keeps every row of a table whose key counts only the first letters of a text. Before, such a backup could stop, and in rare cases leave out a row.
-* Fix: if the database does not answer for a moment during a full backup or restore, StageBridge stops and says so. Before, a restore could lose the site's own licence keys or StageBridge settings.
-* Fix: if the database does not answer for a moment, StageBridge no longer makes a new key for its private files and no longer cleans up by the default numbers. Before, Undo and full backups could stop working, or backups you chose to keep could be deleted.
+* Fix: a full backup keeps every row of a table whose key counts only the first letters of a text.
+* Fix: if the database does not answer for a moment during a full backup or restore, StageBridge stops and says so.
+* Fix: if the database does not answer for a moment, StageBridge no longer makes a new key for its private files and no longer cleans up by the default numbers.
 * Fix: on sites with a lasting object cache, such as Redis, a plugin can no longer put its settings from before a full restore back while the restore finishes.
 * Fix: a date in the hour that the clock repeats in autumn no longer comes back one hour early. This works for backups made from now on.
-* Fix: a pull, push or Undo keeps the text you typed in a Markdown editor. Before, updating such a post emptied its typed text and Undo did not bring it back.
+* Fix: a pull, push or Undo keeps the text you typed in a Markdown editor.
 * Fix: a pull or push no longer empties a link because the page it names was left out or is in the trash. This covers the homepage, posts page, privacy page, site icon, logo, sticky posts, default category, parent pages, featured pictures and categories. The review and the result say what was kept. A link you clear yourself is still cleared.
-* Fix: Clean up after a staging site that was not finished removes only the tables made for it. Before, it could remove tables of a newer staging site. A creation or removal that goes on late stops when another site is in that folder or database by now.
+* Fix: Clean up after a staging site that was not finished removes only the tables made for it. A creation or removal that goes on late stops when another site is in that folder or database by now.
 * Fix: Remove staging that was cut off, or that hung and went on later, no longer deletes a new site made in the same folder or database since. A request that lost its turn to another one now stops by itself.
-* Fix: a copy of your live site leaves the staging site of the first site alone. Before, Remove staging or a pull on the copy could delete or change it. StageBridge asks once when it cannot tell whether your site was copied or moved.
+* Fix: a copy of your live site leaves the staging site of the first site alone. StageBridge asks once when it cannot tell whether your site was copied or moved.
 * Fix: Undo keeps a new theme or plugin that the site uses by now, with its settings, and undoes the rest.
 * Fix: pictures that a pull moved to the trash keep their files for as long as Undo is kept. When a file is gone for good, the result says so.
-* Fix: when a request stops while a pull or push removes a menu link, the next one finishes it and Undo brings the link back. Before, Undo could say completed without that link. On sites with a lasting object cache, such as Redis, this also covers menus, categories and tags.
-* Fix: when the database does not answer for a moment during a pull, push or Undo, for example on a busy server, StageBridge tries again or names the item it could not finish. Before, it could say completed while items still waited, leave a page without its parent, a post without its category or a menu link without its menu, remove a category or menu that live still used, or keep a copy that Undo could not use.
-* Fix: when the database does not answer for a moment, a pull, push or Undo no longer replaces or removes fields and settings that were changed on the site since. Before, this could happen without a question, most likely on sites with a lasting object cache, such as Redis.
-* Fix: a pull, push or Undo reads each page, category, menu and setting again right before it writes. Before, it could write over what someone saved while it was running, and on sites with a lasting object cache, such as Redis, it could put an older text, picture, price, SEO text, translation link or theme setting back, or delete full backups by an older number of backups to keep.
-* Fix: when a pull or push brings the first Elementor design of a page, the first ACF values of a post or a new plugin setting, it keeps what someone saved in the same place meanwhile, and the result names it. Before, it could write over it, and Undo could not bring it back.
-* Fix: on sites with a lasting object cache, such as Redis, a pull or push asks before it replaces a plugin setting that someone saved shortly before the check. Before, it could put the other site's setting in its place without asking.
-* Fix: Undo gives the homepage, posts page, privacy page, site icon, logo, featured pictures and child pages back also when a pull is undone for the second time. Before, live could show its posts instead of its homepage.
+* Fix: when a request stops while a pull or push removes a menu link, the next one finishes it and Undo brings the link back.
+* Fix: when the database does not answer for a moment during a pull, push or Undo, for example on a busy server, StageBridge tries again or names the item it could not finish.
+* Fix: when the database does not answer for a moment, a pull, push or Undo no longer replaces or removes fields and settings that were changed on the site since.
+* Fix: a pull, push or Undo reads each page, category, menu and setting again right before it writes. So it keeps what someone saved while it was running, also with a lasting object cache such as Redis.
+* Fix: when a pull or push brings the first Elementor design of a page, the first ACF values of a post or a new plugin setting, it keeps what someone saved in the same place meanwhile, and the result names it.
+* Fix: on sites with a lasting object cache, such as Redis, a pull or push asks before it replaces a plugin setting that someone saved shortly before the check.
+* Fix: Undo gives the homepage, posts page, privacy page, site icon, logo, featured pictures and child pages back also when a pull is undone for the second time.
 * Fix: Undo of a removed Elementor page brings its design back the first time. An Undo you opened for review before this update keeps the old order.
-* Fix: when a page that a pull or push removed was also deleted from the trash, Undo brings it back with its Elementor design, SEO texts, Astra settings and ACF values. Before, the page came back without them. If that happened to you, run Undo again after this update, for as long as History offers it.
+* Fix: when a page that a pull or push removed was also deleted from the trash, Undo brings it back with its Elementor design, SEO texts, Astra settings and ACF values. If a page came back without them, run Undo again after this update, for as long as History offers it.
 * Fix: titles, descriptions and focus keywords that an older version of Rank Math saved are copied again.
-* Fix: a plugin or theme that writes a file into its own folder at the very moment a pull or Undo replaces that folder stays on live. When it wrote over one of its files in that moment, live gets its own file back, the other version is set aside and the result names it. When a file of the plugin is written over right after that moment, its copy from before is kept and named. Before, live could be left without the plugin and its files.
+* Fix: a plugin or theme that writes a file into its own folder at the very moment a pull or Undo replaces that folder stays on live. When it wrote over one of its files in that moment, live gets its own file back, the other version is set aside and the result names it. When a file of the plugin is written over right after that moment, its copy from before is kept and named.
 * Fix: a pull or push that updates or removes a plugin made of one file, such as Hello Dolly, no longer stops with "could not be prepared".
 * Fix: with WooCommerce 11.3 and later, new variations and variations that are switched off are copied again.
 * Fix: an update made on staging no longer stays marked as running after its staging site is removed. Full restores and the daily clean up work again.
@@ -394,37 +427,20 @@ StageBridge 2.0 is a complete rewrite and starts fresh. The plugin stays active 
 * Create staging and Reconnect staging refuse a site whose database tables have no table prefix, with a clear message.
 
 = 2.2.0 =
-* Fix: a file, a plugin setting or a WordPress setting that appeared on live while a pull waited in review is never written over, and Undo never removes it. It is shown as changed after the check for your decision.
-* Fix: when a plugin or theme was updated on live to the staging version after the check, the pull counts it as already the same. When live changed one of its files to something else, only that plugin or theme is held for your decision.
-* Fix: Remove staging no longer deletes the tables of another site in the same database whose table prefix starts with the staging prefix. Create staging refuses such a prefix.
+* Fix: a file or setting that appeared on live while a pull waited in review is never written over, and Undo never removes it.
+* Fix: a plugin or theme that live updated to the staging version after the check counts as already the same.
+* Fix: Remove staging no longer deletes the tables of another site in the same database whose table prefix starts with the staging prefix.
 
-= 2.1.0 =
-* Fix: Undo of a pull that brought a post back from the trash puts back the date the post was last modified. An Undo that stopped part way recognises its own work when it is run again.
-* Fix: a draft that was never given a date keeps that empty date in the trash.
-* Fix: a post's categories and tags are read as stored, so a language plugin can no longer make StageBridge see a change that is not there.
-* Fix: Elementor's newer template kinds are listed as Elementor templates that stay as they are on each site.
-
-= 2.0.1 =
-* Security: staging checks every address it sends a request to exactly as WordPress will send it.
-* Fix: after a full restore, a pull or push no longer writes over a different item that was given the number of an item from before the restore.
-* Fix: a post in a status added by a plugin is no longer written over without a recovery copy.
-* Fix: Elementor template widgets and query widgets keep the right templates, categories and tags.
-* Fix: a post in one site's trash that differs on the other site is shown as a conflict for you to choose.
-
-= 2.0.0 =
-* StageBridge 2.0 is a new engine, a complete rewrite of StageBridge for staging on your own server. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
-* Same host staging in a subfolder or on a subdomain. Plugins that connect to outside services are disconnected on staging.
-* Pull and push one direction at a time, with a review of every addition, change, deletion and conflict before anything is written. Only changes a person made count.
-* Deletions are confirmed. Removals from live start unticked and are made only when you tick them. Items deleted on live can be brought back from staging. A pull never leaves live without a working theme.
-* Plugins and themes move with their activation, settings and tables. Settings that look like keys, passwords, tokens or licences are listed unticked, and tables holding live data such as orders and form entries are never overwritten on live.
-* Every pull and push keeps a checkpoint. Undo puts back what it changed, including posts it took out of the trash, and the next pull brings back the same posts instead of copies.
-* Full backups of the whole site, with restore and download.
-* Live prepares the pull check in the background with WP-Cron, so Home is ready when opened.
-* Supports Elementor, Polylang, WooCommerce, Yoast SEO, Rank Math and Astra.
-* Built for shared hosting: every job runs in short steps, resumes after an interruption and works without SSH.
-* Reconnect staging finds staging again after your site moves to another server.
+= 2.0.0 to 2.1.0 =
+* The first versions of the new StageBridge, a complete rewrite. A staging site on your own server, pull and push with a review of every change, Undo, and full backups. 2.0.1 was a security update.
 
 == Upgrade Notice ==
+
+= 2.6.0 =
+Faster full backups, and dates in plugin tables keep their time. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
+
+= 2.5.0 =
+Pictures of product categories and brands are copied too. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.
 
 = 2.4.1 =
 Security update for sites with an add-on that updates plugins on staging, update soon. Coming from 1.x: StageBridge 2.0 is a new engine. 1.x settings, backups in uploads/stagebridge and 1.x staging sites are not carried over and stay in place until removed by hand.

@@ -101,6 +101,24 @@ interface JobStore {
 	public function real_changes( int $job_id, int $limit ): array;
 
 	/**
+	 * The counts of real_changes() for many jobs together.
+	 *
+	 * @param int[] $job_ids Job IDs.
+	 * @return array<int, int> Count by job ID, 0 for a job without one. Without the jobs whose read was refused.
+	 */
+	public function real_change_counts( array $job_ids ): array;
+
+	/**
+	 * The samples of real_changes() for many jobs in one read. The caller keeps the number of jobs times the
+	 * limit small, as all of them are held together.
+	 *
+	 * @param int[] $job_ids Job IDs.
+	 * @param int   $limit   Maximum items to return for each job.
+	 * @return array<int, list<JobItem>> Items by job ID, in sequence order. Empty when the read was refused.
+	 */
+	public function real_change_samples( array $job_ids, int $limit ): array;
+
+	/**
 	 * Exact checkpoint-entry count of the items whose path lies under a folder, such as one plugin.
 	 *
 	 * @param int    $job_id Job ID.

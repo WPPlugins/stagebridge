@@ -8,8 +8,8 @@ msgstr ""
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "MIME-Version: 1.0\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
-"POT-Creation-Date: 2026-12-29T19:10:42+00:00\n"
-"Project-Id-Version: StageBridge 2.4.1\n"
+"POT-Creation-Date: 2026-12-31T00:09:45+00:00\n"
+"Project-Id-Version: StageBridge 2.6.0\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/stagebridge\n"
 "X-Domain: stagebridge\n"
 "X-Generator: WP-CLI 3.0.1\n"
@@ -18,8 +18,8 @@ msgstr ""
 #: stagebridge.php:3
 #: src/Admin/Admin.php:193
 #: src/Admin/Admin.php:197
-#: src/Admin/Admin.php:498
-#: src/Admin/Admin.php:499
+#: src/Admin/Admin.php:501
+#: src/Admin/Admin.php:502
 #: src/Admin/StagingDashboard.php:90
 msgid "StageBridge"
 msgstr ""
@@ -50,7 +50,7 @@ msgid "ACF field groups"
 msgstr ""
 
 #: src/Acf/FieldGroupAdapter.php:584
-#: src/Admin/Admin.php:1009
+#: src/Admin/Admin.php:1012
 msgid "ACF field group"
 msgstr ""
 
@@ -98,7 +98,7 @@ msgstr ""
 #: src/Acf/ValuesAdapter.php:196
 #: src/Acf/ValuesAdapter.php:197
 #: src/Acf/ValuesAdapter.php:240
-#: src/Admin/Admin.php:1012
+#: src/Admin/Admin.php:1015
 #: src/Deploy/PlanningLabels.php:48
 msgid "ACF field values"
 msgstr ""
@@ -220,9 +220,9 @@ msgid "StageBridge history"
 msgstr ""
 
 #: src/Admin/Admin.php:198
-#: src/Admin/Admin.php:495
-#: src/Admin/HistoryScreen.php:69
+#: src/Admin/Admin.php:498
 #: src/Admin/HistoryScreen.php:70
+#: src/Admin/HistoryScreen.php:71
 msgid "History"
 msgstr ""
 
@@ -231,7 +231,7 @@ msgid "StageBridge settings"
 msgstr ""
 
 #: src/Admin/Admin.php:199
-#: src/Admin/Admin.php:496
+#: src/Admin/Admin.php:499
 #: src/Admin/SettingsScreen.php:62
 #: src/WPCode/SnippetAdapter.php:367
 msgid "Settings"
@@ -316,23 +316,23 @@ msgid "Staging cannot be made yet. Fix what is listed, then try again."
 msgstr ""
 
 #: src/Admin/Admin.php:279
-#: src/Admin/Admin.php:715
+#: src/Admin/Admin.php:718
 msgid "Checking the server"
 msgstr ""
 
 #: src/Admin/Admin.php:280
-#: src/Admin/Admin.php:722
-#: src/Admin/Admin.php:728
-#: src/Admin/Admin.php:951
+#: src/Admin/Admin.php:725
+#: src/Admin/Admin.php:731
+#: src/Admin/Admin.php:954
 #: src/Admin/HomeScreen.php:573
-#: src/Admin/HomeScreen.php:2126
+#: src/Admin/HomeScreen.php:2169
 #: src/Admin/SettingsScreen.php:124
 #: src/Rest/JobProgress.php:88
 msgid "Looking for changes"
 msgstr ""
 
 #: src/Admin/Admin.php:281
-#: src/Admin/HistoryScreen.php:937
+#: src/Admin/HistoryScreen.php:943
 msgid "Cancel"
 msgstr ""
 
@@ -362,7 +362,7 @@ msgid "Changes on staging that were not pulled into live yet will be lost."
 msgstr ""
 
 #: src/Admin/Admin.php:289
-#: src/Admin/Admin.php:669
+#: src/Admin/Admin.php:672
 msgid "Delete the files of this staging site"
 msgstr ""
 
@@ -381,8 +381,8 @@ msgid "Forget the staging site %s on this site? Nothing of the staging site is d
 msgstr ""
 
 #: src/Admin/Admin.php:294
-#: src/Admin/Admin.php:589
-#: src/Admin/Admin.php:609
+#: src/Admin/Admin.php:592
+#: src/Admin/Admin.php:612
 msgid "Forget it here"
 msgstr ""
 
@@ -410,7 +410,7 @@ msgid "Clean up"
 msgstr ""
 
 #: src/Admin/Admin.php:301
-#: src/Admin/Admin.php:957
+#: src/Admin/Admin.php:960
 msgid "Stopped"
 msgstr ""
 
@@ -466,558 +466,570 @@ msgstr ""
 msgid "The restore did not finish:"
 msgstr ""
 
+#: src/Admin/Admin.php:318
+msgid "Stop here"
+msgstr ""
+
 #: src/Admin/Admin.php:319
+msgid "If you restore it anyway, those rows will be missing on your site too. StageBridge first makes a backup of your site as it is now, so you can go back."
+msgstr ""
+
+#: src/Admin/Admin.php:320
+msgid "Restore anyway"
+msgstr ""
+
+#: src/Admin/Admin.php:322
 msgid "Restore backup"
 msgstr ""
 
 #. translators: %s: name or date of the backup.
-#: src/Admin/Admin.php:321
+#: src/Admin/Admin.php:324
 #, php-format
 msgid "Delete the backup %s? This cannot be undone."
 msgstr ""
 
-#: src/Admin/Admin.php:322
+#: src/Admin/Admin.php:325
 msgid "Delete backup"
 msgstr ""
 
-#: src/Admin/Admin.php:323
+#: src/Admin/Admin.php:326
 msgid "Choose at least one item."
 msgstr ""
 
-#: src/Admin/Admin.php:324
-#: src/Deploy/DeploymentService.php:916
+#: src/Admin/Admin.php:327
+#: src/Deploy/DeploymentService.php:923
 #: src/Deploy/SyncScope.php:54
-#: src/Recovery/RecoveryService.php:1479
-#: src/Recovery/RecoveryService.php:1645
+#: src/Recovery/RecoveryService.php:1620
+#: src/Recovery/RecoveryService.php:1787
 msgid "Choose at least one part of the site."
 msgstr ""
 
-#: src/Admin/Admin.php:325
+#: src/Admin/Admin.php:328
 msgid "Settings saved."
 msgstr ""
 
-#: src/Admin/Admin.php:326
+#: src/Admin/Admin.php:329
 msgid "Clean up finished. Nothing needed removing."
 msgstr ""
 
 #. translators: %s: name or address of the staging site.
-#: src/Admin/Admin.php:328
+#: src/Admin/Admin.php:331
 #, php-format
 msgid "Cache testing is on for %s."
 msgstr ""
 
 #. translators: %s: name or address of the staging site.
-#: src/Admin/Admin.php:330
+#: src/Admin/Admin.php:333
 #, php-format
 msgid "Cache testing is off for %s. If you used a cache plugin there, clear its cache and deactivate it on staging, or visitors may still see saved pages."
 msgstr ""
 
-#: src/Admin/Admin.php:331
+#: src/Admin/Admin.php:334
 msgid "Running the due tasks…"
 msgstr ""
 
 #. translators: %s: number of tasks.
-#: src/Admin/Admin.php:333
+#: src/Admin/Admin.php:336
 #, php-format
 msgid "Tasks run: %s."
 msgstr ""
 
 #. translators: %s: names of the tasks.
-#: src/Admin/Admin.php:335
+#: src/Admin/Admin.php:338
 #, php-format
 msgid "These tasks failed: %s."
 msgstr ""
 
 #. translators: %s: number of tasks.
-#: src/Admin/Admin.php:337
+#: src/Admin/Admin.php:340
 #, php-format
 msgid "Still due: %s. Run them again to go on."
 msgstr ""
 
-#: src/Admin/Admin.php:338
+#: src/Admin/Admin.php:341
 msgid "Scheduled tasks are running already. Try again in a minute."
 msgstr ""
 
-#: src/Admin/Admin.php:339
+#: src/Admin/Admin.php:342
 msgid "Cleaning up…"
 msgstr ""
 
 #. translators: %s: size, such as "152 MB".
-#: src/Admin/Admin.php:341
+#: src/Admin/Admin.php:344
 #, php-format
 msgid "Clean up finished. StageBridge now uses %s in the database."
 msgstr ""
 
-#: src/Admin/Admin.php:342
+#: src/Admin/Admin.php:345
 msgid "Clean up waits until no pull, push, undo or restore is in progress."
 msgstr ""
 
 #. translators: %s: name of the job, such as: The full backup "Before the shop update".
-#: src/Admin/Admin.php:344
+#: src/Admin/Admin.php:347
 #, php-format
 msgid "Clean up waits until this job has finished or is cancelled: %s."
 msgstr ""
 
-#: src/Admin/Admin.php:345
-#: src/Admin/HistoryScreen.php:445
+#: src/Admin/Admin.php:348
+#: src/Admin/HistoryScreen.php:446
 msgid "Open it"
 msgstr ""
 
-#: src/Admin/Admin.php:346
-#: src/Admin/Admin.php:348
-#: src/Admin/HistoryScreen.php:457
+#: src/Admin/Admin.php:349
+#: src/Admin/Admin.php:351
+#: src/Admin/HistoryScreen.php:458
 msgid "Stop the backup"
 msgstr ""
 
-#: src/Admin/Admin.php:347
+#: src/Admin/Admin.php:350
 msgid "this backup"
 msgstr ""
 
-#: src/Admin/Admin.php:349
+#: src/Admin/Admin.php:352
 msgid "Keep it running"
 msgstr ""
 
-#: src/Admin/Admin.php:350
+#: src/Admin/Admin.php:353
 #: src/Admin/HomeScreen.php:575
-#: src/Admin/HomeScreen.php:1307
+#: src/Admin/HomeScreen.php:1312
 msgid "Not now, discard this check"
 msgstr ""
 
-#: src/Admin/Admin.php:351
+#: src/Admin/Admin.php:354
 msgid "Cancel this undo"
 msgstr ""
 
-#: src/Admin/Admin.php:352
-#: src/Admin/HomeScreen.php:1298
+#: src/Admin/Admin.php:355
+#: src/Admin/HomeScreen.php:1303
 msgid "Save the choices, change nothing else"
 msgstr ""
 
-#: src/Admin/Admin.php:353
+#: src/Admin/Admin.php:356
 msgid "Some items of this pull or push could not be read. Reload the page to try again."
 msgstr ""
 
-#: src/Admin/Admin.php:354
+#: src/Admin/Admin.php:357
 msgid "Pull and remove"
 msgstr ""
 
-#: src/Admin/Admin.php:355
+#: src/Admin/Admin.php:358
 msgid "Pull anyway"
 msgstr ""
 
 #. translators: %s: names of folders, such as uploads/private.
-#: src/Admin/Admin.php:357
+#: src/Admin/Admin.php:360
 #, php-format
 msgid "Staging closes these folders to visitors: %s. Live has no such rule yet, so anyone who knows the address of a file could open it there."
 msgstr ""
 
-#: src/Admin/Admin.php:358
+#: src/Admin/Admin.php:361
 msgid "Pull now?"
 msgstr ""
 
 #. translators: %s: name of the backup.
-#: src/Admin/Admin.php:360
+#: src/Admin/Admin.php:363
 #, php-format
 msgid "Stop %s? What it saved so far is removed. Your site is not changed."
 msgstr ""
 
-#: src/Admin/Admin.php:361
+#: src/Admin/Admin.php:364
 msgid "Cancelling the backup and removing what it saved so far…"
 msgstr ""
 
-#: src/Admin/Admin.php:362
+#: src/Admin/Admin.php:365
 msgid "Saved."
 msgstr ""
 
-#: src/Admin/Admin.php:363
+#: src/Admin/Admin.php:366
 msgid "Saving…"
 msgstr ""
 
-#: src/Admin/Admin.php:364
+#: src/Admin/Admin.php:367
 msgid "This choice was not saved, so the button to start is switched off. Reload the review to see what is saved."
 msgstr ""
 
-#: src/Admin/Admin.php:365
+#: src/Admin/Admin.php:368
 msgid "Reload the review"
 msgstr ""
 
-#: src/Admin/Admin.php:366
+#: src/Admin/Admin.php:369
 msgid "Your server did not answer in time."
 msgstr ""
 
-#: src/Admin/Admin.php:367
+#: src/Admin/Admin.php:370
 msgid "Discard that review"
 msgstr ""
 
-#: src/Admin/Admin.php:368
+#: src/Admin/Admin.php:371
 msgid "Go back to the open review"
 msgstr ""
 
-#: src/Admin/Admin.php:369
+#: src/Admin/Admin.php:372
 msgid "Loading"
 msgstr ""
 
-#: src/Admin/Admin.php:370
+#: src/Admin/Admin.php:373
 msgid "Field"
 msgstr ""
 
-#: src/Admin/Admin.php:371
+#: src/Admin/Admin.php:374
 msgid "Deleted"
 msgstr ""
 
-#: src/Admin/Admin.php:372
+#: src/Admin/Admin.php:375
 msgid "Opening staging in a new tab."
 msgstr ""
 
-#: src/Admin/Admin.php:373
+#: src/Admin/Admin.php:376
 msgid "Opening staging. The first page can take several seconds to load."
 msgstr ""
 
-#: src/Admin/Admin.php:374
+#: src/Admin/Admin.php:377
 msgid "Staging did not open"
 msgstr ""
 
-#: src/Admin/Admin.php:375
+#: src/Admin/Admin.php:378
 msgid "You can close this tab and try again from StageBridge on your live site."
 msgstr ""
 
 #. translators: %s: share of the job done, such as 42.
-#: src/Admin/Admin.php:377
+#: src/Admin/Admin.php:380
 #, php-format
 msgid "%s%% done"
 msgstr ""
 
-#: src/Admin/Admin.php:378
-#: src/Admin/Admin.php:634
+#: src/Admin/Admin.php:381
+#: src/Admin/Admin.php:637
 msgid "Show steps"
 msgstr ""
 
-#: src/Admin/Admin.php:379
+#: src/Admin/Admin.php:382
 msgid "Hide steps"
 msgstr ""
 
-#: src/Admin/Admin.php:380
+#: src/Admin/Admin.php:383
 msgid "Less than a minute left"
 msgstr ""
 
-#: src/Admin/Admin.php:382
+#: src/Admin/Admin.php:385
 msgid "done"
 msgstr ""
 
-#: src/Admin/Admin.php:383
+#: src/Admin/Admin.php:386
 msgid "in progress"
 msgstr ""
 
-#: src/Admin/Admin.php:384
+#: src/Admin/Admin.php:387
 msgid "next"
 msgstr ""
 
-#: src/Admin/Admin.php:387
+#: src/Admin/Admin.php:390
 msgid "Passed:"
 msgstr ""
 
-#: src/Admin/Admin.php:388
+#: src/Admin/Admin.php:391
 msgid "Warning:"
 msgstr ""
 
-#: src/Admin/Admin.php:389
+#: src/Admin/Admin.php:392
 msgid "Failed:"
 msgstr ""
 
-#: src/Admin/Admin.php:390
+#: src/Admin/Admin.php:393
 msgid "Not checked yet:"
 msgstr ""
 
-#: src/Admin/Admin.php:404
+#: src/Admin/Admin.php:407
 msgid "Looking for the staging site and checking it…"
 msgstr ""
 
-#: src/Admin/Admin.php:405
+#: src/Admin/Admin.php:408
 msgid "Reconnecting staging…"
 msgstr ""
 
-#: src/Admin/Admin.php:406
+#: src/Admin/Admin.php:409
 msgid "The staging folder is not where StageBridge saved it. Enter the folder the staging site has now, then check again."
 msgstr ""
 
-#: src/Admin/Admin.php:407
+#: src/Admin/Admin.php:410
 msgid "This folder looks like the new place. Check that it is right."
 msgstr ""
 
-#: src/Admin/Admin.php:408
+#: src/Admin/Admin.php:411
 msgid "The staging site's wp-config.php does not give these as plain text. Enter them, then check again."
 msgstr ""
 
-#: src/Admin/Admin.php:409
+#: src/Admin/Admin.php:412
 msgid "StageBridge could not read the staging site's wp-config.php as plain text. Enter the database details, then check again."
 msgstr ""
 
-#: src/Admin/Admin.php:410
+#: src/Admin/Admin.php:413
 msgid "This is the staging site of this pair. Reconnecting saves these details and gives both sites a new secret key. Nothing else changes."
 msgstr ""
 
-#: src/Admin/Admin.php:411
+#: src/Admin/Admin.php:414
 msgid "Detail"
 msgstr ""
 
-#: src/Admin/Admin.php:412
+#: src/Admin/Admin.php:415
 msgid "Saved now"
 msgstr ""
 
-#: src/Admin/Admin.php:413
+#: src/Admin/Admin.php:416
 msgid "After reconnecting"
 msgstr ""
 
-#: src/Admin/Admin.php:414
+#: src/Admin/Admin.php:417
 msgid "unchanged"
 msgstr ""
 
-#: src/Admin/Admin.php:415
+#: src/Admin/Admin.php:418
 msgid "Database password: changed"
 msgstr ""
 
-#: src/Admin/Admin.php:416
+#: src/Admin/Admin.php:419
 msgid "Database password: unchanged"
 msgstr ""
 
-#: src/Admin/Admin.php:417
+#: src/Admin/Admin.php:420
 msgid "A check that was waiting for review only looked at the old details. It is dropped and Home checks again."
 msgstr ""
 
-#: src/Admin/Admin.php:418
+#: src/Admin/Admin.php:421
 msgid "A plugin or theme update of this staging site is still open. If somebody is updating staging right now, wait until that has finished. Reconnecting ends the update on live. A finished backup is kept, so you can still undo the update in History."
 msgstr ""
 
-#: src/Admin/Admin.php:420
+#: src/Admin/Admin.php:423
 #: src/Admin/StagingForm.php:80
 #: src/Staging/Reconnect/Reconnect.php:302
 msgid "Database host"
 msgstr ""
 
-#: src/Admin/Admin.php:421
+#: src/Admin/Admin.php:424
 #: src/Admin/StagingForm.php:79
 #: src/Staging/Reconnect/Reconnect.php:303
 msgid "Database name"
 msgstr ""
 
-#: src/Admin/Admin.php:422
+#: src/Admin/Admin.php:425
 #: src/Admin/StagingForm.php:81
 #: src/Staging/Reconnect/Reconnect.php:304
 msgid "Database user"
 msgstr ""
 
-#: src/Admin/Admin.php:423
+#: src/Admin/Admin.php:426
 #: src/Admin/StagingForm.php:83
 msgid "Database password"
 msgstr ""
 
-#: src/Admin/Admin.php:424
+#: src/Admin/Admin.php:427
 #: src/Staging/Reconnect/Reconnect.php:305
 msgid "Table prefix"
 msgstr ""
 
-#: src/Admin/Admin.php:483
+#: src/Admin/Admin.php:486
 msgid "Clearing the cached copies of the pages the last change touched."
 msgstr ""
 
-#: src/Admin/Admin.php:484
-#: src/Admin/HistoryScreen.php:455
-#: src/Admin/HistoryScreen.php:942
-#: src/Admin/HomeScreen.php:2095
+#: src/Admin/Admin.php:487
+#: src/Admin/HistoryScreen.php:456
+#: src/Admin/HistoryScreen.php:948
+#: src/Admin/HomeScreen.php:2138
 msgid "Resume"
 msgstr ""
 
-#: src/Admin/Admin.php:484
+#: src/Admin/Admin.php:487
 msgid "Clearing cached pages"
 msgstr ""
 
-#: src/Admin/Admin.php:558
+#: src/Admin/Admin.php:561
 msgid "The staging folder is missing."
 msgstr ""
 
-#: src/Admin/Admin.php:559
+#: src/Admin/Admin.php:562
 msgid "This site moved to another folder, and StageBridge still looks for the staging site in the old one."
 msgstr ""
 
-#: src/Admin/Admin.php:560
+#: src/Admin/Admin.php:563
 #: src/Staging/StagingTarget.php:329
 #: src/Staging/StagingTarget.php:333
 msgid "The staging database cannot be reached."
 msgstr ""
 
-#: src/Admin/Admin.php:561
+#: src/Admin/Admin.php:564
 #: src/Staging/Configure/SafetyRefresher.php:271
 msgid "The saved staging passwords cannot be read, because the site keys in wp-config.php changed."
 msgstr ""
 
 #. translators: %s: name of the staging site.
-#: src/Admin/Admin.php:565
+#: src/Admin/Admin.php:568
 #, php-format
 msgid "StageBridge cannot reach the staging site %s."
 msgstr ""
 
-#: src/Admin/Admin.php:567
+#: src/Admin/Admin.php:570
 msgid "StageBridge cannot reach the staging site."
 msgstr ""
 
-#: src/Admin/Admin.php:570
+#: src/Admin/Admin.php:573
 msgid "Your site may have moved to a new server. Nothing is lost: the baseline, the history and Undo stay as they are. Reconnect staging points StageBridge at the staging site again."
 msgstr ""
 
-#: src/Admin/Admin.php:572
+#: src/Admin/Admin.php:575
 #: src/Admin/SettingsScreen.php:242
 #: src/Admin/SettingsScreen.php:243
 msgid "Reconnect staging"
 msgstr ""
 
 #. translators: %s: address of the staging site.
-#: src/Admin/Admin.php:586
+#: src/Admin/Admin.php:589
 #, php-format
 msgid "The staging site %s seems to belong to another site."
 msgstr ""
 
-#: src/Admin/Admin.php:587
+#: src/Admin/Admin.php:590
 msgid "A copy of a site still remembers the staging site of the site it was copied from. StageBridge does not read, change or remove that staging site from here."
 msgstr ""
 
-#: src/Admin/Admin.php:588
+#: src/Admin/Admin.php:591
 msgid "Is this site the copy? Then forget the staging site here. The staging site itself stays as it is. Did this site make it, and move since? Then say so, and everything works as before."
 msgstr ""
 
-#: src/Admin/Admin.php:590
+#: src/Admin/Admin.php:593
 msgid "This is the same site, it moved"
 msgstr ""
 
 #. translators: %s: address of the staging site.
-#: src/Admin/Admin.php:605
+#: src/Admin/Admin.php:608
 #, php-format
 msgid "The unfinished staging site %s seems to belong to another site."
 msgstr ""
 
-#: src/Admin/Admin.php:606
+#: src/Admin/Admin.php:609
 msgid "A copy of a site still remembers what the site it was copied from was making. StageBridge does not continue it or clean it up from here. You can only forget it."
 msgstr ""
 
 #. translators: 1: folder, 2: start of the table names, 3: database name.
-#: src/Admin/Admin.php:608
+#: src/Admin/Admin.php:611
 #, php-format
 msgid "If this site made it, and no other site uses it, you can delete what is left by hand: the folder %1$s, and the tables whose names start with %2$s in the database %3$s."
 msgstr ""
 
-#: src/Admin/Admin.php:643
+#: src/Admin/Admin.php:646
 msgid "Job progress"
 msgstr ""
 
-#: src/Admin/Admin.php:653
+#: src/Admin/Admin.php:656
 msgid "Steps"
 msgstr ""
 
-#: src/Admin/Admin.php:694
+#: src/Admin/Admin.php:697
 msgid "Ran in the background"
 msgstr ""
 
-#: src/Admin/Admin.php:696
+#: src/Admin/Admin.php:699
 msgid "Ran partly in the background"
 msgstr ""
 
-#: src/Admin/Admin.php:716
+#: src/Admin/Admin.php:719
 #: src/Rest/JobProgress.php:232
 msgid "Copying files"
 msgstr ""
 
 #. translators: 1: number done, 2: number in total.
-#: src/Admin/Admin.php:717
+#: src/Admin/Admin.php:720
 #: src/Rest/JobProgress.php:223
 msgid "Copying the database"
 msgstr ""
 
-#: src/Admin/Admin.php:718
+#: src/Admin/Admin.php:721
 msgid "Switching on privacy and safety"
 msgstr ""
 
-#: src/Admin/Admin.php:719
+#: src/Admin/Admin.php:722
 msgid "Connecting the sites"
 msgstr ""
 
-#: src/Admin/Admin.php:720
+#: src/Admin/Admin.php:723
 msgid "Remembering how both sites look now"
 msgstr ""
 
-#: src/Admin/Admin.php:721
+#: src/Admin/Admin.php:724
 msgid "Checking everything arrived"
 msgstr ""
 
-#: src/Admin/Admin.php:723
-#: src/Admin/Admin.php:952
+#: src/Admin/Admin.php:726
+#: src/Admin/Admin.php:955
 msgid "Waiting for you"
 msgstr ""
 
-#: src/Admin/Admin.php:724
+#: src/Admin/Admin.php:727
 msgid "Starting"
 msgstr ""
 
-#: src/Admin/Admin.php:725
+#: src/Admin/Admin.php:728
 msgid "Copying changes"
 msgstr ""
 
-#: src/Admin/Admin.php:726
+#: src/Admin/Admin.php:729
 msgid "Saving a safety copy"
 msgstr ""
 
-#: src/Admin/Admin.php:727
-#: src/Admin/Admin.php:729
+#: src/Admin/Admin.php:730
+#: src/Admin/Admin.php:732
 msgid "Switching to the restored tables"
 msgstr ""
 
-#: src/Admin/Admin.php:730
+#: src/Admin/Admin.php:733
 msgid "Finishing"
 msgstr ""
 
-#: src/Admin/Admin.php:731
-#: src/Admin/Admin.php:955
-#: src/Admin/Admin.php:1051
+#: src/Admin/Admin.php:734
+#: src/Admin/Admin.php:958
+#: src/Admin/Admin.php:1054
 msgid "Done"
 msgstr ""
 
-#: src/Admin/Admin.php:742
+#: src/Admin/Admin.php:745
 msgid "Subfolder, own database"
 msgstr ""
 
-#: src/Admin/Admin.php:743
+#: src/Admin/Admin.php:746
 msgid "Subfolder, same database with its own tables"
 msgstr ""
 
-#: src/Admin/Admin.php:744
+#: src/Admin/Admin.php:747
 msgid "Subdomain, own database"
 msgstr ""
 
-#: src/Admin/Admin.php:745
+#: src/Admin/Admin.php:748
 msgid "Subdomain, same database with its own tables"
 msgstr ""
 
-#: src/Admin/Admin.php:759
+#: src/Admin/Admin.php:762
 #: src/Admin/HomeScreen.php:675
-#: src/Admin/HomeScreen.php:1298
+#: src/Admin/HomeScreen.php:1303
 msgid "Install on staging"
 msgstr ""
 
-#: src/Admin/Admin.php:771
+#: src/Admin/Admin.php:774
 #: src/Admin/HomeScreen.php:644
 msgid "Pull from staging"
 msgstr ""
 
-#: src/Admin/Admin.php:772
+#: src/Admin/Admin.php:775
 msgid "Push to staging"
 msgstr ""
 
 #. translators: %s: number of notes.
-#: src/Admin/Admin.php:783
+#: src/Admin/Admin.php:786
 #, php-format
 msgid "%s note about this pull"
 msgid_plural "%s notes about this pull"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/Admin.php:783
+#: src/Admin/Admin.php:786
 #, php-format
 msgid "%s note about this push"
 msgid_plural "%s notes about this push"
@@ -1025,37 +1037,37 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/Admin.php:794
+#: src/Admin/Admin.php:797
 #, php-format
 msgid "Put %s item back the way it was? A safety copy of how it is now is kept first."
 msgid_plural "Put %s items back the way they were? A safety copy of how they are now is kept first."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/Admin.php:805
+#: src/Admin/Admin.php:808
 msgid "Nothing was pulled from staging."
 msgstr ""
 
-#: src/Admin/Admin.php:805
+#: src/Admin/Admin.php:808
 msgid "Nothing was pushed to staging."
 msgstr ""
 
-#: src/Admin/Admin.php:808
+#: src/Admin/Admin.php:811
 msgid "Pulled changes from staging"
 msgstr ""
 
-#: src/Admin/Admin.php:808
+#: src/Admin/Admin.php:811
 msgid "Pushed changes to staging"
 msgstr ""
 
-#: src/Admin/Admin.php:812
+#: src/Admin/Admin.php:815
 #, php-format
 msgid "Pulled %s change from staging"
 msgid_plural "Pulled %s changes from staging"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/Admin.php:814
+#: src/Admin/Admin.php:817
 #, php-format
 msgid "Pushed %s change to staging"
 msgid_plural "Pushed %s changes to staging"
@@ -1063,37 +1075,37 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: plugin or theme name, 2: its version.
-#: src/Admin/Admin.php:826
+#: src/Admin/Admin.php:829
 #, php-format
 msgid "Update installed on staging: %1$s %2$s"
 msgstr ""
 
 #. translators: %s: plugin or theme name.
-#: src/Admin/Admin.php:844
+#: src/Admin/Admin.php:847
 #, php-format
 msgid "Update of %s did not finish on staging"
 msgstr ""
 
 #. translators: 1: plugin or theme name, 2: its old version.
-#: src/Admin/Admin.php:848
+#: src/Admin/Admin.php:851
 #, php-format
 msgid "Updated on staging: %1$s %2$s"
 msgstr ""
 
 #. translators: 1: plugin or theme name, 2: old version, 3: new version.
-#: src/Admin/Admin.php:851
+#: src/Admin/Admin.php:854
 #, php-format
 msgid "Updated on staging: %1$s %2$s to %3$s"
 msgstr ""
 
-#: src/Admin/Admin.php:873
+#: src/Admin/Admin.php:876
 #, php-format
 msgid "Pull from staging recorded %s choice and changed nothing."
 msgid_plural "Pull from staging recorded %s choices and changed nothing."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/Admin.php:875
+#: src/Admin/Admin.php:878
 #, php-format
 msgid "Push to staging recorded %s choice and changed nothing."
 msgid_plural "Push to staging recorded %s choices and changed nothing."
@@ -1101,7 +1113,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: the first thing, 2: the second thing.
-#: src/Admin/Admin.php:897
+#: src/Admin/Admin.php:900
 #: src/Yoast/UnfinishedFields.php:97
 #, php-format
 msgid "%1$s and %2$s"
@@ -1110,7 +1122,7 @@ msgstr ""
 #. translators: 1: names separated by commas, 2: how many more things.
 #. translators: 1: comma separated names, 2: how many more there are.
 #. translators: 1: file names, 2: how many more files.
-#: src/Admin/Admin.php:901
+#: src/Admin/Admin.php:904
 #: src/Database/LeftOutTables.php:203
 #: src/Recovery/Packed/LeftOutFiles.php:210
 #: src/Staging/Provisioner.php:357
@@ -1121,17 +1133,17 @@ msgid_plural "%1$s and %2$s more"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/Admin.php:902
+#: src/Admin/Admin.php:905
 msgid ", "
 msgstr ""
 
-#: src/Admin/Admin.php:908
+#: src/Admin/Admin.php:911
 #, php-format
 msgid "%s pulled from staging"
 msgstr ""
 
-#: src/Admin/Admin.php:910
-#: src/Admin/HomeScreen.php:1777
+#: src/Admin/Admin.php:913
+#: src/Admin/HomeScreen.php:1820
 #, php-format
 msgid "%s pushed to staging"
 msgid_plural "%s pushed to staging"
@@ -1139,7 +1151,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of changes.
-#: src/Admin/Admin.php:930
+#: src/Admin/Admin.php:933
 #, php-format
 msgid "%s change failed."
 msgid_plural "%s changes failed."
@@ -1147,14 +1159,14 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of changes.
-#: src/Admin/Admin.php:934
+#: src/Admin/Admin.php:937
 #, php-format
 msgid "%s change was not applied because staging changed after the check."
 msgid_plural "%s changes were not applied because staging changed after the check."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/Admin.php:934
+#: src/Admin/Admin.php:937
 #, php-format
 msgid "%s change was not applied because live changed after the check."
 msgid_plural "%s changes were not applied because live changed after the check."
@@ -1162,188 +1174,188 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of changes.
-#: src/Admin/Admin.php:937
+#: src/Admin/Admin.php:940
 #, php-format
 msgid "%s change was not applied because it has a conflict."
 msgid_plural "%s changes were not applied because they have conflicts."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/Admin.php:953
+#: src/Admin/Admin.php:956
 msgid "Approved, not started"
 msgstr ""
 
-#: src/Admin/Admin.php:954
+#: src/Admin/Admin.php:957
 msgid "Running or paused"
 msgstr ""
 
-#: src/Admin/Admin.php:956
+#: src/Admin/Admin.php:959
 msgid "Done with problems"
 msgstr ""
 
-#: src/Admin/Admin.php:958
+#: src/Admin/Admin.php:961
 msgid "Cancelled"
 msgstr ""
 
-#: src/Admin/Admin.php:972
+#: src/Admin/Admin.php:975
 #: src/WooCommerce/ProductAdapter.php:404
 msgid "Product"
 msgstr ""
 
-#: src/Admin/Admin.php:979
-#: src/Admin/Admin.php:998
-#: src/Admin/HistoryScreen.php:788
+#: src/Admin/Admin.php:982
+#: src/Admin/Admin.php:1001
+#: src/Admin/HistoryScreen.php:789
 msgid "Theme"
 msgstr ""
 
-#: src/Admin/Admin.php:981
-#: src/Deploy/DeploymentService.php:8655
+#: src/Admin/Admin.php:984
+#: src/Deploy/DeploymentService.php:9313
 #: src/Recovery/PartNames.php:30
-#: src/Recovery/RecoveryService.php:421
+#: src/Recovery/RecoveryService.php:423
 msgid "Must use plugins"
 msgstr ""
 
-#: src/Admin/Admin.php:981
-#: src/Admin/Admin.php:997
-#: src/Admin/HistoryScreen.php:788
+#: src/Admin/Admin.php:984
+#: src/Admin/Admin.php:1000
+#: src/Admin/HistoryScreen.php:789
 msgid "Plugin"
 msgstr ""
 
-#: src/Admin/Admin.php:990
+#: src/Admin/Admin.php:993
 msgid "Post or page"
 msgstr ""
 
-#: src/Admin/Admin.php:991
+#: src/Admin/Admin.php:994
 msgid "Category or tag"
 msgstr ""
 
-#: src/Admin/Admin.php:992
+#: src/Admin/Admin.php:995
 #: src/Admin/SettingsScreen.php:104
 msgid "Media"
 msgstr ""
 
-#: src/Admin/Admin.php:993
+#: src/Admin/Admin.php:996
 msgid "Menu"
 msgstr ""
 
-#: src/Admin/Admin.php:994
+#: src/Admin/Admin.php:997
 msgid "Menu link"
 msgstr ""
 
-#: src/Admin/Admin.php:995
+#: src/Admin/Admin.php:998
 msgid "Setting"
 msgstr ""
 
-#: src/Admin/Admin.php:996
+#: src/Admin/Admin.php:999
 msgid "Plugin setting"
 msgstr ""
 
-#: src/Admin/Admin.php:999
+#: src/Admin/Admin.php:1002
 msgid "Elementor design"
 msgstr ""
 
-#: src/Admin/Admin.php:1000
+#: src/Admin/Admin.php:1003
 msgid "Elementor template"
 msgstr ""
 
-#: src/Admin/Admin.php:1001
+#: src/Admin/Admin.php:1004
 #: src/Deploy/PlanningLabels.php:37
 msgid "Elementor site style"
 msgstr ""
 
-#: src/Admin/Admin.php:1002
+#: src/Admin/Admin.php:1005
 #: src/Deploy/PlanningLabels.php:38
 msgid "Astra page settings"
 msgstr ""
 
-#: src/Admin/Admin.php:1003
+#: src/Admin/Admin.php:1006
 #: src/Deploy/PlanningLabels.php:39
 msgid "Yoast SEO fields"
 msgstr ""
 
-#: src/Admin/Admin.php:1004
+#: src/Admin/Admin.php:1007
 #: src/Deploy/PlanningLabels.php:40
 msgid "Rank Math SEO fields"
 msgstr ""
 
-#: src/Admin/Admin.php:1005
+#: src/Admin/Admin.php:1008
 #: src/WPCode/SnippetAdapter.php:351
 msgid "WPCode snippet"
 msgstr ""
 
-#: src/Admin/Admin.php:1006
+#: src/Admin/Admin.php:1009
 #: src/ContentControl/RestrictionAdapter.php:270
 msgid "Content Control rule"
 msgstr ""
 
-#: src/Admin/Admin.php:1007
+#: src/Admin/Admin.php:1010
 #: src/ContactForm7/FormAdapter.php:218
 msgid "Contact Form 7 form"
 msgstr ""
 
-#: src/Admin/Admin.php:1008
+#: src/Admin/Admin.php:1011
 #: src/WPForms/FormAdapter.php:230
 msgid "WPForms form"
 msgstr ""
 
-#: src/Admin/Admin.php:1010
+#: src/Admin/Admin.php:1013
 #: src/EventsCalendar/VenueAdapter.php:61
 msgid "Event venue"
 msgstr ""
 
-#: src/Admin/Admin.php:1011
+#: src/Admin/Admin.php:1014
 #: src/EventsCalendar/OrganizerAdapter.php:57
 msgid "Event organizer"
 msgstr ""
 
-#: src/Admin/Admin.php:1013
+#: src/Admin/Admin.php:1016
 #: src/WooCommerce/AttributeAdapter.php:90
 msgid "Product attribute"
 msgstr ""
 
-#: src/Admin/Admin.php:1014
+#: src/Admin/Admin.php:1017
 msgid "Product attribute value"
 msgstr ""
 
-#: src/Admin/Admin.php:1015
+#: src/Admin/Admin.php:1018
 #: src/WooCommerce/ProductAdapter.php:404
 msgid "Product variation"
 msgstr ""
 
-#: src/Admin/Admin.php:1028
+#: src/Admin/Admin.php:1031
 msgid "Media file"
 msgstr ""
 
-#: src/Admin/Admin.php:1031
+#: src/Admin/Admin.php:1034
 msgid "Plugin file"
 msgstr ""
 
-#: src/Admin/Admin.php:1034
+#: src/Admin/Admin.php:1037
 msgid "Theme file"
 msgstr ""
 
-#: src/Admin/Admin.php:1036
+#: src/Admin/Admin.php:1039
 msgid "File"
 msgstr ""
 
-#: src/Admin/Admin.php:1046
-#: src/Admin/Admin.php:1054
+#: src/Admin/Admin.php:1049
+#: src/Admin/Admin.php:1057
 msgid "Failed"
 msgstr ""
 
-#: src/Admin/Admin.php:1049
+#: src/Admin/Admin.php:1052
 msgid "Planned"
 msgstr ""
 
-#: src/Admin/Admin.php:1050
+#: src/Admin/Admin.php:1053
 msgid "In progress"
 msgstr ""
 
-#: src/Admin/Admin.php:1052
+#: src/Admin/Admin.php:1055
 msgid "Undecided"
 msgstr ""
 
-#: src/Admin/Admin.php:1053
+#: src/Admin/Admin.php:1056
 msgid "Skipped"
 msgstr ""
 
@@ -1353,34 +1365,34 @@ msgstr ""
 msgid "This site uses Elementor Pro. Elementor counts a staging site in a subfolder as one more site on your Elementor licence once Elementor Pro is activated there. We recommend %s, which Elementor does not count. Add that subdomain in your hosting panel first. Then open \"Change where and how staging is made\", choose \"A subdomain with its own folder\" and use that address."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:71
+#: src/Admin/HistoryScreen.php:72
 msgid "Changes"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:72
+#: src/Admin/HistoryScreen.php:73
 msgid "Full backups"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:90
-#: src/Admin/HistoryScreen.php:288
-#: src/Admin/HistoryScreen.php:944
+#: src/Admin/HistoryScreen.php:91
+#: src/Admin/HistoryScreen.php:289
+#: src/Admin/HistoryScreen.php:950
 msgid "Back to History"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:104
+#: src/Admin/HistoryScreen.php:105
 msgid "The one time undo storage reset stopped."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:105
+#: src/Admin/HistoryScreen.php:106
 msgid "Retry the storage reset"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:107
+#: src/Admin/HistoryScreen.php:108
 msgid "The one time undo storage reset is waiting."
 msgstr ""
 
 #. translators: %d: number of files.
-#: src/Admin/HistoryScreen.php:117
+#: src/Admin/HistoryScreen.php:118
 #, php-format
 msgid "The storage reset kept %d file it could not prove was its own:"
 msgid_plural "The storage reset kept %d files it could not prove were its own:"
@@ -1388,157 +1400,157 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %d: number of records.
-#: src/Admin/HistoryScreen.php:125
+#: src/Admin/HistoryScreen.php:126
 #, php-format
 msgid "%d old undo record was kept because its file was kept:"
 msgid_plural "%d old undo records were kept because their files were kept:"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HistoryScreen.php:131
+#: src/Admin/HistoryScreen.php:132
 #: src/Files/SwitchRecovery.php:97
 #: src/Files/SwitchRecovery.php:168
 msgid "Dismiss"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:193
+#: src/Admin/HistoryScreen.php:194
 msgid "Nothing has been pulled or pushed since this version of StageBridge was installed."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:193
+#: src/Admin/HistoryScreen.php:194
 msgid "Nothing has been pulled or pushed yet."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:203
+#: src/Admin/HistoryScreen.php:204
 msgid "This entry could not be read."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:231
-#: src/Admin/HomeScreen.php:2005
+#: src/Admin/HistoryScreen.php:232
+#: src/Admin/HomeScreen.php:2048
 msgid "Undone"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:239
+#: src/Admin/HistoryScreen.php:240
 msgid "Nothing to undo"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:245
+#: src/Admin/HistoryScreen.php:246
 msgid "See what was left"
 msgstr ""
 
 #. translators: 1: an item name, 2: what is said about it.
-#: src/Admin/HistoryScreen.php:249
-#: src/Admin/HomeScreen.php:1152
+#: src/Admin/HistoryScreen.php:250
+#: src/Admin/HomeScreen.php:1157
 #, php-format
 msgid "%1$s: %2$s"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:291
-#: src/Admin/HistoryScreen.php:409
-#: src/Admin/HomeScreen.php:1936
-#: src/Admin/HomeScreen.php:2008
+#: src/Admin/HistoryScreen.php:292
+#: src/Admin/HistoryScreen.php:410
+#: src/Admin/HomeScreen.php:1979
+#: src/Admin/HomeScreen.php:2051
 msgid "Undo"
 msgstr ""
 
 #. translators: %d: number of days.
-#: src/Admin/HistoryScreen.php:297
+#: src/Admin/HistoryScreen.php:298
 #, php-format
 msgid "Each pull and push can be undone for %d day, as long as you keep its staging site."
 msgid_plural "Each pull and push can be undone for %d days, as long as you keep its staging site."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HistoryScreen.php:341
+#: src/Admin/HistoryScreen.php:342
 #: src/Staging/StagingSites.php:132
 msgid "Removed staging site"
 msgstr ""
 
 #. translators: %s: name or address a removed staging site had.
-#: src/Admin/HistoryScreen.php:346
+#: src/Admin/HistoryScreen.php:347
 #, php-format
 msgid "%s (removed)"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:376
+#: src/Admin/HistoryScreen.php:377
 msgid "Reconnected staging"
 msgstr ""
 
 #. translators: %s: plugin or theme name.
-#: src/Admin/HistoryScreen.php:391
+#: src/Admin/HistoryScreen.php:392
 #, php-format
 msgid "StageBridge put back the earlier version of %s on staging."
 msgstr ""
 
 #. translators: 1: plugin or theme name, 2: the version that is back.
-#: src/Admin/HistoryScreen.php:394
+#: src/Admin/HistoryScreen.php:395
 #, php-format
 msgid "StageBridge put back %1$s %2$s on staging."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:445
+#: src/Admin/HistoryScreen.php:446
 msgid "An undo is waiting for you."
 msgstr ""
 
 #. translators: 1: what the job is, 2: how far it is, such as "Running or paused".
-#: src/Admin/HistoryScreen.php:449
+#: src/Admin/HistoryScreen.php:450
 #, php-format
 msgid "%1$s: %2$s."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:451
+#: src/Admin/HistoryScreen.php:452
 msgid "Clean up waits until it has finished. Undo works while it runs."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:451
+#: src/Admin/HistoryScreen.php:452
 msgid "Follow or cancel it on Full backups"
 msgstr ""
 
 #. translators: %s: plugin or theme name.
-#: src/Admin/HistoryScreen.php:488
+#: src/Admin/HistoryScreen.php:489
 #, php-format
 msgid "Undo puts the whole old folder of %s back on the staging site. Files the update added are removed, and changes made inside this folder since the update are replaced. This site is not changed."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:491
-#: src/Admin/HistoryScreen.php:496
+#: src/Admin/HistoryScreen.php:492
+#: src/Admin/HistoryScreen.php:497
 msgid "Nothing in this pull or push can be undone."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:494
+#: src/Admin/HistoryScreen.php:495
 msgid "The old folder"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:496
+#: src/Admin/HistoryScreen.php:497
 msgid "Tick what should go back to how it was before"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:501
+#: src/Admin/HistoryScreen.php:502
 msgid "Reading the other items of this pull or push"
 msgstr ""
 
 #. translators: %s: date.
-#: src/Admin/HistoryScreen.php:507
+#: src/Admin/HistoryScreen.php:508
 #, php-format
 msgid "Can be undone until %s."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:509
+#: src/Admin/HistoryScreen.php:510
 msgid "Close"
 msgstr ""
 
 #. translators: %s: number of items.
-#: src/Admin/HistoryScreen.php:512
-#: src/Admin/HistoryScreen.php:939
+#: src/Admin/HistoryScreen.php:513
+#: src/Admin/HistoryScreen.php:945
 msgid "Undo this update"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:512
+#: src/Admin/HistoryScreen.php:513
 msgid "Undo the ticked items"
 msgstr ""
 
 #. translators: %s: number of files.
-#: src/Admin/HistoryScreen.php:609
-#: src/Admin/HistoryScreen.php:1088
+#: src/Admin/HistoryScreen.php:610
+#: src/Admin/HistoryScreen.php:1169
 #: assets/js/admin.js:42
 #, js-format,php-format
 msgid "Show %s file"
@@ -1547,19 +1559,19 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: the version that comes back.
-#: src/Admin/HistoryScreen.php:632
+#: src/Admin/HistoryScreen.php:633
 #, php-format
 msgid "goes back to version %s"
 msgstr ""
 
 #. translators: 1: the version now, 2: the version that comes back.
-#: src/Admin/HistoryScreen.php:635
+#: src/Admin/HistoryScreen.php:636
 #, php-format
 msgid "goes back from version %1$s to %2$s"
 msgstr ""
 
 #. translators: %s: number of items.
-#: src/Admin/HistoryScreen.php:770
+#: src/Admin/HistoryScreen.php:771
 #, php-format
 msgid "Undo put back %s item."
 msgid_plural "Undo put back %s items."
@@ -1567,7 +1579,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HistoryScreen.php:772
+#: src/Admin/HistoryScreen.php:773
 #, php-format
 msgid "%s of them is back but not whole."
 msgid_plural "%s of them are back but not whole."
@@ -1575,7 +1587,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HistoryScreen.php:776
+#: src/Admin/HistoryScreen.php:777
 #, php-format
 msgid "Undo changed nothing: %s item was left as it is."
 msgid_plural "Undo changed nothing: %s items were left as they are."
@@ -1583,53 +1595,53 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: items put back, 2: items left as they are.
-#: src/Admin/HistoryScreen.php:779
+#: src/Admin/HistoryScreen.php:780
 #, php-format
 msgid "Undo put back %1$s and left %2$s."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:779
+#: src/Admin/HistoryScreen.php:780
 #, php-format
 msgid "%s item"
 msgid_plural "%s items"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HistoryScreen.php:779
+#: src/Admin/HistoryScreen.php:780
 #, php-format
 msgid "%s item as it is"
 msgid_plural "%s items as they are"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HistoryScreen.php:834
+#: src/Admin/HistoryScreen.php:835
 msgid "Removed items you can bring back"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:839
+#: src/Admin/HistoryScreen.php:840
 msgid "Bring back"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:843
+#: src/Admin/HistoryScreen.php:844
 msgid "Show all removed items"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:866
+#: src/Admin/HistoryScreen.php:867
 msgid "Ready to undo"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:885
+#: src/Admin/HistoryScreen.php:886
 msgid "Undo finished, but it put nothing back. Each item below says why."
 msgstr ""
 
 #. translators: 1: items put back, 2: items left as they are.
-#: src/Admin/HistoryScreen.php:888
+#: src/Admin/HistoryScreen.php:889
 #, php-format
 msgid "Undo finished: %1$s put back, %2$s left as they are. Each item below says why."
 msgstr ""
 
 #. translators: %s: number of items.
-#: src/Admin/HistoryScreen.php:891
+#: src/Admin/HistoryScreen.php:892
 #, php-format
 msgid "Undo finished: %s item put back."
 msgid_plural "Undo finished: %s items put back."
@@ -1637,110 +1649,156 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HistoryScreen.php:895
+#: src/Admin/HistoryScreen.php:896
 #, php-format
 msgid "%s of them is back but not whole. Its row below says what to check."
 msgid_plural "%s of them are back but not whole. Their rows below say what to check."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HistoryScreen.php:904
+#. translators: %s: number of items.
+#: src/Admin/HistoryScreen.php:901
+#, php-format
+msgid "Visitors do not find %s of them until you publish it."
+msgid_plural "Visitors do not find %s of them until you publish them."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/Admin/HistoryScreen.php:910
 msgid "What Undo makes again may come back without settings that other plugins keep in their own tables or options, such as the SEO texts of a category, so you may have to set those again."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:939
+#: src/Admin/HistoryScreen.php:945
 #, php-format
 msgid "Undo %s item"
 msgid_plural "Undo %s items"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HistoryScreen.php:975
+#: src/Admin/HistoryScreen.php:981
 msgid "Stays, unless you choose to undo its picture."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1023
+#: src/Admin/HistoryScreen.php:1030
 msgid "It was deleted for good on this site since. Fields other plugins kept on it, such as a picture or an icon, went with it and will not come back."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1024
+#: src/Admin/HistoryScreen.php:1031
 msgid "Fields other plugins kept on it, such as a picture or an icon, will not come back. The copy was made by an earlier version of StageBridge, which did not keep them."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1034
+#: src/Admin/HistoryScreen.php:1042
 msgid "Undo anyway"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1034
+#: src/Admin/HistoryScreen.php:1042
 msgid "Keep as it is"
+msgstr ""
+
+#: src/Admin/HistoryScreen.php:1079
+msgid "If another plugin decides who may see a category or a picture, set that rule again too. Undo cannot keep those private."
+msgstr ""
+
+#. translators: %s: how the site uses a page, such as "it is your homepage, it is in a menu".
+#: src/Admin/HistoryScreen.php:1096
+#, php-format
+msgid "Take care, %s."
+msgstr ""
+
+#: src/Admin/HistoryScreen.php:1101
+msgid "It is back, but as a draft. Check who may see it, then publish it. Until then visitors do not find it."
+msgstr ""
+
+#: src/Admin/HistoryScreen.php:1102
+msgid "It is back, but private. Check who may see it, then publish it. Until then visitors do not find it."
+msgstr ""
+
+#: src/Admin/HistoryScreen.php:1105
+msgid "Open it in the editor"
+msgstr ""
+
+#: src/Admin/HistoryScreen.php:1116
+msgid "This has to be made again. If another plugin decides who may see it, that rule may not fit it any more. It stays private until you have looked at it and published it. Until then visitors do not find it."
+msgstr ""
+
+#: src/Admin/HistoryScreen.php:1117
+msgid "It will be published at once, as you chose. If another plugin decides who may see it, set that rule again."
+msgstr ""
+
+#: src/Admin/HistoryScreen.php:1119
+msgid "Publish it at once"
+msgstr ""
+
+#: src/Admin/HistoryScreen.php:1119
+msgid "Keep it private"
 msgstr ""
 
 #. translators: %s: exact option name of a plugin setting, such as elementor_editor_break_lines.
 #. translators: %s: exact option name of a plugin setting, such as woocommerce_currency.
-#: src/Admin/HistoryScreen.php:1115
-#: src/Admin/HomeScreen.php:1414
+#: src/Admin/HistoryScreen.php:1196
+#: src/Admin/HomeScreen.php:1433
 #, php-format
 msgid "Option name: %s"
 msgstr ""
 
 #. translators: 1: part of a backup, such as uploads, 2: its size.
-#: src/Admin/HistoryScreen.php:1145
+#: src/Admin/HistoryScreen.php:1226
 #, php-format
 msgctxt "part of a backup and its size"
 msgid "%1$s %2$s"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1150
+#: src/Admin/HistoryScreen.php:1231
 #, php-format
 msgid "Site data %s."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1152
+#: src/Admin/HistoryScreen.php:1233
 #, php-format
 msgid "Site data %1$s: %2$s."
 msgstr ""
 
 #. translators: %s: disk space a backup takes.
-#: src/Admin/HistoryScreen.php:1155
+#: src/Admin/HistoryScreen.php:1236
 #, php-format
 msgid "On disk %s."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1175
+#: src/Admin/HistoryScreen.php:1256
 msgid "Retry removing older full backups"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1181
+#: src/Admin/HistoryScreen.php:1262
 msgid "A full restore started by an earlier StageBridge version stopped part way. Check that the site works, or recover it from an independent backup. Then confirm here so older full backups can be removed."
 msgstr ""
 
 #. translators: %s: comma separated table names.
-#: src/Admin/HistoryScreen.php:1184
+#: src/Admin/HistoryScreen.php:1265
 #, php-format
 msgid "Tables involved: %s"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1186
+#: src/Admin/HistoryScreen.php:1267
 msgid "I checked the site or recovered it from an independent backup"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1189
+#: src/Admin/HistoryScreen.php:1270
 msgid "A full backup could not be read, so nothing was cleaned up. Check that the private folder in uploads can be read. Delete the backup only if it is damaged."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1192
+#: src/Admin/HistoryScreen.php:1273
 msgid "A full backup is a private copy, on your server, of the database, uploads, plugins, must use plugins and themes. It is not a copy of every file: WordPress itself, wp-config.php, translations and other folders are not in it. Use one if something bigger goes wrong, and keep the backups of your host as well."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1193
+#: src/Admin/HistoryScreen.php:1274
 msgid "What is not in a full backup"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1200
+#: src/Admin/HistoryScreen.php:1281
 msgid "Make a full backup now"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1201
+#: src/Admin/HistoryScreen.php:1282
 #: src/Admin/StagingForm.php:86
 #: src/EventsCalendar/LinkedPostAdapter.php:178
 #: src/WooCommerce/AttributeAdapter.php:98
@@ -1748,20 +1806,20 @@ msgstr ""
 msgid "Name"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1202
+#: src/Admin/HistoryScreen.php:1283
 msgid "Include"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1207
+#: src/Admin/HistoryScreen.php:1288
 msgid "Make backup"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1210
+#: src/Admin/HistoryScreen.php:1291
 msgid "No full backups yet."
 msgstr ""
 
 #. translators: %d: number of database tables.
-#: src/Admin/HistoryScreen.php:1222
+#: src/Admin/HistoryScreen.php:1303
 #, php-format
 msgid "%d table"
 msgid_plural "%d tables"
@@ -1769,290 +1827,290 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: parts of the site, 2: WordPress version, 3: PHP version.
-#: src/Admin/HistoryScreen.php:1232
+#: src/Admin/HistoryScreen.php:1313
 #, php-format
 msgid "%1$s. WordPress %2$s, PHP %3$s."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1240
+#: src/Admin/HistoryScreen.php:1321
 msgid "A restore stopped part way. This is the oldest backup left from before a try, so it is kept until a restore has finished or you delete it."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1242
+#: src/Admin/HistoryScreen.php:1323
 #, php-format
 msgid "A restore stopped part way before a later one finished. This is the oldest backup left from before a try, so it is kept until %s in case you want to go back."
 msgstr ""
 
 #. translators: %s: name of the backup.
-#: src/Admin/HistoryScreen.php:1245
+#: src/Admin/HistoryScreen.php:1326
 #, php-format
 msgid "Delete the backup %s? A restore stopped part way, and this is the oldest backup left from before a try. This cannot be undone."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1248
+#: src/Admin/HistoryScreen.php:1329
 msgid "Made before a later try of a restore that stopped. It holds what was changed on the site since, and may hold a half restored site. It is kept until a restore has finished or you delete it."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1250
+#: src/Admin/HistoryScreen.php:1331
 #, php-format
 msgid "Made before a later try of a restore that stopped. It holds what was changed on the site since, and may hold a half restored site. A later restore has finished, so it is kept until %s."
 msgstr ""
 
 #. translators: %s: name of the backup.
-#: src/Admin/HistoryScreen.php:1253
+#: src/Admin/HistoryScreen.php:1334
 #, php-format
 msgid "Delete the backup %s? It was made before a later try of a restore that stopped, and may be the only backup of what was changed on the site since. This cannot be undone."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1255
+#: src/Admin/HistoryScreen.php:1336
 msgid "A restore of this backup stopped part way. It is kept so you can try again, until a restore has finished or you delete it."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1257
+#: src/Admin/HistoryScreen.php:1338
 msgid "Restore, download or delete"
 msgstr ""
 
 #. translators: %s: backup label or date.
-#: src/Admin/HistoryScreen.php:1260
+#: src/Admin/HistoryScreen.php:1341
 #, php-format
 msgid "Parts to restore from %s"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1266
+#: src/Admin/HistoryScreen.php:1347
 msgid "Restore"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1267
+#: src/Admin/HistoryScreen.php:1348
 msgid "Download"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1271
+#: src/Admin/HistoryScreen.php:1352
 msgid "Delete"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1275
+#: src/Admin/HistoryScreen.php:1356
 msgid "A restore first makes a backup of the parts being restored as they are now. StageBridge settings, active plugins and theme and the site address are never rolled back. Your own account stays as it is now. Other users, with their passwords and roles, come back as they were in the backup. They keep their logins unless the backup brings back a different password for them or does not hold their account, for example when their password changed or their account was created after the backup. Nothing is switched on or off."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1275
+#: src/Admin/HistoryScreen.php:1356
 msgid "Plugins screen"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1289
+#: src/Admin/HistoryScreen.php:1370
 #, php-format
 msgid "All backups together use %1$s of real space. With undo copies and work in progress StageBridge keeps %2$s. The storage limit is %3$s. Data shared between backups is stored once. A new backup is refused if it would go over this limit. No backups are removed to make room."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1291
+#: src/Admin/HistoryScreen.php:1372
 #, php-format
 msgid "All backups together use %1$s of real space. With undo copies and work in progress StageBridge keeps %2$s. Data shared between backups is stored once. There is no limit."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1293
+#: src/Admin/HistoryScreen.php:1374
 msgid "Site data is what a restore puts back: the database exported as text, and the files. On disk is the space StageBridge keeps for a backup. Data two backups share is stored once and counted with the oldest backup that still uses it."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1294
+#: src/Admin/HistoryScreen.php:1375
 msgid "Deleting a full backup may not free space yet because another full backup still uses its packs. The next full backup can copy needed data into new packs. Old packs are removed only after no kept full backup uses them."
 msgstr ""
 
 #. translators: %s: list of what uses a page or picture, such as: it is your homepage, "Our team" uses it.
-#: src/Admin/HistoryScreen.php:1308
+#: src/Admin/HistoryScreen.php:1389
 #, php-format
 msgid "Live uses it now: %s."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1309
+#: src/Admin/HistoryScreen.php:1390
 msgid "Undoing it moves it to the trash."
 msgstr ""
 
 #. translators: %d: number of comments.
-#: src/Admin/HistoryScreen.php:1320
+#: src/Admin/HistoryScreen.php:1401
 #, php-format
 msgid "It has %d comment on live since the pull, which staging does not have. Undoing it moves it to the trash with its comments, and they are deleted for good when the trash is emptied."
 msgid_plural "It has %d comments on live since the pull, which staging does not have. Undoing it moves it to the trash with its comments, and they are deleted for good when the trash is emptied."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HistoryScreen.php:1336
+#: src/Admin/HistoryScreen.php:1417
 msgid "Kept as it is, as you chose."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1345
+#: src/Admin/HistoryScreen.php:1426
 msgid "The earlier version will be put back."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1348
+#: src/Admin/HistoryScreen.php:1429
 msgid "Will be moved to the trash, although live uses it."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1351
+#: src/Admin/HistoryScreen.php:1432
 msgid "Will be moved to the trash with its comments."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1354
+#: src/Admin/HistoryScreen.php:1435
 msgid "Will be undone, overwriting newer work."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1357
+#: src/Admin/HistoryScreen.php:1438
 msgid "Failed: the kept copy is damaged, so nothing was changed."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1366
+#: src/Admin/HistoryScreen.php:1447
 msgid "Left as it is: Undo anyway was not chosen."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1369
+#: src/Admin/HistoryScreen.php:1450
 msgid "Left as it is: it has comments on live."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1372
+#: src/Admin/HistoryScreen.php:1453
 msgid "Left as it is: live uses it now."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1375
+#: src/Admin/HistoryScreen.php:1456
 msgid "Left as it is: it was edited again since."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1378
+#: src/Admin/HistoryScreen.php:1459
 msgid "Left as it is: it was created again since it was removed."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1383
+#: src/Admin/HistoryScreen.php:1464
 msgid "Not undone."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1386
+#: src/Admin/HistoryScreen.php:1467
 msgid "This was cut off part way and has changed since, by that or because someone edited it. Undo anyway puts the earlier version back, also over newer work."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1389
+#: src/Admin/HistoryScreen.php:1470
 msgid "It did not arrive as it was reviewed, for example because another plugin changed it, or because someone saved it at that moment. Undo anyway puts the earlier version back."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1398
+#: src/Admin/HistoryScreen.php:1479
 msgid "Edited again since. Undoing it would overwrite newer work."
 msgstr ""
 
 #. translators: %s: name of a page, a category or another item, as it is called on the site now.
-#: src/Admin/HistoryScreen.php:1401
+#: src/Admin/HistoryScreen.php:1482
 #, php-format
 msgid "It is called \"%s\" now."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1404
+#: src/Admin/HistoryScreen.php:1485
 msgid "It is deleted for good, there is no trash for it."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1409
+#: src/Admin/HistoryScreen.php:1490
 msgid "Live started to use it after you asked, so it was left as it is."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1412
+#: src/Admin/HistoryScreen.php:1493
 msgid "A comment arrived after you asked, so it was left as it is."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1415
+#: src/Admin/HistoryScreen.php:1496
 msgid "Created again since it was removed."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1418
+#: src/Admin/HistoryScreen.php:1499
 msgid "Changed after you asked, so it was left as it is."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1421
+#: src/Admin/HistoryScreen.php:1502
 msgid "Already as it was before."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1424
+#: src/Admin/HistoryScreen.php:1505
 msgid "A later pull or push settled this choice again, so it was left as it is."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1440
+#: src/Admin/HistoryScreen.php:1521
 msgid "Failed: it was put back but did not read back the same, for example because another plugin changed it while it was saved."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1442
+#: src/Admin/HistoryScreen.php:1523
 msgid "Failed: it was still here after it was removed."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1444
+#: src/Admin/HistoryScreen.php:1525
 msgid "Failed: StageBridge could not keep a copy of the current version first, or something unexpected stopped it, so it was left as it is."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1455
+#: src/Admin/HistoryScreen.php:1536
 msgid "goes back to the earlier version"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1456
+#: src/Admin/HistoryScreen.php:1537
 msgid "comes back"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1457
+#: src/Admin/HistoryScreen.php:1538
 msgid "is removed again"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1458
+#: src/Admin/HistoryScreen.php:1539
 msgid "is asked about again, nothing on either site changes"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1470
+#: src/Admin/HistoryScreen.php:1551
 msgid "Can be undone"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1471
+#: src/Admin/HistoryScreen.php:1552
 msgid "Edited again since"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1472
+#: src/Admin/HistoryScreen.php:1553
 msgid "Did not arrive as reviewed"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1473
+#: src/Admin/HistoryScreen.php:1554
 msgid "Created again since"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1474
+#: src/Admin/HistoryScreen.php:1555
 msgid "Already as it was before"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1475
+#: src/Admin/HistoryScreen.php:1556
 msgid "Undo leaves it as it is"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1476
+#: src/Admin/HistoryScreen.php:1557
 msgid "Cannot be undone: the kept copy or the staging site is gone"
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1488
+#: src/Admin/HistoryScreen.php:1569
 msgid "WordPress itself, and in the main folder of the site wp-config.php, .htaccess and all other files and folders."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1489
+#: src/Admin/HistoryScreen.php:1570
 msgid "Other files and folders in wp-content, such as languages (translations), fonts, a gallery folder of a plugin, and files like object-cache.php."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1490
+#: src/Admin/HistoryScreen.php:1571
 msgid "In uploads: caches, logs, exports, backups of other plugins, folders for temporary files, styles that plugins make again, program files, .htaccess files and data of security plugins."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1491
+#: src/Admin/HistoryScreen.php:1572
 msgid "Files with passwords for the server, such as .env and .htpasswd, and settings of the server, such as php.ini."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1492
+#: src/Admin/HistoryScreen.php:1573
 msgid "StageBridge itself and some must use plugins that belong to your host."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1493
+#: src/Admin/HistoryScreen.php:1574
 msgid "Empty folders, and linked files or folders that lead somewhere else."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1494
+#: src/Admin/HistoryScreen.php:1575
 msgid "Settings that hold licence keys or access tokens, and database tables of another WordPress site."
 msgstr ""
 
-#: src/Admin/HistoryScreen.php:1495
+#: src/Admin/HistoryScreen.php:1576
 msgid "What a rule on this site tells StageBridge to leave out."
 msgstr ""
 
@@ -2116,11 +2174,11 @@ msgstr ""
 #: src/Admin/HomeScreen.php:386
 #: src/Admin/HomeScreen.php:402
 #: src/Admin/HomeScreen.php:408
-#: src/Admin/HomeScreen.php:1497
-#: src/Admin/HomeScreen.php:2056
+#: src/Admin/HomeScreen.php:1524
+#: src/Admin/HomeScreen.php:2099
 #: src/Admin/StagingDashboard.php:90
 #: src/Admin/StagingDashboard.php:109
-#: src/Deploy/DeploymentService.php:4084
+#: src/Deploy/DeploymentService.php:4230
 msgid "Staging"
 msgstr ""
 
@@ -2626,70 +2684,78 @@ msgid_plural "%s files"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1143
+#. translators: %s: number of files.
+#: src/Admin/HomeScreen.php:1141
+#, php-format
+msgid "Removes %s old file from live that staging no longer has."
+msgid_plural "Removes %s old files from live that staging no longer has."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/Admin/HomeScreen.php:1148
 msgid "See the notes below"
 msgstr ""
 
 #. translators: 1: readable setting name, 2: exact option name, to distinguish identical labels.
-#: src/Admin/HomeScreen.php:1149
+#: src/Admin/HomeScreen.php:1154
 #: src/Admin/RowLabels.php:269
 #, php-format
 msgid "%1$s (%2$s)"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1154
-#: src/Admin/HomeScreen.php:1864
+#: src/Admin/HomeScreen.php:1159
+#: src/Admin/HomeScreen.php:1907
 msgid "Plugin files"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1162
+#: src/Admin/HomeScreen.php:1167
 msgid "Fields to copy"
 msgstr ""
 
 #. translators: %s: number of fields.
-#: src/Admin/HomeScreen.php:1168
+#: src/Admin/HomeScreen.php:1173
 #, php-format
 msgid "%s field, all copied"
 msgid_plural "%s fields, all copied"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1181
+#: src/Admin/HomeScreen.php:1186
 msgid "Ignore"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1185
+#: src/Admin/HomeScreen.php:1190
 msgid "Switched off on live only if you tick its removal."
 msgstr ""
 
 #. translators: %s: number of plugins and themes.
-#: src/Admin/HomeScreen.php:1210
+#: src/Admin/HomeScreen.php:1215
 #, php-format
 msgid "Changed by the plugin itself: %s plugin or theme"
 msgid_plural "Changed by the plugin itself: %s plugins or themes"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1211
+#: src/Admin/HomeScreen.php:1216
 msgid "The version is the same on both sites, so a plugin or theme changed these files by itself. They are left out unless you tick them."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1216
+#: src/Admin/HomeScreen.php:1221
 msgid "Files a plugin may have generated"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1216
+#: src/Admin/HomeScreen.php:1221
 msgid "These files are in a plugin’s own uploads folder and are not in the Media Library, so they are left out unless you tick them."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1230
+#: src/Admin/HomeScreen.php:1235
 #, php-format
 msgid "%s item exists only on live. It is kept as it is."
 msgid_plural "%s items exist only on live. They are kept as they are."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1232
+#: src/Admin/HomeScreen.php:1237
 #, php-format
 msgid "%s item exists only on staging. It is kept as it is."
 msgid_plural "%s items exist only on staging. They are kept as they are."
@@ -2697,7 +2763,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1253
+#: src/Admin/HomeScreen.php:1258
 #, php-format
 msgid "%s item is left as it is because a plugin it needs is missing"
 msgid_plural "%s items are left as they are because a plugin they need is missing"
@@ -2705,17 +2771,17 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %d: number of items.
-#: src/Admin/HomeScreen.php:1262
+#: src/Admin/HomeScreen.php:1267
 #, php-format
 msgid "Only the first %d items of each kind are listed. Everything is copied."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1302
+#: src/Admin/HomeScreen.php:1307
 msgid "Saving your choices…"
 msgstr ""
 
 #. translators: %d: number of days.
-#: src/Admin/HomeScreen.php:1306
+#: src/Admin/HomeScreen.php:1311
 #, php-format
 msgid "A safety copy is saved first. You can undo this for %d day, as long as you keep this staging site."
 msgid_plural "A safety copy is saved first. You can undo this for %d days, as long as you keep this staging site."
@@ -2723,7 +2789,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of changes.
-#: src/Admin/HomeScreen.php:1322
+#: src/Admin/HomeScreen.php:1327
 #: assets/js/admin.js:36
 #, js-format,php-format
 msgid "Pull %s change into live"
@@ -2732,7 +2798,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of changes.
-#: src/Admin/HomeScreen.php:1324
+#: src/Admin/HomeScreen.php:1329
 #: assets/js/admin.js:48
 #, js-format,php-format
 msgid "Push %s change to staging"
@@ -2741,7 +2807,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items removed.
-#: src/Admin/HomeScreen.php:1332
+#: src/Admin/HomeScreen.php:1337
 #: assets/js/admin.js:39
 #, js-format,php-format
 msgid "removing %s item"
@@ -2750,144 +2816,156 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: what the button pulls or pushes, such as "Pull 3 changes into live", 2: how many items it removes, such as "removing 1 item".
-#: src/Admin/HomeScreen.php:1334
+#: src/Admin/HomeScreen.php:1339
 #: assets/js/admin.js:70
 #, js-format,php-format
 msgctxt "pull or push button with removals"
 msgid "%1$s, %2$s"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1352
+#: src/Admin/HomeScreen.php:1357
 msgid "Deleted on live"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1352
+#: src/Admin/HomeScreen.php:1357
 msgid "Deleted on staging"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1353
+#: src/Admin/HomeScreen.php:1358
 msgid "These were deleted on live and are unchanged on staging. They stay deleted unless you tick one to bring it back."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1353
+#: src/Admin/HomeScreen.php:1358
 msgid "These were deleted on staging and are unchanged on live. They stay deleted unless you tick one to bring it back."
 msgstr ""
 
 #. translators: %s: item name.
-#: src/Admin/HomeScreen.php:1357
+#: src/Admin/HomeScreen.php:1362
 #, php-format
 msgid "Deleted on live: %s"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1357
+#: src/Admin/HomeScreen.php:1362
 #, php-format
 msgid "Deleted on staging: %s"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1372
+#: src/Admin/HomeScreen.php:1377
 msgid "Bring back from staging"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1372
+#: src/Admin/HomeScreen.php:1377
 msgid "Bring back from live"
 msgstr ""
 
 #. translators: %s: title of a translation.
-#: src/Admin/HomeScreen.php:1376
+#: src/Admin/HomeScreen.php:1385
 #, php-format
 msgid "%s stays with its current translation on live."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1376
+#: src/Admin/HomeScreen.php:1385
 #, php-format
 msgid "%s stays with its current translation on staging."
 msgstr ""
 
+#: src/Admin/HomeScreen.php:1404
+msgid "It was deleted for good on live, so it would come back there under a new number. If another plugin decides who may see it, that rule may not fit it any more. Check who can see it right after the pull."
+msgstr ""
+
 #. translators: %s: why the site would refuse it, for example that it already has a translation in that language.
-#: src/Admin/HomeScreen.php:1397
+#: src/Admin/HomeScreen.php:1416
 #, php-format
 msgid "Not offered: %s"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1400
+#: src/Admin/HomeScreen.php:1419
 msgid "Not offered, because another menu on live has the same name."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1400
+#: src/Admin/HomeScreen.php:1419
 msgid "Not offered, because another menu on staging has the same name."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1402
+#: src/Admin/HomeScreen.php:1421
 msgid "Not offered, because another item on live has the same name."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1402
+#: src/Admin/HomeScreen.php:1421
 msgid "Not offered, because another item on staging has the same name."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1430
+#: src/Admin/HomeScreen.php:1449
 msgid "Removes from live:"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1430
+#: src/Admin/HomeScreen.php:1449
 msgid "Removes from staging:"
 msgstr ""
 
 #. translators: %s: number of further option names not listed.
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1434
-#: src/Admin/HomeScreen.php:1795
+#: src/Admin/HomeScreen.php:1453
+#: src/Admin/HomeScreen.php:1838
 #, php-format
 msgid "and %s more"
 msgid_plural "and %s more"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1459
+#: src/Admin/HomeScreen.php:1478
 msgid "Use staging"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1459
+#: src/Admin/HomeScreen.php:1478
 msgid "Use live"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1460
+#: src/Admin/HomeScreen.php:1479
 msgid "Keep live"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1460
+#: src/Admin/HomeScreen.php:1479
 msgid "Keep staging"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1461
+#: src/Admin/HomeScreen.php:1480
 msgid "Decide later"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1497
-#: src/Admin/HomeScreen.php:2038
+#. translators: %s: number of files.
+#: src/Admin/HomeScreen.php:1509
+#, php-format
+msgid "Use staging also removes %s old file from live that staging no longer has."
+msgid_plural "Use staging also removes %s old files from live that staging no longer has."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/Admin/HomeScreen.php:1524
+#: src/Admin/HomeScreen.php:2081
 #: src/Admin/StagingDashboard.php:95
-#: src/Deploy/DeploymentService.php:4084
+#: src/Deploy/DeploymentService.php:4230
 msgid "Live"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1497
+#: src/Admin/HomeScreen.php:1524
 msgid "Show both versions"
 msgstr ""
 
 #. translators: 1: version on the destination, 2: version on the source.
-#: src/Admin/HomeScreen.php:1530
+#: src/Admin/HomeScreen.php:1557
 #, php-format
 msgid "%1$s to %2$s"
 msgstr ""
 
 #. translators: %s: version.
-#: src/Admin/HomeScreen.php:1533
+#: src/Admin/HomeScreen.php:1560
 #, php-format
 msgid "version %s"
 msgstr ""
 
 #. translators: %s: number of files.
-#: src/Admin/HomeScreen.php:1536
+#: src/Admin/HomeScreen.php:1563
 #, php-format
 msgid "%s file changed"
 msgid_plural "%s files changed"
@@ -2895,7 +2973,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of settings.
-#: src/Admin/HomeScreen.php:1542
+#: src/Admin/HomeScreen.php:1569
 #, php-format
 msgid "with %s setting"
 msgid_plural "with %s settings"
@@ -2903,160 +2981,168 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of database tables.
-#: src/Admin/HomeScreen.php:1547
+#: src/Admin/HomeScreen.php:1574
 #, php-format
 msgid "and %s table"
 msgid_plural "and %s tables"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1564
+#: src/Admin/HomeScreen.php:1591
 msgid "will be switched on"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1565
+#: src/Admin/HomeScreen.php:1592
 msgid "will be switched off"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1566
+#: src/Admin/HomeScreen.php:1593
 msgid "becomes the active theme"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1579
+#: src/Admin/HomeScreen.php:1606
 msgid "Left out unless you tick it."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1579
+#: src/Admin/HomeScreen.php:1606
 msgid "Switching a plugin off runs its own clean up code on live. That can delete pages or data the plugin made, and this review cannot show it. Undo switches the plugin on again but may not bring those back."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1600
+#: src/Admin/HomeScreen.php:1627
 #, php-format
 msgid "Live has version %1$s and staging has version %2$s."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1602
+#: src/Admin/HomeScreen.php:1629
 #, php-format
 msgid "Staging has version %1$s and live has version %2$s."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1605
+#: src/Admin/HomeScreen.php:1632
 #, php-format
 msgid "Nothing is copied unless you choose Use staging, which would put version %s on live."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1607
+#: src/Admin/HomeScreen.php:1634
 #, php-format
 msgid "Nothing is copied unless you choose Use live, which would put version %s on staging."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1622
+#: src/Admin/HomeScreen.php:1649
 msgid "Held back because a file of its plugin or theme needs a decision."
 msgstr ""
 
 #. translators: %s: name of the parent theme or required plugin.
-#: src/Admin/HomeScreen.php:1625
+#: src/Admin/HomeScreen.php:1652
 #, php-format
 msgid "Held back because its plugin or theme needs %s, which is held back for a decision."
 msgstr ""
 
 #. translators: %s: name of the parent theme or required plugin.
-#: src/Admin/HomeScreen.php:1632
+#: src/Admin/HomeScreen.php:1659
 #, php-format
 msgid "Held back because it needs %s, which is held back for a decision."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1641
+#: src/Admin/HomeScreen.php:1668
 #, php-format
 msgid "Live still has another one named %s, which is removed this time. To put this one on live, choose Decide later here and check again afterwards."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1643
+#: src/Admin/HomeScreen.php:1670
 #, php-format
 msgid "Staging still has another one named %s, which is removed this time. To put this one on staging, choose Decide later here and check again afterwards."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1651
+#: src/Admin/HomeScreen.php:1678
 #, php-format
 msgid "Live already has another one named %s that was not copied from staging. Putting this one on live would make a second one, so it is not offered. Keep live leaves live as it is. To copy it anyway, rename or remove one of the two and check again."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1653
+#: src/Admin/HomeScreen.php:1680
 #, php-format
 msgid "Staging already has another one named %s that was not copied from live. Putting this one on staging would make a second one, so it is not offered. Keep staging leaves staging as it is. To copy it anyway, rename or remove one of the two and check again."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1661
+#: src/Admin/HomeScreen.php:1688
 #, php-format
 msgid "Live already has another menu named %s that was not copied from staging. Putting this one on live would make a second menu, so it is not offered. Keep live leaves live as it is. To copy it anyway, rename or remove one of the two menus and check again."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1663
+#: src/Admin/HomeScreen.php:1690
 #, php-format
 msgid "Staging already has another menu named %s that was not copied from live. Putting this one on staging would make a second menu, so it is not offered. Keep staging leaves staging as it is. To copy it anyway, rename or remove one of the two menus and check again."
 msgstr ""
 
 #. translators: %d: number of comments.
-#: src/Admin/HomeScreen.php:1672
+#: src/Admin/HomeScreen.php:1699
 #, php-format
 msgid "Deleted on staging, but it has %d comment on live, which staging does not have. Use staging moves it to the trash on live with its comments, and they are deleted for good when the trash is emptied. Keep live keeps it with its comments."
 msgid_plural "Deleted on staging, but it has %d comments on live, which staging does not have. Use staging moves it to the trash on live with its comments, and they are deleted for good when the trash is emptied. Keep live keeps it with its comments."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1678
+#: src/Admin/HomeScreen.php:1705
 msgid "Deleted on live, but staging still has it and changed what is in it. Use staging puts it back on live with all its items. Keep live keeps it deleted."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1679
+#: src/Admin/HomeScreen.php:1706
 msgid "Deleted on staging, but live still has it and changed what is in it. Use live puts it back on staging with all its items. Keep staging keeps it deleted."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1692
-#: src/Admin/HomeScreen.php:1693
+#: src/Admin/HomeScreen.php:1723
+msgid "Deleted on staging. An Undo made it again on live, and it waits there until you publish it."
+msgstr ""
+
+#: src/Admin/HomeScreen.php:1724
+msgid "Deleted on live. An Undo made it again on staging, and it waits there until you publish it."
+msgstr ""
+
+#: src/Admin/HomeScreen.php:1735
+#: src/Admin/HomeScreen.php:1736
 msgid "Edited on both sites since the last sync. Which version should stay?"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1694
+#: src/Admin/HomeScreen.php:1737
 msgid "Deleted on staging, but edited on live."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1694
+#: src/Admin/HomeScreen.php:1737
 msgid "Deleted on live, but edited on staging."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1695
+#: src/Admin/HomeScreen.php:1738
 msgid "Edited on staging, but deleted on live."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1695
+#: src/Admin/HomeScreen.php:1738
 msgid "Edited on live, but deleted on staging."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1696
+#: src/Admin/HomeScreen.php:1739
 msgid "Created on both sites with different content."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1697
+#: src/Admin/HomeScreen.php:1740
 msgid "Deleted earlier, then created again differently on both sites."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1698
-#: src/Admin/HomeScreen.php:1699
+#: src/Admin/HomeScreen.php:1741
+#: src/Admin/HomeScreen.php:1742
 msgid "Live changed after this check."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1698
-#: src/Admin/HomeScreen.php:1699
+#: src/Admin/HomeScreen.php:1741
+#: src/Admin/HomeScreen.php:1742
 msgid "Staging changed after this check."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1700
+#: src/Admin/HomeScreen.php:1743
 msgid "Held back because another file of the same plugin or theme needs a decision."
 msgstr ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1759
+#: src/Admin/HomeScreen.php:1802
 #, php-format
 msgid "%s failed"
 msgid_plural "%s failed"
@@ -3064,7 +3150,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1761
+#: src/Admin/HomeScreen.php:1804
 #, php-format
 msgid "%s was ticked but not finished"
 msgid_plural "%s were ticked but not finished"
@@ -3072,7 +3158,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1763
+#: src/Admin/HomeScreen.php:1806
 #, php-format
 msgid "%s edited on both sites waits for your choice"
 msgid_plural "%s edited on both sites wait for your choice"
@@ -3080,21 +3166,21 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1765
+#: src/Admin/HomeScreen.php:1808
 #, php-format
 msgid "%s was not ticked and stays as it was"
 msgid_plural "%s were not ticked and stay as they were"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1768
+#: src/Admin/HomeScreen.php:1811
 #, php-format
 msgid "%s kept as it is on live, as you chose"
 msgid_plural "%s kept as they are on live, as you chose"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1770
+#: src/Admin/HomeScreen.php:1813
 #, php-format
 msgid "%s kept as it is on staging, as you chose"
 msgid_plural "%s kept as they are on staging, as you chose"
@@ -3102,94 +3188,94 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1772
+#: src/Admin/HomeScreen.php:1815
 #, php-format
 msgid "%s already matched and needed no change"
 msgid_plural "%s already matched and needed no change"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1775
+#: src/Admin/HomeScreen.php:1818
 #, php-format
 msgid "%s pulled into live"
 msgid_plural "%s pulled into live"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1779
+#: src/Admin/HomeScreen.php:1822
 msgid "What this pull did"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1779
+#: src/Admin/HomeScreen.php:1822
 msgid "What this push did"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1827
+#: src/Admin/HomeScreen.php:1870
 #, php-format
 msgid "Below it is something that only live has: %s. That stays on live, but its address can change, because the address of the page above it is part of it."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1829
+#: src/Admin/HomeScreen.php:1872
 #, php-format
 msgid "Below it is something that only staging has: %s. That stays on staging, but its address can change, because the address of the page above it is part of it."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1842
+#: src/Admin/HomeScreen.php:1885
 msgid "switch on"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1843
+#: src/Admin/HomeScreen.php:1886
 msgid "switch off"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1844
+#: src/Admin/HomeScreen.php:1887
 msgid "active theme"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1858
+#: src/Admin/HomeScreen.php:1901
 msgid "Something changed after the check, so only a part of this was copied. Check again to see the rest."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1859
+#: src/Admin/HomeScreen.php:1902
 msgid "Something changed after the check, so this was left as it was. Check again to see it."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1886
+#: src/Admin/HomeScreen.php:1929
 #, php-format
 msgid "%s choice recorded. Live was not changed."
 msgid_plural "%s choices recorded. Live was not changed."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1888
+#: src/Admin/HomeScreen.php:1931
 #, php-format
 msgid "%s choice recorded. Staging was not changed."
 msgid_plural "%s choices recorded. Staging was not changed."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1897
+#: src/Admin/HomeScreen.php:1940
 #, php-format
 msgid "%s change pulled into live."
 msgid_plural "%s changes pulled into live."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1899
+#: src/Admin/HomeScreen.php:1942
 #, php-format
 msgid "%s change pushed to staging."
 msgid_plural "%s changes pushed to staging."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1903
+#: src/Admin/HomeScreen.php:1946
 #, php-format
 msgid "%s choice kept live as it was."
 msgid_plural "%s choices kept live as it was."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1905
+#: src/Admin/HomeScreen.php:1948
 #, php-format
 msgid "%s choice kept staging as it was."
 msgid_plural "%s choices kept staging as it was."
@@ -3197,7 +3283,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1909
+#: src/Admin/HomeScreen.php:1952
 #, php-format
 msgid "%s left as it was."
 msgid_plural "%s left as they were."
@@ -3205,7 +3291,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1913
+#: src/Admin/HomeScreen.php:1956
 #, php-format
 msgid "%s failed."
 msgid_plural "%s failed."
@@ -3213,7 +3299,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1917
+#: src/Admin/HomeScreen.php:1960
 #, php-format
 msgid "%s edited on both sites waits for your choice."
 msgid_plural "%s edited on both sites wait for your choice."
@@ -3221,7 +3307,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1922
+#: src/Admin/HomeScreen.php:1965
 #, php-format
 msgid "%s was not ticked and stays as it was."
 msgid_plural "%s were not ticked and stay as they were."
@@ -3229,65 +3315,65 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:1927
+#: src/Admin/HomeScreen.php:1970
 #, php-format
 msgid "%s item changed meanwhile and was left for the next check."
 msgid_plural "%s items changed meanwhile and were left for the next check."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:1935
+#: src/Admin/HomeScreen.php:1978
 msgid "See each item"
 msgstr ""
 
 #. translators: %s: package name and version, such as "astra-pro 4.2".
-#: src/Admin/HomeScreen.php:1950
+#: src/Admin/HomeScreen.php:1993
 #, php-format
 msgid "%s is installed on staging. Live is not changed. Pull it into live when tested."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:1983
+#: src/Admin/HomeScreen.php:2026
 msgid "Recently"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2001
+#: src/Admin/HomeScreen.php:2044
 msgid "Details"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2020
+#: src/Admin/HomeScreen.php:2063
 #: src/Admin/SettingsScreen.php:157
 msgid "Staging sites"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2020
+#: src/Admin/HomeScreen.php:2063
 msgid "Other staging sites:"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2042
+#: src/Admin/HomeScreen.php:2085
 msgid "Visit site"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2042
-#: src/Admin/HomeScreen.php:2065
+#: src/Admin/HomeScreen.php:2085
+#: src/Admin/HomeScreen.php:2108
 msgid "(opens in a new tab)"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2056
+#: src/Admin/HomeScreen.php:2099
 msgid "Private"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2057
+#: src/Admin/HomeScreen.php:2100
 msgid "Open staging"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2187
+#: src/Admin/HomeScreen.php:2230
 #, php-format
 msgid "%1$s file deleted on staging stays on live, because a picture there still uses it: %2$s"
 msgid_plural "%1$s files deleted on staging stay on live, because pictures there still use them: %2$s"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:2189
+#: src/Admin/HomeScreen.php:2232
 #, php-format
 msgid "%1$s file deleted on live stays on staging, because a picture there still uses it: %2$s"
 msgid_plural "%1$s files deleted on live stay on staging, because pictures there still use them: %2$s"
@@ -3295,7 +3381,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:2210
+#: src/Admin/HomeScreen.php:2253
 #, php-format
 msgid "%s item has a change StageBridge cannot copy. It is left as it is on both sites."
 msgid_plural "%s items have a change StageBridge cannot copy. They are left as they are on both sites."
@@ -3303,7 +3389,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of items.
-#: src/Admin/HomeScreen.php:2235
+#: src/Admin/HomeScreen.php:2278
 #, php-format
 msgid "%s item is kept until the page, post or product it belongs to is removed."
 msgid_plural "%s items are kept until the page, post or product they belong to is removed."
@@ -3311,53 +3397,53 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of menu items.
-#: src/Admin/HomeScreen.php:2261
+#: src/Admin/HomeScreen.php:2304
 #, php-format
 msgid "%s menu item waits for its menu."
 msgid_plural "%s menu items wait for their menu."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Admin/HomeScreen.php:2279
+#: src/Admin/HomeScreen.php:2322
 msgid "Its menu was deleted on live. Choose Use staging on the menu to put both back."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2280
+#: src/Admin/HomeScreen.php:2323
 msgid "Its menu was deleted on staging. Choose Use live on the menu to put both back."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2283
+#: src/Admin/HomeScreen.php:2326
 msgid "Not added, because another menu on live has the same name as its menu."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2284
+#: src/Admin/HomeScreen.php:2327
 msgid "Not added, because another menu on staging has the same name as its menu."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2286
+#: src/Admin/HomeScreen.php:2329
 msgid "Left out together with its menu."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2289
+#: src/Admin/HomeScreen.php:2332
 msgid "Not added, because its menu is not on live. A menu item without its menu would be invisible."
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2290
+#: src/Admin/HomeScreen.php:2333
 msgid "Not added, because its menu is not on staging. A menu item without its menu would be invisible."
 msgstr ""
 
 #. translators: %s: the product's SKU.
-#: src/Admin/HomeScreen.php:2327
+#: src/Admin/HomeScreen.php:2370
 #, php-format
 msgid "SKU %s"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2331
+#: src/Admin/HomeScreen.php:2374
 #, php-format
 msgid "ID %s on staging"
 msgstr ""
 
-#: src/Admin/HomeScreen.php:2333
+#: src/Admin/HomeScreen.php:2376
 #, php-format
 msgid "ID %s on live"
 msgstr ""
@@ -4072,184 +4158,192 @@ msgstr ""
 msgid "“%s” is not on staging and is left out here, so staging keeps the setting it has."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:55
+#: src/Admin/TargetNotes.php:54
+msgid "The new page above it did not arrive on live. Without that page everyone could read this one, so it was left as it was. Check again once the page above it is there."
+msgstr ""
+
+#: src/Admin/TargetNotes.php:57
 msgid "The new homepage or posts page does not come along here, so live keeps showing what it shows now."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:56
+#: src/Admin/TargetNotes.php:58
 msgid "The new homepage or posts page does not come along here, so staging keeps showing what it shows now."
-msgstr ""
-
-#: src/Admin/TargetNotes.php:61
-#, php-format
-msgid "“%s” is not published on live, so live keeps the setting it has."
 msgstr ""
 
 #: src/Admin/TargetNotes.php:63
 #, php-format
+msgid "“%s” is not published on live, so live keeps the setting it has."
+msgstr ""
+
+#: src/Admin/TargetNotes.php:65
+#, php-format
 msgid "“%s” is not published on staging, so staging keeps the setting it has."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:68
+#: src/Admin/TargetNotes.php:70
 msgid "Live would use one page as both its homepage and its posts page, so live keeps the setting it has."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:69
+#: src/Admin/TargetNotes.php:71
 msgid "Staging would use one page as both its homepage and its posts page, so staging keeps the setting it has."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:72
+#: src/Admin/TargetNotes.php:74
 msgid "On staging this setting points at something that is no longer there, so live keeps the setting it has."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:73
+#: src/Admin/TargetNotes.php:75
 msgid "On live this setting points at something that is no longer there, so staging keeps the setting it has."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:76
+#: src/Admin/TargetNotes.php:78
 msgid "Live still uses this as its homepage, posts page or privacy page, so it stays."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:77
+#: src/Admin/TargetNotes.php:79
 msgid "Staging still uses this as its homepage, posts page or privacy page, so it stays."
-msgstr ""
-
-#: src/Admin/TargetNotes.php:82
-#, php-format
-msgid "It stays, because live still uses it for: %s."
 msgstr ""
 
 #: src/Admin/TargetNotes.php:84
 #, php-format
-msgid "It stays, because staging still uses it for: %s."
+msgid "It stays, because live still uses it for: %s."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:91
+#: src/Admin/TargetNotes.php:86
 #, php-format
-msgid "It stays, because something in the trash of live still uses it: %s."
+msgid "It stays, because staging still uses it for: %s."
 msgstr ""
 
 #: src/Admin/TargetNotes.php:93
 #, php-format
-msgid "It stays, because something in the trash of staging still uses it: %s."
+msgid "It stays, because something in the trash of live still uses it: %s."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:100
+#: src/Admin/TargetNotes.php:95
 #, php-format
-msgid "It stays, because on live there is something below it: %s."
+msgid "It stays, because something in the trash of staging still uses it: %s."
 msgstr ""
 
 #: src/Admin/TargetNotes.php:102
 #, php-format
-msgid "It stays, because on staging there is something below it: %s."
+msgid "It stays, because on live there is something below it: %s."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:109
+#: src/Admin/TargetNotes.php:104
 #, php-format
-msgid "It stays, because a menu on live still links to it: %s."
+msgid "It stays, because on staging there is something below it: %s."
 msgstr ""
 
 #: src/Admin/TargetNotes.php:111
 #, php-format
+msgid "It stays, because a menu on live still links to it: %s."
+msgstr ""
+
+#: src/Admin/TargetNotes.php:113
+#, php-format
 msgid "It stays, because a menu on staging still links to it: %s."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:116
+#: src/Admin/TargetNotes.php:118
 msgid "It stays, because live uses it for content that has no other."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:117
+#: src/Admin/TargetNotes.php:119
 msgid "It stays, because staging uses it for content that has no other."
-msgstr ""
-
-#: src/Admin/TargetNotes.php:122
-#, php-format
-msgid "This menu stays, because it still has links on live: %s."
 msgstr ""
 
 #: src/Admin/TargetNotes.php:124
 #, php-format
-msgid "This menu stays, because it still has links on staging: %s."
+msgid "This menu stays, because it still has links on live: %s."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:131
+#: src/Admin/TargetNotes.php:126
 #, php-format
-msgid "This menu link stays, because other links on live are still below it: %s."
+msgid "This menu stays, because it still has links on staging: %s."
 msgstr ""
 
 #: src/Admin/TargetNotes.php:133
 #, php-format
+msgid "This menu link stays, because other links on live are still below it: %s."
+msgstr ""
+
+#: src/Admin/TargetNotes.php:135
+#, php-format
 msgid "This menu link stays, because other links on staging are still below it: %s."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:138
+#: src/Admin/TargetNotes.php:140
 msgid "It links to something that is not on live, so live keeps the link it has."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:139
+#: src/Admin/TargetNotes.php:141
 msgid "It links to something that is not on staging, so staging keeps the link it has."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:154
+#: src/Admin/TargetNotes.php:156
 msgid "On staging this menu link opens something that is no longer there, so it is not copied to live."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:155
+#: src/Admin/TargetNotes.php:157
 msgid "On live this menu link opens something that is no longer there, so it is not copied to staging."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:159
+#: src/Admin/TargetNotes.php:161
 msgid "This menu link opens something of a kind StageBridge does not copy, so nothing is changed on live. Make the menu link there yourself."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:160
+#: src/Admin/TargetNotes.php:162
 msgid "This menu link opens something of a kind StageBridge does not copy, so nothing is changed on staging. Make the menu link there yourself."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:164
+#: src/Admin/TargetNotes.php:166
 msgid "What this menu link needs is not on live and is left out here, so the menu link waits for it."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:165
+#: src/Admin/TargetNotes.php:167
 msgid "What this menu link needs is not on staging and is left out here, so the menu link waits for it."
-msgstr ""
-
-#: src/Admin/TargetNotes.php:170
-#, php-format
-msgid "“%s” is not on live and is left out here, so this menu link waits for it."
 msgstr ""
 
 #: src/Admin/TargetNotes.php:172
 #, php-format
+msgid "“%s” is not on live and is left out here, so this menu link waits for it."
+msgstr ""
+
+#: src/Admin/TargetNotes.php:174
+#, php-format
 msgid "“%s” is not on staging and is left out here, so this menu link waits for it."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:185
+#: src/Admin/TargetNotes.php:187
 msgid "parent"
 msgstr ""
 
-#: src/Admin/TargetNotes.php:186
+#: src/Admin/TargetNotes.php:188
 msgid "featured picture"
 msgstr ""
 
-#: src/Admin/TargetNotes.php:187
+#: src/Admin/TargetNotes.php:189
+msgid "picture"
+msgstr ""
+
+#: src/Admin/TargetNotes.php:190
 msgid "categories or tags"
 msgstr ""
 
-#: src/Admin/TargetNotes.php:188
+#: src/Admin/TargetNotes.php:191
 msgid "venue"
 msgstr ""
 
-#: src/Admin/TargetNotes.php:189
+#: src/Admin/TargetNotes.php:192
 msgid "organizers"
 msgstr ""
 
-#: src/Admin/TargetNotes.php:198
+#: src/Admin/TargetNotes.php:201
 #, php-format
 msgid "Live kept its own: %s. The new one is not on live."
 msgstr ""
 
-#: src/Admin/TargetNotes.php:200
+#: src/Admin/TargetNotes.php:203
 #, php-format
 msgid "Staging kept its own: %s. The new one is not on staging."
 msgstr ""
@@ -4541,14 +4635,15 @@ msgid "Content Control is switched off on the other site, but the receiving site
 msgstr ""
 
 #: src/Database/CheckRules.php:34
-#: src/Recovery/LocalDatabase.php:566
-#: src/Recovery/LocalDatabase.php:602
+#: src/Recovery/LocalDatabase.php:571
+#: src/Recovery/LocalDatabase.php:607
+#: src/Recovery/LocalDatabase.php:1091
 msgid "The table definition cannot be read."
 msgstr ""
 
 #: src/Database/LeftOutTables.php:48
-#: src/Recovery/LocalDatabase.php:447
-#: src/Recovery/LocalDatabase.php:552
+#: src/Recovery/LocalDatabase.php:452
+#: src/Recovery/LocalDatabase.php:557
 msgid "The site tables cannot be discovered."
 msgstr ""
 
@@ -4626,7 +4721,7 @@ msgid "WordPress has not run the background check for over 15 minutes. Home look
 msgstr ""
 
 #: src/Deploy/BackgroundCheck.php:667
-#: src/Rest/Controller.php:1002
+#: src/Rest/Controller.php:1007
 #: src/Staging/Reconnect/Reconnect.php:125
 #: src/Staging/Reconnect/Reconnect.php:212
 #: src/Staging/StagingService.php:1450
@@ -4641,8 +4736,8 @@ msgstr ""
 #: src/Deploy/BackgroundJobs.php:265
 #: src/Deploy/BackgroundJobs.php:323
 #: src/Deploy/JobStepper.php:165
-#: src/Recovery/RecoveryService.php:1922
-#: src/Recovery/RecoveryService.php:4924
+#: src/Recovery/RecoveryService.php:2067
+#: src/Recovery/RecoveryService.php:5078
 msgid "This job does not exist."
 msgstr ""
 
@@ -4665,581 +4760,625 @@ msgstr ""
 
 #: src/Deploy/BackgroundJobs.php:343
 #: src/Deploy/BackgroundJobs.php:455
-#: src/Rest/Controller.php:1164
+#: src/Rest/Controller.php:1169
 msgid "This job is not running in the background."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:562
-#: src/Deploy/DeploymentService.php:612
+#: src/Deploy/DeploymentService.php:569
+#: src/Deploy/DeploymentService.php:619
 msgid "StageBridge could not prepare undo storage, so nothing was approved. Try again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:583
+#: src/Deploy/DeploymentService.php:590
 msgid "A request is still working on this job. Try again in a moment."
 msgstr ""
 
 #. translators: %d: seconds.
-#: src/Deploy/DeploymentService.php:587
+#: src/Deploy/DeploymentService.php:594
 #, php-format
 msgid "A request is still working on this job. Try again in up to %d second."
 msgid_plural "A request is still working on this job. Try again in up to %d seconds."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Deploy/DeploymentService.php:623
-#: src/Deploy/DeploymentService.php:633
-#: src/Deploy/DeploymentService.php:4907
-#: src/Deploy/DeploymentService.php:4955
-#: src/Deploy/DeploymentService.php:4961
-#: src/Recovery/RecoveryService.php:1377
-#: src/Recovery/RecoveryService.php:1396
-#: src/Recovery/RecoveryService.php:1433
+#: src/Deploy/DeploymentService.php:630
+#: src/Deploy/DeploymentService.php:640
+#: src/Deploy/DeploymentService.php:5068
+#: src/Deploy/DeploymentService.php:5116
+#: src/Deploy/DeploymentService.php:5122
+#: src/Recovery/RecoveryService.php:1518
+#: src/Recovery/RecoveryService.php:1537
+#: src/Recovery/RecoveryService.php:1574
 msgid "Only a job waiting for review can be approved."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:637
+#: src/Deploy/DeploymentService.php:644
 msgid "The undo storage of this job does not match its destination, so nothing was approved."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:642
+#: src/Deploy/DeploymentService.php:649
 msgid "StageBridge could not record the safety copy that lets you undo this job, so nothing was approved. Try again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:743
+#: src/Deploy/DeploymentService.php:750
 msgid "This host does not provide reliable local file locking (flock) for StageBridge's protected storage, so undo material cannot be kept safely and nothing was changed. Ask your host to enable local file locking."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:772
+#: src/Deploy/DeploymentService.php:779
 msgid "StageBridge stopped before changing anything else because the undo storage of this job is missing or does not match it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:838
+#: src/Deploy/DeploymentService.php:845
 msgid "Content: posts, pages, custom post types, terms, menus, Elementor designs and templates"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:839
+#: src/Deploy/DeploymentService.php:846
 msgid "Media library records"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:840
+#: src/Deploy/DeploymentService.php:847
 msgid "Selected site settings and the Elementor kit (global colors, fonts and site settings)"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:841
+#: src/Deploy/DeploymentService.php:848
 msgid "Files: uploads, plugins and themes"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:889
+#: src/Deploy/DeploymentService.php:896
 msgid "This is a staging site. Start pushes and pulls from the live site."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:892
-#: src/Deploy/DeploymentService.php:1165
-#: src/Recovery/RecoveryService.php:1155
+#: src/Deploy/DeploymentService.php:899
+#: src/Deploy/DeploymentService.php:1172
+#: src/Recovery/RecoveryService.php:1208
 msgid "The operation ID must be a UUID."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:897
-#: src/Deploy/DeploymentService.php:1170
-#: src/Deploy/DeploymentService.php:1247
-#: src/Recovery/RecoveryService.php:1160
-#: src/Recovery/RecoveryService.php:1484
-#: src/Recovery/RecoveryService.php:1650
+#: src/Deploy/DeploymentService.php:904
+#: src/Deploy/DeploymentService.php:1177
+#: src/Deploy/DeploymentService.php:1254
+#: src/Recovery/RecoveryService.php:1213
+#: src/Recovery/RecoveryService.php:1625
+#: src/Recovery/RecoveryService.php:1792
 msgid "The operation ID belongs to another job."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:906
-#: src/Deploy/DeploymentService.php:2421
+#: src/Deploy/DeploymentService.php:913
+#: src/Deploy/DeploymentService.php:2447
 msgid "Choose an active staging site."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:912
+#: src/Deploy/DeploymentService.php:919
 msgid "Choose push or pull."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1162
+#: src/Deploy/DeploymentService.php:1169
 msgid "This is a staging site. Install updates from the live site."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1181
+#: src/Deploy/DeploymentService.php:1188
 #: src/Files/IncomingPackageStore.php:298
 #: src/Files/IncomingSite.php:85
 msgid "The package is not complete yet."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1232
+#: src/Deploy/DeploymentService.php:1239
 msgid "This is a staging site. Updates are backed up on the live site."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1239
+#: src/Deploy/DeploymentService.php:1246
 msgid "This update request is not valid."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1250
+#: src/Deploy/DeploymentService.php:1257
 msgid "The backup of this update failed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1253
+#: src/Deploy/DeploymentService.php:1260
 msgid "This update request was already used. Start the update again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1270
+#: src/Deploy/DeploymentService.php:1277
 msgid "Updates can only be backed up for an active staging site on this same server."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1296
+#: src/Deploy/DeploymentService.php:1303
 msgid "This plugin or theme is not a folder on the staging site, so it cannot be backed up."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1313
+#: src/Deploy/DeploymentService.php:1320
 msgid "StageBridge could not keep a copy of the folder on staging."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1417
+#: src/Deploy/DeploymentService.php:1424
 msgid "Live is still keeping a copy of this plugin or theme. Try the update again in a minute."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1424
+#: src/Deploy/DeploymentService.php:1431
 msgid "Too many plugin or theme updates of this staging site are still open. Wait until they have finished, 10 minutes at most, then start this update again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1537
-#: src/Deploy/DeploymentService.php:1575
+#: src/Deploy/DeploymentService.php:1544
+#: src/Deploy/DeploymentService.php:1582
 msgid "This plugin or theme is too large for StageBridge to keep a copy, so the update was not started."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1552
+#: src/Deploy/DeploymentService.php:1559
 msgid "This plugin or theme is too large to be kept within the time this server allows one request, so the update was not started."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1568
+#: src/Deploy/DeploymentService.php:1575
 msgid "This server cannot keep a copy of the folder (the zip extension is missing), so the update was not started."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1577
+#: src/Deploy/DeploymentService.php:1584
 msgid "A file of this plugin or theme is changing right now, so StageBridge cannot keep a reliable copy. Try again in a moment."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1579
+#: src/Deploy/DeploymentService.php:1586
 msgid "This plugin or theme contains a symbolic link, which StageBridge does not follow, so it cannot keep a whole copy and the update was not started."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1581
+#: src/Deploy/DeploymentService.php:1588
 msgid "StageBridge cannot keep a whole copy, so the update was not started."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1583
+#: src/Deploy/DeploymentService.php:1590
 msgid "There is not enough room in StageBridge's private storage to keep a copy of this plugin or theme, so the update was not started."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1594
+#: src/Deploy/DeploymentService.php:1601
 msgid "This update was ended on live before its copy was complete, so it was not started. Start the update again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1691
+#: src/Deploy/DeploymentService.php:1711
 #: src/Deploy/PackageInstalls.php:301
 msgid "This update does not exist."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1755
+#: src/Deploy/DeploymentService.php:1775
 msgid "WordPress wrote the update into another folder than the one StageBridge backed up."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1755
+#: src/Deploy/DeploymentService.php:1775
 msgid "The backup did not finish."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1805
+#: src/Deploy/DeploymentService.php:1825
 msgid "The update did not finish on staging."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1846
+#: src/Deploy/DeploymentService.php:1866
 msgid "Packages can only be installed into an active staging site on this same server."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:1875
-#: src/Recovery/RecoveryService.php:4689
+#: src/Deploy/DeploymentService.php:1895
+#: src/Recovery/RecoveryService.php:4843
 msgid "Cancelled because another change started. Nothing was changed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2030
+#: src/Deploy/DeploymentService.php:2050
 msgid "Staging is updating a plugin or theme right now. Try again when it has finished."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2034
+#: src/Deploy/DeploymentService.php:2054
 msgid "StageBridge is checking for changes right now. Nothing is being copied. Try again when the check has finished."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2037
+#: src/Deploy/DeploymentService.php:2057
 msgid "A finished check is waiting for review. Reload this page to see it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2039
+#: src/Deploy/DeploymentService.php:2059
 msgid "This staging site already has a push, pull or undo in progress. Finish or cancel it first."
 msgstr ""
 
 #. translators: %s: plugin or theme name.
-#: src/Deploy/DeploymentService.php:2052
+#: src/Deploy/DeploymentService.php:2072
 #, php-format
 msgid "An update of %s is waiting for review on staging. Review it or cancel it first."
 msgstr ""
 
 #. translators: %s: plugin or theme name.
-#: src/Deploy/DeploymentService.php:2055
+#: src/Deploy/DeploymentService.php:2075
 #, php-format
 msgid "An update of %s is being installed on staging. Wait for it to finish, or cancel it first."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2075
+#: src/Deploy/DeploymentService.php:2095
 msgid "The check to replace belongs to another staging site."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:2989
-#: src/Deploy/DeploymentService.php:5967
+#: src/Deploy/DeploymentService.php:3015
+#: src/Deploy/DeploymentService.php:6128
 msgid "The package is no longer available. Start the update again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3015
-#: src/Deploy/DeploymentService.php:5969
-#: src/Recovery/RecoveryService.php:2289
-#: src/Recovery/RecoveryService.php:3386
+#: src/Deploy/DeploymentService.php:3041
+#: src/Deploy/DeploymentService.php:6130
+#: src/Recovery/RecoveryService.php:2434
+#: src/Recovery/RecoveryService.php:3531
 msgid "StageBridge stopped because a path was unsafe, for example a symlink."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3017
-#: src/Recovery/RecoveryService.php:2291
-#: src/Recovery/RecoveryService.php:3389
+#: src/Deploy/DeploymentService.php:3043
+#: src/Recovery/RecoveryService.php:2436
+#: src/Recovery/RecoveryService.php:3534
 msgid "WordPress needs FTP or SSH credentials to write these files, so StageBridge stopped."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:3186
+#: src/Deploy/DeploymentService.php:3212
 msgid "StageBridge stopped because a plugin table could not be copied. Nothing else was changed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4087
+#: src/Deploy/DeploymentService.php:4233
 #, php-format
 msgid "%1$s was restored from the backup \"%2$s\" on %3$s, so every difference since is shown as a choice and nothing is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4089
+#: src/Deploy/DeploymentService.php:4235
 #, php-format
 msgid "%1$s was restored from a backup on %2$s, so every difference since is shown as a choice and nothing is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4092
+#: src/Deploy/DeploymentService.php:4238
 msgid "database"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4093
+#: src/Deploy/DeploymentService.php:4239
 msgid "uploads"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4094
+#: src/Deploy/DeploymentService.php:4240
 #: src/Deploy/PlanningLabels.php:33
 msgid "plugins"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4095
+#: src/Deploy/DeploymentService.php:4241
 #: src/Deploy/PlanningLabels.php:34
 msgid "themes"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4096
+#: src/Deploy/DeploymentService.php:4242
 msgid "must-use plugins"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4109
+#: src/Deploy/DeploymentService.php:4255
 #, php-format
 msgid "Live's %s"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4111
+#: src/Deploy/DeploymentService.php:4257
 #, php-format
 msgid "Staging's %s"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4115
+#: src/Deploy/DeploymentService.php:4261
 #, php-format
 msgid "%1$s was restored from the backup \"%2$s\" on %3$s, so every difference in it since is shown as a choice and nothing in it is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4117
+#: src/Deploy/DeploymentService.php:4263
 #, php-format
 msgid "%1$s was restored from a backup on %2$s, so every difference in it since is shown as a choice and nothing in it is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4121
+#: src/Deploy/DeploymentService.php:4267
 #, php-format
 msgid "%1$s were restored from the backup \"%2$s\" on %3$s, so every difference in them since is shown as a choice and nothing in them is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4123
+#: src/Deploy/DeploymentService.php:4269
 #, php-format
 msgid "%1$s were restored from a backup on %2$s, so every difference in them since is shown as a choice and nothing in them is deleted without one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4140
-#: src/Deploy/DeploymentService.php:4193
-#: src/Deploy/DeploymentService.php:4204
-#: src/Recovery/RecoveryService.php:1357
+#: src/Deploy/DeploymentService.php:4286
+#: src/Deploy/DeploymentService.php:4339
+#: src/Deploy/DeploymentService.php:4350
+#: src/Recovery/RecoveryService.php:1498
 msgid "This conflict does not exist."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4189
+#: src/Deploy/DeploymentService.php:4335
 msgid "Choose keep source, keep destination or skip."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4196
+#: src/Deploy/DeploymentService.php:4342
 msgid "The receiving site already has another one with the same name. Putting this one there would make a second one, so it is not offered. Rename or remove one of the two and check again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4259
-#: src/Deploy/DeploymentService.php:4466
+#: src/Deploy/DeploymentService.php:4405
+#: src/Deploy/DeploymentService.php:4627
 msgid "This change does not exist."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4265
+#: src/Deploy/DeploymentService.php:4411
 msgid "A plugin or theme moves with its files, settings and switch together, so they cannot be left out one by one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4285
+#: src/Deploy/DeploymentService.php:4446
 msgid "This item comes back with the page, post or product it belongs to. Tick that one instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4287
+#: src/Deploy/DeploymentService.php:4448
 msgid "This removal goes with the page, post or product it belongs to. It follows that one."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4289
+#: src/Deploy/DeploymentService.php:4450
 msgid "This change relinks translations without an item this check removes. Tick that removal instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4291
+#: src/Deploy/DeploymentService.php:4452
 msgid "This change links a translation to an item brought back. Tick that item instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4293
+#: src/Deploy/DeploymentService.php:4454
 msgid "This item goes with the menu it belongs to. Decide the menu instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4295
+#: src/Deploy/DeploymentService.php:4456
 msgid "This change cannot be left out. Items changed on both sites are decided instead."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4299
-#: src/Deploy/DeploymentService.php:4318
-#: src/Deploy/DeploymentService.php:4337
-#: src/Deploy/DeploymentService.php:4411
-#: src/Deploy/DeploymentService.php:4721
-#: src/Deploy/DeploymentService.php:7326
+#: src/Deploy/DeploymentService.php:4460
+#: src/Deploy/DeploymentService.php:4479
+#: src/Deploy/DeploymentService.php:4498
+#: src/Deploy/DeploymentService.php:4572
+#: src/Deploy/DeploymentService.php:4882
+#: src/Deploy/DeploymentService.php:7499
 msgid "Only a check waiting for review can change what it includes."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4316
+#: src/Deploy/DeploymentService.php:4477
 msgid "Select only the independent fields offered in this review."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4334
-#: src/Deploy/DeploymentService.php:8445
-#: src/Rest/Controller.php:1253
+#: src/Deploy/DeploymentService.php:4495
+#: src/Deploy/DeploymentService.php:9101
+#: src/Rest/Controller.php:1258
 msgid "This push or pull does not exist."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4346
-#: src/Deploy/DeploymentService.php:4359
+#: src/Deploy/DeploymentService.php:4507
+#: src/Deploy/DeploymentService.php:4520
 msgid "This plugin or theme has no changes of its own in this check."
 msgstr ""
 
 #. translators: %s: number of files.
-#: src/Deploy/DeploymentService.php:4364
+#: src/Deploy/DeploymentService.php:4525
 #, php-format
 msgid "This plugin or theme changed %s files by itself, too many to ignore one by one. They stay left out of the pull or push."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4374
-#: src/Deploy/DeploymentService.php:4424
-#: src/Deploy/DeploymentService.php:4484
+#: src/Deploy/DeploymentService.php:4535
+#: src/Deploy/DeploymentService.php:4585
+#: src/Deploy/DeploymentService.php:4645
 msgid "This plugin or theme cannot be left out right now. Reload the page and try again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4418
+#: src/Deploy/DeploymentService.php:4579
 msgid "This plugin or theme is new here, so it can only be switched on together with its files. Tick its files first."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4452
+#: src/Deploy/DeploymentService.php:4613
 msgid "This plugin or theme changed on both sites, so it is decided instead of left out."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4604
+#: src/Deploy/DeploymentService.php:4765
 msgid "Live would be left without a working theme. Its theme can only be removed together with the theme live switches to, its files and the switch."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4706
+#: src/Deploy/DeploymentService.php:4867
 msgid "Another request is still saving a choice for this check. Try again in a moment."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4725
+#: src/Deploy/DeploymentService.php:4886
 msgid "This check was changed somewhere else, for example in another tab, so this screen no longer shows what is saved. Nothing was changed. Reload the review."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4802
-#: src/Deploy/DeploymentService.php:4806
-#: src/Deploy/DeploymentService.php:4881
+#: src/Deploy/DeploymentService.php:4963
+#: src/Deploy/DeploymentService.php:4967
+#: src/Deploy/DeploymentService.php:5042
 msgid "Choose a change."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4921
-#: src/Deploy/DeploymentService.php:5913
+#: src/Deploy/DeploymentService.php:5082
+#: src/Deploy/DeploymentService.php:6074
 msgid "The check stopped before its review was complete, so nothing was changed. Check again."
 msgstr ""
 
 #. translators: %s: name or address of the other staging site.
-#: src/Deploy/DeploymentService.php:4928
+#: src/Deploy/DeploymentService.php:5089
 #, php-format
 msgid "Live changed since this check because a pull from staging site %s, or its undo, finished. Check again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4933
+#: src/Deploy/DeploymentService.php:5094
 msgid "The parts of the site chosen in Settings changed since this check. Check again before pulling."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4937
+#: src/Deploy/DeploymentService.php:5098
 msgid "This check was made before StageBridge was updated. Check again before pulling."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4942
+#: src/Deploy/DeploymentService.php:5103
 msgid "Some categories or tags were added on both sites since the last pull or push. Check again first, so StageBridge can match them."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:4947
+#: src/Deploy/DeploymentService.php:5108
 msgid "What is ticked on this screen is not what StageBridge saved, so nothing was started. Reload the review, check the ticks and try again."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5442
+#: src/Deploy/DeploymentService.php:5603
 msgid "This staging site is being removed or no longer exists."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5453
+#: src/Deploy/DeploymentService.php:5614
 msgid "Staging is being reconnected right now. Try again in a minute."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5465
+#: src/Deploy/DeploymentService.php:5626
 #: src/Staging/StagingService.php:1154
 msgid "A full restore is in progress. Wait until it has finished."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5491
-#: src/Recovery/RecoveryService.php:2217
-#: src/Recovery/RecoveryService.php:2221
+#: src/Deploy/DeploymentService.php:5652
+#: src/Recovery/RecoveryService.php:2362
+#: src/Recovery/RecoveryService.php:2366
 msgid "This job is no longer ready to run."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5575
+#: src/Deploy/DeploymentService.php:5736
 msgid "Another staging site has a push, pull, update or undo approved or running. Approve this one when it has finished."
 msgstr ""
 
 #. translators: %s: name or address of the other staging site.
-#: src/Deploy/DeploymentService.php:5578
+#: src/Deploy/DeploymentService.php:5739
 #, php-format
 msgid "Staging site %1$s has a push, pull, update or undo approved or running. Approve this one when it has finished. If it seems stuck, open StageBridge Home for %1$s so it can go on."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5846
+#: src/Deploy/DeploymentService.php:6007
 msgid "Only a job that has not been approved can be cancelled."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:5971
-#: src/Recovery/RecoveryService.php:3207
+#: src/Deploy/DeploymentService.php:6132
+#: src/Recovery/RecoveryService.php:3352
 msgid "WordPress needs FTP or SSH credentials to read these files, so StageBridge stopped."
 msgstr ""
 
 #. translators: %s: what the check was reading, for example "Elementor page designs".
-#: src/Deploy/DeploymentService.php:6088
+#: src/Deploy/DeploymentService.php:6249
 #, php-format
 msgid "The check stopped because StageBridge ran out of memory while reading %s. Start the check again. If it stops here again, ask your host to raise the PHP memory limit (memory_limit)."
 msgstr ""
 
 #. translators: %s: what the check was reading, for example "Elementor page designs".
-#: src/Deploy/DeploymentService.php:6091
+#: src/Deploy/DeploymentService.php:6252
 #, php-format
 msgid "The check stopped while reading %s because one step of it did not finish in three tries in a row. Start the check again. If it stops here again, send the technical details to StageBridge support."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6245
+#: src/Deploy/DeploymentService.php:6409
 msgid "Shares usage data with the plugin maker. This is a choice for each site, so it is left out unless you tick it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6245
-#: src/Deploy/DeploymentService.php:6256
+#: src/Deploy/DeploymentService.php:6409
+#: src/Deploy/DeploymentService.php:6426
 msgid "Looks like or holds a key, password or licence, so it is left out unless you tick it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6544
+#: src/Deploy/DeploymentService.php:6716
 msgid "StageBridge never copies .htaccess. If live needs them, add them there by hand."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6546
+#: src/Deploy/DeploymentService.php:6718
 msgid "The .htaccess file on staging has rules that live does not have."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:6549
+#: src/Deploy/DeploymentService.php:6721
 msgid "other rules"
 msgstr ""
 
 #. translators: %s: names of rule blocks, such as "WP Super Cache, other rules".
-#: src/Deploy/DeploymentService.php:6552
+#: src/Deploy/DeploymentService.php:6724
 #, php-format
 msgid "The .htaccess file on staging has rules that live does not have: %s."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7323
+#: src/Deploy/DeploymentService.php:7496
 msgid "Choose a generated files folder from this check."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7345
+#: src/Deploy/DeploymentService.php:7518
 msgid "This generated files folder cannot be changed right now. Reload the page and try again."
 msgstr ""
 
+#: src/Deploy/DeploymentService.php:7937
+#, php-format
+msgid "%s limits who can see this on staging, but not on live. After this pull everyone could read it there, so it is left out unless you tick it."
+msgstr ""
+
+#: src/Deploy/DeploymentService.php:7939
+#, php-format
+msgid "%s limits who can see this on live, but not on staging. After this push anyone who has the address of staging can read it there."
+msgstr ""
+
+#: src/Deploy/DeploymentService.php:8019
+#, php-format
+msgid "%s limits who can see this on live through the category or page it is in there. On staging it is somewhere else, so after this pull everyone could read it on live. It is left out unless you tick it."
+msgstr ""
+
+#: src/Deploy/DeploymentService.php:8021
+#, php-format
+msgid "%s limits who can see this on staging through the category or page it is in there. On live it is somewhere else, so after this push anyone who has the address of staging can read it there."
+msgstr ""
+
+#: src/Deploy/DeploymentService.php:8060
+#, php-format
+msgid "%s limits who can see what is in this on live, through the category above it. On staging it is somewhere else, so after this pull everyone could read what is in it on live. It is left out unless you tick it."
+msgstr ""
+
+#: src/Deploy/DeploymentService.php:8062
+#, php-format
+msgid "%s limits who can see what is in this on staging, through the category above it. On live it is somewhere else, so after this push anyone who has the address of staging can read what is in it."
+msgstr ""
+
+#. translators: %s: name of a plugin.
+#: src/Deploy/DeploymentService.php:8119
+#, php-format
+msgid "%s limits this page and those below it on live through a page further up. If you leave this page out, those below it are left out too, because everyone could read them there without it."
+msgstr ""
+
 #. translators: %d: number of products.
-#: src/Deploy/DeploymentService.php:7777
+#: src/Deploy/DeploymentService.php:8345
 #, php-format
 msgid "%d product has different stock on the two sites; stock is not copied in this version"
 msgid_plural "%d products have different stock on the two sites; stock is not copied in this version"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Deploy/DeploymentService.php:7918
+#. translators: %s: number of menu links.
+#: src/Deploy/DeploymentService.php:8406
+#, php-format
+msgid "%s menu link has settings of other plugins, such as an icon or who may see it. StageBridge does not copy those, so a link that is hidden from some visitors can be open to everyone where it arrives. Check your menus right after."
+msgid_plural "%s menu links have settings of other plugins, such as an icon or who may see them. StageBridge does not copy those, so a link that is hidden from some visitors can be open to everyone where it arrives. Check your menus right after."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/Deploy/DeploymentService.php:8536
 msgid "Users, comments, WordPress core files and wp-config.php are never copied. A plugin new to the destination brings its own tables. A plugin the destination already has keeps its tables as they are, because they may hold orders, entries and other records."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7924
+#: src/Deploy/DeploymentService.php:8542
 msgid "The source Media Library could not be checked, so these possibly generated files were left unticked."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:7931
+#: src/Deploy/DeploymentService.php:8549
 msgid "Media library records are included without files. New images will be missing until their files are copied too."
 msgstr ""
 
 #. translators: 1: plugin or theme name, 2: version now, 3: version after the deployment.
-#: src/Deploy/DeploymentService.php:7946
+#: src/Deploy/DeploymentService.php:8564
 #, php-format
 msgid "%1$s changes from version %2$s to %3$s."
 msgstr ""
 
 #. translators: %s: plugin or theme name.
-#: src/Deploy/DeploymentService.php:7949
+#: src/Deploy/DeploymentService.php:8567
 #, php-format
 msgid "Files of %s change."
 msgstr ""
 
 #. translators: %s: file path inside wp-content, for example uploads/2026/11/feed.csv.
-#: src/Deploy/DeploymentService.php:7963
+#: src/Deploy/DeploymentService.php:8581
 #, php-format
 msgid "%s was left out because it kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: %s: number of files.
-#: src/Deploy/DeploymentService.php:7971
+#: src/Deploy/DeploymentService.php:8589
 #, php-format
 msgid "%s more file was left out because it kept changing while StageBridge looked at it. It will be checked again next time."
 msgid_plural "%s more files were left out because they kept changing while StageBridge looked at them. They will be checked again next time."
@@ -5247,39 +5386,67 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: plugin folder, for example plugins/my-addon, 2: folder of the plugin it needs, 3: file path inside the folder held for it.
-#: src/Deploy/DeploymentService.php:7980
+#: src/Deploy/DeploymentService.php:8598
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is switched on), because it needs %2$s, which is left as it is because its file %3$s kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: 1: child theme folder, for example themes/astra-child, 2: its parent theme folder, 3: file path inside the parent.
-#: src/Deploy/DeploymentService.php:7983
+#: src/Deploy/DeploymentService.php:8601
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is the active theme), because its parent theme %2$s has a file %3$s that kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: 1: theme folder, for example themes/astra, 2: file path inside it.
-#: src/Deploy/DeploymentService.php:7986
+#: src/Deploy/DeploymentService.php:8604
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is the active theme), because its file %2$s kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: 1: plugin folder, for example plugins/akismet, 2: file path inside it.
-#: src/Deploy/DeploymentService.php:7989
+#: src/Deploy/DeploymentService.php:8607
 #, php-format
 msgid "%1$s was left exactly as it is (its files, settings and whether it is switched on), because its file %2$s kept changing while StageBridge looked at it. It will be checked again next time."
 msgstr ""
 
 #. translators: %d: number of Elementor pages or templates.
-#: src/Deploy/DeploymentService.php:8023
+#: src/Deploy/DeploymentService.php:8641
 #, php-format
 msgid "%d Elementor page or template has widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The item is marked in the list below."
 msgid_plural "%d Elementor pages or templates have widgets that point to items by their number on this site. StageBridge copies those numbers as they are, so they may point to other content or to nothing on the destination. The items are marked in the list below."
 msgstr[0] ""
 msgstr[1] ""
 
+#: src/Deploy/DeploymentService.php:8652
+#, php-format
+msgid "Some items in this list are limited to members on staging only. StageBridge does not copy the limits of %s. To keep such an item closed, make it private on staging before you pull it, then set the limit on live and publish it there."
+msgstr ""
+
+#: src/Deploy/DeploymentService.php:8654
+#, php-format
+msgid "Some items in this list are limited to members on live only. StageBridge does not copy the limits of %s. After the push, set them on staging too if nobody else may read those items there."
+msgstr ""
+
+#. translators: %s: names of plugins.
+#: src/Deploy/DeploymentService.php:8664
+#, php-format
+msgid "On live, %s limits what is in a category or below a page. What you tick or leave out here can open pages there, also ones not listed here. After the pull, open your members pages on live without signing in and check that they are still closed."
+msgstr ""
+
+#. translators: %s: names of plugins.
+#: src/Deploy/DeploymentService.php:8672
+#, php-format
+msgid "StageBridge cannot tell which items %s limits to members, because this version of it stores that in another way. StageBridge does not copy those limits, so check who can see your items right after the pull or push."
+msgstr ""
+
+#. translators: %s: name of a plugin.
+#: src/Deploy/DeploymentService.php:8679
+#, php-format
+msgid "%s is new on live and brings its limits with the page numbers of staging. A new page has another number on live, so its limit can fall on another page there or on none. After the pull, check in that plugin which pages it limits."
+msgstr ""
+
 #. translators: %s: number of settings.
-#: src/Deploy/DeploymentService.php:8032
+#: src/Deploy/DeploymentService.php:8688
 #, php-format
 msgid "%s plugin or theme setting in this list holds numbers. StageBridge copies them as they are. If one of them is the number of a page or another item, it may point to a different one on the other site, so check that setting there afterwards."
 msgid_plural "%s plugin or theme settings in this list hold numbers. StageBridge copies them as they are. If one of them is the number of a page or another item, it may point to a different one on the other site, so check those settings there afterwards."
@@ -5287,7 +5454,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: %s: number of settings.
-#: src/Deploy/DeploymentService.php:8041
+#: src/Deploy/DeploymentService.php:8697
 #, php-format
 msgid "%s setting was left as it is on both sites, because a plugin changed it by itself."
 msgid_plural "%s settings were left as they are on both sites, because plugins changed them by themselves."
@@ -5295,98 +5462,98 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: database table name, 2: plugin folder, for example plugins/wordfence, 3: comma separated setting names.
-#: src/Deploy/DeploymentService.php:8050
+#: src/Deploy/DeploymentService.php:8706
 #, php-format
 msgid "Settings in the table %1$s of %2$s that look like keys, passwords, tokens or licences are not copied, for example %3$s. Enter them on the other site if the plugin needs them."
 msgstr ""
 
 #. translators: 1: database table name, 2: plugin folder, for example plugins/akismet.
-#: src/Deploy/DeploymentService.php:8060
+#: src/Deploy/DeploymentService.php:8716
 #, php-format
 msgid "The table %1$s of %2$s is not copied, because it has no primary or unique key StageBridge can copy it by safely. The plugin may create it again when it is switched on."
 msgstr ""
 
 #. translators: 1: database table name, 2: plugin folder, for example plugins/akismet.
-#: src/Deploy/DeploymentService.php:8070
+#: src/Deploy/DeploymentService.php:8726
 #, php-format
 msgid "The table %1$s of %2$s is not copied, because its name has letters or signs StageBridge cannot copy safely. The plugin may create it again when it is switched on."
 msgstr ""
 
 #. translators: %d: number of files.
-#: src/Deploy/DeploymentService.php:8084
+#: src/Deploy/DeploymentService.php:8740
 #, php-format
 msgid "%d file was left out by the safety exclusions, for example caches, backups and executable uploads."
 msgid_plural "%d files were left out by the safety exclusions, for example caches, backups and executable uploads."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Deploy/DeploymentService.php:8099
+#: src/Deploy/DeploymentService.php:8755
 msgid "portable"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8101
+#: src/Deploy/DeploymentService.php:8757
 msgid "structurally understood"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8103
+#: src/Deploy/DeploymentService.php:8759
 msgid "semantically supported"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8105
+#: src/Deploy/DeploymentService.php:8761
 msgid "transactionally certified"
 msgstr ""
 
 #. translators: 1: plugin name, 2: compatibility tier, such as structurally understood.
-#: src/Deploy/DeploymentService.php:8118
+#: src/Deploy/DeploymentService.php:8774
 #, php-format
 msgid "Compatibility tier of %1$s data: %2$s."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8120
+#: src/Deploy/DeploymentService.php:8776
 msgid "StageBridge understands its fields and structure and translates the IDs inside it, but does not check how the plugin behaves with it. Check the changed pages after the deployment."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8540
+#: src/Deploy/DeploymentService.php:9196
 msgid "Failed: it was written but did not read back the same, for example because a plugin changed it while it was saved. Copy it again: the copy already there is finished then, never made twice. If it fails again, open it there and check it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8542
+#: src/Deploy/DeploymentService.php:9198
 msgid "Failed: it was still there after it was removed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8544
+#: src/Deploy/DeploymentService.php:9200
 msgid "Failed: StageBridge could not keep a copy of the current version first, so it was left as it is."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8546
+#: src/Deploy/DeploymentService.php:9202
 msgid "Failed: it could not be saved."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8548
+#: src/Deploy/DeploymentService.php:9204
 msgid "Failed: it could not be removed."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8550
+#: src/Deploy/DeploymentService.php:9206
 msgid "Failed: something unexpected stopped it."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:8606
+#: src/Deploy/DeploymentService.php:9262
 msgid "Both sites have it. Something there was copied before it and still waits for the link to it. Only that link is filled in, this one stays as it is."
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:9018
-#: src/Kernel/Recovery/UsedByNow.php:338
+#: src/Deploy/DeploymentService.php:9676
+#: src/Kernel/Recovery/UsedByNow.php:355
 #: src/Kernel/TakenAddress.php:314
 #: src/Kernel/TakenAddress.php:418
 #: src/WordPress/Adapters/NameList.php:31
 msgid "(no title)"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:9161
+#: src/Deploy/DeploymentService.php:9819
 msgid "Yes"
 msgstr ""
 
-#: src/Deploy/DeploymentService.php:9161
+#: src/Deploy/DeploymentService.php:9819
 msgid "No"
 msgstr ""
 
@@ -5498,13 +5665,13 @@ msgid "other items"
 msgstr ""
 
 #. translators: %s: comma separated database table names.
-#: src/Deploy/PluginTables.php:1080
+#: src/Deploy/PluginTables.php:1143
 #, php-format
 msgid "The tables %s were not copied, because they point at each other in a loop, or at tables that do, which StageBridge cannot copy yet. The plugin may create them again when it is switched on."
 msgstr ""
 
 #. translators: 1: number of settings, 2: database table name.
-#: src/Deploy/PluginTables.php:1086
+#: src/Deploy/PluginTables.php:1149
 #, php-format
 msgid "%1$s setting in %2$s was not copied, because it looks like a key, password, token or licence. Enter it on this site if the plugin needs it."
 msgid_plural "%1$s settings in %2$s were not copied, because they look like keys, passwords, tokens or licences. Enter them on this site if the plugin needs them."
@@ -5512,7 +5679,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: number of rows, 2: database table name.
-#: src/Deploy/PluginTables.php:1093
+#: src/Deploy/PluginTables.php:1156
 #, php-format
 msgid "%1$s row of %2$s was not copied, because it points at a row the destination does not have."
 msgid_plural "%1$s rows of %2$s were not copied, because they point at rows the destination does not have."
@@ -5943,35 +6110,35 @@ msgstr ""
 msgid "The connection stopped while StageBridge was making this, and someone changed it before StageBridge went on. It was left as it is now, so parts of it may be missing. Check it on this site."
 msgstr ""
 
-#: src/Kernel/Executor.php:1489
+#: src/Kernel/Executor.php:1519
 msgid "Something on the other site still waits for this one and could not be linked to it. Open the pages, headers and menus that should show it there and choose it again."
 msgstr ""
 
-#: src/Kernel/Executor.php:2319
+#: src/Kernel/Executor.php:2349
 msgid "The plugin data could not be verified. Retry this item before continuing."
 msgstr ""
 
-#: src/Kernel/Executor.php:2461
+#: src/Kernel/Executor.php:2491
 msgid "This belongs to a plugin that was switched off after the check, so it was left as it is. Switch the plugin on again and check once more."
 msgstr ""
 
-#: src/Kernel/Executor.php:2741
+#: src/Kernel/Executor.php:2771
 msgid "Its removal was cut off part way and it has changed since, so it was left as it is now. A part of it may be missing. Undo can put back what was there before, or check again."
 msgstr ""
 
-#: src/Kernel/Executor.php:2742
+#: src/Kernel/Executor.php:2772
 msgid "This was cut off part way and has changed since, so it was left as it is now. It may hold a part of the new content. Undo can put back what was there before, or check again."
 msgstr ""
 
-#: src/Kernel/Executor.php:2922
+#: src/Kernel/Executor.php:2952
 msgid "Nothing was changed. This item on live is in a state StageBridge does not read, for example a custom status or the trash of a plugin's own type. Change it there and check again."
 msgstr ""
 
-#: src/Kernel/Executor.php:2925
+#: src/Kernel/Executor.php:2955
 msgid "Nothing was changed. This item on staging is in a state StageBridge does not read, for example a custom status or the trash of a plugin's own type. Change it there and check again."
 msgstr ""
 
-#: src/Kernel/Executor.php:2928
+#: src/Kernel/Executor.php:2958
 msgid "Nothing was changed. This item is in a state StageBridge does not read on the site it would be copied to, for example a custom status or the trash of a plugin's own type. Change it there and check again."
 msgstr ""
 
@@ -5984,8 +6151,8 @@ msgid "Staging could not be removed."
 msgstr ""
 
 #: src/Kernel/Jobs/FailureDetails.php:113
-#: src/Recovery/RecoveryService.php:3210
-#: src/Recovery/RecoveryService.php:3484
+#: src/Recovery/RecoveryService.php:3355
+#: src/Recovery/RecoveryService.php:3634
 msgid "The full backup could not be made."
 msgstr ""
 
@@ -6097,48 +6264,48 @@ msgstr ""
 msgid "Stays: this site uses this plugin now."
 msgstr ""
 
-#: src/Kernel/Recovery/Rollback.php:1309
+#: src/Kernel/Recovery/Rollback.php:1334
 msgid "Cannot be undone: StageBridge can no longer tell which plugin this setting belongs to. It stays as the push or pull left it."
 msgstr ""
 
-#: src/Kernel/Recovery/Rollback.php:2227
+#: src/Kernel/Recovery/Rollback.php:2290
 msgid "The database did not save this step, so nothing was removed here. Run Undo again."
 msgstr ""
 
-#: src/Kernel/Recovery/Rollback.php:2717
-#: src/WooCommerce/ProductAdapter.php:2193
+#: src/Kernel/Recovery/Rollback.php:2897
+#: src/WooCommerce/ProductAdapter.php:2254
 msgid "It is back, but its stock could not be put back. Check its stock."
 msgstr ""
 
-#: src/Kernel/Recovery/Rollback.php:2748
+#: src/Kernel/Recovery/Rollback.php:2928
 msgid "It is back, but without the fields other plugins kept on it, such as a picture or an icon, if it had any. The copy was made by an earlier version of StageBridge, which did not keep them. Open it and check it."
 msgstr ""
 
-#: src/Kernel/Recovery/Rollback.php:2753
+#: src/Kernel/Recovery/Rollback.php:2933
 msgid "It is back, but not all fields other plugins kept on it, such as a picture or an icon, could be put back. Open it and check it."
 msgstr ""
 
-#: src/Kernel/Recovery/Rollback.php:2755
+#: src/Kernel/Recovery/Rollback.php:2935
 msgid "It is back, but the Undo was interrupted, and some fields other plugins keep on it, such as a picture or an icon, may differ from before. Open it and check it."
 msgstr ""
 
-#: src/Kernel/Recovery/Rollback.php:2914
+#: src/Kernel/Recovery/Rollback.php:3094
 msgid "It is not the same as before yet, because the Undo was interrupted or someone edited it. Open it and check it."
 msgstr ""
 
 #. translators: 1: title of a page or another item, 2: address (slug) it has now, such as about-us-2.
-#: src/Kernel/Recovery/Rollback.php:2930
+#: src/Kernel/Recovery/Rollback.php:3110
 #, php-format
 msgid "\"%1$s\" is back under the address \"%2$s\"."
 msgstr ""
 
-#: src/Kernel/Recovery/UsedByNow.php:304
+#: src/Kernel/Recovery/UsedByNow.php:311
 msgid "Stays with its picture in the media library."
 msgstr ""
 
 #. translators: %d: number of other things that use a page or picture.
 #. translators: %d: number of further pages, posts or comments.
-#: src/Kernel/Recovery/UsedByNow.php:325
+#: src/Kernel/Recovery/UsedByNow.php:342
 #: src/Recovery/RestoreChanges.php:445
 #, php-format
 msgid "%d more"
@@ -6146,36 +6313,36 @@ msgid_plural "%d more"
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Kernel/Recovery/UsedByNow.php:341
+#: src/Kernel/Recovery/UsedByNow.php:358
 msgid "it is your homepage"
 msgstr ""
 
-#: src/Kernel/Recovery/UsedByNow.php:343
+#: src/Kernel/Recovery/UsedByNow.php:360
 msgid "it is the page that lists your posts"
 msgstr ""
 
-#: src/Kernel/Recovery/UsedByNow.php:345
+#: src/Kernel/Recovery/UsedByNow.php:362
 msgid "it is your privacy policy page"
 msgstr ""
 
-#: src/Kernel/Recovery/UsedByNow.php:347
+#: src/Kernel/Recovery/UsedByNow.php:364
 msgid "it is in a menu"
 msgstr ""
 
 #. translators: %s: page title.
-#: src/Kernel/Recovery/UsedByNow.php:350
+#: src/Kernel/Recovery/UsedByNow.php:367
 #, php-format
 msgid "the page \"%s\" is below it"
 msgstr ""
 
 #. translators: %s: title of a post, page or category.
-#: src/Kernel/Recovery/UsedByNow.php:353
+#: src/Kernel/Recovery/UsedByNow.php:370
 #, php-format
 msgid "\"%s\" uses it"
 msgstr ""
 
 #. translators: %s: name of a setting as the database has it.
-#: src/Kernel/Recovery/UsedByNow.php:356
+#: src/Kernel/Recovery/UsedByNow.php:373
 #, php-format
 msgid "the setting %s uses it"
 msgstr ""
@@ -6200,8 +6367,8 @@ msgstr ""
 msgid "Installed, but StageBridge could not check that %1$s runs on staging: %2$s. Open staging and look at it before you push it. Undo puts the previous version back."
 msgstr ""
 
-#: src/Kernel/Storage/WpdbJobStore.php:446
-#: src/Kernel/Storage/WpdbJobStore.php:484
+#: src/Kernel/Storage/WpdbJobStore.php:468
+#: src/Kernel/Storage/WpdbJobStore.php:506
 msgid "A packed job must be saved under its current request guard."
 msgstr ""
 
@@ -6581,22 +6748,38 @@ msgstr ""
 msgid "Restore finished. Put back from the backup %1$s: %2$s."
 msgstr ""
 
-#: src/Recovery/FullRestore.php:581
+#: src/Recovery/FullRestore.php:584
 msgid "This full backup was made with another table prefix, so StageBridge cannot restore its database here."
 msgstr ""
 
-#: src/Recovery/FullRestore.php:584
+#: src/Recovery/FullRestore.php:587
 msgid "This full backup comes from a newer version of WordPress than the one installed. Update WordPress first."
 msgstr ""
 
+#. translators: %s: table name, or comma separated table names.
+#: src/Recovery/FullRestore.php:736
+msgid "Some rows may be missing from this backup. StageBridge cannot tell from which tables."
+msgstr ""
+
+#: src/Recovery/FullRestore.php:736
+#, php-format
+msgid "Some rows of the database table %s may be missing from this backup."
+msgid_plural "Some rows of the database tables %s may be missing from this backup."
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/Recovery/FullRestore.php:743
+msgid "Nothing was changed. It is safest to stop here and restore another backup."
+msgstr ""
+
 #. translators: 1: table name, 2: comma separated names of tables in other databases, each as database.table.
-#: src/Recovery/FullRestore.php:720
+#: src/Recovery/FullRestore.php:766
 #, php-format
 msgid "Nothing was restored. The table %1$s in this backup is linked to a table in another database (%2$s), and the server did not let StageBridge make that link again. Ask your host to give this site's database user access to that database and check that the table is still there, or restore without the database."
 msgstr ""
 
 #. translators: 1: file names, 2: number of further files.
-#: src/Recovery/FullRestore.php:1245
+#: src/Recovery/FullRestore.php:1291
 #, php-format
 msgid "%1$s and %2$d more"
 msgid_plural "%1$s and %2$d more"
@@ -6604,7 +6787,7 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: number of files, 2: file names.
-#: src/Recovery/FullRestore.php:1248
+#: src/Recovery/FullRestore.php:1294
 #, php-format
 msgid "%1$d file that is not in the backup was kept, because StageBridge could not be sure that it was added after the backup or that it has a safe copy of it. It may belong to a newer version of the plugin or theme. Check it, and delete it if you do not need it: %2$s"
 msgid_plural "%1$d files that are not in the backup were kept, because StageBridge could not be sure that they were added after the backup or that it has a safe copy of them. They may belong to a newer version of the plugin or theme. Check them, and delete those you do not need: %2$s"
@@ -6612,158 +6795,159 @@ msgstr[0] ""
 msgstr[1] ""
 
 #. translators: 1: table name, 2: size such as "5 MB", 3: size such as "4 MB".
-#: src/Recovery/FullRestore.php:1452
+#: src/Recovery/FullRestore.php:1501
 #, php-format
 msgid "A row of the table %1$s holds a value of %2$s, but the database server accepts at most %3$s in one value (max_allowed_packet). Ask your host to raise max_allowed_packet, then restore again."
 msgstr ""
 
-#: src/Recovery/FullRestore.php:1510
+#: src/Recovery/FullRestore.php:1559
 msgid "A large value in a working table does not match the restore progress, so the restore stopped before the tables were swapped."
 msgstr ""
 
-#: src/Recovery/FullRestore.php:1543
+#: src/Recovery/FullRestore.php:1592
 msgid "A restored large value does not match its saved copy, so the restore stopped before the tables were swapped."
 msgstr ""
 
 #. translators: %s: comma separated table names.
-#: src/Recovery/FullRestore.php:1884
+#: src/Recovery/FullRestore.php:1933
 #, php-format
 msgid "The database was not restored because these tables point at tables the restore would replace: %s. A plugin installed after this full backup probably added them. Remove that plugin and its tables, or use a newer full backup."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:238
+#: src/Recovery/LocalDatabase.php:243
 msgid "The names of the site's options could not be read."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:377
+#: src/Recovery/LocalDatabase.php:382
 msgid "Invalid table prefix."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:648
-#: src/Recovery/LocalDatabase.php:714
-#: src/Recovery/LocalDatabase.php:2237
+#: src/Recovery/LocalDatabase.php:653
+#: src/Recovery/LocalDatabase.php:719
+#: src/Recovery/LocalDatabase.php:1146
+#: src/Recovery/LocalDatabase.php:2459
 msgid "The table rows cannot be read."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:764
-#: src/Recovery/LocalDatabase.php:866
-#: src/Recovery/LocalDatabase.php:887
-#: src/Recovery/LocalDatabase.php:1308
+#: src/Recovery/LocalDatabase.php:778
+#: src/Recovery/LocalDatabase.php:909
+#: src/Recovery/LocalDatabase.php:950
+#: src/Recovery/LocalDatabase.php:1530
 msgid "The table columns cannot be admitted."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:934
-#: src/Recovery/LocalDatabase.php:1291
-#: src/Recovery/LocalDatabase.php:1411
-#: src/Recovery/LocalDatabase.php:1439
-#: src/Recovery/LocalDatabase.php:1515
-#: src/Recovery/LocalDatabase.php:1557
-#: src/Recovery/LocalDatabase.php:1601
+#: src/Recovery/LocalDatabase.php:993
+#: src/Recovery/LocalDatabase.php:1513
+#: src/Recovery/LocalDatabase.php:1633
+#: src/Recovery/LocalDatabase.php:1661
+#: src/Recovery/LocalDatabase.php:1737
+#: src/Recovery/LocalDatabase.php:1779
+#: src/Recovery/LocalDatabase.php:1823
 msgid "The admitted table rows cannot be read."
 msgstr ""
 
 #. translators: 1: table name, 2: filtered row position, 3: byte limit.
-#: src/Recovery/LocalDatabase.php:955
+#: src/Recovery/LocalDatabase.php:1015
 #, php-format
 msgid "A conservative encoded size bound prevented export of table %1$s at row %2$d (row limit %3$d bytes)."
 msgstr ""
 
 #. translators: 1: table name, 2: byte limit.
-#: src/Recovery/LocalDatabase.php:1337
+#: src/Recovery/LocalDatabase.php:1559
 #, php-format
 msgid "A conservative encoded size bound prevented export of table %1$s: the columns that cannot be saved in parts exceed the row limit of %2$d bytes."
 msgstr ""
 
 #. translators: 1: table name, 2: column name, 3: character set such as "sjis".
-#: src/Recovery/LocalDatabase.php:1371
+#: src/Recovery/LocalDatabase.php:1593
 #, php-format
 msgid "A value in the column %2$s of the table %1$s is too large to save in one piece, and its character set %3$s cannot be saved in parts, so the backup stopped. Nothing was skipped."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1622
-#: src/Recovery/LocalDatabase.php:1646
+#: src/Recovery/LocalDatabase.php:1844
+#: src/Recovery/LocalDatabase.php:1868
 msgid "A restored value could not be read back."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1677
+#: src/Recovery/LocalDatabase.php:1899
 msgid "A large value could not be written back."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1734
-#: src/Recovery/LocalDatabase.php:1793
+#: src/Recovery/LocalDatabase.php:1956
+#: src/Recovery/LocalDatabase.php:2015
 msgid "The stored table definition does not match its table."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1771
+#: src/Recovery/LocalDatabase.php:1993
 msgid "The table could not be created."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1808
+#: src/Recovery/LocalDatabase.php:2030
 msgid "A foreign key of a restored table is missing."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1814
+#: src/Recovery/LocalDatabase.php:2036
 msgid "A foreign key could not be given back its name."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:1945
+#: src/Recovery/LocalDatabase.php:2167
 msgid "A CHECK rule of a restored table could not be given back its name."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:2080
+#: src/Recovery/LocalDatabase.php:2302
 msgid "The stored rows do not have the same columns."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:2141
+#: src/Recovery/LocalDatabase.php:2363
 msgid "The rows could not be written."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:2412
+#: src/Recovery/LocalDatabase.php:2636
 msgid "Rows could not be kept."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:2452
+#: src/Recovery/LocalDatabase.php:2676
 msgid "Resource rows could not be settled."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:2523
+#: src/Recovery/LocalDatabase.php:2747
 msgid "Only the site tables can be renamed."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:2530
+#: src/Recovery/LocalDatabase.php:2754
 msgid "The tables could not be swapped."
 msgstr ""
 
-#: src/Recovery/LocalDatabase.php:2542
+#: src/Recovery/LocalDatabase.php:2766
 msgid "Only StageBridge working tables are dropped."
 msgstr ""
 
 #. translators: 1: number of rows, 2: table name.
-#: src/Recovery/Packed/Builder.php:289
+#: src/Recovery/Packed/Builder.php:343
 #, php-format
 msgid "%1$d row of %2$s was read twice while the backup was made and was saved once."
 msgid_plural "%1$d rows of %2$s were read twice while the backup was made and were saved once."
 msgstr[0] ""
 msgstr[1] ""
 
-#: src/Recovery/Packed/Builder.php:554
-#: src/Recovery/Packed/Builder.php:560
+#: src/Recovery/Packed/Builder.php:668
+#: src/Recovery/Packed/Builder.php:674
 msgid "There is not enough request memory for the bounded database batch."
 msgstr ""
 
 #. translators: %s: table name.
-#: src/Recovery/Packed/Builder.php:578
+#: src/Recovery/Packed/Builder.php:692
 #, php-format
 msgid "StageBridge was updated while this backup was reading the table %s, so the backup stopped. Nothing on your site was changed. Make the backup again."
 msgstr ""
 
-#: src/Recovery/Packed/Builder.php:771
+#: src/Recovery/Packed/Builder.php:914
 #: src/Recovery/Packed/Chunk.php:79
 msgid "The same table row was read twice while the backup was made, so the backup was stopped instead of saving a damaged copy. Try again."
 msgstr ""
 
 #. translators: %s: table name.
-#: src/Recovery/Packed/Builder.php:1010
+#: src/Recovery/Packed/Builder.php:1467
 #, php-format
 msgid "A large value in the table %s kept changing while it was saved, so the backup stopped. Nothing was skipped. Try again when the site is less busy."
 msgstr ""
@@ -6841,17 +7025,17 @@ msgid "A staged database row is too large to save in one statement, so the backu
 msgstr ""
 
 #: src/Recovery/PartNames.php:27
-#: src/Recovery/RecoveryService.php:418
+#: src/Recovery/RecoveryService.php:420
 msgid "Uploads"
 msgstr ""
 
 #: src/Recovery/PartNames.php:28
-#: src/Recovery/RecoveryService.php:419
+#: src/Recovery/RecoveryService.php:421
 msgid "Plugins"
 msgstr ""
 
 #: src/Recovery/PartNames.php:29
-#: src/Recovery/RecoveryService.php:420
+#: src/Recovery/RecoveryService.php:422
 msgid "Themes"
 msgstr ""
 
@@ -6901,449 +7085,449 @@ msgctxt "parts of a backup"
 msgid "%1$s, %2$s"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:417
+#: src/Recovery/RecoveryService.php:419
 msgid "Database: every table of this site"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:721
-#: src/Recovery/RecoveryService.php:1042
-#: src/Recovery/RecoveryService.php:1138
-#: src/Recovery/RecoveryService.php:1393
-#: src/Recovery/RecoveryService.php:1427
-#: src/Recovery/RecoveryService.php:4646
+#: src/Recovery/RecoveryService.php:772
+#: src/Recovery/RecoveryService.php:1095
+#: src/Recovery/RecoveryService.php:1191
+#: src/Recovery/RecoveryService.php:1534
+#: src/Recovery/RecoveryService.php:1568
+#: src/Recovery/RecoveryService.php:4800
 msgid "This safety copy does not exist or has expired."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:996
-#: src/Recovery/RecoveryService.php:1290
+#: src/Recovery/RecoveryService.php:1049
+#: src/Recovery/RecoveryService.php:1343
 msgid "This page of the list does not exist."
 msgstr ""
 
 #. translators: 1: plugin or theme name, 2: its old version, such as "Astra Pro 4.2".
-#: src/Recovery/RecoveryService.php:1112
+#: src/Recovery/RecoveryService.php:1165
 #, php-format
 msgid "%1$s (the whole folder)"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1117
+#: src/Recovery/RecoveryService.php:1170
 msgid "Cannot be undone: the staging site is gone."
 msgstr ""
 
 #. translators: %s: plugin or theme name.
-#: src/Recovery/RecoveryService.php:1130
+#: src/Recovery/RecoveryService.php:1183
 #, php-format
 msgid "Undo the newer update of %s first."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1136
+#: src/Recovery/RecoveryService.php:1189
 msgid "The backup of this update is no longer kept, so it cannot be undone."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1166
+#: src/Recovery/RecoveryService.php:1219
 msgid "The one time undo storage reset has not finished. Undo is available when it has."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1186
-#: src/Recovery/RecoveryService.php:1412
-#: src/Recovery/RecoveryService.php:2231
+#: src/Recovery/RecoveryService.php:1239
+#: src/Recovery/RecoveryService.php:1553
+#: src/Recovery/RecoveryService.php:2376
 msgid "This undo cannot be approved because its kept copy is missing or has expired."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1188
-#: src/Recovery/RecoveryService.php:1211
+#: src/Recovery/RecoveryService.php:1241
+#: src/Recovery/RecoveryService.php:1264
 msgid "Choose items from this safety copy."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1359
+#: src/Recovery/RecoveryService.php:1500
 msgid "Conflicts can only be resolved while the undo waits for review."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1455
+#: src/Recovery/RecoveryService.php:1596
 msgid "Another request is working on this undo right now. Try again in a moment."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1457
+#: src/Recovery/RecoveryService.php:1598
 msgid "This undo was approved already, so it can no longer be cancelled."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1459
+#: src/Recovery/RecoveryService.php:1600
 msgid "This undo has finished, so it can no longer be cancelled."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1492
+#: src/Recovery/RecoveryService.php:1633
 msgid "Another full backup is being made or restored. Wait until it has finished."
 msgstr ""
 
 #. translators: %s: date and time.
-#: src/Recovery/RecoveryService.php:1497
+#: src/Recovery/RecoveryService.php:1638
 #, php-format
 msgid "Full backup of %s"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1519
+#: src/Recovery/RecoveryService.php:1660
 msgid "This backup is part of a full restore and stops with it."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1523
+#: src/Recovery/RecoveryService.php:1664
 msgid "This backup is not being made any more, so there is nothing to cancel."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1592
+#: src/Recovery/RecoveryService.php:1733
 msgid "You cancelled this backup. Nothing on the site was changed."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1656
-#: src/Recovery/RecoveryService.php:1716
+#: src/Recovery/RecoveryService.php:1798
+#: src/Recovery/RecoveryService.php:1861
 msgid "This full backup does not exist."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1665
+#: src/Recovery/RecoveryService.php:1807
 msgid "An undo is waiting for review in History. Finish or cancel it first."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1669
+#: src/Recovery/RecoveryService.php:1811
 msgid "A staging site is being removed. Let that finish, then start the restore."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1670
+#: src/Recovery/RecoveryService.php:1812
 msgid "A staging site is being made. Let that finish, or clean it up, then start the restore."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1674
-#: src/Recovery/RecoveryService.php:1685
+#: src/Recovery/RecoveryService.php:1816
+#: src/Recovery/RecoveryService.php:1827
 msgid "Another job is in progress. Finish or cancel every push, pull, undo and full backup first."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1729
+#: src/Recovery/RecoveryService.php:1874
 msgid "A restore is using this full backup. Wait until it has finished."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1749
+#: src/Recovery/RecoveryService.php:1894
 msgid "This full backup job was started by an earlier version of StageBridge and cannot continue. Make a new backup or start the restore again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1810
+#: src/Recovery/RecoveryService.php:1955
 msgid "This full backup does not exist or is damaged."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1812
+#: src/Recovery/RecoveryService.php:1957
 msgid "This full backup is busy, for example because it is being deleted. Try again in a minute."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1820
+#: src/Recovery/RecoveryService.php:1965
 msgid "StageBridge could not read its records because of a temporary database problem. Nothing was changed. Try again in a moment."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1827
+#: src/Recovery/RecoveryService.php:1972
 msgid "StageBridge cannot read the files of this full backup right now. Check that its private folder in uploads is there and can be read, then try again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1837
+#: src/Recovery/RecoveryService.php:1982
 msgid "This full backup was made in another folder on the server, and the storage folder this site uses now belongs to another site. So StageBridge does not read it from there. It works again when this site uses its own uploads folder with the files in it."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1839
+#: src/Recovery/RecoveryService.php:1984
 msgid "This full backup was made when the site was in another folder on the server, and its files are not in this site's storage folder. It works again when the files are back."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:1868
+#: src/Recovery/RecoveryService.php:2013
 msgid "Undo and backups settings could not be saved. Please try again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2026
+#: src/Recovery/RecoveryService.php:2171
 #: src/Storage/ProtectedStorage.php:849
 msgid "This request runs under a server account that may not open the StageBridge storage folder."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2148
-#: src/Recovery/RestorePoints.php:711
+#: src/Recovery/RecoveryService.php:2293
+#: src/Recovery/RestorePoints.php:714
 msgid "This full backup uses the old storage format. Make a new backup."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2148
+#: src/Recovery/RecoveryService.php:2293
 msgid "An earlier version could not read this full backup and marked it damaged. The next clean up reads it again. Keep it until then."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2148
+#: src/Recovery/RecoveryService.php:2293
 msgid "Restore data is missing or damaged. Make a new backup."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2195
+#: src/Recovery/RecoveryService.php:2340
 msgid "The push or pull this undo belongs to no longer exists."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2399
+#: src/Recovery/RecoveryService.php:2544
 msgid "StageBridge stopped because a path was unsafe, for example a symlink. The folder on staging was left as it was."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2401
+#: src/Recovery/RecoveryService.php:2546
 msgid "StageBridge could not put the whole folder back, so it left the folder on staging as it was."
 msgstr ""
 
 #. translators: %s: folder inside wp-content, such as upgrade/stagebridge-undo-12.
-#: src/Recovery/RecoveryService.php:2433
+#: src/Recovery/RecoveryService.php:2578
 #, php-format
 msgid "StageBridge kept the old and new copies in wp-content/%s. Put one back by hand."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2525
+#: src/Recovery/RecoveryService.php:2670
 msgid "This backup was paused for more than an hour, so StageBridge stopped it. Going on would have mixed the site as it was then with the site as it is now. Nothing on the site was changed. Make the backup again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2674
+#: src/Recovery/RecoveryService.php:2819
 msgid "One step of this backup needed longer than your server allows for one request (its time limit), several times in a row, so StageBridge stopped the backup. Nothing on the site was changed. Ask your host for a longer PHP time limit, or leave out large folders, then try again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2675
+#: src/Recovery/RecoveryService.php:2820
 msgid "One step of this restore needed longer than your server allows for one request (its time limit), several times in a row, so StageBridge stopped the restore. Ask your host for a longer PHP time limit, then try again."
 msgstr ""
 
 #. translators: %d: number of minutes.
-#: src/Recovery/RecoveryService.php:2846
+#: src/Recovery/RecoveryService.php:2991
 #, php-format
 msgid "It was paused for more than %d minutes, so StageBridge stopped it. Going on would have replaced what was saved on this site since then."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2850
+#: src/Recovery/RecoveryService.php:2995
 msgid "Nothing was restored."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2851
+#: src/Recovery/RecoveryService.php:2996
 msgid "The database was not changed, but some files may already be from the backup."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2852
+#: src/Recovery/RecoveryService.php:2997
 msgid "To restore this backup, start the restore again. StageBridge then makes a new backup of the site first."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:2997
+#: src/Recovery/RecoveryService.php:3142
 msgid "Another process kept changing this job while StageBridge worked on it, so StageBridge stopped it. Try again later."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3152
+#: src/Recovery/RecoveryService.php:3297
 msgid "This directory cannot be resumed within the host request budget. The full backup is still incomplete, so no restore has started."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3155
+#: src/Recovery/RecoveryService.php:3300
 msgid "This directory cannot be resumed within the host request budget. The backup made just before the restore is still incomplete, so nothing was restored."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3157
+#: src/Recovery/RecoveryService.php:3302
 msgid "This directory cannot be resumed within the host request budget, so the restore stopped part way and some files may already be restored. Full backups names the backup to go back to."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3204
-#: src/Recovery/RecoveryService.php:3484
+#: src/Recovery/RecoveryService.php:3349
+#: src/Recovery/RecoveryService.php:3634
 msgid "There is not enough space for this full backup. Free some disk space or raise the storage limit under Undo and backups in Settings, then try again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3352
-#: src/Recovery/RecoveryService.php:3392
+#: src/Recovery/RecoveryService.php:3497
+#: src/Recovery/RecoveryService.php:3542
 msgid "The restore stopped part way."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3352
-#: src/Recovery/RecoveryService.php:3392
+#: src/Recovery/RecoveryService.php:3497
+#: src/Recovery/RecoveryService.php:3542
 msgid "The restore could not be completed. Nothing was changed."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3359
+#: src/Recovery/RecoveryService.php:3504
 msgid "The restore stopped part way because of a temporary database problem. Try the restore again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3360
+#: src/Recovery/RecoveryService.php:3505
 msgid "The restore could not continue because of a temporary database problem. Nothing was changed. Try the restore again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3366
+#: src/Recovery/RecoveryService.php:3511
 msgid "The restore stopped part way because StageBridge could not read the files of the full backup right now. Try the restore again, or use the backup made just before the restore to go back."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3366
-#: src/Recovery/RecoveryService.php:3369
+#: src/Recovery/RecoveryService.php:3511
+#: src/Recovery/RecoveryService.php:3514
 msgid "Nothing was changed."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3369
+#: src/Recovery/RecoveryService.php:3514
 msgid "The restore stopped part way. Use the backup made just before the restore to go back."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3377
+#: src/Recovery/RecoveryService.php:3522
 msgid "The full backup is damaged, so the restore stopped part way."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3378
+#: src/Recovery/RecoveryService.php:3523
 msgid "The full backup is damaged, so it was not restored. Nothing was changed."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3383
+#: src/Recovery/RecoveryService.php:3528
 msgid "There is not enough space, so the restore stopped part way. Free some disk space or raise the storage limit."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3383
+#: src/Recovery/RecoveryService.php:3528
 msgid "There is not enough space for the backup made just before the restore, so nothing was restored. Free some disk space or raise the storage limit."
 msgstr ""
 
 #. translators: 1: restore guidance, 2: specific failure reason.
-#: src/Recovery/RecoveryService.php:3431
+#: src/Recovery/RecoveryService.php:3581
 #, php-format
 msgid "%1$s %2$s"
 msgstr ""
 
 #. translators: 1: name of a full backup, 2: date and time it was made.
-#: src/Recovery/RecoveryService.php:3447
+#: src/Recovery/RecoveryService.php:3597
 #, php-format
 msgid "To put the files back as they were, restore the full backup \"%1$s\" made on %2$s without its database."
 msgstr ""
 
 #. translators: 1: name of a full backup, 2: date and time it was made.
-#: src/Recovery/RecoveryService.php:3451
+#: src/Recovery/RecoveryService.php:3601
 #, php-format
 msgid "To go back, restore the full backup \"%1$s\" made on %2$s. It is the oldest one left from before a restore that stopped."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3454
+#: src/Recovery/RecoveryService.php:3604
 msgid "The backups made before later tries are kept too. They hold what was changed on the site since, and may hold a half restored site."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3617
-#: src/Recovery/RecoveryService.php:3621
+#: src/Recovery/RecoveryService.php:3767
+#: src/Recovery/RecoveryService.php:3771
 msgid "The backup made just before the restore could not be saved, so nothing was restored."
 msgstr ""
 
 #. translators: %s: name of the full backup that was restored.
-#: src/Recovery/RecoveryService.php:3642
+#: src/Recovery/RecoveryService.php:3792
 #, php-format
 msgid "Database right before it was replaced by %s"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:3658
-#: src/Recovery/RecoveryService.php:3666
+#: src/Recovery/RecoveryService.php:3808
+#: src/Recovery/RecoveryService.php:3816
 msgid "The database as it was right before it was replaced could not be saved."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4491
+#: src/Recovery/RecoveryService.php:4645
 msgid "It has a conflict, so it was left as it is. The next check shows it again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4494
+#: src/Recovery/RecoveryService.php:4648
 msgid "It changed on staging after the check, so it was left as it is. The next check shows it again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4494
+#: src/Recovery/RecoveryService.php:4648
 msgid "It changed on live after the check, so it was left as it is. The next check shows it again."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4507
-#: src/Recovery/RecoveryService.php:4525
+#: src/Recovery/RecoveryService.php:4661
+#: src/Recovery/RecoveryService.php:4679
 msgid "Something unexpected stopped it."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4510
+#: src/Recovery/RecoveryService.php:4664
 msgid "It was saved here but did not read back the same as on the other site, for example because another plugin changed it while it was saved. Copy it again: the copy here is finished then, never made twice. If it fails again, open it here and check it."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4513
+#: src/Recovery/RecoveryService.php:4667
 msgid "WordPress or another plugin refused to save it here."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4516
+#: src/Recovery/RecoveryService.php:4670
 msgid "StageBridge could not keep a copy of the version here first, so it changed nothing."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4519
+#: src/Recovery/RecoveryService.php:4673
 msgid "It could not be removed here."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4522
+#: src/Recovery/RecoveryService.php:4676
 msgid "It was still here after it was removed."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4528
+#: src/Recovery/RecoveryService.php:4682
 msgid "The copy it made here is kept and marked as StageBridge's own, so the next pull completes it."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4677
+#: src/Recovery/RecoveryService.php:4831
 msgid "Another push, pull, undo or restore is in progress. Finish or cancel it first."
 msgstr ""
 
 #. translators: %s: name of the backup.
-#: src/Recovery/RecoveryService.php:4728
+#: src/Recovery/RecoveryService.php:4882
 msgid "A full backup"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4728
+#: src/Recovery/RecoveryService.php:4882
 #, php-format
 msgid "The full backup \"%s\""
 msgstr ""
 
 #. translators: %s: name of the backup.
-#: src/Recovery/RecoveryService.php:4731
+#: src/Recovery/RecoveryService.php:4885
 msgid "A full restore"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4731
+#: src/Recovery/RecoveryService.php:4885
 #, php-format
 msgid "The full restore of \"%s\""
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4733
+#: src/Recovery/RecoveryService.php:4887
 msgid "The one time clean up of older full backups"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4735
+#: src/Recovery/RecoveryService.php:4889
 msgid "The one time clean up of older undo copies"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4737
+#: src/Recovery/RecoveryService.php:4891
 msgid "An undo"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4739
+#: src/Recovery/RecoveryService.php:4893
 msgid "An update installed on staging"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4741
+#: src/Recovery/RecoveryService.php:4895
 msgid "An update made on staging"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4744
+#: src/Recovery/RecoveryService.php:4898
 msgid "A pull from staging"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4744
+#: src/Recovery/RecoveryService.php:4898
 msgid "A push to staging"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4746
+#: src/Recovery/RecoveryService.php:4900
 msgid "Another job"
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4794
+#: src/Recovery/RecoveryService.php:4948
 msgid "There is no undo storage reset to retry."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4849
+#: src/Recovery/RecoveryService.php:5003
 msgid "Full backups are not available on multisite networks."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4866
+#: src/Recovery/RecoveryService.php:5020
 msgid "The package of this update is no longer available."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4868
+#: src/Recovery/RecoveryService.php:5022
 msgid "The staging site of this push or pull no longer exists."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4900
+#: src/Recovery/RecoveryService.php:5054
 msgid "The staging database could not be reached. This undo changes only this site and does not need it, so it can go on. Staging stays as it is. To use staging again, use Reconnect staging in the StageBridge settings. Removing the staging site also ends its earlier undos, so do that only when you need none of them."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4903
+#: src/Recovery/RecoveryService.php:5057
 msgid "The folder of the staging site is gone, or another site may be in it by now. This undo changes only this site and does not need staging, so it can go on. Nothing in that folder is read or changed. To use staging again, put its folder back from a backup. Removing the staging site also ends its earlier undos, so do that only when you need none of them."
 msgstr ""
 
-#: src/Recovery/RecoveryService.php:4906
+#: src/Recovery/RecoveryService.php:5060
 msgid "The settings table of the staging site is missing or damaged. This undo changes only this site and does not need it, so it can go on. Staging stays as it is. To use staging again, ask your host to repair or restore its database tables. Removing the staging site also ends its earlier undos, so do that only when you need none of them."
 msgstr ""
 
@@ -7385,7 +7569,7 @@ msgstr[1] ""
 msgid "While the restore ran, this was saved, changed or deleted on this site: %1$s. The restored site does not have these changes. They are in the full backup \"%2$s\", which holds the database as it was right before it was replaced. It stays for at least 7 days."
 msgstr ""
 
-#: src/Recovery/RestorePoints.php:881
+#: src/Recovery/RestorePoints.php:915
 msgid "This full backup is being downloaded. Wait until the download has finished, then delete it."
 msgstr ""
 
@@ -7550,27 +7734,27 @@ msgstr ""
 msgid "The database triggers of the site could not be written down, so the restore stopped."
 msgstr ""
 
-#: src/Rest/Controller.php:943
+#: src/Rest/Controller.php:948
 msgid "Scheduled tasks can be run by hand on a staging site only."
 msgstr ""
 
-#: src/Rest/Controller.php:986
+#: src/Rest/Controller.php:991
 msgid "This plugin or theme is not ignored."
 msgstr ""
 
-#: src/Rest/Controller.php:2000
+#: src/Rest/Controller.php:2005
 msgid "Some staging settings are not valid. Check the folder or address, the database settings and the email address."
 msgstr ""
 
-#: src/Rest/Controller.php:2037
+#: src/Rest/Controller.php:2042
 msgid "StageBridge cannot do this with the values sent. Reload the page and try again."
 msgstr ""
 
-#: src/Rest/Controller.php:2045
+#: src/Rest/Controller.php:2050
 msgid "StageBridge cannot do this right now, for example because another request is still working on the job. Try again in a minute."
 msgstr ""
 
-#: src/Rest/Controller.php:2051
+#: src/Rest/Controller.php:2056
 msgid "StageBridge could not complete this request. Please try again."
 msgstr ""
 
@@ -7683,62 +7867,62 @@ msgstr ""
 msgid "This request is not signed by a linked staging site."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:179
+#: src/Staging/Cloning/DatabaseCloner.php:180
 #: src/Staging/Preflight/Preflight.php:178
 #: src/Staging/Reconnect/Reconnect.php:243
 msgid "Your site's database tables have no prefix. StageBridge needs a table prefix (for example wp_) to keep staging apart from your live site."
 msgstr ""
 
 #. translators: %s: table name.
-#: src/Staging/Cloning/DatabaseCloner.php:351
+#: src/Staging/Cloning/DatabaseCloner.php:352
 #, php-format
 msgid "A row of the table %s could not be copied within the memory or time this server allows one request. Ask your host to raise memory_limit or max_execution_time, then clean up and create staging again."
 msgstr ""
 
 #. translators: %s: database table name.
-#: src/Staging/Cloning/DatabaseCloner.php:455
+#: src/Staging/Cloning/DatabaseCloner.php:456
 #, php-format
 msgid "StageBridge cannot tell whether the table %s belongs to this staging site, so it stopped and left the table alone. Clean up this unfinished staging site, then create staging again. If you typed a table prefix yourself, choose another one."
 msgstr ""
 
 #. translators: %s: database table name.
-#: src/Staging/Cloning/DatabaseCloner.php:465
+#: src/Staging/Cloning/DatabaseCloner.php:466
 #, php-format
 msgid "The table %s that StageBridge made in the staging database is gone, so this staging site cannot be finished. Clean it up, then create staging again."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:483
+#: src/Staging/Cloning/DatabaseCloner.php:484
 msgid "A live table definition could not be read."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:495
+#: src/Staging/Cloning/DatabaseCloner.php:496
 msgid "A staging table could not be created."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:537
+#: src/Staging/Cloning/DatabaseCloner.php:538
 msgid "A live table definition has an unexpected form."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:697
+#: src/Staging/Cloning/DatabaseCloner.php:698
 msgid "Rows of a live table could not be read."
 msgstr ""
 
 #. translators: 1: table name, 2: size such as "1 MB".
-#: src/Staging/Cloning/DatabaseCloner.php:739
+#: src/Staging/Cloning/DatabaseCloner.php:740
 #, php-format
 msgid "A row of the table %1$s is too large for the database server, which accepts at most %2$s in one statement (max_allowed_packet). Ask your host to raise max_allowed_packet, then clean up and create staging again."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:892
+#: src/Staging/Cloning/DatabaseCloner.php:893
 msgid "Rows could not be written to the staging database."
 msgstr ""
 
-#: src/Staging/Cloning/DatabaseCloner.php:905
+#: src/Staging/Cloning/DatabaseCloner.php:906
 msgid "The copy position could not be read, so StageBridge stopped before copying any row twice."
 msgstr ""
 
 #. translators: 1: table name, 2: database error such as "MySQL 1153: Got a packet bigger than 'max_allowed_packet' bytes".
-#: src/Staging/Cloning/DatabaseCloner.php:918
+#: src/Staging/Cloning/DatabaseCloner.php:919
 #: src/Staging/Remover.php:914
 #, php-format
 msgid "Table %1$s: %2$s"
@@ -9421,7 +9605,7 @@ msgid "Product type %s is not supported. The whole product is left untouched."
 msgstr ""
 
 #: src/WooCommerce/ProductAdapter.php:1078
-#: src/WooCommerce/ProductAdapter.php:1981
+#: src/WooCommerce/ProductAdapter.php:2042
 msgid "This product is a different product type on the two sites. Product type conversion is not supported in this version: the product and its variations are left untouched. Change the type by hand on both sites to sync it again."
 msgstr ""
 
@@ -9477,36 +9661,36 @@ msgstr ""
 msgid "WooCommerce could not save this product."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1728
-#: src/WooCommerce/ProductAdapter.php:1732
+#: src/WooCommerce/ProductAdapter.php:1789
+#: src/WooCommerce/ProductAdapter.php:1793
 msgid "Product relationship recovery material is missing."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1779
+#: src/WooCommerce/ProductAdapter.php:1840
 msgid "Product recovery could not capture the destination lookup row."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1858
+#: src/WooCommerce/ProductAdapter.php:1919
 msgid "WooCommerce could not rebuild the attribute filter data of this product."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1969
+#: src/WooCommerce/ProductAdapter.php:2030
 msgid "This variation's product has not arrived on this site yet, or its \"Product it belongs to\" field was left out. Include the product, tick that field and plan again."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1972
+#: src/WooCommerce/ProductAdapter.php:2033
 msgid "Moving a variation to another product is not supported. Nothing was written."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:1976
+#: src/WooCommerce/ProductAdapter.php:2037
 msgid "This variation's product is not a variable product on this site. Product type conversion is not supported in this version, so the variation is left out."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:2013
+#: src/WooCommerce/ProductAdapter.php:2074
 msgid "This product or variation is no longer on this site, so it was not written. Nothing was changed."
 msgstr ""
 
-#: src/WooCommerce/ProductAdapter.php:2207
+#: src/WooCommerce/ProductAdapter.php:2268
 msgid "It is back, but its stock was changed while the Undo ran, so it was left as it is. Check its stock."
 msgstr ""
 
@@ -9621,15 +9805,19 @@ msgid "%s and others"
 msgstr ""
 
 #. translators: 1: what is not copied, such as WPCode snippets, 2: plugin name.
-#: src/WordPress/Adapters/PluginPostRecords.php:247
+#: src/WordPress/Adapters/PluginPostRecords.php:257
 #, php-format
 msgid "%1$s are not copied, because %2$s is not switched on on the receiving site. Switch it on there, then check again."
 msgstr ""
 
 #. translators: %s: title of the snippet or rule.
-#: src/WordPress/Adapters/PluginPostRecords.php:282
+#: src/WordPress/Adapters/PluginPostRecords.php:292
 #, php-format
 msgid "%s stays as it is on each site, because its rules name something StageBridge does not copy. Change it by hand on the other site."
+msgstr ""
+
+#: src/WordPress/Adapters/PostRecords.php:2040
+msgid "The database did not take the fields other plugins kept on it. One of them can say who may see it, so it is not shown to visitors. Run Undo again."
 msgstr ""
 
 #: src/WordPress/Adapters/TermInUse.php:66
@@ -9744,7 +9932,7 @@ msgstr ""
 msgid "A field of it on staging holds data only a plugin can open. StageBridge does not open such data on live, and WordPress or another plugin stopped because of it. It may be saved in part, so check it on staging."
 msgstr ""
 
-#: src/WordPress/UnknownFields.php:65
+#: src/WordPress/UnknownFields.php:70
 msgid "Its custom fields are too large to keep a copy of, so it was not removed. Remove it yourself on this site if you do not need them."
 msgstr ""
 

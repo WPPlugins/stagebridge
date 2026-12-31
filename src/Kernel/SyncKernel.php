@@ -1046,15 +1046,59 @@ final class SyncKernel {
 	 * @param int    $job_id Job ID.
 	 * @param string $uuid   Resource UUID.
 	 * @param bool   $defer  True to leave it out, false to put it back.
-	 * @throws \LogicException When the job is no longer in review.
-	 * @throws \InvalidArgumentException When the item is a conflict or has nothing to apply.
+	 * @throws \LogicException When the job is no longer in review, or the item is a conflict or has nothing to apply (\InvalidArgumentException).
 	 */
 	public function defer( int $job_id, string $uuid, bool $defer ): JobItem {
 		$job = $this->job( $job_id );
 		if ( JobStatus::REVIEW !== $job->status ) {
 			throw new \LogicException( 'Changes can only be left out while the job is in review.' );
 		}
+		return $this->defer_item( $job_id, $uuid, $defer );
+	}
 
+	/**
+	 * Leave many planned changes out of a job in review, those that can be left out (defer()).
+	 *
+	 * @param int      $job_id Job ID.
+	 * @param string[] $uuids  Resource UUIDs.
+	 * @throws \LogicException When the job is no longer in review.
+	 */
+	public function defer_all( int $job_id, array $uuids ): void {
+		if ( array() === $uuids ) {
+			return;
+		}
+		if ( JobStatus::REVIEW !== $this->job( $job_id )->status ) {
+			throw new \LogicException( 'Changes can only be left out while the job is in review.' );
+		}
+		if ( $this->jobs instanceof \StageBridge\Kernel\Contracts\SavesTogether ) {
+			// During together() the items that go with these are read at once too.
+			$linked = array();
+			foreach ( $uuids as $uuid ) {
+				$plan = $this->jobs->find_item( $job_id, $uuid )->plan ?? array();
+				foreach ( array( 'overlay_followers', BringBack::FOLLOWERS, 'parent_children', GroupFollowers::FOLLOWERS, GroupFollowers::OFFER_LINKS ) as $key ) {
+					$linked = array_merge( $linked, array_map( 'strval', (array) ( $plan[ $key ] ?? array() ) ) );
+				}
+			}
+			$this->jobs->read_more( $linked );
+		}
+		foreach ( $uuids as $uuid ) {
+			try {
+				$this->defer_item( $job_id, $uuid, true );
+			} catch ( \LogicException $e ) {
+				continue;
+			}
+		}
+	}
+
+	/**
+	 * Leave one planned change out or put it back, once the job is known to be in review.
+	 *
+	 * @param int    $job_id Job ID.
+	 * @param string $uuid   Resource UUID.
+	 * @param bool   $defer  True to leave it out, false to put it back.
+	 * @throws \InvalidArgumentException When the item is a conflict or has nothing to apply.
+	 */
+	private function defer_item( int $job_id, string $uuid, bool $defer ): JobItem {
 		$item = $this->jobs->find_item( $job_id, $uuid );
 		if ( null === $item || '' !== $item->conflict_type ) {
 			throw new \InvalidArgumentException( 'Only planned changes that are not conflicts can be left out.' );

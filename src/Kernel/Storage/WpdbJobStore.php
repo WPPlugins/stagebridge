@@ -24,6 +24,7 @@ use StageBridge\Kernel\Jobs\ItemStatus;
 use StageBridge\Kernel\Recovery\CheckpointEntry;
 use StageBridge\Kernel\TakenAddress;
 use StageBridge\Kernel\SystemClock;
+use StageBridge\Staging\Database\DbError;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -33,7 +34,7 @@ defined( 'ABSPATH' ) || exit;
  * Operation IDs are unique keys in both tables, so creating a job or item
  * twice returns the first one instead of a duplicate.
  */
-final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics, JobStore, CountsAtEnd, PagesRunnableItems, \StageBridge\Kernel\Contracts\PagesChangedItems, AddsItems, ResumesPlanning, \StageBridge\Kernel\Contracts\ListsItemStatuses, \StageBridge\Kernel\Contracts\IteratesItems, \StageBridge\Kernel\Contracts\ConfirmsSaves {
+final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics, JobStore, CountsAtEnd, PagesRunnableItems, \StageBridge\Kernel\Contracts\PagesChangedItems, AddsItems, ResumesPlanning, \StageBridge\Kernel\Contracts\ListsItemStatuses, \StageBridge\Kernel\Contracts\IteratesItems, \StageBridge\Kernel\Contracts\ConfirmsSaves, \StageBridge\Kernel\Contracts\SavesTogether {
 
 	/**
 	 * Whether the last save_item() was stored.
@@ -98,6 +99,27 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 * @var array<int, true>
 	 */
 	private $ahead = array();
+
+	/**
+	 * Items of one job during together(), by resource UUID, null for one the job does not have. Null otherwise.
+	 *
+	 * @var array<string, JobItem|null>|null
+	 */
+	private $held = null;
+
+	/**
+	 * Job of together().
+	 *
+	 * @var int
+	 */
+	private $held_job = 0;
+
+	/**
+	 * Columns of the items saved during together(), as they were read, by resource UUID.
+	 *
+	 * @var array<string, array<string, mixed>>
+	 */
+	private $held_saves = array();
 
 	/**
 	 * A job's items are walked by ID when they are at least one in this many of the IDs they span.
@@ -923,11 +945,113 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 */
 	public function save_item( JobItem $item ): void {
 		$wpdb = $this->wpdb;
+		if ( isset( $this->held[ $item->uuid ] ) && $this->held[ $item->uuid ]->id === $item->id ) {
+			$this->held_saves[ $item->uuid ] = $this->held_saves[ $item->uuid ] ?? $this->item_row( $this->held[ $item->uuid ] );
+			$this->held[ $item->uuid ]       = clone $item;
+			$this->last_save_stored          = true;
+			return;
+		}
 
 		$this->last_save_stored = false;
 		$saved                  = $wpdb->update( $this->items_table, $this->item_row( $item ), array( 'id' => $item->id ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table.
 		$this->last_save_stored = false !== $saved && '' === $wpdb->last_error;
 		$this->refused         += $this->last_save_stored ? 0 : 1;
+	}
+
+	/**
+	 * Do some work on items that are read before it and saved after it (SavesTogether).
+	 *
+	 * @param int      $job_id Job ID.
+	 * @param string[] $uuids  Resource UUIDs.
+	 * @param callable $work   The work.
+	 * @throws \LogicException When called during another.
+	 */
+	public function together( int $job_id, array $uuids, callable $work ): void {
+		if ( null !== $this->held ) {
+			throw new \LogicException( 'Items are held already.' );
+		}
+		$this->held       = array();
+		$this->held_job   = $job_id;
+		$this->held_saves = array();
+		try {
+			$this->read_more( $uuids );
+			$work();
+			$this->write_held();
+		} finally {
+			$this->held       = null;
+			$this->held_saves = array();
+		}
+	}
+
+	/**
+	 * Read more items during together().
+	 *
+	 * @param string[] $uuids Resource UUIDs.
+	 */
+	public function read_more( array $uuids ): void {
+		$new = array();
+		foreach ( null === $this->held ? array() : $uuids as $uuid ) {
+			if ( ! array_key_exists( (string) $uuid, $this->held ) ) {
+				$new[ (string) $uuid ] = null;
+			}
+		}
+		if ( array() !== $new ) {
+			$this->held = array_merge( (array) $this->held, $new, $this->items_by_uuids( $this->held_job, array_map( 'strval', array_keys( $new ) ) ) );
+		}
+	}
+
+	/** Write what was saved during together(), up to 100 items with one statement. */
+	private function write_held(): void {
+		$group = array();
+		$bytes = 0;
+		foreach ( $this->held_saves as $uuid => $read ) {
+			$item = $this->held[ $uuid ] ?? null;
+			$row  = null === $item ? array() : $this->item_row( $item );
+			$size = array_sum( array_map( 'strlen', array_map( 'strval', $row ) ) );
+			if ( null === $item || array_diff_key( $row, array( 'updated_at' => '' ) ) === array_diff_key( $read, array( 'updated_at' => '' ) ) ) {
+				continue;
+			}
+			if ( array() !== $group && ( count( $group ) >= self::INSERT_ROWS || $bytes + $size > self::INSERT_BYTES ) ) {
+				$this->update_rows( $group );
+				$group = array();
+				$bytes = 0;
+			}
+			$group[ $item->id ] = array( $row, $read );
+			$bytes             += $size;
+		}
+		$this->update_rows( $group );
+	}
+
+	/**
+	 * Run one update of the columns that changed on some items.
+	 *
+	 * @param array<int, array{0: array<string, mixed>, 1: array<string, mixed>}> $rows Columns now and as they were read, by item ID.
+	 */
+	private function update_rows( array $rows ): void {
+		if ( array() === $rows ) {
+			return;
+		}
+		$wpdb = $this->wpdb;
+		$set  = '';
+		$args = array( $this->items_table );
+		foreach ( array_keys( current( $rows )[0] ) as $column ) {
+			$changed = 'updated_at' === $column ? array() : array_filter( $rows, static fn( array $row ): bool => $row[0][ $column ] !== $row[1][ $column ] );
+			if ( array() === $changed ) {
+				continue;
+			}
+			$set   .= '%i = CASE id' . str_repeat( ' WHEN %d THEN %s', count( $changed ) ) . ' ELSE %i END, ';
+			$args[] = $column;
+			foreach ( $changed as $id => $row ) {
+				$args[] = $id;
+				$args[] = $row[0][ $column ];
+			}
+			$args[] = $column;
+		}
+		$args[] = UtcDatetime::format( (int) $this->clock->now() );
+		$args   = array_merge( $args, array_keys( $rows ) );
+		$saved  = $wpdb->query( $wpdb->prepare( 'UPDATE %i SET ' . $set . 'updated_at = %s WHERE id IN (' . implode( ', ', array_fill( 0, count( $rows ), '%d' ) ) . ')', $args ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter -- One WHEN placeholder pair per changed value and one placeholder per IN() value, all prepare() arguments.
+
+		$this->refused += false !== $saved && '' === $wpdb->last_error ? 0 : count( $rows );
 	}
 
 	/**
@@ -1142,6 +1266,78 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 			'count' => (int) ( $rows[0]['change_count'] ?? 0 ),
 			'items' => $items,
 		);
+	}
+
+	/**
+	 * The counts of real_changes() for many jobs, in one query for each 50.
+	 *
+	 * @param int[] $job_ids Job IDs.
+	 * @return array<int, int> Count by job ID, 0 for a job without one. Without the jobs whose read was refused.
+	 */
+	public function real_change_counts( array $job_ids ): array {
+		$wpdb                     = $this->wpdb;
+		$counts                   = array();
+		list( $qualifies, $args ) = $this->real_change_condition();
+		foreach ( array_chunk( array_values( array_unique( array_map( 'intval', $job_ids ) ) ), 50 ) as $chunk ) {
+			// One count for each job, as real_changes() asks it. A GROUP BY over the jobs was slower on MySQL 8.
+			$part   = 'SELECT %d AS job_id, COUNT(*) AS change_count FROM %i WHERE job_id = %d AND (status = %s OR (status = %s AND (result LIKE %s OR result LIKE %s))) AND ' . $qualifies;
+			$values = array();
+			foreach ( $chunk as $id ) {
+				$values = array_merge( $values, array( $id, $this->items_table, $id ), self::changed_values(), $args );
+			}
+			$rows = $wpdb->get_results( $wpdb->prepare( implode( ' UNION ALL ', array_fill( 0, count( $chunk ), $part ) ), ...$values ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live summary. The query is built from placeholders only.
+			if ( ! is_array( $rows ) || '' !== DbError::of( $wpdb ) ) {
+				continue;
+			}
+			foreach ( $rows as $row ) {
+				$counts[ (int) $row['job_id'] ] = (int) $row['change_count'];
+			}
+		}
+		return $counts;
+	}
+
+	/**
+	 * The samples of real_changes() for many jobs in one query. The caller keeps the number of jobs times the
+	 * limit small, as all of them are held together.
+	 *
+	 * @param int[] $job_ids Job IDs.
+	 * @param int   $limit   Maximum items to read for each job.
+	 * @return array<int, list<JobItem>> Items by job ID, in sequence order. Empty when the read was refused.
+	 */
+	public function real_change_samples( array $job_ids, int $limit ): array {
+		$wpdb = $this->wpdb;
+		$ids  = array_values( array_unique( array_map( 'intval', $job_ids ) ) );
+		if ( array() === $ids ) {
+			return array();
+		}
+		list( $qualifies, $args ) = $this->real_change_condition();
+		$parts                    = array();
+		$values                   = array();
+		foreach ( $ids as $number => $id ) {
+			$parts[] = 'SELECT * FROM (SELECT * FROM %i WHERE job_id = %d AND (status = %s OR (status = %s AND (result LIKE %s OR result LIKE %s))) AND ' . $qualifies . ' ORDER BY seq, id LIMIT %d) AS sample_' . $number;
+			$values  = array_merge( $values, array( $this->items_table, $id ), self::changed_values(), $args, array( max( 1, $limit ) ) );
+		}
+		$rows = $wpdb->get_results( $wpdb->prepare( implode( ' UNION ALL ', $parts ), ...$values ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live summary. The query is built from placeholders only.
+		if ( ! is_array( $rows ) || '' !== DbError::of( $wpdb ) ) {
+			return array();
+		}
+		$items = array_fill_keys( $ids, array() );
+		foreach ( $rows as $number => $row ) {
+			$items[ (int) $row['job_id'] ][] = $this->item( $row );
+			// The text of a row is not held twice.
+			unset( $rows[ $number ] );
+		}
+		foreach ( $items as $id => $held ) {
+			// A union promises no order of its own.
+			usort(
+				$held,
+				static function ( JobItem $a, JobItem $b ): int {
+					return array( $a->seq, $a->id ) <=> array( $b->seq, $b->id );
+				}
+			);
+			$items[ $id ] = $held;
+		}
+		return $items;
 	}
 
 	/**
@@ -1625,6 +1821,10 @@ final class WpdbJobStore implements \StageBridge\Kernel\Contracts\MergesMetrics,
 	 */
 	public function find_item( int $job_id, string $uuid ): ?JobItem {
 		$wpdb = $this->wpdb;
+		if ( null !== $this->held && $job_id === $this->held_job ) {
+			$this->read_more( array( $uuid ) );
+			return null === $this->held[ $uuid ] ? null : clone $this->held[ $uuid ];
+		}
 
 		$row = $wpdb->get_row( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Live job state, never cached.
 			$wpdb->prepare( 'SELECT * FROM %i WHERE job_id = %d AND resource_uuid = %s', $this->items_table, $job_id, $uuid ),

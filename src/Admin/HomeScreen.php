@@ -1135,6 +1135,11 @@ final class HomeScreen {
 						)
 					) . '</span>';
 				}
+				if ( $push && 'deletions' !== $group && ! empty( $item['dropped'] ) ) {
+					// Counted on the button as a removal (DeploymentService::tally()), so the row says what goes.
+					/* translators: %s: number of files. */
+					echo ' <span class="sb-muted sb-small sb-dropped-files">' . esc_html( sprintf( _n( 'Removes %s old file from live that staging no longer has.', 'Removes %s old files from live that staging no longer has.', (int) $item['dropped'], 'stagebridge' ), number_format_i18n( (int) $item['dropped'] ) ) ) . '</span>';
+				}
 				if ( 'merges' === $group && array() !== $item['fields'] ) {
 					echo ' <span class="sb-muted sb-small">' . esc_html( implode( ', ', (array) $item['fields'] ) ) . '</span>';
 				}
@@ -1370,11 +1375,18 @@ final class HomeScreen {
 			echo '<span class="sb-item-name">' . esc_html( $title );
 			if ( $offered ) {
 				echo ' <label for="' . esc_attr( 'sb-include-' . (string) $item['uuid'] ) . '" class="sb-small">' . wp_kses( esc_html( $push ? __( 'Bring back from staging', 'stagebridge' ) : __( 'Bring back from live', 'stagebridge' ) ) . Admin::context( $label ), Markup::allowed() ) . '</label>';
+				foreach ( (array) ( $item['warnings'] ?? array() ) as $warning ) {
+					// Such as a members plugin that limits it on staging only.
+					echo ' <span class="sb-item-warning sb-small">' . esc_html( (string) $warning ) . '</span>';
+				}
 				foreach ( (array) ( $item['keeps_links'] ?? array() ) as $kept ) {
 					// A translation a person linked elsewhere stays where it is (GroupFollowers::KEEPS).
 					/* translators: %s: title of a translation. */
 					$note = $push ? __( '%s stays with its current translation on live.', 'stagebridge' ) : __( '%s stays with its current translation on staging.', 'stagebridge' );
 					echo ' <span class="sb-muted sb-small">' . esc_html( sprintf( $note, (string) $kept ) ) . '</span>';
+				}
+				if ( ! empty( $item['new_number'] ) ) {
+					echo ' <span class="sb-item-warning">' . esc_html( self::new_number_note() ) . '</span>';
 				}
 			} else {
 				echo ' <span class="sb-muted sb-small">' . esc_html( self::not_offered_text( $item, $push ) ) . '</span>';
@@ -1383,6 +1395,13 @@ final class HomeScreen {
 		}
 		echo '</ul></fieldset>';
 		return $ticked;
+	}
+
+	/**
+	 * What a row says about a page that was deleted for good on live and would be made again there.
+	 */
+	private static function new_number_note(): string {
+		return __( 'It was deleted for good on live, so it would come back there under a new number. If another plugin decides who may see it, that rule may not fit it any more. Check who can see it right after the pull.', 'stagebridge' );
 	}
 
 	/**
@@ -1474,12 +1493,20 @@ final class HomeScreen {
 		if ( $bundled && ! empty( $item['field_labels'] ) ) {
 			self::setting_fields( (array) $item['field_labels'] );
 		}
-		echo '<p class="sb-small">' . esc_html( self::parent_conflict_text( $item, $push ) ?? self::conflict_text( (string) $item['conflict_type'], $push ) ) . '</p>';
+		echo '<p class="sb-small">' . esc_html( self::parent_conflict_text( $item, $push ) ?? self::undo_conflict_text( $item, $push ) ?? self::conflict_text( (string) $item['conflict_type'], $push ) ) . '</p>';
 		self::target_note( $item, $push );
 		self::below_note( $item, $push );
+		if ( ! empty( $item['new_number'] ) && '' === (string) ( $item['twin'] ?? '' ) ) {
+			echo '<p class="sb-small sb-item-warning">' . esc_html( self::new_number_note() ) . '</p>';
+		}
 		$which = $bundled ? self::conflict_versions( $item, $push ) : '';
 		if ( '' !== $which ) {
 			echo '<p class="sb-small sb-muted">' . esc_html( $which ) . '</p>';
+		}
+		if ( $push && $bundled && '' !== (string) ( $item['to'] ?? '' ) && ! empty( $item['dropped'] ) ) {
+			// Once chosen, the button counts it as a removal (DeploymentService::tally()), so the choice says what goes.
+			/* translators: %s: number of files. */
+			echo '<p class="sb-small sb-muted sb-dropped-files">' . esc_html( sprintf( _n( 'Use staging also removes %s old file from live that staging no longer has.', 'Use staging also removes %s old files from live that staging no longer has.', (int) $item['dropped'], 'stagebridge' ), number_format_i18n( (int) $item['dropped'] ) ) ) . '</p>';
 		}
 		if ( '' !== (string) ( $item['twin'] ?? '' ) ) {
 			// Putting it there would make a second one with the same name: never offered.
@@ -1679,6 +1706,22 @@ final class HomeScreen {
 				: __( 'Deleted on staging, but live still has it and changed what is in it. Use live puts it back on staging with all its items. Keep staging keeps it deleted.', 'stagebridge' );
 		}
 		return null;
+	}
+
+	/**
+	 * Why an item is in conflict that an Undo made again as private and nobody touched since, or null.
+	 *
+	 * @param array<string, mixed> $item Conflict row.
+	 * @param bool                 $push Whether staging is copied to live.
+	 */
+	private static function undo_conflict_text( array $item, bool $push ): ?string {
+		if ( empty( $item['made_by_undo'] ) ) {
+			return null;
+		}
+		// Only the site that still has it can hold what the Undo made.
+		return ( 'delete_vs_modify' === $item['conflict_type'] ) === $push
+			? __( 'Deleted on staging. An Undo made it again on live, and it waits there until you publish it.', 'stagebridge' )
+			: __( 'Deleted on live. An Undo made it again on staging, and it waits there until you publish it.', 'stagebridge' );
 	}
 
 	/**

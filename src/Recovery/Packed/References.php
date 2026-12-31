@@ -91,6 +91,11 @@ final class References {
 		$this->site  = hash( 'sha256', $storage->base() );
 	}
 
+	/** Sealed, undamaged entries with their pack and the point that made it. */
+	private const FOUND = 'SELECT o.id AS object_row, o.snapshot_uuid AS object_uuid, o.content_id AS content, o.manifest AS object_manifest, p.id AS pack_row, p.snapshot_uuid AS pack_uuid, p.manifest AS pack_manifest, p.owner_id AS creator, p.job_id AS pack_job, p.object_id AS revision, c.status AS creator_status, c.snapshot_uuid AS creator_uuid, c.job_id AS creator_job FROM %i AS o INNER JOIN %i AS p ON p.id = o.pack_id AND p.snapshot_type = %s AND p.status = %s AND p.owner_id = o.owner_id AND p.job_id = o.job_id LEFT JOIN %i AS c ON c.id = p.owner_id AND c.snapshot_type = %s WHERE o.snapshot_type = %s AND o.status <> %s';
+	/** Most entries looked up, or recorded as used, with one statement. */
+	private const GROUP = 100;
+
 	/**
 	 * The newest sealed, undamaged instance of some content, or null.
 	 *
@@ -104,8 +109,8 @@ final class References {
 	public function candidate( string $id, int $kind, int $length, ?string $pack = null ): ?array {
 		Format::hex( $id );
 		$db   = $this->db;
-		$sql  = 'SELECT o.id AS object_row, o.snapshot_uuid AS object_uuid, o.manifest AS object_manifest, p.id AS pack_row, p.snapshot_uuid AS pack_uuid, p.manifest AS pack_manifest, p.owner_id AS creator, p.job_id AS pack_job, p.object_id AS revision, c.status AS creator_status, c.snapshot_uuid AS creator_uuid, c.job_id AS creator_job FROM %i AS o INNER JOIN %i AS p ON p.id = o.pack_id AND p.snapshot_type = %s AND p.status = %s AND p.owner_id = o.owner_id AND p.job_id = o.job_id LEFT JOIN %i AS c ON c.id = p.owner_id AND c.snapshot_type = %s WHERE o.snapshot_type = %s AND o.content_id = %s AND o.status <> %s';
-		$args = array( $this->table, $this->table, 'restore_pack', 'sealed', $this->table, 'restore_point', 'restore_object', $id, 'damaged' );
+		$sql  = self::FOUND . ' AND o.content_id = %s';
+		$args = array_merge( $this->found_args(), array( $id ) );
 		if ( null !== $pack ) {
 			$sql   .= ' AND p.snapshot_uuid = %s';
 			$args[] = $pack;
@@ -114,9 +119,83 @@ final class References {
 		if ( $this->failed() ) {
 			throw new DatabaseUnavailable( 'The restore index could not be read.' );
 		}
-		if ( ! is_array( $row ) ) {
-			return null;
+		return is_array( $row ) ? $this->checked( $row, $id, $kind, $length ) : null;
+	}
+
+	/**
+	 * The candidate() of many entries earlier lists name, each in the pack its list names, with one query for each group.
+	 *
+	 * @param array<string,array{id:string,kind:int,length:int,pack:string}> $wanted What is wanted, by any key.
+	 * @return array<string,array<string,mixed>> What was found, by the same keys.
+	 * @throws DatabaseUnavailable When the index cannot be read.
+	 */
+	public function candidates( array $wanted ): array {
+		$db    = $this->db;
+		$found = array();
+		foreach ( array_chunk( $wanted, self::GROUP, true ) as $group ) {
+			$ids   = array_values( array_unique( array_column( $group, 'id' ) ) );
+			$packs = array_values( array_unique( array_column( $group, 'pack' ) ) );
+			array_map( array( Format::class, 'hex' ), $ids );
+			$sql  = self::FOUND . ' AND o.content_id IN (' . implode( ', ', array_fill( 0, count( $ids ), '%s' ) ) . ') AND p.snapshot_uuid IN (' . implode( ', ', array_fill( 0, count( $packs ), '%s' ) ) . ') ORDER BY o.id DESC';
+			$rows = $db->get_results( $db->prepare( $sql, ...array_merge( $this->found_args(), $ids, $packs ) ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Fixed predicates and placeholders only.
+			if ( $this->failed() || ! is_array( $rows ) ) {
+				throw new DatabaseUnavailable( 'The restore index could not be read.' );
+			}
+			$newest = array();
+			foreach ( $rows as $row ) {
+				$newest[ $row['content'] . ':' . $row['pack_uuid'] ] = $newest[ $row['content'] . ':' . $row['pack_uuid'] ] ?? $row;
+			}
+			foreach ( $group as $key => $one ) {
+				$row   = $newest[ $one['id'] . ':' . $one['pack'] ] ?? null;
+				$entry = null === $row ? null : $this->checked( $row, $one['id'], $one['kind'], $one['length'] );
+				if ( null !== $entry ) {
+					$found[ $key ] = $entry;
+				}
+			}
 		}
+		return $found;
+	}
+
+	/**
+	 * Which of these contents some backup may hold. For the others candidate() has no answer either.
+	 *
+	 * @param string[] $ids Full content IDs.
+	 * @return array<string,true>
+	 * @throws DatabaseUnavailable When the index cannot be read.
+	 */
+	public function known( array $ids ): array {
+		$db    = $this->db;
+		$known = array();
+		foreach ( array_chunk( array_values( $ids ), self::GROUP ) as $group ) {
+			array_map( array( Format::class, 'hex' ), $group );
+			$found = $db->get_col( $db->prepare( 'SELECT DISTINCT content_id FROM %i WHERE snapshot_type = %s AND content_id IN (' . implode( ', ', array_fill( 0, count( $group ), '%s' ) ) . ')', $this->table, 'restore_object', ...$group ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Placeholders only.
+			if ( $this->failed() ) {
+				throw new DatabaseUnavailable( 'The restore index could not be read.' );
+			}
+			$known += array_fill_keys( array_map( 'strval', $found ), true );
+		}
+		return $known;
+	}
+
+	/**
+	 * Values of the placeholders of FOUND.
+	 *
+	 * @return list<string>
+	 */
+	private function found_args(): array {
+		return array( $this->table, $this->table, 'restore_pack', 'sealed', $this->table, 'restore_point', 'restore_object', 'damaged' );
+	}
+
+	/**
+	 * An index row as a candidate, or null when it does not hold together.
+	 *
+	 * @param array<string,mixed> $row    Row of FOUND.
+	 * @param string              $id     Full content ID.
+	 * @param int                 $kind   Expected kind.
+	 * @param int                 $length Expected payload length.
+	 * @return array<string,mixed>|null
+	 */
+	private function checked( array $row, string $id, int $kind, int $length ): ?array {
 		$descriptor = json_decode( (string) $row['pack_manifest'], true );
 		$object     = json_decode( (string) $row['object_manifest'], true );
 		if ( ! is_array( $descriptor ) || ! is_array( $object ) || ! is_array( $object['entry'] ?? null ) ) {
@@ -250,6 +329,78 @@ final class References {
 		}
 		$this->packs[ $pack_key ] = true;
 		return true;
+	}
+
+	/**
+	 * The same as register() for many entries, with one statement for each group.
+	 *
+	 * The first entry of each pack goes through register(), which holds the pack against deletion or finds that it is
+	 * being deleted. After that no deletion can decide on the pack, so the others only need their own rows.
+	 *
+	 * @param int                               $point Building point row.
+	 * @param string                            $uuid Building point UUID.
+	 * @param array<string,array<string,mixed>> $found candidates(), by any key.
+	 * @return array<string,bool> Whether the entry may be used, by the same keys.
+	 * @throws DatabaseUnavailable When a reference cannot be recorded or read back.
+	 */
+	public function register_many( int $point, string $uuid, array $found ): array {
+		$used = array();
+		$gone = array();
+		$rows = array();
+		foreach ( $found as $key => $one ) {
+			$pack = $one['pack_row'];
+			if ( isset( $gone[ $pack ] ) ) {
+				$used[ $key ] = false;
+				continue;
+			}
+			if ( $one['creator'] === $point || ! isset( $this->packs[ $point . ':' . $pack ] ) ) {
+				$used[ $key ] = $this->register( $point, $uuid, $one );
+				if ( ! $used[ $key ] ) {
+					$gone[ $pack ] = true;
+				}
+				continue;
+			}
+			// Two files with the same bytes use one entry, so one row.
+			$rows[ Uuid::derive( $uuid, 'restore-entry-reference-v2:' . $one['object_uuid'] ) ] = $one;
+			$used[ $key ] = true;
+		}
+		foreach ( array_chunk( $rows, self::GROUP, true ) as $group ) {
+			$this->insert_entries( $point, $group );
+		}
+		return $used;
+	}
+
+	/**
+	 * Insert entry references, or authenticate those an earlier attempt inserted, as insert() does for one.
+	 *
+	 * @param int                               $point Using point row.
+	 * @param array<string,array<string,mixed>> $rows  Candidates by reference UUID.
+	 * @throws DatabaseUnavailable When a row cannot be written or read back.
+	 */
+	private function insert_entries( int $point, array $rows ): void {
+		$db   = $this->db;
+		$now  = UtcDatetime::format( time() );
+		$args = array( $this->table );
+		foreach ( $rows as $uuid => $one ) {
+			array_push( $args, $uuid, 'restore_entry_reference', $point, $one['pack_row'], $one['object_row'], $one['entry']['id'], 'active', '{}', $now );
+		}
+		$result = $db->query( $db->prepare( 'INSERT IGNORE INTO %i (snapshot_uuid, snapshot_type, owner_id, pack_id, object_id, content_id, status, manifest, created_at) VALUES ' . implode( ', ', array_fill( 0, count( $rows ), '(%s, %s, %d, %d, %d, %s, %s, %s, %s)' ) ), ...$args ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- One fixed tuple of placeholders per row.
+		if ( false === $result || $this->failed() ) {
+			throw new DatabaseUnavailable( 'The restore reference could not be recorded.' );
+		}
+		if ( count( $rows ) === $result ) {
+			return;
+		}
+		$stored = $db->get_results( $db->prepare( 'SELECT snapshot_uuid, snapshot_type, owner_id, pack_id, object_id, content_id FROM %i WHERE snapshot_uuid IN (' . implode( ', ', array_fill( 0, count( $rows ), '%s' ) ) . ')', $this->table, ...array_keys( $rows ) ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- One placeholder per row.
+		if ( $this->failed() || ! is_array( $stored ) ) {
+			throw new DatabaseUnavailable( 'The restore reference could not be read.' );
+		}
+		$stored = array_column( $stored, null, 'snapshot_uuid' );
+		foreach ( $rows as $uuid => $one ) {
+			// A derived UUID collision, or a row the server left out, fails closed.
+			$row = $stored[ $uuid ] ?? null;
+			Format::check( is_array( $row ) && 'restore_entry_reference' === $row['snapshot_type'] && (int) $row['owner_id'] === $point && (int) $row['pack_id'] === $one['pack_row'] && (int) $row['object_id'] === $one['object_row'] && $row['content_id'] === $one['entry']['id'] );
+		}
 	}
 
 	/**

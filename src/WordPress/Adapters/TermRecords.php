@@ -360,6 +360,8 @@ abstract class TermRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 			// A parent that is not on this site yet is written as none.
 			$same = $same && null === ( $now['parent'] ?? null ) && is_string( $target['parent'] ?? null ) && null === $this->site->references()->local_term( $target['parent'] );
 		}
+		// The same for a picture, and one is written after the row.
+		$same = $same && in_array( $now['picture'] ?? null, array( null, $target['picture'] ?? null ), true );
 		foreach ( array( 'meta', 'locations' ) as $field ) {
 			foreach ( is_array( $now[ $field ] ?? null ) ? $now[ $field ] : array() as $key => $values ) {
 				foreach ( (array) $values as $value ) {
@@ -456,7 +458,7 @@ abstract class TermRecords implements \StageBridge\Kernel\Contracts\KnowsUnregis
 						return false;
 					}
 				}
-			} else {
+			} elseif ( 'picture' !== $field || null !== $is ) {
 				return false;
 			}
 			$less = true;

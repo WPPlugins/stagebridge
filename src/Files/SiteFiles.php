@@ -230,6 +230,13 @@ final class SiteFiles {
 	private $hashed_now = array();
 
 	/**
+	 * Buckets scanned to the end, valued by request number: their list is not older than the folder in that request.
+	 *
+	 * @var array<string, int>
+	 */
+	private $scanned = array();
+
+	/**
 	 * Constructor.
 	 *
 	 * @param FileSite   $site        Site configuration.
@@ -365,24 +372,39 @@ final class SiteFiles {
 	}
 
 	/**
-	 * Size and content hash of every file of a folder that exists, scanned again when the saved list is empty or unfinished.
+	 * Size and content hash of every file of a folder that exists, scanned again when the saved list is empty, unfinished
+	 * or older than the folder.
 	 *
-	 * Another request may have saved such a list, and the folder would then look deleted.
+	 * Another request may have saved an empty or unfinished list, and the folder would then look deleted. One that died
+	 * after its scan leaves the list from before it.
 	 *
 	 * @param string $bucket Bucket.
 	 * @return array<string, array{size: int, hash: string}>
 	 */
 	public function finished_entries( string $bucket ): array {
 		$this->load( $bucket );
-		if ( array() === $this->entries || ! $this->hashed() ) {
+		if ( array() === $this->entries || ! $this->hashed() || ( ( $this->scanned[ $bucket ] ?? null ) !== $this->budget->request() && $this->outdated() ) ) {
 			try {
 				$this->confirm( $bucket, '' );
 			} catch ( IncompleteWork $e ) {
-				// Out of time: what is known now, as before.
-				unset( $e );
+				// Out of time: what is known now, as before, without files that are gone.
+				return array_filter( $this->entries( $bucket ), fn( string $path ): bool => null !== $this->stat( $path ), ARRAY_FILTER_USE_KEY );
 			}
 		}
 		return $this->entries( $bucket );
+	}
+
+	/**
+	 * Whether a file of the loaded list is gone or changed since. Asks for each file once and reads none.
+	 */
+	private function outdated(): bool {
+		foreach ( $this->entries as $path => $entry ) {
+			$stat = $this->stat( (string) $path );
+			if ( null === $stat || array( $entry['s'] ?? null, $entry['m'] ?? null, $entry['c'] ?? null, $entry['i'] ?? null ) !== $stat->signature() ) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -851,6 +873,7 @@ final class SiteFiles {
 			$this->entries = $entries;
 			$this->dirty   = true;
 		}
+		$this->scanned[ $bucket ] = $this->budget->request();
 
 		if ( array() === $entries ) {
 			return null;

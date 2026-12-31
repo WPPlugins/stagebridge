@@ -2,7 +2,7 @@
 /**
  * Plugin Name: StageBridge staging safety
  * Description: Keeps this StageBridge staging site from being indexed, cached, sending email, taking payments, calling webhooks or running live cron jobs.
- * Version:     2.4.1
+ * Version:     2.6.0
  * Author:      StageBridge
  * License:     GPL-2.0-or-later
  * Text Domain: stagebridge

@@ -11,6 +11,7 @@ use StageBridge\Database\CheckRules;
 use StageBridge\Database\ColumnKinds;
 use StageBridge\Database\LeftOutTables;
 use StageBridge\Database\SiteTables;
+use StageBridge\Recovery\LocalDatabase;
 use StageBridge\Staging\Database\DbError;
 use StageBridge\Staging\Database\MadeTables;
 use StageBridge\Staging\Database\SchemaGuard;
@@ -744,7 +745,7 @@ final class DatabaseCloner {
 				// phpcs:enable WordPress.Security.EscapeOutput.ExceptionNotEscaped
 			}
 			// Two bytes for the ", " between tuples.
-			if ( array() !== $values && ( $bytes + 2 + $tuple_bytes > $limit || $kinds->is_exact( $row ) !== $kinds->is_exact( $together[0] ) ) ) {
+			if ( array() !== $values && $bytes + 2 + $tuple_bytes > $limit ) {
 				$this->insert( $staging, $head, $values, array_merge( $names, ...$groups ), $kinds, $together );
 				$values   = array();
 				$groups   = array();
@@ -791,7 +792,7 @@ final class DatabaseCloner {
 		if ( null === $ahead || ( count( $ahead['sizes'] ) - $ahead['at'] < $size && ! $ahead['end'] ) ) {
 			$live    = $this->live;
 			$window  = max( $size, min( self::LOOKAHEAD_ROWS, $size * self::LOOKAHEAD_BATCHES ) );
-			$lengths = implode( ' + ', array_fill( 0, count( $columns ), 'COALESCE(LENGTH(%i), 0)' ) );
+			$lengths = LocalDatabase::sum( array_fill( 0, count( $columns ), 'COALESCE(LENGTH(%i), 0)' ) );
 			$sizes   = $live->get_col( $live->prepare( 'SELECT ' . $lengths . $tail, array_merge( $columns, $args, array( $window ) ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.NotPrepared -- Sizes of the next live rows, prepared; only fixed placeholders and an integer offset are concatenated.
 			$this->check_read( $live, $table );
 			$ahead                     = array(

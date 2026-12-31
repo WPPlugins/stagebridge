@@ -25,7 +25,7 @@ defined( 'ABSPATH' ) || exit;
  * The menu, the parent item and the linked post or term travel as UUIDs.
  * Custom links keep their URL, with the site URL replaced by a token.
  */
-final class MenuItemAdapter extends PostRecords implements \StageBridge\Kernel\Contracts\NeedsParent, \StageBridge\Kernel\Contracts\FollowsNewKey, NamesOtherResources, HoldsLinks, MissesAfterUndo, \StageBridge\Kernel\Contracts\ResumesRemoval {
+final class MenuItemAdapter extends PostRecords implements \StageBridge\Kernel\Contracts\NeedsParent, \StageBridge\Kernel\Contracts\FollowsNewKey, NamesOtherResources, HoldsLinks, MissesAfterUndo, \StageBridge\Kernel\Contracts\ResumesRemoval, \StageBridge\Kernel\Contracts\NamesUncopiedFields {
 
 	/**
 	 * Meta keys and payload fields of scalar item settings.
@@ -840,6 +840,16 @@ final class MenuItemAdapter extends PostRecords implements \StageBridge\Kernel\C
 	 */
 	protected function own_fields( int $id ): array {
 		return array();
+	}
+
+	/**
+	 * Links that hold a field of another plugin, such as an icon or who may see them.
+	 *
+	 * @param string[] $local_keys Menu item IDs.
+	 * @return list<string>
+	 */
+	public function with_uncopied_fields( array $local_keys ): array {
+		return \StageBridge\WordPress\UnknownFields::holders( array_map( 'intval', $local_keys ), $this->written_fields() );
 	}
 
 	/**

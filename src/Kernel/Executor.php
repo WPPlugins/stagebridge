@@ -29,6 +29,7 @@ use StageBridge\Kernel\Leases\LeaseManager;
 use StageBridge\Kernel\Recovery\CheckpointEntry;
 use StageBridge\Kernel\Recovery\CorruptRecoveryCopy;
 use StageBridge\Kernel\Resources\BaselineEntry;
+use StageBridge\WordPress\OlderForm;
 use StageBridge\WordPress\PostCaches;
 use StageBridge\WordPress\References;
 use StageBridge\WordPress\SavedMeanwhile;
@@ -305,7 +306,15 @@ final class Executor {
 			if ( $destination->fingerprint( $destination_key ) !== $planned || $source->fingerprint( $source_key ) !== $planned ) {
 				return null;
 			}
-			$fields = array();
+			// An earlier version recorded this very content, only read differently (OlderForm): nothing changed since the job
+			// that brought it, which stays the last one, so its Undo still knows the resource as its own.
+			$recorded = $item->plan_string( 'baseline_fingerprint' );
+			$same     = null !== $recorded && BaselineEntry::STATE_ACTIVE === $item->plan_string( 'baseline_state' ) && OlderForm::run(
+				static function () use ( $destination, $destination_key ) {
+					return $destination->fingerprint( $destination_key );
+				}
+			) === $recorded;
+			$fields   = array();
 			if ( ResourceAdapter::MERGE_FIELDS === $source->get_merge_strategy() ) {
 				// A record fingerprint may leave a field out: its fields must match as well, and are what the baseline keeps.
 				$fields = $source->field_fingerprints( $source_key );
@@ -317,7 +326,7 @@ final class Executor {
 			// Not readable within this request (IncompleteWork among them): the item stays, and a run records it as before.
 			return null;
 		}
-		return BaselineEntry::active( $item->uuid, $item->type, $planned, $fields, $item->job_id );
+		return BaselineEntry::active( $item->uuid, $item->type, $planned, $fields, $same ? (int) ( $item->plan['baseline_job_id'] ?? $item->job_id ) : $item->job_id );
 	}
 
 	/**
@@ -567,6 +576,12 @@ final class Executor {
 			}
 		}
 		if ( null === $own && null !== $destination_key && null !== $current && $current === $target ) {
+			if ( ItemStatus::APPLYING === $item->status && ! $destination instanceof SelectedFields
+				&& ( $destination instanceof Contracts\WaitedFor ? $destination->links_what_waited() : $destination instanceof Contracts\FindsOwnCreation ) ) {
+				// An earlier attempt may have died after its write, before it linked what waited for this resource, such as a
+				// category for its picture: written again as it is, which does only that (as Rollback does).
+				$destination->apply( $item->uuid, $destination_key, $destination_read['payload'] ?? $destination->export( $destination_key ), TakenAddress::operation( $item, false ) );
+			}
 			$this->commit_write( $job, $item, $context, $source, $destination_key, null );
 			return;
 		}
@@ -703,6 +718,21 @@ final class Executor {
 				$item->plan['held_with_parent'] = true;
 				// Ticked and left when the job came to it, unlike one the planner held.
 				$item->plan['late'] = true;
+				$this->jobs->save_item( $item );
+				return;
+			}
+		}
+
+		foreach ( (array) ( $item->plan[ SettingTargets::ABOVE ] ?? array() ) as $above ) {
+			// Live closes this page to visitors only below a new page of this job. Without that one it would be open.
+			$above = $this->jobs->find_item( $job->id, (string) $above );
+			if ( null !== $above && ! ParentFollowers::present( $context, $above->type, $above->uuid ) ) {
+				if ( ItemStatus::APPLYING === $item->status || TakenAddress::waited( $item ) ) {
+					// An earlier attempt may have written a part of it: that is told, and Undo offers it (end_cut_off()).
+					$this->late_conflict( $item, ConflictType::DESTINATION_CHANGED_AFTER_REVIEW, $planned_destination, $current );
+					return;
+				}
+				SettingTargets::hold( $item, SettingTargets::ABOVE );
 				$this->jobs->save_item( $item );
 				return;
 			}
@@ -1958,7 +1988,7 @@ final class Executor {
 	 * @param string|null     $key      Local key.
 	 * @param RecoveryStore   $recovery Recovery copies.
 	 */
-	private static function half_removed( JobItem $item, ResourceAdapter $adapter, ?string $key, RecoveryStore $recovery ): bool {
+	public static function half_removed( JobItem $item, ResourceAdapter $adapter, ?string $key, RecoveryStore $recovery ): bool {
 		$copy = $item->result['recovery_ref'] ?? null;
 		if ( ItemStatus::APPLYING !== $item->status || null === $key || ! is_string( $copy ) || ! $adapter instanceof Contracts\KnowsHalfRemoved ) {
 			return false;

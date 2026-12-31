@@ -31,7 +31,7 @@ defined( 'ABSPATH' ) || exit;
  * site that coordinates a pair also keeps the baseline in the same rows.
  * A row with a UUID and local key but no baseline fingerprint is identity only.
  */
-final class WpdbResourceTable implements IdentityMap, PrimesIdentities, ReadsSiblingIdentities, MapsIdentitiesInBulk, BaselineStore, CommitsBaselines, \StageBridge\Kernel\Contracts\PagesBaseline, \StageBridge\Kernel\Contracts\ReadsAhead, ChecksRowIds, CountsRefused {
+final class WpdbResourceTable implements IdentityMap, PrimesIdentities, ReadsSiblingIdentities, \StageBridge\Kernel\Contracts\ReadsKeysTogether, MapsIdentitiesInBulk, BaselineStore, CommitsBaselines, \StageBridge\Kernel\Contracts\PagesBaseline, \StageBridge\Kernel\Contracts\ReadsAhead, ChecksRowIds, CountsRefused {
 
 	/**
 	 * Name of the resources table without the site prefix.
@@ -349,6 +349,50 @@ final class WpdbResourceTable implements IdentityMap, PrimesIdentities, ReadsSib
 			}
 			$found[ $type ]                               = (string) $row['resource_uuid'];
 			$this->uuid_cache[ $type . ':' . $local_key ] = (string) $row['resource_uuid'];
+		}
+		return $found;
+	}
+
+	/**
+	 * UUIDs that local keys have under the given types, one query for each 500 keys (ReadsKeysTogether).
+	 *
+	 * @param string[] $types      Resource types.
+	 * @param string[] $local_keys Local keys.
+	 * @return array<int|string, array<string, string>>
+	 */
+	public function uuids_for_keys( array $types, array $local_keys ): array {
+		$wpdb  = $this->wpdb;
+		$types = array_values( array_unique( $types ) );
+		$found = array();
+		foreach ( array() === $types ? array() : array_chunk( array_values( array_unique( array_map( 'strval', $local_keys ) ) ), 500 ) as $chunk ) {
+			$keys = implode( ', ', array_fill( 0, count( $chunk ), '%s' ) );
+			// As uuids_for_key(). A key that two requests gave an identity each answers with the first one written.
+			$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT resource_type, resource_uuid, local_key FROM %i WHERE pair_id = %d AND resource_type IN (' . implode( ', ', array_fill( 0, count( $types ), '%s' ) ) . ') AND local_key IN (' . $keys . ') AND BINARY local_key IN (' . $keys . ') ORDER BY id DESC', array_merge( array( $this->table, $this->pair_id ), $types, $chunk, $chunk ) ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live sync state, only generated placeholders are concatenated.
+			Answered::check( $wpdb );
+			foreach ( (array) $rows as $row ) {
+				if ( '' !== (string) $row['local_key'] ) {
+					$found[ (string) $row['local_key'] ][ (string) $row['resource_type'] ] = (string) $row['resource_uuid'];
+				}
+			}
+		}
+		return $found;
+	}
+
+	/**
+	 * Local keys of UUIDs, one query for each 500 (ReadsKeysTogether).
+	 *
+	 * @param string[] $uuids Resource UUIDs.
+	 * @return array<string, string>
+	 */
+	public function local_keys_for( array $uuids ): array {
+		$wpdb  = $this->wpdb;
+		$found = array();
+		foreach ( array_chunk( array_values( array_unique( $uuids ) ), 500 ) as $chunk ) {
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT resource_uuid, local_key FROM %i WHERE pair_id = %d AND local_key <> '' AND resource_uuid IN (" . implode( ', ', array_fill( 0, count( $chunk ), '%s' ) ) . ')', array_merge( array( $this->table, $this->pair_id ), $chunk ) ), ARRAY_A ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery,WordPress.DB.PreparedSQL.NotPrepared,WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber,PluginCheck.Security.DirectDB.UnescapedDBParameter -- Live sync state, only generated placeholders are concatenated.
+			Answered::check( $wpdb );
+			foreach ( (array) $rows as $row ) {
+				$found[ (string) $row['resource_uuid'] ] = (string) $row['local_key'];
+			}
 		}
 		return $found;
 	}

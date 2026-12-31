@@ -618,16 +618,16 @@ class WorkRows {
 		return false === $row ? null : $row;
 	}
 	/**
-	 * Paths of the files read ahead, for a caller that wants to look something up for all of them at once.
+	 * The files read ahead, for a caller that wants to look something up for all of them at once.
 	 *
-	 * @return string[]
+	 * @return array<string,array<int,int>|null> What was seen of each file when its folder was listed, by path.
 	 */
-	public function paths_ahead(): array {
-		$paths = array();
+	public function files_ahead(): array {
+		$files = array();
 		foreach ( null === $this->ahead ? array() : $this->ahead['rows'] as $row ) {
-			$paths[] = (string) $row['data']['path'];
+			$files[ (string) $row['data']['path'] ] = $row['data']['signature'] ?? null;
 		}
-		return $paths;
+		return $files;
 	}
 	/**
 	 * Keep the files read ahead true when a row gets a state.
@@ -729,10 +729,20 @@ class WorkRows {
 		$this->flush();
 		$this->check();
 		$db = $this->db;
-		Format::check( false !== $db->query( $db->prepare( 'DELETE FROM %i WHERE job_id = %d AND resource_type LIKE %s ORDER BY id LIMIT %d', $this->table, $this->job, $db->esc_like( 'rp_' ) . '%', Format::PACK_INDEX_BATCH ) ) );
-		$left = $db->get_var( $db->prepare( 'SELECT id FROM %i WHERE job_id = %d AND resource_type LIKE %s LIMIT 1', $this->table, $this->job, $db->esc_like( 'rp_' ) . '%' ) );
+		// Which rows, from the index alone and in no asked order, then exactly those. Asked for in the order of their
+		// numbers, the server read and sorted every row that was left for each batch.
+		$ids = $db->get_col( $db->prepare( 'SELECT id FROM %i WHERE job_id = %d AND resource_type LIKE %s LIMIT %d', $this->table, $this->job, $db->esc_like( 'rp_' ) . '%', Format::PACK_INDEX_BATCH ) );
 		Format::check( '' === $db->last_error );
-		return null === $left;
+		$gone = 0;
+		if ( array() !== $ids ) {
+			$ids = array_map( 'intval', $ids );
+			// By their numbers: job_id + 0 keeps the server from looking through every row of the job instead.
+			$sql  = 'DELETE FROM %i WHERE job_id + 0 = %d AND id IN (' . implode( ', ', array_fill( 0, count( $ids ), '%d' ) ) . ')';
+			$gone = $db->query( $db->prepare( $sql, $this->table, $this->job, ...$ids ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Fixed clause with one %d placeholder per row.
+			Format::check( false !== $gone );
+		}
+		// Not done while the server says that rows are left.
+		return count( $ids ) < Format::PACK_INDEX_BATCH && count( $ids ) === $gone;
 	}
 
 	/**

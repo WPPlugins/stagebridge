@@ -1614,7 +1614,7 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeepsUnknown
 	 * The kernel already captured the recovery copy. WooCommerce trashes the
 	 * variation through its own data store, so its ID, stock and the order
 	 * lines that name it stay, and undo brings it back where it was; the
-	 * product's price range and lookups are rebuilt at once.
+	 * product's price range, stock status and lookups are rebuilt at once.
 	 *
 	 * @param string $local_key Local key.
 	 * @param string $operation_id Operation ID.
@@ -1633,16 +1633,77 @@ final class ProductAdapter implements \StageBridge\Kernel\Contracts\KeepsUnknown
 		if ( null === $this->fingerprint( $local_key ) ) {
 			return;
 		}
-		$parent = (int) wp_get_post_parent_id( $id );
+		$parent   = (int) wp_get_post_parent_id( $id );
+		$variable = $parent > 0 && 'variable' === Catalog::product_type( $parent );
+		$status   = $variable ? self::derived_status( $parent ) : null;
 		PersonChanges::pause();
 		try {
 			( new ContentVariation( $id ) )->delete( false );
 			clean_post_cache( $id );
-			if ( $parent > 0 && 'variable' === Catalog::product_type( $parent ) ) {
+			if ( $variable ) {
+				$this->follow_variations( $parent, $status );
 				$this->repair( $parent );
 			}
 		} finally {
 			PersonChanges::resume();
+		}
+	}
+
+	/** Stock status WooCommerce works out for a variable product from its variations, null when the product counts its
+	 * own stock or the database did not answer. Read as stored: WooCommerce's lookup rows can be behind an order.
+	 *
+	 * @param int $parent Variable product ID.
+	 */
+	private static function derived_status( int $parent ): ?string {
+		global $wpdb;
+		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Current stock, never from a cache.
+			$wpdb->prepare(
+				"SELECT p.post_type AS type, m.meta_key AS name, m.meta_value AS value FROM %i p INNER JOIN %i m ON m.post_id = p.ID WHERE ( p.ID = %d AND m.meta_key = '_manage_stock' ) OR ( p.post_parent = %d AND p.post_type = 'product_variation' AND p.post_status IN ( 'publish', 'private' ) AND m.meta_key = '_stock_status' )",
+				$wpdb->posts,
+				$wpdb->postmeta,
+				$parent,
+				$parent
+			),
+			ARRAY_A
+		);
+		if ( ! is_array( $rows ) || '' !== $wpdb->last_error ) {
+			return null;
+		}
+		$found = array();
+		foreach ( $rows as $row ) {
+			if ( '_manage_stock' !== $row['name'] ) {
+				$found[ (string) $row['value'] ] = true;
+			} elseif ( 'yes' === $row['value'] ) {
+				return null;
+			}
+		}
+		foreach ( array( 'instock', 'onbackorder' ) as $status ) {
+			if ( isset( $found[ $status ] ) ) {
+				return $status;
+			}
+		}
+		return 'outofstock';
+	}
+
+	/** Have a variable product follow the variations it has left, as when a person removes one. Only its stock status
+	 * is saved, and only when it held what WooCommerce works out: another status was set by somebody and stays.
+	 *
+	 * @param int         $parent Variable product ID.
+	 * @param string|null $before What derived_status() said before the removal.
+	 */
+	private function follow_variations( int $parent, ?string $before ): void {
+		clean_post_cache( $parent );
+		// An order can sell the last one of another variation meanwhile, so it is looked at again after each save.
+		for ( $try = 0; null !== $before && $try < 3; $try++ ) {
+			$now = self::derived_status( $parent );
+			if ( null === $now || $now === $before || get_post_meta( $parent, '_stock_status', true ) !== $before ) {
+				return;
+			}
+			$product = $this->product( $parent, 'variable' );
+			$product->set_stock_status( $now );
+			$product->save();
+			clean_post_cache( $parent );
+			$before = $now;
 		}
 	}
 

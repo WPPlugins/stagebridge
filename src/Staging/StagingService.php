@@ -893,7 +893,7 @@ final class StagingService {
 		if ( null !== $this->sites_memo && isset( $this->sites_memo[ $pair_id ] ) ) {
 			return true;
 		}
-		return null !== $this->pairs->find( $pair_id );
+		return null !== $this->row( $pair_id );
 	}
 
 	/**

@@ -34,7 +34,7 @@ defined( 'ABSPATH' ) || exit;
  * Use wrap() so adapters keep the contracts the kernel looks for: the
  * plugin contract, telling person changes apart and being restored last.
  */
-class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, \StageBridge\Kernel\Contracts\FillsUnsaidFields, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\ItemGuard, \StageBridge\Kernel\Contracts\MatchesNewResources, NamesOtherResources, HoldsLinks, \StageBridge\Kernel\Contracts\KnowsPictureUse, \StageBridge\Kernel\Contracts\NamesBelow, \StageBridge\Kernel\Contracts\MissesAfterUndo, \StageBridge\Kernel\Contracts\FollowsNewKey, \StageBridge\Kernel\Contracts\HoldsPlaces, \StageBridge\Kernel\Contracts\ChecksAddress, \StageBridge\Kernel\Contracts\FinishesOwnWrite, \StageBridge\Kernel\Contracts\KnowsFirstAttempt, \StageBridge\Kernel\Contracts\MendsStoppedWrite, \StageBridge\Kernel\Contracts\ReadsTogether, \StageBridge\Kernel\Contracts\ResumesRemoval, \StageBridge\Kernel\Contracts\KnowsHalfRemoved, \StageBridge\Kernel\Contracts\RefreshesUndoneTogether, \StageBridge\Kernel\Contracts\KeepsUnused, \StageBridge\Kernel\Contracts\KnowsLibraryFiles, \StageBridge\Kernel\Contracts\KnowsUnregistered, \StageBridge\Kernel\Contracts\LooksOnce, \StageBridge\Kernel\Contracts\WaitedFor, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\KeepsUnknownFields, \StageBridge\Kernel\Contracts\RestoresOwnState {
+class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDiscovery, WeighsDiscoveryKeys, KeepsPostsPerSite, LinksGroupMembers, \StageBridge\Kernel\Contracts\FillsUnsaidFields, KeepsRemoved, \StageBridge\Kernel\Contracts\ComparesRemoved, \StageBridge\Kernel\Contracts\ReadsCreateTarget, \StageBridge\Kernel\Contracts\ItemGuard, \StageBridge\Kernel\Contracts\MatchesNewResources, NamesOtherResources, HoldsLinks, \StageBridge\Kernel\Contracts\KnowsPictureUse, \StageBridge\Kernel\Contracts\NamesBelow, \StageBridge\Kernel\Contracts\MissesAfterUndo, \StageBridge\Kernel\Contracts\FollowsNewKey, \StageBridge\Kernel\Contracts\HoldsPlaces, \StageBridge\Kernel\Contracts\ChecksAddress, \StageBridge\Kernel\Contracts\FinishesOwnWrite, \StageBridge\Kernel\Contracts\KnowsFirstAttempt, \StageBridge\Kernel\Contracts\MendsStoppedWrite, \StageBridge\Kernel\Contracts\ReadsTogether, \StageBridge\Kernel\Contracts\ResumesRemoval, \StageBridge\Kernel\Contracts\KnowsHalfRemoved, \StageBridge\Kernel\Contracts\RefreshesUndoneTogether, \StageBridge\Kernel\Contracts\KeepsUnused, \StageBridge\Kernel\Contracts\KnowsLibraryFiles, \StageBridge\Kernel\Contracts\KnowsUnregistered, \StageBridge\Kernel\Contracts\LooksOnce, \StageBridge\Kernel\Contracts\WaitedFor, \StageBridge\Kernel\Contracts\FindsOwnCreation, \StageBridge\Kernel\Contracts\ProvesCreation, \StageBridge\Kernel\Contracts\KeepsUnknownFields, \StageBridge\Kernel\Contracts\OpensWithFields, \StageBridge\Kernel\Contracts\ClosesToVisitors, \StageBridge\Kernel\Contracts\NamesUncopiedFields, \StageBridge\Kernel\Contracts\RestoresOwnState {
 
 	/**
 	 * Staging adapter.
@@ -1611,6 +1611,24 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 	}
 
 	/**
+	 * Which of some resources on staging hold fields that are not copied, read inside the scope.
+	 *
+	 * @param string[] $local_keys Local keys.
+	 * @return list<string>
+	 */
+	public function with_uncopied_fields( array $local_keys ): array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\NamesUncopiedFields || array() === $local_keys ) {
+			return array();
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_keys ): array {
+				return $inner->with_uncopied_fields( $local_keys );
+			}
+		);
+	}
+
+	/**
 	 * Whether the staging adapter's resources can hold fields of other plugins.
 	 */
 	public function keeps_unknown_fields(): bool {
@@ -1648,6 +1666,53 @@ class ScopedAdapter implements ResourceAdapter, ExportsWithFingerprint, PagesDis
 		return $this->scope->run(
 			static function () use ( $inner, $local_key ): array {
 				return $inner->unknown_fields( $local_key );
+			}
+		);
+	}
+
+	/**
+	 * Hand those over before the resource is made again.
+	 *
+	 * @param list<array{0: string, 1: string|null}> $rows      Fields of the copy.
+	 * @param bool                                   $first_try Whether no earlier attempt wrote anything.
+	 */
+	public function opens_with( array $rows, bool $first_try ): void {
+		if ( $this->inner instanceof \StageBridge\Kernel\Contracts\OpensWithFields ) {
+			$this->inner->opens_with( $rows, $first_try );
+		}
+	}
+
+	/**
+	 * As staging's visitors could not see it.
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 * @return array<string, mixed>|null
+	 */
+	public function closed_form( array $payload ): ?array {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\ClosesToVisitors ) {
+			return null;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $payload ): ?array {
+				return $inner->closed_form( $payload );
+			}
+		);
+	}
+
+	/**
+	 * Whether visitors can open a resource of staging.
+	 *
+	 * @param string $local_key Local key.
+	 */
+	public function opens( string $local_key ): bool {
+		$inner = $this->inner;
+		if ( ! $inner instanceof \StageBridge\Kernel\Contracts\ClosesToVisitors ) {
+			return false;
+		}
+		return $this->scope->run(
+			static function () use ( $inner, $local_key ): bool {
+				return $inner->opens( $local_key );
 			}
 		);
 	}

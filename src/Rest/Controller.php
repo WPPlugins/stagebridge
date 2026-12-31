@@ -510,7 +510,7 @@ final class Controller {
 						'uuid'       => $uuid,
 						'resolution' => array(
 							'type'     => 'string',
-							'enum'     => Rollback::RESOLUTIONS,
+							'enum'     => array_merge( Rollback::RESOLUTIONS, array( Rollback::PUBLISH, Rollback::KEEP_PRIVATE ) ),
 							'required' => true,
 						),
 					),
@@ -545,9 +545,14 @@ final class Controller {
 					WP_REST_Server::CREATABLE,
 					'start_full_restore',
 					array(
-						'id'           => $id,
-						'parts'        => $parts,
-						'operation_id' => $uuid,
+						'id'                  => $id,
+						'parts'               => $parts,
+						'operation_id'        => $uuid,
+						// Set only by the answer to the question a restore asks when the backup may lack rows.
+						'accept_missing_rows' => array(
+							'type'    => 'boolean',
+							'default' => false,
+						),
 					),
 				),
 			),
@@ -1511,7 +1516,7 @@ final class Controller {
 	public function start_full_restore( WP_REST_Request $request ) {
 		return $this->guard(
 			function () use ( $request ) {
-				$job = $this->recovery_service()->start_full_restore( (int) $request['id'], array_map( 'strval', (array) $request['parts'] ), (string) $request['operation_id'] );
+				$job = $this->recovery_service()->start_full_restore( (int) $request['id'], array_map( 'strval', (array) $request['parts'] ), (string) $request['operation_id'], (bool) $request['accept_missing_rows'] );
 				$this->approved( $job );
 				return $this->progress( $job, 0, false );
 			}
@@ -1826,7 +1831,7 @@ final class Controller {
 			$metrics = array_intersect_key( $metrics, array_flip( array( 'planning', 'planned', 'estimate', 'items', 'elementor_css_note', 'warnings' ) ) );
 		} else {
 			// Progress exposes only known public metrics, never administrator diagnostics (including older keys).
-			$metrics = array_intersect_key( $metrics, array_flip( array( 'planning', 'planned', 'estimate', 'items', 'elementor_css_note', 'warnings', 'preflight', 'measured', 'copied', 'tables', 'skipped_rows', 'seeded', 'pair_id', 'report', 'waiting', 'restore_point', 'size', 'files', 'files_hashed', 'files_reused', 'previous_page_reads', 'build_ms', 'build_units' ) ) );
+			$metrics = array_intersect_key( $metrics, array_flip( array( 'planning', 'planned', 'estimate', 'items', 'elementor_css_note', 'warnings', 'preflight', 'measured', 'copied', 'tables', 'skipped_rows', 'seeded', 'pair_id', 'report', 'waiting', 'restore_point', 'missing_rows', 'size', 'files', 'files_hashed', 'files_reused', 'chunks_reused', 'previous_page_reads', 'build_ms', 'build_units' ) ) );
 		}
 
 		// Item counts by resource type and status: one grouped read, also what the progress rows are built from.

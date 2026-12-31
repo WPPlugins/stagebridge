@@ -21,6 +21,7 @@ use StageBridge\Recovery\RestorePoints;
 use StageBridge\Staging\Reconnect\ReconnectLog;
 use StageBridge\WordPress\Adapters\PluginStateAdapter;
 use StageBridge\WordPress\Adapters\ThemeStateAdapter;
+use StageBridge\WordPress\References;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -547,7 +548,7 @@ final class HistoryScreen {
 	 */
 	private static function entry_row( array $entry, ?Job $update ): void {
 		$id = 'stagebridge-entry-' . (string) $entry['uuid'];
-		echo '<div class="sb-check-row"><input type="checkbox" id="' . esc_attr( $id ) . '" name="uuids[]" value="' . esc_attr( (string) $entry['uuid'] ) . '" data-undo="' . esc_attr( (string) $entry['action'] ) . '"' . esc_attr( self::checkpoint_choice( (string) $entry['state'] ) ) . '>';
+		echo '<div class="sb-check-row"><input type="checkbox" id="' . esc_attr( $id ) . '" name="uuids[]" value="' . esc_attr( (string) $entry['uuid'] ) . '" data-undo="' . esc_attr( (string) $entry['action'] ) . '"' . ( empty( $entry['makes_again'] ) ? '' : ' data-undo-again="1"' ) . esc_attr( self::checkpoint_choice( (string) $entry['state'] ) ) . '>';
 		echo '<label for="' . esc_attr( $id ) . '"><span class="sb-item-name">' . esc_html( (string) $entry['label'] ) . '</span>';
 		if ( 'kept' !== $entry['state'] ) {
 			// What Undo keeps says so in its own reason below.
@@ -836,7 +837,7 @@ final class HistoryScreen {
 			echo '<li class="sb-event"><div class="sb-event-row"><span class="sb-event-what">' . esc_html( (string) $item['label'] ) . ' <span class="sb-item-kind">' . esc_html( Admin::type( (string) $item['type'] ) ) . '</span></span>';
 			self::setting_key( $item );
 			echo '<span class="sb-muted sb-small">' . esc_html( Admin::date( (int) $item['deleted_at'] ) ) . '</span>';
-			echo wp_kses( '<button type="button" class="sb-btn-link" data-stagebridge-rollback-start="' . esc_attr( (string) $item['deployment_id'] ) . '" data-uuids="' . esc_attr( (string) $item['uuid'] ) . '">' . esc_html__( 'Bring back', 'stagebridge' ) . Admin::context( (string) $item['label'] ) . '</button></div></li>', Markup::allowed() );
+			echo wp_kses( '<button type="button" class="sb-btn-link" data-stagebridge-rollback-start="' . esc_attr( (string) $item['deployment_id'] ) . '" data-uuids="' . esc_attr( (string) $item['uuid'] ) . '"' . ( empty( $item['makes_again'] ) ? '' : ' data-undo-again="1"' ) . '>' . esc_html__( 'Bring back', 'stagebridge' ) . Admin::context( (string) $item['label'] ) . '</button></div></li>', Markup::allowed() );
 		}
 		echo '</ul>';
 		if ( $total > count( $rows ) ) {
@@ -894,14 +895,19 @@ final class HistoryScreen {
 				/* translators: %s: number of items. */
 				$text .= ' ' . sprintf( _n( '%s of them is back but not whole. Its row below says what to check.', '%s of them are back but not whole. Their rows below say what to check.', $part, 'stagebridge' ), number_format_i18n( $part ) );
 			}
-			echo '<div class="notice notice-' . ( 0 === $left && 0 === $part ? 'success' : 'warning' ) . ' inline" role="status"><p>' . esc_html( $text ) . '</p></div>';
+			$private = count( array_filter( array_filter( $items, array( self::class, 'came_back' ) ), array( self::class, 'back_private' ) ) );
+			if ( $private > 0 ) {
+				/* translators: %s: number of items. */
+				$text .= ' ' . sprintf( _n( 'Visitors do not find %s of them until you publish it.', 'Visitors do not find %s of them until you publish them.', $private, 'stagebridge' ), number_format_i18n( $private ) );
+			}
+			echo '<div class="notice notice-' . ( 0 === $left && 0 === $part && 0 === $private ? 'success' : 'warning' ) . ' inline" role="status"><p>' . esc_html( $text ) . '</p></div>';
 			foreach ( (array) ( $job->metrics['warnings'] ?? array() ) as $warning ) {
 				echo '<div class="notice notice-warning inline"><p>' . esc_html( (string) $warning ) . '</p></div>';
 			}
 		}
 		if ( $review ? array() !== array_filter( $items, array( self::class, 'makes_again' ) ) : ( ! empty( $job->metrics[ Rollback::RENEWED ] ) && ( $counts['back'] ?? 0 ) > 0 ) ) {
 			// StageBridge can't know whether a plugin keeps any, so it says no more than that.
-			echo '<div class="notice notice-info inline"><p>' . esc_html__( 'What Undo makes again may come back without settings that other plugins keep in their own tables or options, such as the SEO texts of a category, so you may have to set those again.', 'stagebridge' ) . '</p></div>';
+			echo '<div class="notice notice-info inline"><p>' . esc_html__( 'What Undo makes again may come back without settings that other plugins keep in their own tables or options, such as the SEO texts of a category, so you may have to set those again.', 'stagebridge' ) . esc_html( self::open_note( $items, $review ) ) . '</p></div>';
 		}
 		$unread = RecoveryService::unread_note( $job );
 		if ( '' !== $unread ) {
@@ -927,7 +933,7 @@ final class HistoryScreen {
 				if ( empty( $item['blocked'] ) && ( '' === $item['conflict_type'] || Rollback::RESTORE_ANYWAY === ( $item['resolution'] ?? '' ) || ! $review ) ) {
 					++$count;
 				}
-				self::undo_item( $item, $job, $review, $whole, $folder );
+				self::undo_item( $item, $job, $review, $whole, $folder, self::back_private( $item ) ? $this->recovery->edit_address( $job, $item ) : '' );
 			}
 		}
 		echo '</ul>';
@@ -1004,8 +1010,9 @@ final class HistoryScreen {
 	 * @param bool                 $review Whether the Undo waits for review.
 	 * @param bool                 $whole  Whether a finished update's sentence says it all, so no item has a status.
 	 * @param bool                 $folder Whether the Undo is one whole folder.
+	 * @param string               $edit   Where a person looks at one that was made again as private.
 	 */
-	private static function undo_item( array $item, Job $job, bool $review, bool $whole, bool $folder ): void {
+	private static function undo_item( array $item, Job $job, bool $review, bool $whole, bool $folder, string $edit = '' ): void {
 		$job_id = $job->id;
 		echo '<li class="sb-item"><span class="sb-item-name">' . esc_html( (string) $item['label'] );
 		if ( $whole || self::says_action( $item, $job->status ) ) {
@@ -1024,6 +1031,7 @@ final class HistoryScreen {
 					: __( 'Fields other plugins kept on it, such as a picture or an icon, will not come back. The copy was made by an earlier version of StageBridge, which did not keep them.', 'stagebridge' )
 			) . '</span>';
 		}
+		self::private_line( $item, $job_id, $review, $edit );
 		if ( '' !== $item['conflict_type'] && $review ) {
 			echo '<span class="sb-actions">';
 			foreach ( Rollback::RESOLUTIONS as $resolution ) {
@@ -1037,6 +1045,79 @@ final class HistoryScreen {
 			echo '</span>';
 		}
 		echo '</span><span class="sb-item-kind">' . esc_html( $folder ? self::folder_kind( (string) ( $job->scope['kind'] ?? '' ) ) : Admin::type( (string) $item['type'] ) ) . '</span></li>';
+	}
+
+	/**
+	 * Whether an Undo put an item back, whole or not.
+	 *
+	 * @param array<string, mixed> $item Undo item.
+	 */
+	private static function came_back( array $item ): bool {
+		return 'committed' === $item['status'] || Rollback::ERROR_INCOMPLETE === ( $item['error'] ?? '' );
+	}
+
+	/**
+	 * Whether an Undo made an item again and left it private, also one that failed because it did not read back the same:
+	 * it is there, and nobody else would say that visitors do not find it. The same when an Undo before this one did.
+	 *
+	 * @param array<string, mixed> $item Undo item.
+	 */
+	private static function back_private( array $item ): bool {
+		return ! empty( $item['stays_private'] ) && ( self::came_back( $item ) || ( 'failed' === $item['status'] && '' !== (string) ( $item['new_key'] ?? '' ) )
+			|| ( 'skipped' === $item['status'] && 'already_restored' === ( $item['reason'] ?? '' ) ) );
+	}
+
+	/**
+	 * What an Undo that makes categories or pictures again says about who may see them. WordPress has no private ones.
+	 *
+	 * @param array<int, array<string, mixed>> $items  Undo items.
+	 * @param bool                             $review Whether the Undo waits for review.
+	 */
+	private static function open_note( array $items, bool $review ): string {
+		foreach ( $items as $item ) {
+			if ( in_array( $item['type'] ?? '', array( References::TYPE_TERM, References::TYPE_ATTACHMENT ), true ) && self::makes_again( $item ) && ( $review || self::came_back( $item ) ) ) {
+				return ' ' . __( 'If another plugin decides who may see a category or a picture, set that rule again too. Undo cannot keep those private.', 'stagebridge' );
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * What a row says about who sees a page that is made again under a new number, and the other choice.
+	 *
+	 * @param array<string, mixed> $item   Undo item.
+	 * @param int                  $job_id The Undo.
+	 * @param bool                 $review Whether the Undo waits for review.
+	 * @param string               $edit   Where a person looks at it once it is back.
+	 */
+	private static function private_line( array $item, int $job_id, bool $review, string $edit ): void {
+		$used = '' === (string) ( $item['private_use'] ?? '' ) ? '' : ' ' . sprintf(
+			/* translators: %s: how the site uses a page, such as "it is your homepage, it is in a menu". */
+			__( 'Take care, %s.', 'stagebridge' ),
+			(string) $item['private_use']
+		);
+		if ( self::back_private( $item ) ) {
+			$back = 'draft' === ( $item['waits_as'] ?? '' )
+				? __( 'It is back, but as a draft. Check who may see it, then publish it. Until then visitors do not find it.', 'stagebridge' )
+				: __( 'It is back, but private. Check who may see it, then publish it. Until then visitors do not find it.', 'stagebridge' );
+			echo '<span class="sb-item-warning">' . esc_html( $back . $used );
+			if ( '' !== $edit ) {
+				echo ' <a href="' . esc_url( $edit ) . '">' . esc_html__( 'Open it in the editor', 'stagebridge' ) . wp_kses( Admin::context( (string) $item['label'] ), Markup::allowed() ) . '</a>';
+			}
+			echo '</span>';
+			return;
+		}
+		if ( ! $review || empty( $item['can_open'] ) || ! empty( $item['blocked'] ) || self::chosen_to_stay( $item ) || 'conflict' === $item['status'] ) {
+			return;
+		}
+		$private = ! empty( $item['stays_private'] );
+		echo '<span class="sb-item-warning">' . esc_html(
+			$private
+				? __( 'This has to be made again. If another plugin decides who may see it, that rule may not fit it any more. It stays private until you have looked at it and published it. Until then visitors do not find it.', 'stagebridge' ) . $used
+				: __( 'It will be published at once, as you chose. If another plugin decides who may see it, set that rule again.', 'stagebridge' )
+		) . '</span><span class="sb-actions">';
+		echo wp_kses( '<button type="button" class="sb-btn sb-btn-secondary sb-btn-small" data-stagebridge-rollback-resolve="' . esc_attr( $private ? Rollback::PUBLISH : Rollback::KEEP_PRIVATE ) . '" data-job="' . esc_attr( (string) $job_id ) . '" data-uuid="' . esc_attr( (string) $item['uuid'] ) . '">' . esc_html( $private ? __( 'Publish it at once', 'stagebridge' ) : __( 'Keep it private', 'stagebridge' ) ) . Admin::context( (string) $item['label'] ) . '</button>', Markup::allowed() );
+		echo '</span>';
 	}
 
 	/**
@@ -1418,7 +1499,7 @@ final class HistoryScreen {
 			return __( 'Changed after you asked, so it was left as it is.', 'stagebridge' );
 		}
 		if ( 'already_restored' === $item['reason'] ) {
-			return __( 'Already as it was before.', 'stagebridge' );
+			return self::back_private( $item ) ? '' : __( 'Already as it was before.', 'stagebridge' );
 		}
 		if ( 'superseded' === $item['reason'] ) {
 			return __( 'A later pull or push settled this choice again, so it was left as it is.', 'stagebridge' );

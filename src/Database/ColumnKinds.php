@@ -23,10 +23,11 @@ defined( 'ABSPATH' ) || exit;
  *   are not character columns, so raw bytes are refused or stored empty.
  * - A generated column is computed by the server and cannot be written.
  * - A 0 in an AUTO_INCREMENT column gets the next number when it is written.
- * - TIMESTAMP reads as the server's own time. In the hour that the clock
- *   repeats in autumn that text stands for two moments, and the server takes
- *   one of them when it is written. A row with a date it would not take is
- *   read as "@" and the seconds since 1970, and written in UTC.
+ * - TIMESTAMP reads as the time of the connection's own time zone. Written
+ *   back where that zone is another one, that text is another moment, and in
+ *   the hour that the clock repeats in autumn it stands for two. So it is read
+ *   as "@" and the seconds since 1970, and written in UTC. The text without
+ *   them comes from older backups, and is written as the server reads it.
  */
 final class ColumnKinds {
 
@@ -71,7 +72,7 @@ final class ColumnKinds {
 	private $auto = '';
 
 	/**
-	 * Whether every date is read as its exact time, because the rows are read in the order of one.
+	 * Whether the rows are read in the order of a date.
 	 *
 	 * @var bool
 	 */
@@ -165,10 +166,9 @@ final class ColumnKinds {
 				$args[]   = $column;
 				$select[] = '%i + 0e0 AS %i';
 			} elseif ( self::TIME === $this->kind( $column ) ) {
-				array_pop( $args );
-				$moved    = $this->exact ? array( $column ) : array_keys( $this->kinds, self::TIME, true );
-				$args     = array_merge( $args, $this->exact ? $moved : self::twice( $moved ), array( $column, $column, $column ) );
-				$select[] = 'CASE WHEN ' . $this->moved( count( $moved ) ) . " THEN CONCAT('@', UNIX_TIMESTAMP(%i)) ELSE %i END AS %i";
+				// The zero date is no moment, and stays as it is.
+				array_push( $args, $column, $column, $column );
+				$select[] = "CASE WHEN UNIX_TIMESTAMP(%i) <> 0 THEN CONCAT('@', UNIX_TIMESTAMP(%i)) ELSE %i END AS %i";
 			} else {
 				$select[] = '%i';
 			}
@@ -198,47 +198,9 @@ final class ColumnKinds {
 	}
 
 	/**
-	 * SQL that tells whether a row holds a date that would be written back as another moment.
-	 *
-	 * Null when the table has no TIMESTAMP column. The whole row is told apart,
-	 * not one value, because a row is written in one time zone.
-	 *
-	 * @param \wpdb $db Connection that reads.
-	 */
-	public function moved_sql( \wpdb $db ): ?string {
-		$times = array_keys( $this->kinds, self::TIME, true );
-		return array() === $times ? null : (string) $db->prepare( $this->moved( count( $times ) ), self::twice( $times ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Placeholders only.
-	}
-
-	/**
-	 * The condition of moved_sql() with placeholders, or that a date is not the zero date when every date is read exactly.
-	 *
-	 * @param int $times Number of TIMESTAMP columns.
-	 */
-	private function moved( int $times ): string {
-		// The server turns the text of its own time into a moment here in the same way as when it writes it.
-		return '(' . implode( ' OR ', array_fill( 0, $times, $this->exact ? 'UNIX_TIMESTAMP(%i) <> 0' : 'UNIX_TIMESTAMP(CAST(%i AS DATETIME(6))) <> UNIX_TIMESTAMP(%i)' ) ) . ')';
-	}
-
-	/**
-	 * Every name twice, in order.
-	 *
-	 * @param string[] $names Names.
-	 * @return list<string>
-	 */
-	private static function twice( array $names ): array {
-		$out = array();
-		foreach ( $names as $name ) {
-			$out[] = $name;
-			$out[] = $name;
-		}
-		return $out;
-	}
-
-	/**
 	 * Say which columns the rows are read in the order of.
 	 *
-	 * A date among them must be read and compared as its exact time: in the hour
+	 * A date among them must be compared as its exact time: in the hour
 	 * that comes twice, "after this date" in the server's own time leaves rows out.
 	 *
 	 * @param string[] $keys Columns.
@@ -282,15 +244,21 @@ final class ColumnKinds {
 	 * Whether a row holds an exact time, so it must be written apart from rows that hold the server's own time.
 	 *
 	 * @param array<string, mixed> $row Row.
+	 * @return bool|null Null when it holds neither, so it can be written with both.
 	 */
-	public function is_exact( array $row ): bool {
+	public function is_exact( array $row ): ?bool {
+		$exact = null;
 		foreach ( array_keys( $this->kinds, self::TIME, true ) as $column ) {
 			$value = $row[ $column ] ?? null;
 			if ( 1 === preg_match( self::MOMENT, is_array( $value ) ? '@' . (string) ( $value['t'] ?? '' ) : (string) $value ) ) {
 				return true;
 			}
+			$text = is_array( $value ) ? (string) hex2bin( (string) ( $value['x'] ?? '' ) ) : (string) $value;
+			if ( '' !== $text && 0 !== strpos( $text, '0000' ) ) {
+				$exact = false;
+			}
 		}
-		return false;
+		return $exact;
 	}
 
 	/**
@@ -332,9 +300,9 @@ final class ColumnKinds {
 	 * @throws \LogicException When rows that need different time zones are written together.
 	 */
 	public function write( \wpdb $db, array $rows, callable $write ): void {
-		$exact = count( array_filter( $rows, array( $this, 'is_exact' ) ) );
-		if ( 0 < $exact ) {
-			if ( count( $rows ) !== $exact ) {
+		$exact = array_map( array( $this, 'is_exact' ), $rows );
+		if ( in_array( true, $exact, true ) ) {
+			if ( in_array( false, $exact, true ) ) {
 				throw new \LogicException( 'Rows with exact times must be written apart.' );
 			}
 			$inner = $write;

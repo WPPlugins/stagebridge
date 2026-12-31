@@ -72,6 +72,12 @@ final class SettingTargets {
 	public const LINK = 'link';
 
 	/**
+	 * A page the destination closes to visitors only below a new page that did not arrive. Also the plan key with the
+	 * UUIDs of those new pages (DeploymentService::closed_through()).
+	 */
+	public const ABOVE = 'limited_above';
+
+	/**
 	 * A removal: a setting of the destination still names the page.
 	 */
 	public const IN_USE = 'in_use';

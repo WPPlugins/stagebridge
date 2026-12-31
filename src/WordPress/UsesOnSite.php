@@ -77,11 +77,7 @@ final class UsesOnSite {
 		$wanted   = array_fill_keys( $ids, true );
 		$settings = array( 'show_on_front', 'page_on_front', 'page_for_posts', 'wp_page_for_privacy_policy' );
 		$settings = array_column( self::rows( 'SELECT option_name AS name, option_value AS value FROM %i WHERE option_name IN ( [texts] )', array( $wpdb->options ), array_merge( $settings, self::SHOP_PAGES ) ), 'value', 'name' );
-		$roles    = array(
-			'page_on_front'              => 'homepage',
-			'page_for_posts'             => 'posts_page',
-			'wp_page_for_privacy_policy' => 'privacy_page',
-		);
+		$roles    = \StageBridge\Kernel\Recovery\UsedByNow::ROLES;
 		if ( 'page' !== ( $settings['show_on_front'] ?? '' ) ) {
 			// Kept by WordPress, but not in use.
 			unset( $settings['page_on_front'], $settings['page_for_posts'] );
@@ -567,6 +563,10 @@ final class UsesOnSite {
 			}
 			$texts = array();
 			foreach ( self::rows( str_replace( '[value]', $column, $source['read'] ), array( $source['tables'][0] ), array_keys( $batch ) ) as $row ) {
+				if ( NamesUses::BY_OPTION === $of && ContentPolicy::only_a_number( (string) $batch[ (int) $row['id'] ]['name'], (string) $row['value'] ) ) {
+					// Thumbnails 150 wide say nothing about picture 150.
+					continue;
+				}
 				if ( self::may_name( (string) $row['value'], $look ) ) {
 					$texts[ (int) $row['id'] ] = (string) $row['value'];
 				}

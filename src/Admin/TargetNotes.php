@@ -50,6 +50,8 @@ final class TargetNotes {
 						: __( '“%s” is not on staging and is left out here, so staging keeps the setting it has.', 'stagebridge' ),
 					$name
 				);
+			case SettingTargets::ABOVE:
+				return __( 'The new page above it did not arrive on live. Without that page everyone could read this one, so it was left as it was. Check again once the page above it is there.', 'stagebridge' );
 			case SettingTargets::HOMEPAGE:
 				return $push
 					? __( 'The new homepage or posts page does not come along here, so live keeps showing what it shows now.', 'stagebridge' )
@@ -184,6 +186,7 @@ final class TargetNotes {
 		$names = array(
 			'parent'           => __( 'parent', 'stagebridge' ),
 			'featured_media'   => __( 'featured picture', 'stagebridge' ),
+			'picture'          => __( 'picture', 'stagebridge' ),
 			'terms'            => __( 'categories or tags', 'stagebridge' ),
 			'event_venues'     => __( 'venue', 'stagebridge' ),
 			'event_organizers' => __( 'organizers', 'stagebridge' ),

@@ -315,6 +315,9 @@ final class Admin {
 				'restoreSafety'        => __( 'StageBridge first makes a backup of these parts as they are now. Plugins and themes are never switched on or off.', 'stagebridge' ),
 				'restoreFinished'      => __( 'Restore finished.', 'stagebridge' ),
 				'restoreFailed'        => __( 'The restore did not finish:', 'stagebridge' ),
+				'stopRestore'          => __( 'Stop here', 'stagebridge' ),
+				'restoreAnywayMeans'   => __( 'If you restore it anyway, those rows will be missing on your site too. StageBridge first makes a backup of your site as it is now, so you can go back.', 'stagebridge' ),
+				'restoreAnyway'        => __( 'Restore anyway', 'stagebridge' ),
 				'parts'                => PartNames::for_script(),
 				'restore'              => __( 'Restore backup', 'stagebridge' ),
 				/* translators: %s: name or date of the backup. */

@@ -562,6 +562,9 @@ final class FullRestore {
 			$cursor['verify_tables'] = 0;
 			// How many files of the backup were noted, compared with the notes before anything is removed by them.
 			$cursor['verify_members'] = 0;
+			// The bytes of the listed rows, and of the last chunk of each table, see lacks_rows().
+			$cursor['verify_bytes'] = 0;
+			$cursor['verify_tails'] = array();
 			// What the check has to go through, so the progress shows how far it is. A restore that started before
 			// this was recorded has no totals: its bar shows the start of the stage it is in, never a wrong share.
 			$database               = in_array( RestorePoints::DATABASE, $parts, true );
@@ -642,7 +645,7 @@ final class FullRestore {
 					throw new CorruptRecoveryCopy( 'The restore catalogue table count is inconsistent.' );
 				}
 				$this->refuse_outside_references( $this->table_names() );
-				$cursor['verify_phase'] = 'files';
+				$cursor['verify_phase'] = empty( $job->scope['accept_missing_rows'] ) && self::lacks_rows( $manifest, $cursor ) ? 'missing_rows' : 'files';
 				$cursor['verify_files'] = array();
 				return $cursor;
 			}
@@ -663,11 +666,18 @@ final class FullRestore {
 				}
 				++$cursor['verify_chunk'];
 				if ( in_array( RestorePoints::DATABASE, $parts, true ) ) {
-					$this->verify_large( $entry, $this->points->database_chunk( $entry, $manifest['prefix'] ) );
+					$bytes = $entry['size'] + $this->verify_large( $entry, $this->points->database_chunk( $entry, $manifest['prefix'] ) );
+					if ( isset( $cursor['verify_bytes'] ) ) {
+						$cursor['verify_bytes']                            += $bytes;
+						$cursor['verify_tails'][ $cursor['verify_tables'] ] = $bytes;
+					}
 				}
 			}
 			$more = true;
 			return $cursor;
+		}
+		if ( 'missing_rows' === $cursor['verify_phase'] ) {
+			$this->ask_about_missing_rows( $job, $manifest );
 		}
 		$entry = $this->points->iterator( $manifest, 'files' )->next( $manifest['files'], $cursor['verify_files'] );
 		if ( null === $entry ) {
@@ -695,6 +705,42 @@ final class FullRestore {
 		}
 		$more = true;
 		return $cursor;
+	}
+
+	/**
+	 * Whether the list of a backup shows that rows are missing. Before 2.5.0 a request killed right after it listed a
+	 * chunk could leave the next one out of the list. Its bytes were still counted.
+	 *
+	 * When only the last chunk of a table is counted differently, that chunk is one too many and nothing is missing. A
+	 * false answer never proves that a backup is whole: two chunks of the same size cannot be told apart.
+	 *
+	 * @param array<string, mixed> $manifest Restore point root.
+	 * @param array<string, mixed> $cursor   Cursor after the whole list. A restore that started before this was counted has no numbers.
+	 */
+	private static function lacks_rows( array $manifest, array $cursor ): bool {
+		$extra = (int) ( $cursor['verify_bytes'] ?? $manifest['database_size'] ) - $manifest['database_size'];
+		return 0 !== $extra && ! in_array( $extra, $cursor['verify_tails'], true );
+	}
+
+	/**
+	 * Stop before anything changes and leave the question whether to go on to the person.
+	 *
+	 * @param Job                  $job      Job.
+	 * @param array<string, mixed> $manifest Restore point root.
+	 * @throws DatabaseFailure Always, with the question.
+	 */
+	private function ask_about_missing_rows( Job $job, array $manifest ): void {
+		$tables = $this->points->tables_left_out( (int) $job->scope['restore_point'], $manifest );
+		$names  = implode( ', ', $tables );
+		/* translators: %s: table name, or comma separated table names. */
+		$text = array() === $tables ? __( 'Some rows may be missing from this backup. StageBridge cannot tell from which tables.', 'stagebridge' ) : sprintf( _n( 'Some rows of the database table %s may be missing from this backup.', 'Some rows of the database tables %s may be missing from this backup.', count( $tables ), 'stagebridge' ), $names );
+		// The page that shows this offers to go on with the same choice.
+		$job->metrics['missing_rows'] = array(
+			'restore_point' => (int) $job->scope['restore_point'],
+			'parts'         => $job->scope['parts'],
+			'tables'        => $tables,
+		);
+		throw new DatabaseFailure( $text . ' ' . __( 'Nothing was changed. It is safest to stop here and restore another backup.', 'stagebridge' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Returned as JSON and escaped where shown.
 	}
 
 	/**
@@ -1424,15 +1470,18 @@ final class FullRestore {
 	 * @param array<string,mixed> $data  Authenticated chunk.
 	 * @throws CorruptRecoveryCopy When a value is missing or its reference is malformed. A value the server cannot hold (max_allowed_packet) is refused with a DatabaseFailure.
 	 */
-	private function verify_large( array $entry, array $data ): void {
-		$refs = self::references( $data );
+	private function verify_large( array $entry, array $data ): int {
+		$bytes = 0;
+		$refs  = self::references( $data );
 		if ( count( $refs ) !== (int) ( $entry['large'] ?? 0 ) ) {
 			throw new CorruptRecoveryCopy( 'A database chunk does not hold the value references its catalogue entry counts.' );
 		}
 		foreach ( $refs as $found ) {
 			$this->refuse_over_packet( $entry['table'], $found['ref']['size'] );
 			$this->points->packed()->resolve( $found['ref'], 1 );
+			$bytes += $found['ref']['size'];
 		}
+		return $bytes;
 	}
 
 	/**

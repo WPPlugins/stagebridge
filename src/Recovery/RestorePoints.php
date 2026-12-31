@@ -40,6 +40,9 @@ final class RestorePoints {
 	public const JOB_CREATE  = 'restore_point';
 	public const JOB_RESTORE = 'full_restore';
 
+	/** Most listed chunks tables_left_out() compares in one request. More only leaves the tables unnamed. */
+	private const NAMED_CHUNKS = 50000;
+
 	public const STATUS_CREATING = 'creating';
 	public const STATUS_COMPLETE = 'complete';
 	public const STATUS_FAILED   = 'failed';
@@ -832,6 +835,37 @@ final class RestorePoints {
 			throw new CorruptRecoveryCopy( 'A database chunk contains excluded options. Make a fresh backup.' );
 		}
 		return $data;
+	}
+
+	/**
+	 * The tables of the chunks a backup stored and does not list, for a backup whose list lacks rows.
+	 *
+	 * @param int                  $id       Row ID.
+	 * @param array<string, mixed> $manifest Its root.
+	 * @return list<string> Sorted names, none when they cannot be told.
+	 */
+	public function tables_left_out( int $id, array $manifest ): array {
+		if ( $manifest['catalogue']['count'] > self::NAMED_CHUNKS ) {
+			return array();
+		}
+		$listed = array();
+		foreach ( $this->catalogue( $manifest ) as $entry ) {
+			$listed[ $entry['id'] ?? '' ] = true;
+		}
+		$wpdb   = $this->wpdb;
+		$tables = array();
+		$last   = 0;
+		do {
+			$rows = (array) $wpdb->get_results( $wpdb->prepare( 'SELECT o.id AS row_id, o.content_id AS id, p.snapshot_uuid AS pack FROM %i AS o INNER JOIN %i AS p ON p.id = o.pack_id AND p.snapshot_type = %s WHERE o.snapshot_type = %s AND o.owner_id = %d AND o.id > %d AND o.status <> %s AND o.manifest LIKE %s ORDER BY o.id LIMIT 1000', $this->table, $this->table, 'restore_pack', 'restore_object', $id, $last, 'damaged', '%"kind":2,%' ), ARRAY_A );
+			foreach ( $rows as $row ) {
+				$last = (int) $row['row_id'];
+				if ( ! isset( $listed[ $row['id'] ] ) && count( $tables ) < 20 ) {
+					$tables[ (string) $this->packed()->json( $row, 2 )['table'] ] = true;
+				}
+			}
+		} while ( array() !== $rows );
+		ksort( $tables, SORT_STRING );
+		return array_map( 'strval', array_keys( $tables ) );
 	}
 
 	/**

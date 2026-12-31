@@ -1031,6 +1031,37 @@
 	}
 
 	/**
+	 * Ask whether to restore a backup that may lack rows. Nothing was changed yet, and stopping needs no request.
+	 *
+	 * @param {Object} job The restore that stopped to ask.
+	 */
+	function askMissingRows( job ) {
+		var asked = job.metrics.missing_rows;
+		notice( job.error, 'warning', function ( box ) {
+			var means = document.createElement( 'p' );
+			means.textContent = strings.restoreAnywayMeans;
+			box.appendChild( means );
+			var row = document.createElement( 'div' );
+			row.className = 'sb-actions';
+			[ [ strings.stopRestore, 'sb-btn-primary' ], [ strings.restoreAnyway, 'sb-btn-danger-quiet' ] ].forEach( function ( choice, index ) {
+				var button = document.createElement( 'button' );
+				button.type = 'button';
+				button.className = 'sb-btn ' + choice[ 1 ];
+				button.textContent = choice[ 0 ];
+				button.addEventListener( 'click', function () {
+					notice( '' );
+					if ( index ) {
+						startJob( 'recovery/restore-points/' + asked.restore_point + '/restore', { parts: asked.parts, operation_id: uuid(), accept_missing_rows: true } ).catch( fail );
+					}
+				} );
+				row.appendChild( button );
+			} );
+			box.appendChild( row );
+		} );
+		reveal( document.getElementById( 'stagebridge-notice' ) );
+	}
+
+	/**
 	 * Where to go when a job ends or needs a person.
 	 *
 	 * @param {Object} job  Last progress.
@@ -1079,6 +1110,10 @@
 		}
 		if ( 'failed' === job.status ) {
 			leaveOpen( job.id );
+			if ( job.metrics && job.metrics.missing_rows ) {
+				askMissingRows( job );
+				return;
+			}
 			// A detail the message already says is not printed twice.
 			var showDetail = job.error_detail && -1 === String( job.error ).indexOf( job.error_detail );
 			notice( ( 'full_restore' === job.kind ? strings.restoreFailed : strings.failed ) + ' ' + job.error + ( showDetail ? ' ' + strings.details + ' ' + job.error_detail : '' ), 'error', function ( box ) {
@@ -2627,6 +2662,11 @@
 				notice( strings.chooseItems, 'error' );
 				return;
 			}
+			if ( form.querySelectorAll( 'input[data-undo-again]:checked:not(:disabled)' ).length > 0 ) {
+				// Something has to be made again: the review opens first, says what that can lack, and asks.
+				startRollback( parseInt( form.dataset.deployment, 10 ), uuids, false );
+				return;
+			}
 			// Asks once, saying how many items are removed and how many overwritten. A plugin or theme is one item
 			// however many files it has. Then the server decides whether it runs at once or opens the undo review.
 			confirmOnPage( rollbackSelected, undoQuestion( form, rows.length ), strings.undoCount.replace( '%d', String( rows.length ) ), true, function () {
@@ -3030,6 +3070,11 @@
 				} );
 			} );
 		} else if ( data.stagebridgeRollbackStart ) {
+			if ( data.undoAgain ) {
+				// Made again: its review asks.
+				startRollback( parseInt( data.stagebridgeRollbackStart, 10 ), [ data.uuids ], false );
+				return;
+			}
 			// Bring back asks once, then runs unless something needs a choice.
 			confirmOnPage( button, strings.confirmUndoOne.replace( '%s', ( 1 ).toLocaleString() ), strings.undoCount.replace( '%d', '1' ), false, function () {
 				startRollback( parseInt( data.stagebridgeRollbackStart, 10 ), [ data.uuids ], true );

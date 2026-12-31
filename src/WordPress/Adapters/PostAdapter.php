@@ -37,7 +37,7 @@ defined( 'ABSPATH' ) || exit;
  * parts and templates, each with parents before children, so most references
  * already resolve when they are written.
  */
-final class PostAdapter extends PostRecords implements LinksGroupMembers, \StageBridge\Kernel\Contracts\NamesUses, \StageBridge\Kernel\Contracts\NamesBelow, ItemGuard, MatchesNewResources {
+final class PostAdapter extends PostRecords implements LinksGroupMembers, \StageBridge\Kernel\Contracts\ClosesToVisitors, \StageBridge\Kernel\Contracts\NamesUses, \StageBridge\Kernel\Contracts\NamesBelow, ItemGuard, MatchesNewResources {
 
 	use LinksTranslations;
 
@@ -115,6 +115,16 @@ final class PostAdapter extends PostRecords implements LinksGroupMembers, \Stage
 	 */
 	protected function writable_statuses(): array {
 		return $this->site->policy()->post_statuses();
+	}
+
+	/**
+	 * As a private page or post (ClosesToVisitors).
+	 *
+	 * @param array<string, mixed> $payload Payload.
+	 * @return array<string, mixed>|null
+	 */
+	public function closed_form( array $payload ): ?array {
+		return $this->as_private( $payload, (string) ( $payload['post_type'] ?? '' ) );
 	}
 
 	/**
